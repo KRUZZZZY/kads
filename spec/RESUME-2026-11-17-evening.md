@@ -9,11 +9,17 @@ home is `instances/zene` with `repo.toml` replaced, notices to a file, hosted CI
 `submit-moving.sh`, `run-until.sh` drive it.
 - Lane `deepseek-1`: submit -> worktree -> brief -> jailed session -> submit check -> negative control -> jailed
   review (`deepseek-qa`) -> ACCEPT -> `integrate:waiting`. Passed end to end (fix 2m19s, review 2m04s).
-- Lane `duet-deepseek-deepseek` (DeepSeek lead + DeepSeek worker): plan, worker, lead review and a second worker
-  turn ran for real; the final result was not yet in when this note was written (check `kads --home
-  ~/kads-trial/home unit list` and `state/runs/*c8e9*/duet/summary.json`).
-- NOT yet run for real: the merge train (`kads train run`), a review that sends work back (rework loop), a
-  feature unit, Claude (haiku-exec) and Codex (luna-exec) adapters, Clef.
+- Lane `duet-deepseek-deepseek` (DeepSeek lead + DeepSeek worker): passed end to end. 7 cycles, 16 calls,
+  11.4 min, then checks, review by `deepseek-qa` (ACCEPT-NOTE), `integrate:waiting`.
+- Merge train on the trial (`kads train run`): cut `trial/train-1`, merged both accepted branches, ran the bar,
+  then FAILED with "bar output rejected: no ctest summary line (exit 0)". The bar judge reads ctest output and the
+  trial bar is `python3 -m unittest`, so this is the trial's config, and the judge failing closed is right for
+  Zene. The promote step has therefore NOT run for real.
+- NOT yet run for real: train promote, a review that sends work back (rework loop), a feature unit
+  (`spec/trial/submit-feature.sh` is ready), Claude (haiku-exec) and Codex (luna-exec) adapters, Clef.
+- Tests after the last code change: the three tests that encoded the old holder and import rules were updated;
+  the full suite was 1409/1412 before that and those three now pass. Clippy `-D warnings` clean. Re-run the
+  whole suite once more before cutover.
 
 ## Defects the real runs exposed, all fixed (see `git log` for the list per commit)
 submitted units written as `precheck`; untiered units refused; OpenCode answers never kept (every review was "no
