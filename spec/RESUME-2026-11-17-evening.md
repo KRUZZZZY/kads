@@ -60,3 +60,21 @@ reworks, no extras, none missing. It would start Q050-492 on `deepseek-1` and Q0
 5. Git packed-refs: a jailed commit prints `Unable to create .../packed-refs.lock: Read-only file system`; the
    commit succeeds. Ref deletion inside the jail would fail.
 6. Event times inside one fix or review use the tick's start time (cosmetic).
+
+## Overnight plan (owner, 2026-11-17 ~17:45: "resume at midnight, leave me at least 50% of the five-hour window at 09:00, get kads working, build anything you need")
+Usage rule: all Claude work stops by 04:00 local (a five-hour window that starts at midnight ends at 05:00, so
+nothing after 04:00 can land in the window that covers 09:00); stop earlier if the five-hour figure passes 60%.
+No Claude subagents. DeepSeek sessions are free to use. A session timer fires at 00:05 on 2026-11-18; it is
+lost if the Claude session ends, in which case start from this section by hand.
+Order of work:
+1. `ListAgents`; stop stale builders. `cargo test --workspace` and clippy on the committed tree.
+2. Trial: make the bar judge accept a configurable summary (or give the trial a ctest-shaped bar) so promote
+   runs for real; run `submit-feature.sh`; force one rework round (plant a reviewer rejection or a failing check).
+3. Zene prepare: run `instances/zene/scripts/prepare-tree.sh` by hand on one fresh worktree of the fix base
+   (check free disk first, >100 GB); fix what breaks; then one jailed build inside the `opencode-session` profile.
+4. Bridge for new tasks: a schedule job that runs `import-legacy` (idempotent) so newly prepared tasks appear.
+5. Worktree cleanup after integrate (disk), and the packed-refs lock in the jail.
+6. Only if 1-5 pass: cutover per `spec/CUTOVER.md` phase 2 with `[global] max_concurrent = 1`, DeepSeek lanes
+   only, train job left off, CI as the instance has it; watch one unit through prepare, session, checks, review.
+   If the first unit does not get through, roll back (unmask and start the Python units) and write down why.
+7. Commit, update this note, one `notify-me` line.
