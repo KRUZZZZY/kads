@@ -208,16 +208,16 @@ fn unit_held_by_other_lane_is_not_taken_but_orphan_rework_is() {
         lane_toml("B", "fix", "any", "enabled = false\n"),
     );
     let cfg = config(&lanes, "");
-    // Held by lane B, which exists (and is disabled): L must not take it.
+    // D-78: lane B exists but is disabled, so it holds nothing: its rework is free for L, exactly as
+    // the rework of a lane that is not in the config. L takes the first of the two.
     let mut held = unit("H", UnitStatus::Rework);
     held.lane = Some("B".to_string());
-    // Lane "gone" is not in the config: an orphan rework that L may take.
     let mut orphan = unit("O", UnitStatus::Rework);
     orphan.lane = Some("gone".to_string());
 
     let plan = evaluate(&cfg, &world(vec![held, orphan]));
 
-    assert_eq!(started_units(&plan), vec![("L".to_string(), "O".to_string())]);
+    assert_eq!(started_units(&plan), vec![("L".to_string(), "H".to_string())]);
     assert!(!result_of(&plan, "B").passed);
 }
 

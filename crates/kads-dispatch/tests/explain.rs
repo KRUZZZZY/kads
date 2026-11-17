@@ -417,15 +417,21 @@ fn unit_no_lane_takes_names_the_first_failing_filter_per_enabled_lane() {
 
 #[test]
 fn unit_held_by_another_lane_says_so() {
-    let lanes = format!("{}{}", lane_toml("H", "fix", "any", ""), lane_toml("X", "fix", "any", "enabled = false\n"));
-    let cfg = config(&lanes, "");
-    let mut q = unit("Q", UnitStatus::Queued);
-    q.lane = Some("X".to_string());
-    let w = world(vec![q], Vec::new());
-    let plan = evaluate(&cfg, &w);
+    // An enabled lane holds its unit; a disabled one holds nothing (D-78).
+    for (extra, held) in [("", true), ("enabled = false\n", false)] {
+        let lanes = format!("{}{}", lane_toml("H", "fix", "any", ""), lane_toml("X", "fix", "any", extra));
+        let cfg = config(&lanes, "");
+        let mut q = unit("Q", UnitStatus::Queued);
+        q.lane = Some("X".to_string());
+        let w = world(vec![q], Vec::new());
+        let plan = evaluate(&cfg, &w);
 
-    let text = render_unit(&cfg, &w, &plan, "Q");
-    assert!(text.contains("  H: no — held by lane X"), "{text}");
+        let text = render_unit(&cfg, &w, &plan, "Q");
+        // Held: only its holder starts it. Not held: H starts it.
+        assert_eq!(text.contains("  X  would start THIS unit"), held, "{text}");
+        assert_eq!(text.contains("  H  would start THIS unit"), !held, "{text}");
+        assert_eq!(text.contains("X (disabled: holds nothing)"), !held, "{text}");
+    }
 }
 
 #[test]

@@ -1,6 +1,6 @@
 1117 accepted - -
 1247 rework - -
-1769 queued - -
+1769 waiting - -
 2843 accepted - -
 2862 accepted - -
 4832 rework - -
@@ -41,8 +41,8 @@ ledger_events 13
 checkpoints 2
 holds 1
 import_events 1
-status waiting 5
-status queued 7
+status waiting 6
+status queued 6
 status retry 1
 status in-qa 1
 status rework 3
