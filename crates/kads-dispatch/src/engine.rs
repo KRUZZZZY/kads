@@ -1399,9 +1399,16 @@ fn tier_list(lane: &Lane) -> String {
     }
 }
 
-/// A unit whose `unit.lane` names another lane that exists in the config.
+/// The lane that holds a unit: `unit.lane`, when that lane exists and is enabled (D-78). A lane that
+/// was removed or switched off holds nothing: its waiting units are free for the lanes that are on,
+/// so disabling a lane never strands the work it had.
+pub fn holder<'a>(cfg: &ConfigSet, u: &'a Unit) -> Option<&'a str> {
+    u.lane.as_deref().filter(|l| cfg.lane(l).is_some_and(|lane| lane.enabled))
+}
+
+/// A unit held by another lane (see [`holder`]).
 fn held_by_other_lane(cfg: &ConfigSet, lane: &Lane, u: &Unit) -> bool {
-    u.lane.as_deref().is_some_and(|l| l != lane.name.as_str() && cfg.lane(l).is_some())
+    holder(cfg, u).is_some_and(|l| l != lane.name.as_str())
 }
 
 /// Whether the unit is a fix-style candidate for the lane: waiting at a step the lane serves, and
@@ -1421,7 +1428,9 @@ fn class_of(cfg: &ConfigSet, lane: &Lane, u: &Unit) -> Option<Class> {
     if !fix_candidate(cfg, lane, u) {
         return None;
     }
-    match u.lane.as_deref() {
+    // A lane name that holds nothing (removed or disabled, D-78) counts as no holder.
+    let held_by = if u.lane.as_deref() == Some(lane.name.as_str()) { u.lane.as_deref() } else { holder(cfg, u) };
+    match held_by {
         Some(l) if l == lane.name.as_str() => Some(Class::Own),
         Some(_) => matches!(u.status, UnitStatus::Rework | UnitStatus::Retry).then_some(Class::Unowned),
         None => match u.status {

@@ -27,5 +27,14 @@ s, n1 = re.subn(r'(?m)^command = \["notify-me"\]$', 'command = ["/bin/sh", "-c",
 s, n2 = re.subn(r'(?ms)^(\[ci\]\n(?:#[^\n]*\n)*)enabled = true', r'\1enabled = false', s)
 assert n1 == 1 and n2 == 1, (n1, n2)
 open(p, "w").write(s)
+# The trial exercises bugs as well as features, so its DeepSeek fix lanes take any kind.
+p = t + "/home/lanes.toml"
+s = open(p).read()
+for lane in ("deepseek-1", "duet-deepseek-deepseek"):
+    i = s.index('name = "%s"' % lane)
+    j = s.index('kind = "feature"', i)
+    assert j - i < 300, lane
+    s = s[:j] + 'kind = "any"' + s[j + len('kind = "feature"'):]
+open(p, "w").write(s)
 PY
 echo "trial repo: $T/repo   home: $T/home"

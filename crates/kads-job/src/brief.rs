@@ -156,6 +156,37 @@ pub fn fix_brief_for(cfg: &ConfigSet, store: &Store, unit: &Unit, input: &FixBri
     render_brief(cfg, store, &role.name, comp, unit, bc)
 }
 
+/// What a pairing lane's duet renders its turn prompts against (D-61, D-65): the unit's closed context
+/// for the fix role, with the worktree, logs folder, branch and base under `unit.data`, as the fix brief
+/// has them. `None` when the context cannot be built; the duet then reports the missing context itself.
+#[allow(clippy::too_many_arguments)]
+pub fn duet_input(
+    cfg: &ConfigSet,
+    store: &Store,
+    unit: &Unit,
+    worktree: &Path,
+    logs: &Path,
+    branch: &str,
+    base: &str,
+    round: u32,
+) -> Option<kads_adapters::DuetInput> {
+    let role = cfg.roles.role.iter().find(|r| r.engine == "builtin:fix").map_or("fix", |r| r.name.as_str());
+    let step = cfg.pipeline.step.iter().find(|s| s.role == role).map(|s| s.name.as_str()).unwrap_or("");
+    let mut unit = unit.clone();
+    if !unit.data.is_object() {
+        unit.data = json!({});
+    }
+    if let Value::Object(map) = &mut unit.data {
+        map.insert("worktree".to_string(), json!(worktree.display().to_string()));
+        map.insert("logs".to_string(), json!(logs.display().to_string()));
+        map.insert("branch".to_string(), json!(branch));
+        map.insert("base".to_string(), json!(base));
+    }
+    let mut ctx: PromptContext = dossier::prompt_context(store, cfg, &unit, role, step, "").ok()?;
+    ctx.round = round;
+    Some(kads_adapters::DuetInput { prompt_context: Box::new(ctx), lead_sandbox_prefix: None })
+}
+
 /// The prompt a built-in role's session would receive for `unit` (`kads prompt render`, D-55): the
 /// brief a fix or review session is given, computed from the unit as it stands. A review preview
 /// reads no diff: its diffstat is empty, and the range is the head the unit recorded.

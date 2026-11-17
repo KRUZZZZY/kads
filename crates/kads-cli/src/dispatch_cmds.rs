@@ -193,10 +193,10 @@ pub fn plan(ctx: &Ctx, now_arg: Option<&str>, json: bool, record: bool, explain_
         }
     }
     // The advisory line (D-81) for each lane whose sweep gate would hold it under enforce mode.
-    for r in &plan.results {
-        if let Some(line) = kads_dispatch::explain::advisory_text(r) {
-            println!("{}: {line}", r.lane);
-        }
+    // One line for the whole plan: the text is the same for every lane, so it is not repeated per lane.
+    let advised: Vec<&str> = plan.results.iter().filter_map(kads_dispatch::explain::advisory_text).collect();
+    if let Some(line) = advised.first() {
+        println!("note ({} lane{}): {line}", advised.len(), if advised.len() == 1 { "" } else { "s" });
     }
     let n = plan.starts.len();
     println!("{n} start{}", if n == 1 { "" } else { "s" });

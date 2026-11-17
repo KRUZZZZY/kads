@@ -672,6 +672,7 @@ fn driver_gone(cfg: &ConfigSet, store: &mut Store, prev: &Unit, reason: String, 
 /// back to its previous status.
 fn driver_failure(store: &mut Store, ctx: &Ctx, prev: &Unit, lid: i64, reason: &str) -> Result<ReviewOutcome> {
     ledger::finish(&*store, lid, None, true, json!({"outcome": "driver-error"}))?;
+    run::rest_lane(&*store, ctx.cfg, &ctx.lane, &format!("review driver error: {reason}"), ctx.now)?;
     run::restore(ctx.cfg, store, prev, &format!("review driver error: {reason}"), ctx.now)?;
     Ok(ReviewOutcome::DriverError {
         reason: reason.to_string(),

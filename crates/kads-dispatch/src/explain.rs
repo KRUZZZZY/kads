@@ -154,8 +154,10 @@ fn lane_block(cfg: &ConfigSet, w: &World, r: &GateResult, pad: usize) -> String 
     push_field(&mut out, "why:", &r.reason);
     push_field(&mut out, "clears:", &clears_text_at(r, w.now));
     push_field(&mut out, "change:", &r.fix_hint);
-    if let Some(line) = advisory_text(r) {
-        out.push_str(&format!("  {line}\n"));
+    // The advisory line (D-81) is shown on a lane that would start: it says what enforce mode would
+    // have held. On a lane that is blocked anyway it explains nothing, so it is left out.
+    if let (true, Some(line)) = (r.passed, advisory_text(r)) {
+        out.push_str(&format!("  note:   {line}\n"));
     }
     out
 }
@@ -263,7 +265,8 @@ pub fn render_unit_opts(cfg: &ConfigSet, w: &World, plan: &Plan, unit_id: &str, 
         &format!("{} / {} / {}", u.priority, yes_no(u.urgent), yes_no(u.ci)),
     );
     let holder = match u.lane.as_deref() {
-        Some(l) if cfg.lane(l).is_some() => l.to_string(),
+        Some(l) if cfg.lane(l).is_some_and(|lane| lane.enabled) => l.to_string(),
+        Some(l) if cfg.lane(l).is_some() => format!("{l} (disabled: holds nothing)"),
         Some(l) => format!("{l} (not in lanes.toml)"),
         None => "-".to_string(),
     };
@@ -376,7 +379,7 @@ fn take_refusal(cfg: &ConfigSet, lane: &Lane, u: &Unit) -> Option<Refusal> {
     }
     let held_here = u.lane.as_deref() == Some(lane.name.as_str());
     if !held_here {
-        if let Some(other) = u.lane.as_deref().filter(|l| cfg.lane(l).is_some()) {
+        if let Some(other) = crate::engine::holder(cfg, u) {
             return refuse(false, format!("held by lane {other}"));
         }
     }

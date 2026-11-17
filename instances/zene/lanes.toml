@@ -375,12 +375,12 @@ note = "Sol train supervisor. Not reachable by submit yet: pipeline.toml declare
 
 [[lane]]
 name = "deepseek-1"
-# One DeepSeek session per unit, features and bugs alike.
-kind = "any"
+# One DeepSeek session per unit. Features only: bug work is held (owner 2026-10-30, every bug lane is off).
+kind = "feature"
 enabled = true
 runner = { model = "opencode-go/deepseek-v4.1-flash" }
 account = "opencode-go"
-tiers = ["haiku-max", "bug-easy", "bug-urgent", "bug"]
+tiers = ["haiku-max", "sonnet-high"]
 cost_rank = 1
 any_tier = true
 max_open = 0
@@ -389,12 +389,12 @@ needs = { ram_gb = 3.0 }
 
 [[lane]]
 name = "duet-deepseek-deepseek"
-# DeepSeek lead and DeepSeek worker (pairing deepseek-deepseek).
-kind = "any"
+# DeepSeek lead and DeepSeek worker (pairing deepseek-deepseek). Features only, as deepseek-1.
+kind = "feature"
 enabled = true
 runner = { pairing = "deepseek-deepseek" }
 account = "opencode-go"
-tiers = ["haiku-max", "sonnet-high", "bug-easy", "bug-urgent", "bug"]
+tiers = ["haiku-max", "sonnet-high", "opus-medium"]
 cost_rank = 1
 any_tier = true
 max_open = 0

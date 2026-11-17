@@ -208,7 +208,7 @@ fn attempt(store: &mut Store, ctx: &Ctx, prev: &Unit) -> Result<FixOutcome> {
     let repo = brief::repo_path(cfg);
     let base = fix_base(cfg);
     let branch = prev.branch.clone().unwrap_or_else(|| branch_for(cfg, prev));
-    let wt = worktree_path(cfg, &repo, unit_id);
+    let wt = checked_out_at(&repo, &branch).unwrap_or_else(|| worktree_path(cfg, &repo, unit_id));
     let made = match ensure_worktree(&repo, &wt, &branch, &base) {
         Ok(()) => Ok(()),
         Err(_) => ensure_worktree(&repo, &wt, &branch, &base),
@@ -379,7 +379,8 @@ fn attempt(store: &mut Store, ctx: &Ctx, prev: &Unit) -> Result<FixOutcome> {
         extra_args: Vec::new(),
         sandbox_prefix: Vec::new(),
         env_allow: None,
-        duet: None,
+        // A pairing lane renders its duet prompts against the unit's context (D-61, D-65).
+        duet: brief::duet_input(cfg, &*store, prev, &wt, &logs, &branch, &base, round),
     };
     let result = match ctx.runner.run(&req, &ctx.cancel) {
         Ok(r) => r,
@@ -410,7 +411,7 @@ fn attempt(store: &mut Store, ctx: &Ctx, prev: &Unit) -> Result<FixOutcome> {
         }
         Err(e) => {
             let reason = e.to_string();
-            return driver_error(store, ctx, lid, sid, unit_id, &reason);
+            return driver_error(store, ctx, prev, lid, sid, &reason);
         }
     };
 
@@ -451,7 +452,7 @@ fn attempt(store: &mut Store, ctx: &Ctx, prev: &Unit) -> Result<FixOutcome> {
     )?;
 
     if let Outcome::DriverError { reason } = &result.outcome {
-        return driver_error(store, ctx, lid, sid, unit_id, reason);
+        return driver_error(store, ctx, prev, lid, sid, reason);
     }
 
     // 9. A session that does not count leaves the unit as it was.
@@ -629,22 +630,36 @@ pub(crate) fn report_verdict(text: &str) -> Option<String> {
     })
 }
 
-/// The session could not run: its ledger row is cancelled (nothing was spent) and the unit
-/// goes to `driver-error`.
+/// The session could not run: its ledger row is cancelled (nothing was spent), the unit goes back
+/// to the status it had and the lane's models rest (D-76). A session that cannot start is the
+/// machine's or the config's failure, never the unit's, so the unit is not spent on it; the rest
+/// keeps the lane from starting the same failure again on the next tick.
 fn driver_error(
     store: &mut Store,
     ctx: &Ctx,
+    prev: &Unit,
     lid: i64,
     sid: i64,
-    unit_id: &str,
     reason: &str,
 ) -> Result<FixOutcome> {
     ledger::finish(&*store, lid, None, true, json!({"outcome": "driver-error"}))?;
     store.finish_session(sid, "driver-error", None, ctx.now, None, None, None, reason)?;
-    status::set(store, ctx.cfg, unit_id, UnitStatus::DriverError, reason, "fix", ctx.now)?;
+    rest_lane(&*store, ctx.cfg, &ctx.lane, &format!("driver error: {reason}"), ctx.now)?;
+    restore(ctx.cfg, store, prev, &format!("driver error, not an attempt: {reason}"), ctx.now)?;
     Ok(FixOutcome::DriverError {
         reason: reason.to_string(),
     })
+}
+
+/// Rest every model of `lane` for its provider's `rest_s` (D-76), so the `provider_resting` gate
+/// holds the lane until then.
+pub(crate) fn rest_lane(store: &Store, cfg: &ConfigSet, lane: &str, reason: &str, now: DateTime<Utc>) -> Result<()> {
+    let Some(lane) = cfg.lane(lane) else { return Ok(()) };
+    for (_, model, _) in cfg.lane_models(lane) {
+        let (secs, _) = rest_seconds(cfg, &model);
+        rest_model(store, &model, secs, reason, now)?;
+    }
+    Ok(())
 }
 
 /// A bounce from a check: the unit goes back to `Precheck` with the failures as its notes.
@@ -875,6 +890,27 @@ pub(crate) fn worktree_path(cfg: &ConfigSet, repo: &Path, unit_id: &str) -> Path
         }
     };
     root.join(format!("kads-{}", slug(unit_id)))
+}
+
+/// The worktree that already has `branch` checked out, if any (D-77). Git allows a branch in one
+/// worktree only, so a unit whose branch an earlier pipeline (or an earlier KADS home) checked out
+/// somewhere else keeps working there: its commits and its built tree are in that directory. The main
+/// checkout is never returned: a unit does not work in the repository's own tree.
+pub(crate) fn checked_out_at(repo: &Path, branch: &str) -> Option<PathBuf> {
+    let listing = git(repo, &["worktree", "list", "--porcelain"]).ok()?;
+    let wanted = format!("branch refs/heads/{branch}");
+    let main = fs::canonicalize(repo).ok();
+    let mut current: Option<PathBuf> = None;
+    for line in listing.lines() {
+        if let Some(path) = line.strip_prefix("worktree ") {
+            current = Some(PathBuf::from(path));
+        } else if line == wanted {
+            let path = current.take()?;
+            let is_main = fs::canonicalize(&path).ok() == main;
+            return (!is_main && path.is_dir()).then_some(path);
+        }
+    }
+    None
 }
 
 /// Reuse the worktree if its path exists; else check out the existing branch; else create the

@@ -860,9 +860,10 @@ fn map_bug_status(raw: Option<&str>) -> (UnitStatus, String) {
     let o = text.to_ascii_lowercase();
     let legacy = || format!("legacy queue_status {text}");
     let status = match o.as_str() {
-        "prepared" | "awaiting-preparation" | "ready" | "batched" | "claimed" | "running" => {
-            UnitStatus::Queued
-        }
+        "prepared" | "awaiting-preparation" | "ready" | "running" => UnitStatus::Queued,
+        // Worked as a member of another unit's batch, or claimed by a lane outside the queue: the
+        // Python never dispatched these on their own, so they are not dispatchable here either.
+        "batched" | "claimed" => return (UnitStatus::Waiting, format!("imported: was {o}")),
         "infrastructure-paused" | "reserve-paused" => {
             return (UnitStatus::Queued, format!("imported: was {o}"));
         }
@@ -963,7 +964,9 @@ fn map_feature_status(raw: Option<&str>) -> (UnitStatus, String) {
         return (UnitStatus::Waiting, "legacy: missing queue_status".to_string());
     };
     match raw {
-        "ready" | "claimed" => (UnitStatus::Queued, String::new()),
+        "ready" => (UnitStatus::Queued, String::new()),
+        // LANE-CLAIMED: a lane outside the queue has it. Not dispatchable (the Python ladder skips it).
+        "claimed" => (UnitStatus::Waiting, "legacy: claimed".to_string()),
         "merged" => (UnitStatus::Integrated, String::new()),
         "accepted-awaiting-train" => (UnitStatus::Accepted, String::new()),
         "waiting-for-dependency"
@@ -1111,9 +1114,12 @@ fn map_outcome(raw: &str) -> (UnitStatus, String) {
             "rework" => UnitStatus::Rework,
             "retry" => UnitStatus::Retry,
             "precheck" => UnitStatus::Precheck,
-            "running" | "batched" | "claimed" | "infrastructure-paused" | "reserve-paused" => {
+            "running" | "infrastructure-paused" | "reserve-paused" => {
                 return (UnitStatus::Queued, format!("imported: was {o}; no live session"));
             }
+            // A batch member is worked inside its batch head's session, and a claimed unit by a lane
+            // outside the queue. Neither is dispatched on its own.
+            "batched" | "claimed" => return (UnitStatus::Waiting, format!("imported: was {o}")),
             "no-result" => UnitStatus::NoResult,
             "driver-error" | "qa-driver-error" => UnitStatus::DriverError,
             "build-failed" | "blocked-build" => UnitStatus::BlockedBuild,
@@ -1166,7 +1172,11 @@ fn state_records(
             .entry(id.clone())
             .or_insert_with(|| new_unit(&id, kind, title, at));
         let (status, reason) = map_outcome(s(&rec, "outcome").unwrap_or(""));
-        set_status(u, status, reason, at);
+        // A unit the inventory already shows merged stays merged: a stale `batched` state record of
+        // a unit whose batch landed must not reopen it.
+        if !(u.status == UnitStatus::Integrated && status == UnitStatus::Waiting) {
+            set_status(u, status, reason, at);
+        }
         u.lane = s(&rec, "lane").map(str::to_string);
         u.round = u32_of(&rec, "round").unwrap_or(0);
         u.branch = s(&rec, "branch").map(str::to_string);
