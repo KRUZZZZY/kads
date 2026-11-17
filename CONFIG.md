@@ -112,6 +112,9 @@ train must pass, the train's bar and settings, resource floors, and where report
 | `[branches].port` | string | `"port/{id}"` | Branch template for port units. |
 | `[branches].integration` | string | `"integration/{id}-{target}"` | Branch template for integration branches. `{id}` and `{target}`. |
 | `[branches].train` | string | `"train-{n}"` | Name of a merge train's branch. `{n}` is the train number (`kads-train/src/train.rs:252`). |
+| `[commands].prepare` | string | `""` | Run in a unit's worktree before each fix session, after the fix base is merged in (D-74). `{worktree}`, `{base}`, `{instance}`, `{run_dir}` and `{unit}` are filled in (shell-quoted). Output goes to `<run_dir>/prepare.log`. A non-zero exit holds the unit as `blocked-build`; no session starts. Empty: no prepare step. |
+| `[session_env]` | table of strings | empty | Environment variables every lane-run session and the prepare command get (D-75). A leading `~/` (also after each `:`) is the home directory; `${NAME}` is the value KADS inherited, so `PATH = "~/shims:${PATH}"` prepends. A provider's own `env` wins. The keys pass a provider sandbox's env allowlist. |
+| `[commands].prepare_timeout_s` | integer | `0` | Seconds before the prepare command is killed. `0` means 7200. |
 | `[commands].configure` | string | `""` | Configure step. **parsed only.** |
 | `[commands].build` | string | `""` | Build used by the train before it runs the bar. Empty skips the build step (`train.rs:316`). |
 | `[commands].test` | string | `""` | Full test run. **parsed only.** |

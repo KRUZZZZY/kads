@@ -46,6 +46,42 @@ pub struct RepoFile {
     /// `enabled = false` adds no check row.
     #[serde(default)]
     pub scope_guard: ScopeGuardCfg,
+    /// `[session_env]`: environment variables every lane-run session and the prepare command get
+    /// (D-75; PY `session_env`: tool shims on PATH, compiler cache, offscreen Qt, library paths). A
+    /// leading `~/` in a value is the home directory, and `${NAME}` is the value KADS itself inherited
+    /// (so `PATH = "~/shims:${PATH}"` prepends). A provider's own `env` wins over this table.
+    #[serde(default)]
+    pub session_env: BTreeMap<String, String>,
+}
+
+impl RepoFile {
+    /// `[session_env]` with `~/` and `${NAME}` filled in from the environment KADS runs in. `~/` is
+    /// expanded at the start of a value and after each `:` (path lists).
+    pub fn session_env_resolved(&self) -> BTreeMap<String, String> {
+        let home = std::env::var("HOME").unwrap_or_default();
+        self.session_env
+            .iter()
+            .map(|(key, raw)| {
+                let mut value = String::new();
+                let mut rest = raw.as_str();
+                while let Some(open) = rest.find("${") {
+                    let Some(close) = rest[open..].find('}') else { break };
+                    value.push_str(&rest[..open]);
+                    value.push_str(&std::env::var(&rest[open + 2..open + close]).unwrap_or_default());
+                    rest = &rest[open + close + 1..];
+                }
+                value.push_str(rest);
+                let parts: Vec<String> = value
+                    .split(':')
+                    .map(|part| match part.strip_prefix("~/") {
+                        Some(tail) if !home.is_empty() => format!("{}/{tail}", home.trim_end_matches('/')),
+                        _ => part.to_string(),
+                    })
+                    .collect();
+                (key.clone(), parts.join(":"))
+            })
+            .collect()
+    }
 }
 
 /// `[scope_guard]`: a bug-fix patch that changes product files outside the finding's neighbourhood
@@ -125,6 +161,13 @@ impl Default for Branches {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields, default)]
 pub struct Commands {
+    /// Run in a unit's worktree before each fix session, after the fix base is merged in (D-74; PY
+    /// `prepare_tree`: configure and build so the session starts on a built tree). `{worktree}`, `{base}`,
+    /// `{instance}`, `{run_dir}` and `{unit}` are filled in; output goes to `<run_dir>/prepare.log`. A
+    /// non-zero exit holds the unit as `blocked-build` and no session starts. Empty: no prepare step.
+    pub prepare: String,
+    /// Seconds before the prepare command is killed. 0 means the default, 7200.
+    pub prepare_timeout_s: u64,
     pub configure: String,
     pub build: String,
     pub test: String,

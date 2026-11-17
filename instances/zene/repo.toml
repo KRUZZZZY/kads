@@ -34,6 +34,12 @@ test = "ctest --timeout 900"
 # that matches nothing fail instead of passing silently.
 test_focused = "ctest -R '{tests}' --no-tests=error --timeout 600"
 
+# Before each fix session the worktree is configured (when it is not) and `zene` is built, so the
+# session starts on a built tree (D-74; the Python prepare_tree). A failure holds the unit as
+# blocked-build; the log is <run_dir>/prepare.log.
+prepare = "bash {instance}/scripts/prepare-tree.sh {worktree}"
+prepare_timeout_s = 7200
+
 [[gate]]
 # Train gates run in order before a train promotes. The name is shown in the gate table.
 name = "all-gates"
@@ -291,6 +297,24 @@ enabled = true
 fail = false
 # Same number as [prompt_vars].scope_max_product_lines below (keep them equal).
 max_product_lines = 200
+
+[session_env]
+# What every session and the prepare command run with (D-75; the Python session_env()). The guard
+# shims come first on PATH (cmake, ctest, make, git, rg: build admission, compiler tokens, no pushes).
+PATH = "~/.local/share/zene-bunny-fix/qwen/shims:~/.local/share/zene-bunny-fix/bunny/shims:${PATH}"
+BUNNY_LOCKDIR = "~/.local/share/zene-bunny-fix/bunny/locks"
+# Make jobs one session may use (the Python adaptive session_jobs, 3 on 2026-11-17).
+BUNNY_JOBS = "3"
+CCACHE_DIR = "~/.cache/ccache-bunny"
+CCACHE_MAXSIZE = "25G"
+CCACHE_BASEDIR = "/home/kruzzzzy/Documents/AI_KOS_PROJECT/projects/zene-studio-program"
+CCACHE_NOHASHDIR = "true"
+QT_QPA_PLATFORM = "offscreen"
+# /tmp is RAM on this machine; sessions filled it. A jailed session gets its own run-directory tmp instead.
+TMPDIR = "~/.cache/zene-tmp"
+# CachyOS: FFmpeg comes from pacman; only the local dependency prefix is added.
+PKG_CONFIG_PATH = "~/.local/zene-deps/root/usr/lib/pkgconfig"
+LD_LIBRARY_PATH = "~/.local/zene-deps/root/usr/lib:~/.local/zene-deps/onnxruntime-linux-x64-1.28.0/lib"
 
 [prompt_vars]
 # Machine and config values the prompts name as `vars.<key>` (D-55). Each value is the path or limit

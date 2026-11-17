@@ -242,6 +242,7 @@ const REPO_KEYS: &[Key] = &[
     k("paths", "object"),
     k("report", "object"),
     k("prompt_vars", "object"),
+    k("session_env", "object"),
     kt("repair", "object", REPAIR_KEYS),
 ];
 

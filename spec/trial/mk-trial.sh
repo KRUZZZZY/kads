@@ -17,4 +17,15 @@ git -C "$T/repo" -c user.name=trial -c user.email=trial@localhost commit -q -m "
 git -C "$T/repo" branch trial/fix-base
 cp -r "$root/instances/zene" "$T/home"
 sed "s#@T@#$T#g" "$here/repo.toml.in" > "$T/home/repo.toml"
+# The trial never notifies a person and never runs hosted CI: notices go to $T/notify.log.
+python3 - "$T" <<'PY'
+import re, sys
+t = sys.argv[1]
+p = t + "/home/policy.toml"
+s = open(p).read()
+s, n1 = re.subn(r'(?m)^command = \["notify-me"\]$', 'command = ["/bin/sh", "-c", "printf \'%s\\\\n\' \\"$1\\" >> ' + t + '/notify.log", "notify"]', s)
+s, n2 = re.subn(r'(?ms)^(\[ci\]\n(?:#[^\n]*\n)*)enabled = true', r'\1enabled = false', s)
+assert n1 == 1 and n2 == 1, (n1, n2)
+open(p, "w").write(s)
+PY
 echo "trial repo: $T/repo   home: $T/home"

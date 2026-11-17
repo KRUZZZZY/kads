@@ -33,6 +33,17 @@ pub struct Cmd {
 /// `log`. On timeout the whole group is killed and the result is rc 124 with
 /// `timed_out` set.
 pub fn sh(cmd: &str, cwd: &Path, timeout: Duration, log: &Path) -> Cmd {
+    sh_env(cmd, cwd, timeout, log, &std::collections::BTreeMap::new())
+}
+
+/// [`sh`] with extra environment variables set for the command (they override inherited ones).
+pub fn sh_env(
+    cmd: &str,
+    cwd: &Path,
+    timeout: Duration,
+    log: &Path,
+    env: &std::collections::BTreeMap<String, String>,
+) -> Cmd {
     if let Some(parent) = log.parent() {
         let _ = fs::create_dir_all(parent);
     }
@@ -47,6 +58,7 @@ pub fn sh(cmd: &str, cwd: &Path, timeout: Duration, log: &Path) -> Cmd {
         .arg("-c")
         .arg(cmd)
         .current_dir(cwd)
+        .envs(env)
         .envs(kads_adapters::no_push_env())
         .stdin(Stdio::null())
         .stdout(stdout)

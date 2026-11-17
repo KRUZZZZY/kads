@@ -282,6 +282,21 @@ fn attempt(store: &mut Store, ctx: &Ctx, prev: &Unit) -> Result<FixOutcome> {
         stashed = true;
     }
 
+    // 4b. Prepare the tree (D-74): the repository's own configure-and-build, so the session starts on
+    // a built tree. A failure is the machine's, not the fixer's: the unit is held as blocked-build.
+    if let Some(reason) = prepare_tree(cfg, &wt, &base, unit_id, &run_dir) {
+        let base_sha = git(&repo, &["rev-parse", base.as_str()]).ok().map(|s| s.trim().to_string());
+        let stamp = ledger::build_stamp(Some(wt.as_path()), base_sha.as_deref());
+        ledger::hold_synced(store, cfg, unit_id, UnitStatus::BlockedBuild, &reason, stamp.as_deref(), now)?;
+        let mut blocked = reload(store, unit_id)?;
+        set_data(&mut blocked, "blocked_tree", json!(wt.display().to_string()));
+        store.upsert_unit(&blocked)?;
+        return Ok(FixOutcome::Held {
+            status: UnitStatus::BlockedBuild,
+            reason,
+        });
+    }
+
     // 5. The brief, and the template it came from (or, with a role prompt, the prompt files).
     fs::write(run_dir.join("brief.md"), &brief_text)?;
     fs::write(run_dir.join("fix-template.md"), brief::fix_template_record(cfg, unit_id, &adapter))?;
@@ -575,6 +590,33 @@ fn attempt(store: &mut Store, ctx: &Ctx, prev: &Unit) -> Result<FixOutcome> {
     store.upsert_unit(&unit)?;
     status::set(store, cfg, unit_id, UnitStatus::InQa, "implementation committed; awaiting review", "fix", now)?;
     Ok(FixOutcome::InQa)
+}
+
+/// Run `[commands] prepare` in the worktree (D-74). `None` when there is no prepare command or it
+/// exited 0; otherwise the reason the unit is held for, naming the exit code and the log.
+pub(crate) fn prepare_tree(cfg: &ConfigSet, wt: &Path, base: &str, unit_id: &str, run_dir: &Path) -> Option<String> {
+    let template = cfg.repo.commands.prepare.trim();
+    if template.is_empty() {
+        return None;
+    }
+    let quote = |text: &str| format!("'{}'", text.replace('\'', "'\\''"));
+    let command = template
+        .replace("{worktree}", &quote(&wt.display().to_string()))
+        .replace("{base}", &quote(base))
+        .replace("{instance}", &quote(&cfg.dir.display().to_string()))
+        .replace("{run_dir}", &quote(&run_dir.display().to_string()))
+        .replace("{unit}", &quote(unit_id));
+    let secs = match cfg.repo.commands.prepare_timeout_s {
+        0 => 7200,
+        n => n,
+    };
+    let log = run_dir.join("prepare.log");
+    let done = checks::sh_env(&command, wt, Duration::from_secs(secs), &log, &cfg.repo.session_env_resolved());
+    if done.rc == 0 {
+        return None;
+    }
+    let how = if done.timed_out { format!("timed out after {secs}s") } else { format!("EXIT={}", done.rc) };
+    Some(format!("prepare failed ({how}, {})", log.display()))
 }
 
 /// The verdict word a fix report opens with: the first line that holds one of the report verdicts,

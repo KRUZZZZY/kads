@@ -200,11 +200,14 @@ fn model_parts(cfg: &ConfigSet, model_id: &str) -> Result<ModelParts> {
         }
         None => None,
     };
+    // The repository's session environment first (D-75); the provider's own values win.
+    let mut env = cfg.repo.session_env_resolved();
+    env.extend(provider.env.clone());
     Ok(ModelParts {
         runner,
         caps,
         command: provider.command.clone(),
-        env: provider.env.clone(),
+        env,
         sandbox,
     })
 }
