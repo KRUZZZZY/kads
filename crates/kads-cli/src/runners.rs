@@ -8,10 +8,13 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, bail, Result};
 use kads_adapters::{
-    adapter_for, codex, AccountSpec, AdapterError, Caps, CancelToken, ClaudeAdapter, FakeAdapter,
+    adapter_for, codex, AccountSpec, AdapterError, Caps, CancelToken, ClaudeAdapter, ClefAdapter, FakeAdapter,
     SessionRequest, SessionResult, Usage,
 };
+use kads_adapters::sandbox::{git_config_path, git_write_paths, wrap, wrap_read_only_worktree, writes_worktree};
+use kads_adapters::SandboxCtx;
 use kads_core::config::agents::DuetPrompts;
+use kads_core::config::sandboxes::Sandbox;
 use kads_core::config::{Agent, ConfigSet, Lane, Profile, Runner};
 use kads_core::model::Effort;
 use kads_job::duet::{duet_from_config, DuetTemplates};
@@ -26,6 +29,57 @@ pub struct ProfileRunner {
     pub caps: Caps,
     pub command: Vec<String>,
     pub env: BTreeMap<String, String>,
+    /// The provider's sandbox (D-73). A request that brings its own prefix (an agent's sandbox) keeps it.
+    pub sandbox: Option<ProviderSandbox>,
+}
+
+/// The jail a provider's sessions run in (`[[provider]].sandbox`, D-73), with the paths its
+/// placeholders resolve against.
+#[derive(Debug, Clone)]
+pub struct ProviderSandbox {
+    pub profile: Sandbox,
+    pub repo_root: PathBuf,
+    pub instance: PathBuf,
+}
+
+impl ProviderSandbox {
+    /// Wrap `req`: the session's cwd is the worktree, bound writable for a write session and read-only
+    /// otherwise; the run directory and its `tmp` are always writable, and `TMPDIR` points at that
+    /// `tmp` because the jail's `/tmp` is an empty tmpfs in RAM. The provider's own env keys pass the
+    /// profile's allowlist: they are config, not inherited environment.
+    fn apply(&self, req: &mut SessionRequest, provider_env: &BTreeMap<String, String>) -> Result<(), AdapterError> {
+        let wt = req.cwd.clone();
+        let rw = req.write && writes_worktree(&self.profile);
+        let git_write = git_write_paths(&wt);
+        let extra_ro: Vec<PathBuf> = git_config_path(&wt).into_iter().collect();
+        let tmp = req.run_dir.join("tmp");
+        let ctx = SandboxCtx {
+            worktree: Some(wt),
+            run_dir: req.run_dir.clone(),
+            tmp: tmp.clone(),
+            repo_root: self.repo_root.clone(),
+            instance: self.instance.clone(),
+            account_dirs: Vec::new(),
+            unit_branch: String::new(),
+            adapter: self.inner_name(),
+            unsandboxed: false,
+            git_write,
+            extra_ro,
+        };
+        let wrapped = if rw { wrap(&self.profile, &ctx) } else { wrap_read_only_worktree(&self.profile, &ctx) };
+        let wrapper = wrapped.map_err(|e| AdapterError::Other(format!("sandbox: {e}")))?;
+        req.sandbox_prefix = wrapper.prefix;
+        let mut allow = wrapper.env_allow.unwrap_or_default();
+        allow.extend(provider_env.keys().cloned());
+        allow.push("TMPDIR".to_string());
+        req.env_allow = Some(allow);
+        req.env.insert("TMPDIR".to_string(), tmp.display().to_string());
+        Ok(())
+    }
+
+    fn inner_name(&self) -> String {
+        self.profile.name.clone()
+    }
 }
 
 impl SessionRunner for ProfileRunner {
@@ -40,6 +94,9 @@ impl SessionRunner for ProfileRunner {
         }
         for (key, value) in &self.env {
             shaped.env.entry(key.clone()).or_insert_with(|| value.clone());
+        }
+        if let Some(sandbox) = self.sandbox.as_ref().filter(|_| shaped.sandbox_prefix.is_empty()) {
+            sandbox.apply(&mut shaped, &self.env)?;
         }
         self.inner.run(&shaped, cancel)
     }
@@ -76,6 +133,7 @@ struct ModelParts {
     caps: Caps,
     command: Vec<String>,
     env: BTreeMap<String, String>,
+    sandbox: Option<ProviderSandbox>,
 }
 
 fn model_parts(cfg: &ConfigSet, model_id: &str) -> Result<ModelParts> {
@@ -102,6 +160,12 @@ fn model_parts(cfg: &ConfigSet, model_id: &str) -> Result<ModelParts> {
             };
             Box::new(AdapterRunner(Box::new(adapter)))
         }
+        "clef" => {
+            // Clef is reached over HTTP with the provider's own url, retries and timeouts (CONFIG.md).
+            let adapter = ClefAdapter::for_provider(provider)
+                .map_err(|e| anyhow!("provider '{}': {e}", provider.name))?;
+            Box::new(AdapterRunner(Box::new(adapter)))
+        }
         name => {
             let adapter = adapter_for(name)
                 .ok_or_else(|| anyhow!("provider '{}': unknown adapter '{name}'", provider.name))?;
@@ -123,11 +187,25 @@ fn model_parts(cfg: &ConfigSet, model_id: &str) -> Result<ModelParts> {
         loop_guard: cfg.policy.reliability.loop_guard.clone(),
         ..Caps::default()
     };
+    let sandbox = match &provider.sandbox {
+        Some(name) => {
+            let profile = cfg
+                .sandbox(name)
+                .ok_or_else(|| anyhow!("provider '{}': no sandbox '{name}' in sandboxes.toml", provider.name))?;
+            Some(ProviderSandbox {
+                profile: profile.clone(),
+                repo_root: kads_job::brief::repo_path(cfg),
+                instance: cfg.dir.clone(),
+            })
+        }
+        None => None,
+    };
     Ok(ModelParts {
         runner,
         caps,
         command: provider.command.clone(),
         env: provider.env.clone(),
+        sandbox,
     })
 }
 
@@ -196,6 +274,7 @@ fn build_runner_with(
                 caps: profile_caps(&parts.caps, profile, model_max),
                 command: parts.command,
                 env,
+                sandbox: parts.sandbox,
             }))
         };
         let mut duet = duet_from_config(cfg, pairing, &make)?;
@@ -219,6 +298,7 @@ fn build_runner_with(
         caps: caps.clone(),
         command: parts.command,
         env: parts.env,
+        sandbox: parts.sandbox,
     };
     Ok((Box::new(shaped), model.clone(), caps))
 }

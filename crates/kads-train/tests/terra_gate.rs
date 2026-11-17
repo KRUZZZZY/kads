@@ -635,3 +635,74 @@ fn test_accepted_terra_fix_is_merged_before_the_base_moves() {
     }
     assert_eq!(store.get_unit("gui-a").unwrap().unwrap().status, UnitStatus::Integrated);
 }
+
+// ----- D-81: [sweep_gate].mode = "advisory" -----
+
+#[test]
+fn test_advisory_select_puts_required_terra_fix_first_and_notes_a_missing_one() {
+    let mut e = env();
+    e.cfg.mode = "advisory".into();
+    e.add("gui-a");
+    e.accept("gui-a", "fix/a", "pending", "ACCEPT");
+    let state = e.snap(BASE);
+    assert!(state.advisory);
+    let cands = vec![row("feature", "other"), row("fix/a", "pending")];
+    let mut notes = Vec::new();
+    let picked = sweep::select_candidates_advisory(&state, &cands, 1, &Landed, &mut notes);
+    assert_eq!(picked, vec![cands[1].clone()], "the required fix still goes first");
+    assert!(notes.is_empty(), "{notes:?}");
+    // The required fix is not offered: enforce refuses the train, advisory notes it and goes on.
+    let picked = sweep::select_candidates_advisory(&state, &[row("feature", "other")], 40, &Landed, &mut notes);
+    let branches: Vec<&str> = picked.iter().map(|r| r.branch.as_str()).collect();
+    assert_eq!(branches, vec!["feature"]);
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    assert!(notes[0].contains("enforce would refuse this train") && notes[0].contains("fix/a"), "{notes:?}");
+}
+
+#[test]
+fn test_advisory_gate_reports_its_state_but_is_not_a_hold_for_the_train() {
+    let mut e = env();
+    e.cfg.mode = "advisory".into();
+    e.add("gui-a");
+    let state = e.snap(BASE);
+    assert!(state.advisory && state.enabled);
+    // The reason is still computed (for the train log and `kads why --train`); the train decides not to hold.
+    assert!(sweep::gate_reason(&state).is_some_and(|r| r.contains("findings still need accepted fixes")));
+}
+
+#[test]
+fn test_advisory_train_is_not_postponed_for_an_open_terra_finding() {
+    let f = fixture();
+    let repo = repo_cfg(&f);
+    // The fix base must be a real branch for the train's own git checks.
+    git(&f.repo_dir, &["branch", BASE, "fix"]);
+    let head = feature(&f.repo_dir, "fix-a", "a.txt");
+    let mut e = env();
+    e.cfg.mode = "advisory".into();
+    let mut store = train_store(&e);
+    let now = Utc::now();
+    // A Terra finding with no accepted fix: enforce mode postpones the train for it.
+    let mut open = Unit::new("gui-open", UnitKind::Bug, "title gui-open", now);
+    open.data = json!({ "angle": "gui-sweep", "file": "src/y.cpp", "line": 2 });
+    store.upsert_unit(&open).unwrap();
+    // An accepted, mergeable feature candidate.
+    store.upsert_unit(&Unit::new("feat-a", UnitKind::Feature, "title feat-a", now)).unwrap();
+    store
+        .add_accepted(&AcceptedRow {
+            unit: "feat-a".into(),
+            branch: "fix-a".into(),
+            head,
+            verdict: Verdict::Accept,
+            title: "feat a".into(),
+            reviewer: "luna".into(),
+            kind: UnitKind::Feature,
+            ci: false,
+            at: now,
+            batch_of: None,
+        })
+        .unwrap();
+    match run_on(&repo, &mut store, &e.cfg, false) {
+        TrainVerdict::Promoted { merged, .. } => assert_eq!(merged, vec!["feat-a".to_string()]),
+        other => panic!("advisory must not postpone the train: {other:?}"),
+    }
+}

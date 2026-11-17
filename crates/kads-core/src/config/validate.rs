@@ -9,7 +9,11 @@ use chrono::{DateTime, NaiveDate, Utc};
 use regex::Regex;
 
 use super::pipeline::{Step, StatusMap, PSEUDO_STEPS};
-use super::policy::{placeholders_in, CI_PLACEHOLDERS, NOTIFY_CATEGORIES, PACE_KINDS, RANK_TERMS};
+use super::providers::{is_loopback_host, parse_clef_url, CLEF_URL_DEFAULT};
+use super::policy::{
+    ci_argv_refusal, ci_destination_allowed, ci_fill, placeholders_in, CI_PLACEHOLDERS, NOTIFY_CATEGORIES, PACE_KINDS, RANK_TERMS,
+    SWEEP_MODE_ADVISORY, SWEEP_MODE_ENFORCE,
+};
 use super::roles::{RoleKind, Select};
 use super::quotas::Probe;
 use super::{ConfigError, ConfigSet, FailoverEdge, Lane, Provider, Runner, Scope};
@@ -40,7 +44,7 @@ const WORKTREE_FROM: &[&str] = &["unit-base", "integration-tip", "fix-base"];
 const NET_MODES: &[&str] = &["deny", "loopback", "allow"];
 const TRIGGER_PREFIXES: &[&str] = &["schedule:", "event:", "git:"];
 
-const ADAPTERS: &[&str] = &["claude", "opencode", "codex", "fake", "command"];
+const ADAPTERS: &[&str] = &["claude", "opencode", "codex", "fake", "command", "clef"];
 const PROBE_KINDS: &[&str] = &["command", "file", "session_log", "json-file"];
 const STAGE_KINDS: &[&str] = &["finder", "triage", "classifier", "check", "metric", "notifier", "other"];
 const ON_FAIL: &[&str] = &["log", "hold", "notify"];
@@ -372,6 +376,37 @@ impl Checker<'_> {
             if p.adapter == "command" && p.command.is_empty() {
                 self.err(PROVIDERS, &n, format!("provider '{}': adapter command needs a non-empty command", p.name));
             }
+            if p.adapter == "clef" {
+                if !p.command.is_empty() {
+                    self.err(PROVIDERS, &n, format!("provider '{}': adapter clef takes no command (its url is the endpoint)", p.name));
+                }
+                let endpoint = parse_clef_url(p.url.as_deref().unwrap_or(CLEF_URL_DEFAULT));
+                if let Err(e) = &endpoint {
+                    self.err(PROVIDERS, &n, format!("provider '{}': {e}", p.name));
+                }
+                let loopback = match &endpoint {
+                    Ok(ep) => is_loopback_host(&ep.host),
+                    Err(_) => true,
+                };
+                if !loopback && p.allow_remote != Some(true) {
+                    self.err(PROVIDERS, &n, format!("provider '{}': the clef url is not loopback; set allow_remote = true to allow it", p.name));
+                }
+                if p.retries == Some(0) {
+                    self.err(PROVIDERS, &n, format!("provider '{}': retries must be at least 1", p.name));
+                }
+                if p.retry_backoff_s.is_some_and(|b| !b.is_finite() || b < 0.0) {
+                    self.err(PROVIDERS, &n, format!("provider '{}': retry_backoff_s must be a finite number, 0 or more", p.name));
+                }
+                if p.timeout_s == Some(0) {
+                    self.err(PROVIDERS, &n, format!("provider '{}': timeout_s must be at least 1", p.name));
+                }
+            } else if p.has_clef_keys() {
+                self.err(
+                    PROVIDERS,
+                    &n,
+                    format!("provider '{}': url, retries, retry_backoff_s, timeout_s, check_model and allow_remote apply only to adapter clef", p.name),
+                );
+            }
             if let Some(acc) = &p.default_account {
                 if set.account(acc).is_none() {
                     self.err(
@@ -379,6 +414,24 @@ impl Checker<'_> {
                         &n,
                         format!("provider '{}': default_account '{acc}' is not defined in accounts.toml", p.name),
                     );
+                }
+            }
+            if let Some(name) = &p.sandbox {
+                match set.sandbox(name) {
+                    None => self.err(
+                        PROVIDERS,
+                        &n,
+                        format!("provider '{}': sandbox '{name}' is not defined in sandboxes.toml", p.name),
+                    ),
+                    Some(sb) if sb.backend != "bwrap" => self.err(
+                        PROVIDERS,
+                        &n,
+                        format!(
+                            "provider '{}': sandbox '{name}' has backend '{}'; a provider sandbox needs backend bwrap",
+                            p.name, sb.backend
+                        ),
+                    ),
+                    Some(_) => {}
                 }
             }
         }
@@ -898,6 +951,10 @@ impl Checker<'_> {
                 self.err(POLICY, &kinds_needle, format!("sweep_gate: kind '{kind}' must be letters, digits, '-' or '_'"));
             }
         }
+        if g.mode != SWEEP_MODE_ENFORCE && g.mode != SWEEP_MODE_ADVISORY {
+            self.err(POLICY, &kv("mode", &g.mode),
+                format!("sweep_gate: mode '{}' must be \"enforce\" or \"advisory\"", g.mode));
+        }
         if !g.enabled {
             return;
         }
@@ -1016,6 +1073,41 @@ impl Checker<'_> {
         for (key, name) in [("push_policy", &ci.push_policy), ("watch_policy", &ci.watch_policy)] {
             if !name.trim().is_empty() && !set.policy.policy.iter().any(|p| &p.name == name) {
                 self.warn(format!("[ci].{key} names policy {name}, which no [[policy]] defines"));
+            }
+        }
+        for w in &ci.push_on {
+            if w != "promoted" && w != "candidate" {
+                self.err(POLICY, &kv("push_on", w), format!("[ci].push_on: {w:?} is not \"promoted\" or \"candidate\""));
+            }
+        }
+        // The push guard (D-82), checked with sample values: the ref_template rendered for a sample
+        // train and sha, and the command with the same values. A refused push cannot run at all.
+        let sample_sha = "0123456789abcdef0123456789abcdef01234567";
+        let base_vals = [
+            ("train", "train/sample".to_string()),
+            ("train_short", "sample".to_string()),
+            ("sha", sample_sha.to_string()),
+            ("sha12", sample_sha[..12].to_string()),
+            ("base", sample_sha.to_string()),
+            ("run_id", "1".to_string()),
+        ];
+        let reference = ci_fill(&ci.ref_template, &base_vals);
+        if !ci.ref_template.trim().is_empty() && !ci_destination_allowed(&reference) {
+            self.err(
+                POLICY,
+                &kv("ref_template", &ci.ref_template),
+                format!("[ci].ref_template renders {reference:?}, not a ci/ branch or a v*-test* tag"),
+            );
+        }
+        if ci.remote.trim() == "origin" {
+            self.err(POLICY, &kv("remote", &ci.remote), "[ci].remote is origin; pushes must go to a non-origin remote".to_string());
+        }
+        if !ci.command.is_empty() {
+            let mut vals = base_vals.to_vec();
+            vals.push(("remote_ref", reference.clone()));
+            let argv: Vec<String> = ci.command.iter().map(|a| ci_fill(a, &vals)).collect();
+            if let Some(why) = ci_argv_refusal(ci, &argv, &reference) {
+                self.err(POLICY, &kv("command", &ci.command.join(" ")), format!("[ci].command refused: {why}"));
             }
         }
     }
@@ -1967,6 +2059,33 @@ days = \"Mon-Fri\"
         assert_eq!(set.lanes.lane.len(), 2);
     }
 
+    /// The providers.toml messages for `providers` (other files' errors are not this test's concern).
+    fn provider_messages(providers: &str) -> Vec<String> {
+        match load(&[("providers.toml", providers)]) {
+            Ok(_) => Vec::new(),
+            Err(errs) => errs.into_iter().filter(|e| e.file == "providers.toml").map(|e| e.message).collect(),
+        }
+    }
+
+    #[test]
+    fn clef_provider_keys_are_validated() {
+        let clef = |extra: &str| format!("[[provider]]\nname = \"ollama-local\"\nadapter = \"clef\"\n{extra}\n");
+        let has = |msgs: &[String], needle: &str| msgs.iter().any(|m| m.contains(needle));
+
+        assert!(provider_messages(&clef("url = \"http://127.0.0.1:11434/v1/systemone\"\nretries = 4\nretry_backoff_s = 3\ntimeout_s = 300")).is_empty());
+        let remote = clef("url = \"http://10.0.0.5:11434/v1/systemone\"");
+        assert!(has(&provider_messages(&remote), "is not loopback"));
+        let allowed = clef("url = \"http://10.0.0.5:11434/v1/systemone\"\nallow_remote = true");
+        assert!(provider_messages(&allowed).is_empty());
+        assert!(has(&provider_messages(&clef("url = \"https://127.0.0.1/v1\"")), "https is not supported"));
+        assert!(has(&provider_messages(&clef("retries = 0")), "retries must be at least 1"));
+        assert!(has(&provider_messages(&clef("timeout_s = 0")), "timeout_s must be at least 1"));
+        assert!(has(&provider_messages(&clef("retry_backoff_s = -1.0")), "retry_backoff_s must be"));
+        assert!(has(&provider_messages(&clef("command = [\"clef-run\"]")), "takes no command"));
+        let other = "[[provider]]\nname = \"zen\"\nadapter = \"opencode\"\ncommand = [\"opencode\", \"run\"]\nurl = \"http://127.0.0.1:1/\"\n";
+        assert!(has(&provider_messages(other), "apply only to adapter clef"));
+    }
+
     const WORKTREE_RW: &str = "\
 [[sandbox]]
 name = \"worktree-rw\"
@@ -2083,6 +2202,27 @@ net = \"deny\"
         let policy = "[ci]\nenabled = false\ncommand = [\"git\", \"push\", \"product\", \"HEAD:refs/heads/{remote_ref}\"]\n".to_string();
         let set = load(&[("policy.toml", &policy)]).unwrap_or_else(|e| panic!("{e:#?}"));
         assert_eq!(set.policy.ci.command.len(), 4);
+    }
+
+    #[test]
+    fn ci_push_guard_refuses_bad_commands_and_refs_at_config_check() {
+        let push = "[ci]\nenabled = false\ncommand = [\"git\", \"push\", \"product\", \"HEAD:refs/heads/{remote_ref}\"]\nref_template = \"main\"\n";
+        let errs = errors(&[("policy.toml", push)]);
+        assert_error(&errs, "policy.toml", "ref_template renders \"main\"");
+        assert_error(&errs, "policy.toml", "[ci].command refused");
+        let force = "[ci]\nenabled = false\ncommand = [\"git\", \"push\", \"--force\", \"product\", \"HEAD:refs/heads/{remote_ref}\"]\n";
+        assert_error(&errors(&[("policy.toml", force)]), "policy.toml", "forced push");
+        let origin = "[ci]\nenabled = false\nremote = \"origin\"\ncommand = [\"git\", \"push\", \"origin\", \"HEAD:refs/heads/{remote_ref}\"]\n";
+        assert_error(&errors(&[("policy.toml", origin)]), "policy.toml", "origin");
+    }
+
+    #[test]
+    fn ci_push_on_takes_only_promoted_and_candidate() {
+        let bad = "[ci]\nenabled = false\npush_on = [\"always\"]\n".to_string();
+        assert_error(&errors(&[("policy.toml", &bad)]), "policy.toml", "push_on");
+        let good = "[ci]\nenabled = false\npush_on = [\"promoted\", \"candidate\"]\nremote = \"product\"\n".to_string();
+        let set = load(&[("policy.toml", &good)]).unwrap_or_else(|e| panic!("{e:#?}"));
+        assert_eq!(set.policy.ci.push_on, vec!["promoted", "candidate"]);
     }
 
     #[test]
@@ -2316,6 +2456,21 @@ net = \"deny\"
 
         let bad_exempt = format!("{POLICY}\n[sweep_gate]\nenabled = true\nitem_filter = \"unit.terra\"\nexclusive_exempt = \"nosuch.root == 1\"\n");
         assert_error(&errors(&[("policy.toml", &bad_exempt)]), "policy.toml", "unknown root 'nosuch'");
+    }
+
+    #[test]
+    fn sweep_gate_mode_is_enforce_or_advisory() {
+        // D-81: the default is enforce; advisory is accepted with the gate on or off; anything else is refused.
+        let set = load(&[("policy.toml", POLICY)]).unwrap_or_else(|e| panic!("{e:#?}"));
+        assert_eq!(set.policy.sweep_gate.mode, "enforce");
+        assert!(!set.policy.sweep_gate.advisory());
+
+        let advisory = format!("{POLICY}\n[sweep_gate]\nenabled = true\nitem_filter = \"unit.terra\"\nmode = \"advisory\"\n");
+        let set = load(&[("policy.toml", &advisory)]).unwrap_or_else(|e| panic!("{e:#?}"));
+        assert!(set.policy.sweep_gate.advisory());
+
+        let bad_mode = format!("{POLICY}\n[sweep_gate]\nmode = \"strict\"\n");
+        assert_error(&errors(&[("policy.toml", &bad_mode)]), "policy.toml", "mode 'strict' must be");
     }
 
     #[test]

@@ -310,6 +310,7 @@ const CONFIG_FIELDS: &[&str] = &[
     "item_filter",
     "exclusive_exempt",
     "summary",
+    "mode",
     "terms",
     "term",
     "order",

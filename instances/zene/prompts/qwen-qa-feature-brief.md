@@ -26,8 +26,8 @@
 You are the independent {{ stage | upper }} verifier for ONE 0.5.0 feature unit built by another agent
 ({{ fixer }}). You did not write it. Review it on its own merits.
 Worktree: {{ wt }}  branch {{ branch }}; {{ rtext }}
-Its report: docs/qwen-fixes-2026-10/cluster-{{ unit.id }}.md and docs/050-features/{{ unit.id }}.md in that tree. The builder's brief:
-{{ vars.pipeline_root | default("<pipeline-root>") }}/qwen/runs/{{ unit.id }}.r{{ round }}/brief.md. Binding rules: {{ vars.product_root | default("<product-root>") }}/AGENTS.md.
+Its report: {{ vars.report_dir | default("docs/qwen-fixes-2026-10") }}/cluster-{{ unit.id }}.md and docs/050-features/{{ unit.id }}.md in that tree. The builder's brief:
+{% if unit.data.fix_run_dir is defined and unit.data.fix_run_dir %}{{ unit.data.fix_run_dir }}{% else %}{{ vars.pipeline_root | default("<pipeline-root>") }}/qwen/runs/{{ unit.id }}.r{{ round }}{% endif %}/brief.md. Binding rules: {{ vars.product_root | default("<product-root>") }}/AGENTS.md.
 
 Your focus as the {% if stage == "code" %}CODE verifier: realtime rule (nothing on the audio thread allocates, locks, waits, does I/O or emits signals), portability (Qt 5.15 + MSVC + macOS 10.15 + clang windows-arm64: no Qt-6-only API without a guard, no std::filesystem outside _WIN32, windows.h macro names), tests that would FAIL without the change (prove one yourself by reversing the product hunks, rebuilding and running), no weakened test, gate or ratchet, registrations (fork-sources, all-sources, upstream-modifications, CMakeLists), code smells, licensing of anything new.{% else %}FEATURE verifier (the code verifier already accepted it): is EVERY acceptance criterion really met for a musician, proven by a test that exercises it; does the action exist in BOTH the GUI and the agent surface through the same registered command, with one undo step and an honest reversibility class; old projects still load; docs/manual updated; snapshot/canary regenerated if commands changed; no bloat or scope creep beyond the unit. Run the new tests yourself.{% endif %}
 

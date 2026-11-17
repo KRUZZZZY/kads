@@ -30,22 +30,7 @@ path = "/home/kruzzzzy/.local/share/zene-bunny-fix/qwen/CLAUDE-USAGE.work.json"
 account = "work"
 every = "10m"
 
-[[probe]]
-# Codex (Luna, Sol) weekly usage (D-56), read from the banked-reset watcher's state file. The field
-# names are the ones qwen/usage_monitor.py reads: `last_usage.weekly_remaining_percent` (line 199,
-# used = 100 - remaining) and `last_usage.weekly_resets_at` (line 210, passed to luna_pace.step as
-# epoch seconds). A missing file or field is a probe error, so no weekly sample is made from it.
-# `seven_day` is the window kind the pacing reads (pace.rs step_paces); the sample is dated by the
-# file's modification time, so a watcher that stops rewriting it goes stale.
-# No [[window]] below feeds codex, so this probe only drives the Luna pace (admission is unchanged).
-name = "codex-weekly"
-kind = "json-file"
-path = "~/.local/share/codex-banked-reset/state.json"
-account = "codex"
-window = "seven_day"
-remaining_pointer = "/last_usage/weekly_remaining_percent"
-resets_at_pointer = "/last_usage/weekly_resets_at"
-every = "10m"
+# No codex weekly probe: Luna pacing was removed (owner 2026-11-17), and nothing else reads it.
 
 # Windows. Each braked account needs a window carrying its brake (the doctor rule). Personal has
 # no brake (100), so its windows only record usage; on_stale is assume_ok for parity with the
@@ -68,11 +53,18 @@ account = "work"
 window = "five_hour"
 probe = "work-usage"
 brake_pct = 40.0
+# Owner 2026-11-17: a stale work sample must not hard-block. use_last (D-81) reads the last known sample
+# as if fresh, so staleness alone never blocks; a sample over the limit or brake still decides. The
+# sample is the file the Python usage monitor (qwen/usage_monitor.py, zene-usage-monitor.timer) keeps
+# current, so that timer stays running after cutover (spec/USAGE-TRACKERS.md).
+on_stale = "use_last"
 
 [[window]]
 account = "work"
 window = "seven_day"
 probe = "work-usage"
+# Owner 2026-11-17: as above.
+on_stale = "use_last"
 
 [reserve]
 # Reserve gate. Off, as in the Python (parsed only).

@@ -675,3 +675,189 @@ fn the_ci_job_reports_each_gate_on_its_own_line() {
     assert!(none.contains("watch: skipped: CI watching needs the policy ci-watch"), "{none}");
     assert_eq!(l.count("push"), 1, "a blocked submit pushes nothing");
 }
+
+// ----- D-82: candidate pushes, the guard, and the watch of an unpromoted candidate ----------
+
+fn candidate_only(l: &mut Lab) {
+    l.policy.ci.push_on = vec!["candidate".into()];
+}
+
+#[test]
+fn a_candidate_is_pushed_once_per_sha_and_the_record_says_so() {
+    let mut l = lab();
+    candidate_only(&mut l);
+    let active = only_push_active;
+    let env = l.env(&active);
+    let step = ci::submit_candidate(&l.store, &env, TRAIN, &l.candidate).unwrap();
+    assert!(matches!(step, Step::Ran(_)), "{step:?}");
+    assert_eq!(record(&l.store)["status"], "submitted");
+    assert_eq!(record(&l.store)["candidate"], true);
+    assert_eq!(l.count("push"), 1);
+    match ci::submit_candidate(&l.store, &env, TRAIN, &l.candidate).unwrap() {
+        Step::Skipped(why) => assert!(why.contains("already attempted"), "{why}"),
+        other => panic!("second candidate push must be skipped: {other:?}"),
+    }
+    assert_eq!(l.count("push"), 1, "once per candidate sha");
+}
+
+#[test]
+fn a_candidate_push_is_not_blocked_by_the_train_lock_the_train_holds() {
+    let mut l = lab();
+    candidate_only(&mut l);
+    l.store.kv_set(LOCK_KEY, "4242 2026-11-17T00:00:00.000Z", now()).unwrap();
+    let active = only_push_active;
+    let env = l.env(&active);
+    assert!(matches!(ci::submit_candidate(&l.store, &env, TRAIN, &l.candidate).unwrap(), Step::Ran(_)));
+    assert_eq!(l.count("push"), 1, "the running train's own candidate push is not blocked");
+}
+
+#[test]
+fn a_candidate_is_skipped_when_push_on_does_not_list_it_and_a_promoted_is_skipped_when_it_is_not_listed() {
+    let mut l = lab();
+    let active = only_push_active;
+    // Default push_on is ["promoted"]: a candidate push is not made.
+    let env = l.env(&active);
+    match ci::submit_candidate(&l.store, &env, TRAIN, &l.candidate).unwrap() {
+        Step::Skipped(why) => assert!(why.contains("push_on"), "{why}"),
+        other => panic!("candidate push must be skipped: {other:?}"),
+    }
+    candidate_only(&mut l);
+    let env = l.env(&active);
+    match ci::submit(&l.store, &env).unwrap() {
+        Step::Skipped(why) => assert!(why.contains("promoted"), "{why}"),
+        other => panic!("promoted push must be skipped: {other:?}"),
+    }
+    assert_eq!(l.count("push"), 0);
+}
+
+#[test]
+fn a_promoted_push_still_happens_under_the_default_push_on() {
+    let l = lab();
+    let active = only_push_active;
+    let env = l.env(&active);
+    assert!(matches!(ci::submit(&l.store, &env).unwrap(), Step::Ran(_)));
+    assert_eq!(record(&l.store)["candidate"], false);
+    assert_eq!(l.count("push"), 1);
+}
+
+#[test]
+fn with_both_listed_the_promoted_step_does_not_push_the_same_sha_again() {
+    let mut l = lab();
+    l.policy.ci.push_on = vec!["promoted".into(), "candidate".into()];
+    let active = only_push_active;
+    let env = l.env(&active);
+    assert!(matches!(ci::submit_candidate(&l.store, &env, TRAIN, &l.candidate).unwrap(), Step::Ran(_)));
+    assert!(matches!(ci::submit(&l.store, &env).unwrap(), Step::Skipped(_)));
+    assert_eq!(l.count("push"), 1);
+}
+
+#[test]
+fn a_candidate_scan_failure_blocks_the_candidate_and_the_promoted_push_of_that_sha() {
+    let mut l = lab();
+    l.policy.ci.push_on = vec!["promoted".into(), "candidate".into()];
+    l.set_file("scan.rc", "1");
+    let active = only_push_active;
+    let env = l.env(&active);
+    assert!(matches!(ci::submit_candidate(&l.store, &env, TRAIN, &l.candidate).unwrap(), Step::Ran(_)));
+    assert_eq!(record(&l.store)["status"], "scan-failed");
+    ci::submit(&l.store, &env).unwrap();
+    assert_eq!(l.count("push"), 0, "a failed scan pushes nothing, candidate or promoted");
+    assert_eq!(l.count("scan"), 1);
+}
+
+#[test]
+fn a_candidate_push_failure_is_recorded_and_returns_normally() {
+    let l = lab();
+    l.set_file("push.rc", "3");
+    let mut l = l;
+    candidate_only(&mut l);
+    let active = only_push_active;
+    let env = l.env(&active);
+    let step = ci::submit_candidate(&l.store, &env, TRAIN, &l.candidate).expect("a push failure is not an error");
+    assert!(matches!(step, Step::Ran(ref t) if t.starts_with("push-failed")), "{step:?}");
+    assert_eq!(record(&l.store)["status"], "push-failed");
+}
+
+#[test]
+fn a_refused_destination_never_runs_the_scan_or_the_push() {
+    let mut l = lab();
+    candidate_only(&mut l);
+    l.policy.ci.ref_template = "main".into();
+    let active = only_push_active;
+    let env = l.env(&active);
+    ci::submit_candidate(&l.store, &env, TRAIN, &l.candidate).unwrap();
+    assert_eq!(record(&l.store)["status"], "refused");
+    assert_eq!(l.count("scan"), 0, "a refused push runs no scan");
+    assert_eq!(l.count("push"), 0);
+    assert!(notices(&l.store).iter().any(|n| n.contains("refused")), "{:?}", notices(&l.store));
+}
+
+#[test]
+fn a_forced_push_argv_is_refused_before_any_command_runs() {
+    let mut l = lab();
+    l.policy.ci.command = with_args(l.policy.ci.command.clone(), &["--force"]);
+    let active = only_push_active;
+    let env = l.env(&active);
+    ci::submit(&l.store, &env).unwrap();
+    assert_eq!(record(&l.store)["status"], "refused");
+    assert_eq!(l.count("scan"), 0);
+    assert_eq!(l.count("push"), 0);
+}
+
+#[test]
+fn the_watch_follows_a_candidate_that_is_not_the_fix_base() {
+    let mut l = lab();
+    candidate_only(&mut l);
+    let push_only = only_push_active;
+    let env = l.env(&push_only);
+    assert!(matches!(ci::submit_candidate(&l.store, &env, TRAIN, &l.candidate).unwrap(), Step::Ran(_)));
+    // The fix base is some other train: the candidate is still watched because it is the last record.
+    l.store.kv_set("fix_base", "050/m0-train-0", now()).unwrap();
+    let active = all_active;
+    let env = l.env(&active);
+    let step = kads_train::ci_watch::poll(&l.store, &env).unwrap();
+    assert!(!matches!(step, Step::Skipped(_)), "a candidate is watched: {step:?}");
+    assert_eq!(l.count("runs"), 1);
+}
+
+#[test]
+fn a_promoted_record_that_is_no_longer_the_fix_base_is_not_watched() {
+    let l = lab();
+    let push_only = only_push_active;
+    let env = l.env(&push_only);
+    assert!(matches!(ci::submit(&l.store, &env).unwrap(), Step::Ran(_)));
+    l.store.kv_set("fix_base", "050/m0-train-0", now()).unwrap();
+    let active = all_active;
+    let env = l.env(&active);
+    match kads_train::ci_watch::poll(&l.store, &env).unwrap() {
+        Step::Skipped(why) => assert!(why.contains("no longer the fix base"), "{why}"),
+        other => panic!("a promoted record that moved on is not watched: {other:?}"),
+    }
+    assert_eq!(l.count("runs"), 0);
+}
+
+#[test]
+fn the_train_candidate_step_pushes_only_when_push_on_lists_candidate() {
+    use kads_core::config::ConfigSet;
+    let l = lab();
+    let instance = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../instances/zene");
+    let mut set = ConfigSet::load(&instance).unwrap_or_else(|e| panic!("instance config rejected: {e:?}"));
+    set.policy.ci = l.policy.ci.clone();
+    set.policy.ci.enabled = true;
+    for p in set.policy.policy.iter_mut().filter(|p| p.name == "ci-push" || p.name == "ci-watch") {
+        p.enabled = true;
+    }
+    set.policy.ci.push_on = vec!["promoted".into()];
+    let state = l.state.clone();
+    assert!(
+        kads_train::ci::push_candidate(&l.store, &l.repo_cfg, &set, &state, now(), TRAIN, &l.candidate).is_none(),
+        "no candidate step when push_on lacks candidate"
+    );
+    assert_eq!(l.count("push"), 0);
+    set.policy.ci.push_on = vec!["promoted".into(), "candidate".into()];
+    let line = kads_train::ci::push_candidate(&l.store, &l.repo_cfg, &set, &state, now(), TRAIN, &l.candidate)
+        .expect("a candidate line when push_on lists candidate");
+    assert!(line.contains("submitted"), "{line}");
+    assert_eq!(l.count("push"), 1);
+    assert_eq!(record(&l.store)["candidate"], true);
+}

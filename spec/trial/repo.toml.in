@@ -1,0 +1,68 @@
+# Trial repo.toml: the scratch statkit repository (spec/trial/mk-trial.sh). Replaces the Zene repo.toml
+# in the trial home; every other file is the Zene instance unchanged.
+
+[repo]
+name = "statkit"
+path = "@T@/repo"
+base_branch = "main"
+fix_base = "trial/fix-base"
+worktree_root = "@T@/worktrees"
+
+[branches]
+bug = "bugs/kads-{id}"
+feature = "feat/kads-{id}"
+port = "bugs/kads-{id}-port"
+integration = "integration/{id}-{target}"
+train = "trial/train-{n}"
+
+[commands]
+build = "python3 -m compileall -q statkit"
+test = "python3 -m unittest discover -s tests"
+test_focused = "python3 -m unittest discover -s tests -k '{tests}'"
+
+[rules]
+files = ["AGENTS.md"]
+
+[product]
+description = "statkit: small pure-Python statistics helpers (scratch repository for KADS trials)"
+language = "Python 3"
+
+[negctl]
+product_globs = ["statkit/**"]
+not_product_globs = ["tests/**"]
+test_globs = ["tests/**"]
+build_command = "python3 -m compileall -q statkit"
+test_command = "python3 -m unittest discover -s tests"
+timeout_s = 600
+
+[train]
+bar_command = "python3 -m unittest discover -s tests"
+bar_jobs = 1
+bar_jobs_floor = 1
+min_candidates = 1
+max_wait_h = 0.0
+max_merges = 10
+worktree = "@T@/repo"
+
+[resources]
+ram_floor_gb = 2.0
+disk_floor_gb = 5.0
+disk_path = "@T@"
+
+[paths]
+legacy_dir = "@T@/no-legacy"
+
+[report]
+dir = "docs/fixes"
+
+[prompt_vars]
+pipeline_root = "@T@"
+pipeline_repo = "@T@"
+product_root = "@T@/repo"
+prog = "@T@/repo"
+tools_root = "@T@"
+quiet_run = "/usr/bin/env"
+reviews_dir = "@T@/reviews"
+max_packets_per_plan = "6"
+worker_max_requests = "60"
+scope_max_product_lines = "200"

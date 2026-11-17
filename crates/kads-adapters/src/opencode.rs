@@ -65,7 +65,17 @@ impl Adapter for OpencodeAdapter {
         if let Some(id) = session_id_of(&v) {
             st.session_id = Some(id);
         }
+        if let Some(text) = text_of(&v) {
+            // The answer is the text of the last message. A step that starts after text was seen
+            // begins a new message, so the text kept is replaced, not appended to.
+            if st.text_closed {
+                st.last_text.clear();
+                st.text_closed = false;
+            }
+            st.last_text.push_str(text);
+        }
         let step = step_of(&v)?;
+        st.text_closed = true;
         apply_step(st, caps, step)
     }
 
@@ -130,6 +140,14 @@ fn step_of(v: &Value) -> Option<Step> {
         });
     }
     None
+}
+
+/// The text of a `text` event (`part.text`), the model's prose. Tool calls and reasoning are not text.
+fn text_of(v: &Value) -> Option<&str> {
+    if v.get("type").and_then(Value::as_str) != Some("text") {
+        return None;
+    }
+    v.get("part").and_then(|p| p.get("text")).and_then(Value::as_str).filter(|t| !t.is_empty())
 }
 
 /// Each step is one request: it counts toward requests, context and cost caps.

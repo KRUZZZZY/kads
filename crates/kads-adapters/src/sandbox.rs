@@ -261,6 +261,10 @@ fn bwrap(profile: &Sandbox, ctx: &SandboxCtx, w: &mut Wrapper, read_only_worktre
         let path = expand(entry, ctx).map_err(|e| format!("sandbox {name}: fs.write '{entry}': {e}"))?;
         if entry.trim() == "{worktree}" && worktree_ro {
             read_only.push(path);
+        } else if !entry.contains('{') && !Path::new(&path).exists() {
+            // A fixed path (a tool's cache or login directory) that is not on this machine: bubblewrap
+            // cannot bind what does not exist, and the session does not need it (D-73).
+            w.notes.push(format!("fs.write {path}: not present, not mounted"));
         } else {
             writable.push(path);
         }
@@ -339,11 +343,20 @@ fn bwrap(profile: &Sandbox, ctx: &SandboxCtx, w: &mut Wrapper, read_only_worktre
     Ok(())
 }
 
-/// Expand `{worktree}`, `{run_dir}`, `{tmp}`, `{repo.root}`, `{instance}` and `{unit.branch}`.
+/// Expand `{worktree}`, `{run_dir}`, `{tmp}`, `{repo.root}`, `{instance}`, `{unit.branch}` and a leading `~/`.
 /// An unknown placeholder, or one with no value in this run, is an error.
 pub fn expand(text: &str, ctx: &SandboxCtx) -> Result<String, String> {
     let mut out = String::new();
-    let mut rest = text;
+    // A leading `~/` is the home directory of the user KADS runs as (D-73).
+    let mut rest = match text.strip_prefix("~/") {
+        Some(tail) => {
+            let home = std::env::var("HOME").map_err(|_| "`~/` needs HOME to be set".to_string())?;
+            out.push_str(home.trim_end_matches('/'));
+            out.push('/');
+            tail
+        }
+        None => text,
+    };
     while let Some(open) = rest.find('{') {
         let Some(close) = rest[open..].find('}') else { break };
         out.push_str(&rest[..open]);

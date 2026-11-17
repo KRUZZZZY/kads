@@ -171,7 +171,8 @@ pub fn poll(store: &Store, env: &CiEnv) -> Result<Step, String> {
         return Ok(Step::Skipped("nothing has been submitted yet".into()));
     };
     let fix_base = current_fix_base(store, env.repo).map_err(|e| e.to_string())?;
-    if rec.train != fix_base {
+    // A candidate (D-82) is watched like a promoted fix base while it is the last submitted record.
+    if rec.train != fix_base && !rec.candidate {
         return Ok(Step::Skipped(format!("{} is no longer the fix base; its runs are not watched", rec.train)));
     }
     let ci = &env.policy.ci;

@@ -2,7 +2,8 @@
 //! adapter, and the deterministic fake used by integration tests (DESIGN section 8).
 //!
 //! Provider adapters: `claude` (haiku-exec), `opencode` (OpenCode and its free/DSH
-//! relatives), `codex` (luna-exec), plus `command` (ScriptAdapter) and `fake`.
+//! relatives), `codex` (luna-exec), `clef` (the local Clef decision model, HTTP, no process), plus
+//! `command` (ScriptAdapter) and `fake`.
 //! Area 06 section 2 describes each one.
 
 use std::collections::BTreeMap;
@@ -14,6 +15,7 @@ use serde_json::Value;
 
 pub mod adapter;
 pub mod claude;
+pub mod clef;
 pub mod codex;
 pub mod fake;
 pub mod loop_guard;
@@ -29,6 +31,7 @@ pub use adapter::{
     base_env, check_account, filter_env, no_push_env, run, tail, Adapter, CommandSpec, StreamState,
 };
 pub use claude::ClaudeAdapter;
+pub use clef::{ClefAdapter, ClefSettings};
 pub use codex::CodexAdapter;
 pub use fake::{CallRecord, FakeAdapter, FakeStep};
 pub use mcp_config::{write_mcp_config, McpConfig};
@@ -48,6 +51,7 @@ pub fn adapter_for(adapter: &str) -> Option<Box<dyn Adapter>> {
         "claude" => Some(Box::new(ClaudeAdapter::default())),
         "opencode" => Some(Box::new(OpencodeAdapter)),
         "codex" => Some(Box::new(CodexAdapter)),
+        "clef" => Some(Box::new(ClefAdapter::default())),
         "command" => Some(Box::new(ScriptAdapter)),
         _ => None,
     }

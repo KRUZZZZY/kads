@@ -98,7 +98,7 @@ and `openai-codex`, so the sessions would start an empty program.
 | --- | --- | --- | --- |
 | `anthropic` (`[[provider]]`, `adapter = "claude"`) | add `command = ["/ABS/haiku-exec"]` | absolute path to the `haiku-exec` wrapper | `claude.rs` builds its argv from `req.command`; the example has none |
 | `openai-codex` (`[[provider]]`, `adapter = "codex"`) | add `command = ["/ABS/luna-exec"]` | absolute path to `luna-exec` | `codex.rs` launches the wrapper; the example has none |
-| `ollama` (`[[provider]]`, `adapter = "command"`) | keep `command = ["clef-run", "{model}"]`, or put the absolute wrapper path in front: `command = ["/ABS/clef-run", "{model}"]` | absolute path to the Clef wrapper, if it is not on PATH | The command adapter expands the same placeholders as the other adapters (`{model}`, `{effort}`, `{cwd}`, `{out}`, `{mode}`, `{session_out}`, `{resume}`; `script.rs` calls `session_argv`, and `command_template_placeholders_are_expanded` in `crates/kads-adapters/tests/adapters.rs` checks it). The wrapper receives the model id, not the literal `{model}`. |
+| `ollama-local` (`[[provider]]`, `adapter = "clef"`) | nothing to add: adapter `clef` has no command. The endpoint is `url` (default `http://127.0.0.1:11434/v1/systemone`) | the Clef host, only if it is not that default | See **Clef contract** below. The old `clef-run` command was never built and is gone. |
 | `opencode-go` (`[[provider]]`, `adapter = "opencode"`) | add `command = ["/home/kruzzzzy/.local/bin/opencode", "run"]` only if the DeepSeek partner stays (section 2.6 removes it, so for this trial leave this block alone) | | with no placeholders in `command`, the adapter appends its default tail `--format json --model {model} --session {resume}` (`opencode.rs` `DEFAULT_TAIL`), so `step_finish` lines are printed. Do not add `--format json` yourself. |
 
 Leave `command` empty on anything the trial does not run. Check the wrapper paths with
@@ -321,6 +321,9 @@ and an inline `env`. That format is from memory (D-33). `codex mcp --help` shows
 servers; confirm the table name with the Codex documentation the owner trusts before relying on it.
 
 ### 3.6 Clef: the command contract (`script.rs:8-21`, `script.rs:33`)
+
+> Superseded for Clef (2026-11-17, D-80): the Clef provider is adapter `clef`, not a command. This
+> section still describes the command adapter in general. See **Clef contract** at the end of this file.
 
 The command adapter sends the prompt on stdin and recognises these stdout lines (anything else is
 ignored):
@@ -583,70 +586,88 @@ Runs live under `~/.config/kads/trial/state/runs/<run-id>/`. Per run, from OPERA
 - `rate_limit_event` shape is not observable without hitting a limit. The adapter treats only a `rejected`
   status as a limit. A trial that never hits a limit does not test it.
 
-## Clef contract (unverified)
+## Clef contract
 
-Status: UNVERIFIED. Nothing in this section has been run. The instance assumes a command wrapper, and the
-legacy pipeline reached Clef over HTTP. The two do not match, so the trial must settle which one `clef-run`
-is before triage is enabled.
+Status: the KADS side is built (adapter `clef`, decision D-80) and tested against a loopback fake server
+(`crates/kads-adapters/tests/clef.rs`). Nothing in this section has been run against the real Clef server.
+The manual check at the end is for the owner; no agent runs it.
 
-### What the instance assumes
+### The verified PY contract (read-only, 2026-11-17)
 
-- `instances/zene/providers.toml`, `[[provider]] name = "ollama-local"`: `adapter = "command"`,
-  `command = ["clef-run", "{model}"]`, and `unverified = "..."` (the doctor info finding reads it).
-- The model is `clef-flash` (providers.toml). The agent is `clef` (`instances/zene/agents.toml:271-278`), with
-  `sandbox = "read-only-scan"`. Its tools (`kads_task_get`, `kads_findings_list`, `kads_decision_submit`) cannot
-  reach the session through MCP, as section 3.6 says for every command provider.
-- The triage role names `output = "schemas/triage-decision.json"` and `fallback = "route:bug"`
-  (`instances/zene/roles.toml`, role `triage`). The lane `clef` serves that role (`lanes.toml`, lane `clef`).
-- The prompt goes on stdin. stdout follows section 3.6 (`usage`, `session`, `text`, `limit` lines). The last
-  `text` line must be one JSON object that validates against `instances/zene/schemas/triage-decision.json`:
-  `items` (one per pending child: `id`, `difficulty` 0..1, `tier` one of `bug-easy|bug|bug-hard`, `priority`
-  integer, `duplicate_of` string or null, `rationale`) and `merge` (pairs of ids).
+- Endpoint and model: `http://127.0.0.1:11434/v1/systemone` and `clef-flash` (`patrol/clef_client.py:20-21`).
+- Body: `{"model": "clef-flash", "state": ..., "questions": ...}` (`clef_client.py:36`, `classify.py:76-77`).
+- Response: HTTP 200 with `{"answers": {...}}` (`clef_client.py:47-48`). Any other status is an error.
+- Retries differ between the two PY posters. Both reach the same endpoint:
+  - `patrol/clef_client.py:34-53` `post`: 4 attempts (`retries=4`), sleep `3*(attempt+1)` s, retries HTTP errors
+    too, timeout 300 s (`:29`). Used by `qwen/task_pipeline.py` (pairwise ranking, `:230`).
+  - `patrol/classify.py:74-92` `post`: 3 attempts, sleep `2*(attempt+1)` s (`:92`). It raises at once on an HTTP
+    error (`:86-88`, no retry). It refuses answer keys that differ from the question keys (`:83-84`). Used by
+    `patrol/triage_new.py:393-395` (`OllamaModels.ask`), so the triage path uses this one.
+  - KADS follows `clef_client.post` for retries and `classify.post` for the key check. The owner must say which
+    retry rule is wanted (LANE-NOTES, D-80).
+- Question types and answers:
+  - `noul`: answer `{"noul": p}`, `p` in [0, 1] (`classify.py:58-60`).
+  - `score` with `criteria`: answer `{"score": n}`. `classify.py:57` reads `answers["real"]["score"]` as a
+    number, indexed into the 5 criteria at `classify.py:40`. KADS accepts any number in [0, criteria-1].
+  - `choice` with `criteria`: answer `{"probabilities": {criterion: p}}` (`task_pipeline.py:230-233`, criteria
+    `{"A": ..., "B": ...}`, values in [0, 1]).
+- Model check: `qwen/task_pipeline.py:210` reads `GET http://127.0.0.1:11434/api/tags` (timeout 5 s), matches
+  `models[].name` before `:` against `clef-flash`, and raises "Clef model unavailable" when it is absent
+  (`:212-213`).
 
-### What the legacy pipeline does (read-only, checked 2026-11-17)
+### What KADS does (adapter `clef`)
 
-- Clef is not a command in the legacy tree. `patrol/classify.py:74-92` (`post`) POSTs
-  `{"model": "clef-flash", "state": ..., "questions": ...}` to `http://127.0.0.1:11434/v1/systemone` and reads
-  `result["answers"]`. It raises when the answer keys differ from the question keys (`classify.py:83-84`).
-- The same body shape, with 4 retries, is in `patrol/clef_client.py:35-52`. Clef answers three typed kinds of
-  question: `noul` (a probability), `score` (an index into `criteria`) and `choice` (probabilities per
-  criterion) (`clef_client.py:4`).
-- The triage call sites are `OllamaModels.ask` (`patrol/triage_new.py:393-395`), called from the same-defect
-  check (`triage_new.py:734`), the realness pass (`:792`, `classify.QUESTIONS`) and the difficulty pass (`:820`,
-  `difficulty_v2.QUESTIONS`). The answers become dispositions in Python. Nothing builds a triage-decision JSON.
-- No `clef-run` call exists anywhere under `~/.local/share/zene-bunny-fix` (grep, 2026-11-17).
+- Code: `crates/kads-adapters/src/clef.rs`. Provider keys and their defaults: CONFIG.md, `[[provider]]` table.
+  Instance: `instances/zene/providers.toml`, provider `ollama-local`, with the PY defaults.
+- No process runs. A session is one HTTP/1.1 request over `std::net`. The session has no worktree (agent
+  sandbox `in-process`, `worktree.mode = "none"`), no sandbox wrapper (`backend = "none"`), no tools, no MCP,
+  and it is not resumable. Write sessions and sandbox prefixes are refused.
+- The session prompt must be one JSON object `{"state": {...}, "questions": {...}}` (surrounding whitespace
+  allowed). Other top-level keys, a non-object `state`, an empty or untyped `questions`, or criteria missing for
+  `score`/`choice` are refused before any network call.
+- Pre-flight: `GET /api/tags` on the endpoint's host and port, unless `check_model = false`.
+- Each attempt is one POST. The response must be 200 with an `answers` object whose keys are exactly the
+  question keys, and each answer must have its type's value (above). A failed attempt is retried after
+  `retry_backoff_s * n` seconds (default 3), up to `retries` POSTs in all (default 4).
+- Outcomes:
 
-So the instance's contract (prompt on stdin, decision JSON on stdout) is the instance's own design. Nothing
-observed so far shows that a `clef-run` that behaves this way exists.
+  | Case | Outcome | Counts as an attempt |
+  | --- | --- | --- |
+  | Valid answers | `Completed`; session text is the `answers` JSON | yes |
+  | Bad prompt, write session, sandbox prefix | `DriverError` (a bad request from our side); no network call | no |
+  | Model not in `/api/tags`, server unreachable at the pre-flight | `Transient`, "Clef model unavailable: ..." (infrastructure) | no |
+  | Every POST attempt fails: HTTP not 200, connection or timeout, bad JSON, wrong keys, bad value | `Transient`, "Clef unavailable after N attempts: <last error>" (infrastructure) | no |
+  | Cancelled | `Killed` (Cancelled) | no |
 
-### How to verify in the trial
+- Nothing from the prompt's `state` is written to `session.log`; the log has one line per attempt.
+- Only loopback hosts are accepted unless `allow_remote = true`. A name other than `localhost` counts as remote.
+  Only plain `http` is accepted (no TLS in KADS).
 
-Run one dry call with one sample finding. Save the output under `~/kads-trial/format-check/`, as section 3 does.
+### Manual check (owner, not run by any agent)
 
-1. Locate the wrapper: `command -v clef-run; ls -l /ABS/clef-run` (use the absolute path if it is not on PATH).
-2. One call, with a prompt that names one pending child and asks for the decision only:
+These two commands talk to the real local Clef server. They are the first contact with it, so run them yourself
+on the box where Clef is served. Each one reads the output and does not change any KADS state.
+
+1. The model is listed (expect a name like `clef-flash:...`):
+
    ```
-   printf '%s' 'Pending child ids: sample-1. Finding: "widget leaks memory on close". Return only the triage decision JSON as the text of one text line.' \
-     | /ABS/clef-run --model clef-flash > ~/kads-trial/format-check/clef-triage.jsonl 2>~/kads-trial/format-check/clef-triage.err; echo EXIT=$?
+   curl -s --max-time 5 http://127.0.0.1:11434/api/tags | python3 -c 'import json,sys; print([m["name"] for m in json.load(sys.stdin)["models"]])'
    ```
-3. Lines: every stdout line is JSON with a `type` of `usage`, `session`, `text` or `limit`. Note any other line.
-4. Decision: take the last `text` line and validate it against `schemas/triage-decision.json`. The schema uses
-   only the subset that `kads-core/src/jsonschema.rs` supports (D-32), so either that validator or any draft
-   2020-12 validator will do. `items[].id` must be `sample-1`.
-5. Exit code: `EXIT=0` with a valid decision is the pass. Record a non-zero exit even when the text line is valid.
-6. Usage: note whether a `usage` line carries `cost_usd`. Without it the clef cost cap is not enforced
-   (`script.rs:84`, section 2 table).
 
-Clear the `unverified` key only after steps 1-5 pass on this box. Until then `kads doctor` keeps the info finding.
+2. One POST with one `noul` question (expect HTTP 200 and `{"answers":{"still_present":{"noul": <0..1>}}}`):
 
-### What to change if it differs
+   ```
+   curl -s --max-time 300 -w '\nHTTP %{http_code}\n' -X POST http://127.0.0.1:11434/v1/systemone \
+     -H 'Content-Type: application/json' \
+     -d '{"model":"clef-flash","state":{"finding":"sample: widget leaks memory on close"},"questions":{"still_present":{"type":"noul","instructions":"Does the current code still contain the defect this finding describes?"}}}'
+   ```
 
-- The wrapper prints prose, or no `text` line, or a decision that fails the schema: fix the wrapper's output.
-  Change the schema only if the schema itself is wrong, and record that in DECISIONS.md.
-- The wrapper turns out to be an HTTP client returning `answers` (the legacy shape): the command adapter does not
-  fit that. Either write a wrapper that turns the prompt into typed questions and assembles the decision (copying
-  the mapping of `triage_new.py`), or add an adapter. Keep the lane `clef` disabled until one of them is verified.
-- The wrapper receives the literal `{model}` or no model id. Section 2 and section 8 disagree on whether the
-  command adapter expands `{model}` (`script.rs:33`); read that code before trusting either.
-- A decision that stays invalid falls back to `route:bug` (roles.toml). Check that the fallback is what the
-  owner wants before the trial, because it sends the finding to the normal bug tier, not to a person.
+If step 2 returns a 200 whose answer is not `{"noul": number}`, the adapter's answer check will refuse it as
+infrastructure after the retries. Record the body and fix the adapter or the question, not the check.
+
+### What is not verified
+
+- The real server's `score` answer shape (an integer index is assumed; the adapter accepts any number in range).
+- Keep-alive, timeouts and throughput. PY keeps one connection per thread; KADS opens one per request.
+- The triage role. Its output is a triage-decision JSON (`schemas/triage-decision.json`), which Clef answers
+  cannot produce by config alone. The triage role stays unfed (patrol is disabled). See LANE-NOTES, D-80.

@@ -393,10 +393,23 @@ pub fn review_brief_for(
     }
     let vars = review_vars(cfg, unit, input);
     let small_fix = &input.small_fix;
+    let (base_sha, range_text) = review_range(unit, input);
+    // The ported QA prompts read `unit.data.kind` as the review kind (fix | claim | feature), not the
+    // unit kind a trigger may have stored under the same key.
+    let kind = match input.kind {
+        ReviewKind::Fix => "fix",
+        ReviewKind::Claim => "claim",
+        ReviewKind::FeatureCode | ReviewKind::FeatureVerify => "feature",
+    };
+    let fixer_model = unit.data.get("fixer_model").and_then(Value::as_str).unwrap_or("");
     let data = vec![
         ("worktree", json!(input.worktree.display().to_string())),
         ("branch", json!(input.branch)),
         ("base", json!(input.base)),
+        ("base_sha", json!(base_sha)),
+        ("range_text", json!(range_text)),
+        ("kind", json!(kind)),
+        ("fixer_label", json!(model_label(fixer_model))),
         ("head_after", json!(input.head)),
         ("diff_stat", json!(input.diffstat)),
         (
@@ -413,6 +426,49 @@ pub fn review_brief_for(
     ];
     let bc = BriefCtx { round, brief: brief_object(&vars), data };
     render_brief(cfg, store, &role.name, comp, unit, bc)
+}
+
+/// Where the branch left the fix line and the text that names the whole change (PY `branch_base` and
+/// `range_text`): the merge-base of the reviewed head and the fix base, the commits from it to the
+/// head, and, when an earlier round already had commits, what this round added. Git failures leave
+/// the configured base and an empty commit list; the brief still names the range.
+fn review_range(unit: &Unit, input: &ReviewBrief) -> (String, String) {
+    let git = |args: &[&str]| crate::checks::git(input.worktree, args).ok().map(|s| s.trim().to_string());
+    let base_sha = git(&["merge-base", input.head, input.base])
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| input.base.to_string());
+    let short = |sha: &str| sha.chars().take(12).collect::<String>();
+    let commits = git(&["log", "--reverse", "--format=%h %s", &format!("{base_sha}..{}", input.head)]).unwrap_or_default();
+    let mut text = format!("the whole change is {}..{} (branch base to tip):", short(&base_sha), short(input.head));
+    for line in commits.lines() {
+        text.push_str("\n  ");
+        text.push_str(line);
+    }
+    let head_before = unit.data.get("head_before").and_then(Value::as_str).unwrap_or("");
+    if !head_before.is_empty() && head_before != base_sha {
+        let round = git(&["log", "--reverse", "--format=%h %s", &format!("{head_before}..{}", input.head)]).unwrap_or_default();
+        text.push_str(&format!(
+            "\nThis round added {}..{}: {}\nJudge, build and prove (reverse the product hunks) against the WHOLE change, not only this round.",
+            short(head_before),
+            short(input.head),
+            round.lines().collect::<Vec<_>>().join("; ")
+        ));
+    }
+    (base_sha, text)
+}
+
+/// A readable name for the model that built a change (PY `MODEL_LABEL`). An unknown id is shown as it is.
+fn model_label(model: &str) -> String {
+    let name = model.rsplit('/').next().unwrap_or(model);
+    match name {
+        "gpt-6-luna" => "GPT-6 Luna".to_string(),
+        "claude-haiku-5-5" => "Claude Haiku 5.5".to_string(),
+        "claude-sonnet-5-5" => "Claude Sonnet 5.5".to_string(),
+        "claude-opus-5-5" => "Claude Opus 5.5".to_string(),
+        "deepseek-v4.1-flash" | "deepseek-v4.1-flash-free" => "DeepSeek V4.1 Flash".to_string(),
+        "" => "model".to_string(),
+        other => other.to_string(),
+    }
 }
 
 /// The values the review template receives, by placeholder name.
@@ -478,7 +534,8 @@ fn render_brief(cfg: &ConfigSet, store: &Store, role: &str, comp: Composition, u
     ctx.round = bc.round;
     ctx.brief = bc.brief;
     let rendered = render_composition_in(&comp, &ctx, Some(&cfg.dir)).map_err(|e| anyhow!(e))?;
-    Ok(rendered.text)
+    // A prompt file opens with its comment block, which renders as blank lines; the brief starts at its text.
+    Ok(rendered.text.trim_start_matches(['\n', '\r']).to_string())
 }
 
 fn focus_text(kind: ReviewKind) -> &'static str {

@@ -119,8 +119,12 @@ behaviour. There is no command that kills sessions immediately.
 | `kads doctor [--json]` | Health rules over config and store. Exit 1 when any finding is bad. Rules are listed in section 8. |
 | `kads backup <OUT_DIR>` | Snapshot trains, members, accepted ledger and events into `OUT_DIR`. Secret-scanned: a finding deletes the snapshot and fails. |
 
-CI has no command. The `ci` schedule job prints "skipped" in every case: CI is disabled in `policy.toml`,
-and even when enabled, the supervisor does not submit CI.
+CI is on (owner 2026-11-17): the `ci` schedule job (`ci-watch`, every 5m) submits the promoted fix base,
+pushes each train candidate when `[ci] push_on` lists `candidate`, and polls the runs. Pushes go only to
+`ci/*` branches and `v*-test*` tags on the `product` remote (`[ci] remote`), never `main`, `origin` or a force.
+
+**Cutover:** the Python `zene-train-ci.timer` and `zene-train-backup.timer` must be stopped at cutover so two
+pushers do not race. Do not stop them here; stop them in the cutover step only.
 
 ### Stages, benchmark, digest, notify
 

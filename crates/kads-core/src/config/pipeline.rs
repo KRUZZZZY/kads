@@ -122,9 +122,30 @@ impl StatusMap {
         self.entries.iter().find(|(s, _, _)| *s == status).map(|(_, step, state)| (step.clone(), *state))
     }
 
-    /// The first unit status whose entry is `step:state`, if any.
+    /// The unit status written for a unit that arrives at `step:state`, if the map has an entry.
+    /// Several statuses may map to one position (the classic map sends queued, rework, retry and
+    /// precheck to `fix:waiting`). The plain one of each group wins (D-72), so a unit that arrives
+    /// at a step is never written as a check bounce (`precheck`), a blocked build or a feature
+    /// re-verify. Without a plain status in the group, the first entry in map order is used.
     pub fn status_for(&self, step: &str, state: StepState) -> Option<UnitStatus> {
-        self.entries.iter().find(|(_, s, st)| s == step && *st == state).map(|(status, _, _)| *status)
+        const PLAIN: [UnitStatus; 10] = [
+            UnitStatus::Queued,
+            UnitStatus::Fixing,
+            UnitStatus::InQa,
+            UnitStatus::Reviewing,
+            UnitStatus::Accepted,
+            UnitStatus::Integrating,
+            UnitStatus::Integrated,
+            UnitStatus::Held,
+            UnitStatus::DriverError,
+            UnitStatus::Dropped,
+        ];
+        let mut group = self.entries.iter().filter(|(_, s, st)| s == step && *st == state).map(|(status, _, _)| *status);
+        let first = group.next()?;
+        if PLAIN.contains(&first) {
+            return Some(first);
+        }
+        Some(group.find(|s| PLAIN.contains(s)).unwrap_or(first))
     }
 
     pub fn entries(&self) -> &[(UnitStatus, String, StepState)] {

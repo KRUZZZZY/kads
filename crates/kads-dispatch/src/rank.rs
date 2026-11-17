@@ -10,10 +10,13 @@ use std::cmp::Ordering;
 use chrono::{DateTime, Utc};
 use kads_core::config::policy::DEFAULT_RANK_TERMS;
 use kads_core::config::ConfigSet;
+use kads_core::expr::Expr;
 use kads_core::model::{UnitKind, UnitStatus};
 use kads_core::records::Unit;
 use kads_core::timeutil::fmt_local;
 use serde::Serialize;
+
+use crate::expr_ctx::unit_fact;
 
 /// The terms a ranking may name (`RANK_TERMS`), as values.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -137,7 +140,7 @@ pub fn term_key(cfg: &ConfigSet, term: Term, u: &Unit) -> (Key, String) {
     match term {
         Term::Ci => yes_no(u.ci),
         Term::Urgent => yes_no(u.urgent),
-        Term::Terra => yes_no(flag("terra")),
+        Term::Terra => yes_no(flag("terra") || sweep_terra(cfg, u)),
         Term::Pinned => yes_no(flag("pinned")),
         Term::Rework => yes_no(matches!(u.status, UnitStatus::Rework | UnitStatus::Retry)),
         Term::Priority => (Key::Num(u.priority as f64), u.priority.to_string()),
@@ -172,6 +175,19 @@ pub fn term_key(cfg: &ConfigSet, term: Term, u: &Unit) -> (Key, String) {
         }
         Term::Round => (Key::Num(f64::from(u.round)), u.round.to_string()),
     }
+}
+
+/// True when the sweep gate is configured (enabled, in either mode) and its `item_filter` selects this
+/// unit (D-81). The filter is read over `unit.*` only: a `lane.*` fact is missing here, so such a
+/// filter does not match. With no enabled `[sweep_gate]` this is false and the term reads `data.terra`.
+fn sweep_terra(cfg: &ConfigSet, u: &Unit) -> bool {
+    let gate = &cfg.policy.sweep_gate;
+    if !gate.enabled {
+        return false;
+    }
+    let Ok(expr) = Expr::parse(&gate.item_filter) else { return false };
+    let facts = |path: &str| path.strip_prefix("unit.").and_then(|field| unit_fact(cfg, u, field));
+    expr.eval_bool(&facts)
 }
 
 /// Keys for every term of `specs`, for one unit.

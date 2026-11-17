@@ -12,8 +12,9 @@
 use crate::repair::resolve_base;
 use crate::train::{current_fix_base, LOCK_KEY};
 use chrono::{DateTime, SecondsFormat, Utc};
-use kads_core::config::policy::{placeholders_in, PolicyFile, CI_PLACEHOLDERS};
+use kads_core::config::policy::{ci_push_refusal, placeholders_in, PolicyFile, CI_PLACEHOLDERS};
 use kads_core::config::repo::RepoFile;
+use kads_core::config::ConfigSet;
 use kads_core::model::EventKind;
 use kads_core::records::EventRecord;
 use kads_job::checks::git;
@@ -104,6 +105,34 @@ pub struct CiRecord {
     /// The workflow runs seen by the last poll, as the poll summarised them.
     #[serde(default)]
     pub runs: Vec<Value>,
+    /// True for a train candidate (`push_on` "candidate"): its train is not yet the fix base, and the
+    /// poll still watches its runs. False for a promoted fix base (and for records written before D-82).
+    #[serde(default)]
+    pub candidate: bool,
+}
+
+/// The candidate push the train makes after its merges and repairs (D-82). Returns the step as one
+/// line for the train's notes, or None when CI is off or `push_on` has no "candidate" (no CI
+/// world is read then). It never fails the train: a read or a push error is reported in the line.
+pub fn push_candidate(
+    store: &Store,
+    repo: &RepoFile,
+    set: &ConfigSet,
+    state_dir: &Path,
+    now: DateTime<Utc>,
+    train: &str,
+    sha: &str,
+) -> Option<String> {
+    if !set.policy.ci.enabled || !set.policy.ci.push_on.iter().any(|w| w == "candidate") {
+        return None;
+    }
+    let world = match crate::sweep::dispatch_world(set, store, now, kads_dispatch::Resources::default()) {
+        Ok(world) => world,
+        Err(e) => return Some(format!("hosted CI candidate push skipped: world unreadable ({e:#})")),
+    };
+    let active = policy_active(set, &world);
+    let env = CiEnv { repo, policy: &set.policy, active: &active, state_dir, now };
+    Some(format!("hosted CI candidate: {}", describe(submit_candidate(store, &env, train, sha))))
 }
 
 /// The result of one step. `Skipped` names the policy or precondition that stopped it.
@@ -249,7 +278,7 @@ pub(crate) fn settle(store: &Store, env: &CiEnv, rec: &mut CiRecord, status: &st
     rec.detail = detail.clone();
     rec.at = ts(env.now);
     save_record(store, rec, env.now)?;
-    if matches!(status, "scan-failed" | "push-failed" | "blocked" | "unverified-green") {
+    if matches!(status, "scan-failed" | "push-failed" | "blocked" | "refused" | "unverified-green") {
         notify(store, env.now, &format!("hosted CI {status} for {} at {}: {detail}", rec.train, short(&rec.sha)))?;
     }
     Ok(Step::Ran(format!("{status}: {detail}")))
@@ -260,6 +289,9 @@ pub(crate) fn settle(store: &Store, env: &CiEnv, rec: &mut CiRecord, status: &st
 pub fn submit(store: &Store, env: &CiEnv) -> Result<Step, String> {
     if let Err(why) = ci_allowed(env.policy, env.active) {
         return Ok(Step::Skipped(why));
+    }
+    if !pushes_on(env, "promoted") {
+        return Ok(Step::Skipped("[ci] push_on does not include \"promoted\"".into()));
     }
     let train = current_fix_base(store, env.repo).map_err(s)?;
     if train.trim().is_empty() {
@@ -275,6 +307,37 @@ pub fn submit(store: &Store, env: &CiEnv) -> Result<Step, String> {
     if store.kv_get(LOCK_KEY).map_err(s)?.is_some() {
         return Ok(Step::Skipped("a train holds the lock; nothing is submitted while a train runs".into()));
     }
+    push_for(store, env, &train, &sha, false)
+}
+
+/// Submits a train candidate (`push_on` includes "candidate", D-82): the `ci/` push of the sha the
+/// train has just built from its merges and repairs. The train calls this while it holds the lock,
+/// so the lock is not checked here. Once per (train, sha), with the same memory as [`submit`].
+pub fn submit_candidate(store: &Store, env: &CiEnv, train: &str, sha: &str) -> Result<Step, String> {
+    if let Err(why) = ci_allowed(env.policy, env.active) {
+        return Ok(Step::Skipped(why));
+    }
+    if !pushes_on(env, "candidate") {
+        return Ok(Step::Skipped("[ci] push_on does not include \"candidate\"".into()));
+    }
+    if let Some(prev) = last_record(store)? {
+        if prev.train == train && prev.sha == sha {
+            return Ok(Step::Skipped(format!("already attempted for this train and sha: {}", prev.status)));
+        }
+    }
+    push_for(store, env, train, sha, true)
+}
+
+fn pushes_on(env: &CiEnv, word: &str) -> bool {
+    env.policy.ci.push_on.iter().any(|w| w == word)
+}
+
+/// The submit steps after the gates: the push guard, the record, the checkout, the scan, the push.
+/// `candidate` is true for a train candidate, whose train is not yet the fix base.
+fn push_for(store: &Store, env: &CiEnv, train: &str, sha: &str, candidate: bool) -> Result<Step, String> {
+    let train = train.to_string();
+    let sha = sha.to_string();
+    let repo = PathBuf::from(&env.repo.repo.path);
     let ci = &env.policy.ci;
     let reference = render_ref(&ci.ref_template, &train, &sha)?;
     let mut rec = CiRecord {
@@ -285,7 +348,18 @@ pub fn submit(store: &Store, env: &CiEnv) -> Result<Step, String> {
         reference: reference.clone(),
         detail: String::new(),
         runs: Vec::new(),
+        candidate,
     };
+    // The push guard (D-82): a refused destination or argv stops here, before any command runs.
+    if !ci.command.is_empty() {
+        let refusal = match render(&ci.command, &values(&train, &sha, &reference)) {
+            Ok(argv) => ci_push_refusal(ci, &argv, &reference),
+            Err(e) => Some(e),
+        };
+        if let Some(why) = refusal {
+            return settle(store, env, &mut rec, "refused", why);
+        }
+    }
     // Recorded before any command runs, so a crash or a failure is not retried for this sha.
     save_record(store, &rec, env.now)?;
 
@@ -312,7 +386,7 @@ pub fn submit(store: &Store, env: &CiEnv) -> Result<Step, String> {
         return settle(store, env, &mut rec, "scan-failed", format!("secret scan did not pass; no push ({e})"));
     }
     // A newer train may have been promoted during the scan. Its candidate is then the one to submit.
-    if current_fix_base(store, env.repo).map_err(s)? != train {
+    if !candidate && current_fix_base(store, env.repo).map_err(s)? != train {
         return settle(store, env, &mut rec, "obsolete", "the fix base moved during the scan; nothing pushed".into());
     }
     if ci.command.is_empty() {

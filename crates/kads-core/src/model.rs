@@ -272,10 +272,12 @@ string_enum!(
 );
 
 string_enum!(
-    /// What happens when a quota sample is older than `stale_after_s` (DESIGN §4.3).
+    /// What happens when a quota sample is older than `stale_after_s` (DESIGN §4.3). `use_last` (D-81,
+    /// owner 2026-11-17) uses the stale sample's numbers as last known, so staleness alone never blocks.
     OnStale {
         AssumeOk => "assume_ok",
         AssumeLimited => "assume_limited",
+        UseLast => "use_last",
     }
 );
 

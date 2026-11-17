@@ -765,3 +765,71 @@ fn an_infra_block_holds_an_urgent_lane_too() {
     let clear = view(fresh("work", t, 10.0, 10.0), vec![]);
     assert_eq!(admit(&cfg, &clear, "work", true, t), Admit::Ok);
 }
+
+// (D-81) on_stale = "use_last": the stale sample's numbers decide as if fresh, so staleness alone never blocks.
+#[test]
+fn stale_sample_under_the_limit_is_admitted_under_use_last() {
+    let cfg = config_full("use_last", Some(40.0), "");
+    let t = now();
+    let old = plus(t, -960); // older than the 900 s default
+    let v = view(vec![sample("work", WindowKind::FiveHour, 10.0, old, None)], vec![]);
+    assert_eq!(admit(&cfg, &v, "work", false, t), Admit::Ok);
+    // No sample at all is no verdict either: it is not stale, there is nothing to use.
+    assert_eq!(admit(&cfg, &view(vec![], vec![]), "work", false, t), Admit::Ok);
+}
+
+#[test]
+fn stale_sample_over_the_limit_still_limits_under_use_last() {
+    let cfg = config_full("use_last", Some(40.0), "");
+    let t = now();
+    let old = plus(t, -960);
+    let resets = plus(t, 3600);
+    let v = view(vec![sample("work", WindowKind::FiveHour, 100.0, old, Some(resets))], vec![]);
+    match admit(&cfg, &v, "work", false, t) {
+        Admit::Limit { window, until, reason } => {
+            assert_eq!(window, Some(WindowKind::FiveHour));
+            assert_eq!(until, Some(resets));
+            assert_eq!(reason, "sample at 100%");
+        }
+        other => panic!("a stale sample at the limit must still limit: {other:?}"),
+    }
+}
+
+#[test]
+fn stale_sample_over_the_brake_still_brakes_under_use_last() {
+    let cfg = config_full("use_last", Some(40.0), "");
+    let t = now();
+    let old = plus(t, -960);
+    let v = view(vec![sample("work", WindowKind::FiveHour, 45.0, old, None)], vec![]);
+    assert_eq!(
+        admit(&cfg, &v, "work", false, t),
+        Admit::Brake { window: WindowKind::FiveHour, used_pct: 45.0, brake_pct: 40.0, until: None }
+    );
+    // Urgent work still lifts the brake, as for a fresh sample.
+    assert_eq!(admit(&cfg, &v, "work", true, t), Admit::Ok);
+}
+
+#[test]
+fn assume_limited_still_blocks_a_stale_sample() {
+    let cfg = config();
+    let t = now();
+    let old = plus(t, -960);
+    let v = view(vec![sample("work", WindowKind::FiveHour, 10.0, old, None)], vec![]);
+    assert_eq!(admit(&cfg, &v, "work", false, t), Admit::Stale { window: WindowKind::FiveHour, age_s: 960 });
+}
+
+#[test]
+fn use_last_stale_note_names_the_age_and_only_when_stale() {
+    use kads_quota::admit::stale_used_note;
+    let cfg = config_full("use_last", Some(40.0), "");
+    let t = now();
+    let stale = view(vec![sample("work", WindowKind::FiveHour, 10.0, plus(t, -960), None)], vec![]);
+    assert_eq!(
+        stale_used_note(&cfg, &stale, "work", WindowKind::FiveHour, t).as_deref(),
+        Some("stale sample (age 16m) used as last known")
+    );
+    let fresh_view = view(vec![sample("work", WindowKind::FiveHour, 10.0, t, None)], vec![]);
+    assert_eq!(stale_used_note(&cfg, &fresh_view, "work", WindowKind::FiveHour, t), None);
+    // Under assume_limited the stale sample is not used: there is no such note.
+    assert_eq!(stale_used_note(&config(), &stale, "work", WindowKind::FiveHour, t), None);
+}

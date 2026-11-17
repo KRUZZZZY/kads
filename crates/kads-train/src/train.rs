@@ -11,6 +11,7 @@
 //! (D-57, [`crate::sweep`]) is wired in: it postpones a train while Terra findings or sweeps are
 //! open, picks required fixes first, and refuses a promotion that lacks one.
 
+use crate::ci;
 use crate::ci::why_lines as ci_why_lines;
 use crate::doctor;
 use crate::gate::{compare, CommandGate, Gate, GateRun, GateStatus};
@@ -82,6 +83,8 @@ struct Opts<'a> {
     dry_run: bool,
     disk_free_gb: Option<f64>,
     sweep: Option<&'a SweepGateCfg>,
+    /// The config, for the hosted CI candidate push (D-82). None: no CI step runs.
+    cfg: Option<&'a ConfigSet>,
 }
 
 /// A merge that is on the train branch right now.
@@ -148,7 +151,7 @@ pub fn run_train(ctx: TrainCtx<'_>) -> Result<TrainVerdict> {
     if !dry_run {
         store.kv_set(LOCK_KEY, &format!("{} {}", std::process::id(), ts(now)), now)?;
     }
-    let opts = Opts { now, force, dry_run, disk_free_gb, sweep };
+    let opts = Opts { now, force, dry_run, disk_free_gb, sweep, cfg };
     let mut work = Work { map: cfg.map(|c| c.status_map()), ..Work::default() };
     let verdict = match run_locked(repo, store, opts, &mut work) {
         Ok(v) => v,
@@ -184,7 +187,10 @@ fn run_locked(repo: &RepoFile, store: &mut Store, o: Opts<'_>, w: &mut Work) -> 
     let gate = sweep_gate_state(store, repo, o.sweep, &base)?;
     if let Some(snap) = &gate {
         if let Some(reason) = sweep::gate_reason(snap) {
-            return Ok(TrainVerdict::Postponed { reason, clears: SWEEP_CLEARS.into() });
+            if !snap.advisory {
+                return Ok(TrainVerdict::Postponed { reason, clears: SWEEP_CLEARS.into() });
+            }
+            w.notes.push(format!("sweep_gate (advisory): enforce would postpone this train: {reason}"));
         }
     }
     if !git(&wt, &["status", "--porcelain"])?.trim().is_empty() {
@@ -242,8 +248,12 @@ fn run_locked(repo: &RepoFile, store: &mut Store, o: Opts<'_>, w: &mut Work) -> 
 
     // 5. Dry run: each candidate against the fix base, not against the running train.
     let max_merges = repo.train.max_merges as usize;
+    let containment = GitContainment { repo: PathBuf::from(&repo.repo.path) };
     let cands: Vec<AcceptedRow> = match &gate {
-        Some(snap) => sweep::select_candidates(snap, &sel.candidates, max_merges, &GitContainment { repo: PathBuf::from(&repo.repo.path) })?,
+        Some(snap) if snap.advisory => {
+            sweep::select_candidates_advisory(snap, &sel.candidates, max_merges, &containment, &mut w.notes)
+        }
+        Some(snap) => sweep::select_candidates(snap, &sel.candidates, max_merges, &containment)?,
         None => sel.candidates.into_iter().take(max_merges).collect(),
     };
     // 5b. Freshness order (`order`, on with the knob): the most exposed candidates merge first.
@@ -382,7 +392,7 @@ fn run_locked(repo: &RepoFile, store: &mut Store, o: Opts<'_>, w: &mut Work) -> 
 
     // 8b. Terra merged gate (D-57): the merged set must hold every required fix, and the gate must
     // still be clear. Checked again before promotion.
-    if let Some(reason) = merged_sweep_refusal(&gate, &w.merged) {
+    if let Some(reason) = sweep_hold(&gate, &w.merged, &mut w.notes) {
         return Ok(TrainVerdict::Postponed { reason, clears: SWEEP_CLEARS.into() });
     }
 
@@ -431,6 +441,24 @@ fn run_locked(repo: &RepoFile, store: &mut Store, o: Opts<'_>, w: &mut Work) -> 
                 outcome: "reverted",
             });
             reverts += 1;
+        }
+    }
+
+    // 9b. Hosted CI candidate push (D-82): the candidate as built, before the bar, whatever the bar
+    // later says. The train does not wait for CI and never fails on it: the step's line goes to the
+    // notes. A dry run pushes nothing.
+    if let (false, Some(set)) = (o.dry_run, o.cfg) {
+        let name = w.name.clone().unwrap_or_default();
+        if !name.is_empty() {
+            match rev_parse(&wt, "HEAD") {
+                Ok(sha) => {
+                    let state = w.logs.join("ci");
+                    if let Some(line) = ci::push_candidate(&*store, repo, set, &state, o.now, &name, &sha) {
+                        w.notes.push(line);
+                    }
+                }
+                Err(e) => w.notes.push(format!("hosted CI candidate push skipped: {e:#}")),
+            }
         }
     }
 
@@ -517,7 +545,7 @@ fn run_locked(repo: &RepoFile, store: &mut Store, o: Opts<'_>, w: &mut Work) -> 
     store.kv_set(GATES_KEY, &serde_json::to_string(&rows)?, o.now)?;
 
     // 12. Promote. The fix base is written last; everything before it can be redone.
-    if let Some(reason) = merged_sweep_refusal(&gate, &w.merged) {
+    if let Some(reason) = sweep_hold(&gate, &w.merged, &mut w.notes) {
         return Ok(TrainVerdict::Postponed { reason, clears: SWEEP_CLEARS.into() });
     }
     let name = w.name.clone().unwrap_or_default();
@@ -593,6 +621,17 @@ fn merged_sweep_refusal(gate: &Option<Snapshot>, merged: &[Merged]) -> Option<St
     let snap = gate.as_ref()?;
     let branches: Vec<String> = merged.iter().map(|m| m.branch.clone()).collect();
     sweep::merged_gate(snap, &branches)
+}
+
+/// The enforce-mode refusal for the merged set at this point, or None. An advisory gate (D-81) never
+/// refuses: what enforce would have refused goes to the train notes, and the train goes on.
+fn sweep_hold(gate: &Option<Snapshot>, merged: &[Merged], notes: &mut Vec<String>) -> Option<String> {
+    let reason = merged_sweep_refusal(gate, merged)?;
+    if gate.as_ref().is_some_and(|s| s.advisory) {
+        notes.push(format!("sweep_gate (advisory): enforce would postpone this train: {reason}"));
+        return None;
+    }
+    Some(reason)
 }
 
 /// Records the activation of the Terra gate once: the first train promoted at or after
@@ -1291,14 +1330,18 @@ fn sweep_why_lines(store: &Store, repo: &RepoFile, cfg: &SweepGateCfg) -> Vec<St
     }
     match sweep_gate_state(store, repo, Some(cfg), &base) {
         Ok(Some(snap)) => {
+            let mode = if snap.advisory { " (advisory)" } else { "" };
             let mut lines = vec![format!(
-                "terra gate: on for {base}: {} open, {} required, waiting {:?}, swept failed {:?}",
+                "terra gate{mode}: on for {base}: {} open, {} required, waiting {:?}, swept failed {:?}",
                 snap.open.len(),
                 snap.required.len(),
                 snap.waiting,
                 snap.swept_failed
             )];
             lines.push(match sweep::gate_reason(&snap) {
+                Some(reason) if snap.advisory => {
+                    format!("terra gate (advisory): does not hold the next train; enforce would hold it: {reason}")
+                }
                 Some(reason) => format!("terra gate: blocks the next train: {reason}"),
                 None => "terra gate: clear".to_string(),
             });

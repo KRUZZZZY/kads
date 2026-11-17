@@ -23,7 +23,14 @@ command = ["python3", "/home/kruzzzzy/Documents/AI_KOS_PROJECT/projects/zene-stu
 name = "opencode-go"
 # OpenCode Go route: DeepSeek V4.1 Flash for the duet workers and the Go models.
 adapter = "opencode"
-command = ["opencode", "run", "--format", "json", "--model", "{model}", "--session", "{resume}"]
+command = ["opencode", "run", "--standalone", "--pure", "--auto", "--format", "json", "--dir", "{cwd}", "--model", "{model}", "--session", "{resume}"]
+# Verified against opencode 2.2.6 on 2026-11-17: `--standalone` runs a private server inside the
+# session's jail (the default background service would run the tools outside it), `--pure` ignores
+# plug-ins, `--auto` approves what the permission table below does not deny.
+sandbox = "opencode-session"
+# OpenCode's own rules (the Python profile(), qwen/opencode_free.py): no sub-sessions, no web, no pushes,
+# no other agent CLIs; project and Claude Code config files are not read.
+env = { OPENCODE_DISABLE_PROJECT_CONFIG = "true", OPENCODE_DISABLE_CLAUDE_CODE = "true", OPENCODE_CONFIG_CONTENT = '{"permission":{"*":"allow","task":"deny","webfetch":"deny","websearch":"deny","bash":{"*":"allow","opencode*":"deny","codex*":"deny","mcode*":"deny","claude*":"deny","git push*":"deny","git * push*":"deny","gh *":"deny"}},"share":"disabled","autoupdate":false,"lsp":false,"formatter":false}' }
 # Seconds with no output before a session is treated as stuck and restarted.
 quiet_s = 1500
 # Seconds to rest after the provider reports a usage limit.
@@ -35,7 +42,14 @@ default_account = "opencode-go"
 name = "opencode-zen"
 # OpenCode Zen route: the free models (DeepSeek free, Crouton, LongCat).
 adapter = "opencode"
-command = ["opencode", "run", "--format", "json", "--model", "{model}", "--session", "{resume}"]
+command = ["opencode", "run", "--standalone", "--pure", "--auto", "--format", "json", "--dir", "{cwd}", "--model", "{model}", "--session", "{resume}"]
+# Verified against opencode 2.2.6 on 2026-11-17: `--standalone` runs a private server inside the
+# session's jail (the default background service would run the tools outside it), `--pure` ignores
+# plug-ins, `--auto` approves what the permission table below does not deny.
+sandbox = "opencode-session"
+# OpenCode's own rules (the Python profile(), qwen/opencode_free.py): no sub-sessions, no web, no pushes,
+# no other agent CLIs; project and Claude Code config files are not read.
+env = { OPENCODE_DISABLE_PROJECT_CONFIG = "true", OPENCODE_DISABLE_CLAUDE_CODE = "true", OPENCODE_CONFIG_CONTENT = '{"permission":{"*":"allow","task":"deny","webfetch":"deny","websearch":"deny","bash":{"*":"allow","opencode*":"deny","codex*":"deny","mcode*":"deny","claude*":"deny","git push*":"deny","git * push*":"deny","gh *":"deny"}},"share":"disabled","autoupdate":false,"lsp":false,"formatter":false}' }
 quiet_s = 1500
 
 [[provider]]
@@ -49,12 +63,15 @@ default_account = "codex"
 
 [[provider]]
 name = "ollama-local"
-# UNVERIFIED: Clef is a local decision model (clef-flash) that patrol/clef_client.py calls at
-# http://127.0.0.1:11434/v1/systemone. The clef-run wrapper below does not exist in the repository
-# and has not been run. Check it before enabling the triage role.
-adapter = "command"
-command = ["clef-run", "{model}"]
-unverified = "Clef contract differs from the assumed clef-run command: the legacy pipeline POSTs {model: clef-flash, state, questions} to <host>/v1/systemone and reads typed answers (PY patrol/classify.py:74-92); KADS has no adapter for it yet"
+# Clef, the local decision model (clef-flash), over HTTP as PY patrol/clef_client.py:34-53 does it.
+# The url and the retry, timeout and model-check defaults are PY's; no process runs (CONFIG.md, adapter clef).
+adapter = "clef"
+url = "http://127.0.0.1:11434/v1/systemone"
+retries = 4
+retry_backoff_s = 3
+timeout_s = 300
+check_model = true
+allow_remote = false
 
 # ---- models ----------------------------------------------------------------
 
@@ -146,7 +163,7 @@ provider = "openai-codex"
 family = "openai"
 
 [[model]]
-# Clef: local triage model. UNVERIFIED (see the ollama-local provider).
+# Clef: local triage model, served by the ollama-local provider (PY patrol/clef_client.py:21 MODEL).
 id = "clef-flash"
 provider = "ollama-local"
 family = "clef"

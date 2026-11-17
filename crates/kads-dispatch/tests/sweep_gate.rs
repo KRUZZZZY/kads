@@ -266,3 +266,106 @@ fn a_gui_sweep_angle_is_terra_under_the_python_rule_without_a_cluster() {
     let plan = evaluate(&cfg, &world(vec![unit("P", UnitKind::Bug), g], Some(true)));
     assert_eq!(started(&plan), vec![("fix".to_string(), "G".to_string())]);
 }
+
+// ----- D-81: advisory mode and the Terra ranking term -----
+
+/// The instance's table with `mode = "advisory"`: the gate records what enforce would do and never refuses.
+fn advisory_policy() -> String {
+    let policy = SWEEP.replace("enabled = true", "enabled = true\nmode = \"advisory\"");
+    assert_ne!(policy, SWEEP, "the replacement must hit the enabled line");
+    policy
+}
+
+const ADVISORY_PREFIX: &str =
+    "sweep_gate (advisory): Terra exclusive would hold this lane: Terra priority: ordinary work is paused";
+
+#[test]
+fn advisory_admits_a_non_terra_fix_while_exclusive_with_the_info_line() {
+    let cfg = config(&lane("fix", "any", "priority = 10\n"), &advisory_policy());
+    let plan = evaluate(&cfg, &world(vec![unit("P", UnitKind::Bug)], Some(true)));
+    assert_eq!(started(&plan), vec![("fix".to_string(), "P".to_string())]);
+    let line = kads_dispatch::explain::advisory_text(result_of(&plan, "fix")).expect("an advisory line");
+    assert!(line.starts_with(ADVISORY_PREFIX), "{line}");
+}
+
+#[test]
+fn advisory_admits_a_non_exempt_feature_on_a_personal_lane() {
+    // Not exempt (personal account, no difficulty ladder): enforce would hold it, advisory starts it.
+    let cfg = config(&lane("p", "feature", "account = \"personal\"\n"), &advisory_policy());
+    let plan = evaluate(&cfg, &world(vec![unit("F", UnitKind::Feature)], Some(true)));
+    assert_eq!(started(&plan), vec![("p".to_string(), "F".to_string())]);
+    assert!(kads_dispatch::explain::advisory_text(result_of(&plan, "p")).is_some());
+}
+
+#[test]
+fn advisory_has_no_info_line_when_the_pick_is_terra_or_exempt() {
+    // Only a Terra unit: enforce would start it too, so there is nothing to say.
+    let cfg = config(&lane("fix", "any", "priority = 10\n"), &advisory_policy());
+    let plan = evaluate(&cfg, &world(vec![terra("T")], Some(true)));
+    assert_eq!(started(&plan), vec![("fix".to_string(), "T".to_string())]);
+    assert_eq!(kads_dispatch::explain::advisory_text(result_of(&plan, "fix")), None);
+    // An exempt feature on a work-account lane: the same.
+    let cfg = config(&lane("wf", "feature", ""), &advisory_policy());
+    let plan = evaluate(&cfg, &world(vec![unit("F", UnitKind::Feature)], Some(true)));
+    assert_eq!(started(&plan), vec![("wf".to_string(), "F".to_string())]);
+    assert_eq!(kads_dispatch::explain::advisory_text(result_of(&plan, "wf")), None);
+}
+
+#[test]
+fn advisory_keeps_terra_as_a_ranking_preference_not_a_hold() {
+    // With the `terra` ranking term, a Terra unit is picked first; without an exclusive hold, the
+    // ordinary unit is still admissible (it would be the pick if it ranked first).
+    let cfg = config(
+        &lane("fix", "any", "priority = 10\n"),
+        &format!("{}\n[ranking]\nterms = [{{ term = \"terra\", order = \"desc\" }}]\n", advisory_policy()),
+    );
+    let plan = evaluate(&cfg, &world(vec![unit("P", UnitKind::Bug), terra("T")], Some(true)));
+    assert_eq!(started(&plan), vec![("fix".to_string(), "T".to_string())]);
+    let plan = evaluate(&cfg, &world(vec![unit("P", UnitKind::Bug)], Some(true)));
+    assert_eq!(started(&plan), vec![("fix".to_string(), "P".to_string())]);
+}
+
+#[test]
+fn advisory_is_not_exclusive_so_a_non_exempt_lane_with_only_non_terra_work_starts() {
+    let cfg = config(&lane("p", "any", "account = \"personal\"\n"), &advisory_policy());
+    let plan = evaluate(&cfg, &world(vec![unit("B", UnitKind::Bug)], Some(true)));
+    assert_eq!(started(&plan), vec![("p".to_string(), "B".to_string())]);
+}
+
+#[test]
+fn enforce_refusals_carry_no_advisory_line() {
+    let cfg = fix_lane_config();
+    let plan = evaluate(&cfg, &world(vec![unit("P", UnitKind::Bug)], Some(true)));
+    assert_eq!(result_of(&plan, "fix").gate, "sweep_gate");
+    assert_eq!(kads_dispatch::explain::advisory_text(result_of(&plan, "fix")), None);
+}
+
+#[test]
+fn terra_rank_term_reads_the_item_filter_when_the_sweep_gate_is_configured() {
+    use kads_dispatch::rank::{term_key, Term};
+    let cfg = config(&lane("fix", "any", ""), &python_rule_policy());
+    let (_, shown) = term_key(&cfg, Term::Terra, &clustered("C", "gui-menu-undo"));
+    assert_eq!(shown, "yes");
+    let (_, shown) = term_key(&cfg, Term::Terra, &unit("P", UnitKind::Bug));
+    assert_eq!(shown, "no");
+    // data.terra still counts.
+    let (_, shown) = term_key(&cfg, Term::Terra, &terra("T"));
+    assert_eq!(shown, "yes");
+    // Advisory is configured too: the term follows the filter.
+    let advisory = config(&lane("fix", "any", ""), &python_rule_policy().replace("enabled = true", "enabled = true\nmode = \"advisory\""));
+    let (_, shown) = term_key(&advisory, Term::Terra, &clustered("C", "gui-menu-undo"));
+    assert_eq!(shown, "yes");
+}
+
+#[test]
+fn terra_rank_term_is_data_terra_alone_without_an_enabled_sweep_gate() {
+    use kads_dispatch::rank::{term_key, Term};
+    let cfg = config(&lane("fix", "any", ""), "");
+    let (_, shown) = term_key(&cfg, Term::Terra, &clustered("C", "gui-menu-undo"));
+    assert_eq!(shown, "no", "no [sweep_gate]: the item filter is not consulted");
+    let (_, shown) = term_key(&cfg, Term::Terra, &terra("T"));
+    assert_eq!(shown, "yes");
+    let disabled = config(&lane("fix", "any", ""), &python_rule_policy().replace("enabled = true", "enabled = false"));
+    let (_, shown) = term_key(&disabled, Term::Terra, &clustered("C", "gui-menu-undo"));
+    assert_eq!(shown, "no", "a disabled gate does not select Terra findings");
+}

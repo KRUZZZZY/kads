@@ -496,7 +496,13 @@ fn attempt(store: &mut Store, ctx: &Ctx, prev: &Unit) -> Result<FixOutcome> {
         });
     }
     set_data(&mut unit, "fixer_model", json!(ctx.model));
+    set_data(&mut unit, "head_before", json!(head0));
     set_data(&mut unit, "head_after", json!(head1));
+    set_data(&mut unit, "fix_run_dir", json!(run_dir.display().to_string()));
+    // The fixer's own verdict: the first word of its report, when it wrote one (the review brief names it).
+    let report = wt.join(&cfg.repo.report.dir).join(format!("cluster-{unit_id}.md"));
+    let fixer_verdict = fs::read_to_string(&report).ok().and_then(|text| report_verdict(&text));
+    set_data(&mut unit, "fixer_verdict", json!(fixer_verdict));
     set_data(&mut unit, "worktree", json!(wt.display().to_string()));
     unit.branch = Some(branch.clone());
 
@@ -569,6 +575,16 @@ fn attempt(store: &mut Store, ctx: &Ctx, prev: &Unit) -> Result<FixOutcome> {
     store.upsert_unit(&unit)?;
     status::set(store, cfg, unit_id, UnitStatus::InQa, "implementation committed; awaiting review", "fix", now)?;
     Ok(FixOutcome::InQa)
+}
+
+/// The verdict word a fix report opens with: the first line that holds one of the report verdicts,
+/// read from the first few lines only (a report whose verdict is `cluster: VERDICT` counts too).
+pub(crate) fn report_verdict(text: &str) -> Option<String> {
+    const WORDS: [&str; 6] = ["ALREADY-FIXED", "FALSE-POSITIVE", "NEEDS-CONTEXT", "IMPLEMENTED", "BLOCKED", "FIXED"];
+    text.lines().filter(|l| !l.trim().is_empty()).take(5).find_map(|line| {
+        let upper = line.to_uppercase();
+        WORDS.iter().find(|w| upper.contains(*w)).map(|w| (*w).to_string())
+    })
 }
 
 /// The session could not run: its ledger row is cancelled (nothing was spent) and the unit

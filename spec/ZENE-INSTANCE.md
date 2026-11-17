@@ -67,9 +67,8 @@ To restrict Claude fixes to some tiers or lanes, with config:
 
 ## Pacing
 
-- Reviewers are unpaced: `[[pace]] account = "codex"` has `unpaced = ["review"]` (LUNA-QA-UNPACED, owner 2026-10-27). The review lane `luna-qa` keeps the global `max_reviews`.
-- Fixers are paced by the codex weekly level (1 pauses scan, 2 halves fix, 3 stops fix, 4 caps review at 1). `fix_only_when_others_out` is on, with `opencode-go` as the other account. The pace needs the `codex-weekly` sample, which has not been observed (Z-7).
-- The Claude accounts are not paced. They have brakes and windows in `quotas.toml`.
+- No pacing (owner 2026-11-17): the instance has no `[[pace]]` table and no `codex-weekly` probe. Luna reviews start whenever a unit is ready, bounded only by the global `max_reviews` (the LUNA-CAP qa=3 review cap). The pace code and its tests stay in kads-quota and kads-dispatch.
+- The Claude accounts are not paced. They have brakes and windows in `quotas.toml`. The work account's windows use `on_stale = "use_last"` (owner 2026-11-17): a stale sample is used as the last known value and never blocks by age alone.
 
 ## What is OFF, and why
 

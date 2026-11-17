@@ -383,7 +383,7 @@ fn untiered_unit_is_refused_with_the_reason_and_the_lane_lines_name_each_filter(
 
     let text = render_unit(&cfg, &w, &plan, "B");
     assert!(text.contains("(none)"), "{text}");
-    assert!(text.contains("  L: no — untiered unit and lane has no max_pct/urgent_only"), "{text}");
+    assert!(text.contains("  L: no — untiered unit and lane has no any_tier, max_pct or urgent_only"), "{text}");
 }
 
 #[test]

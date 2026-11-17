@@ -168,3 +168,9 @@ lead = "opus-high"
 worker = "deepseek-free"
 duet_prompts = { plan = "prompts/duet-lead-plan.md", review = "prompts/duet-lead-review.md", retry = "prompts/duet-lead-retry.md", final = "prompts/duet-lead-final.md", worker = "agents/duet-worker.md" }
 why = "Owner 2026-11-15: Opus high plans and reviews; free DeepSeek V4.1 Flash implements. No OpenAI model selected."
+
+[pairing.deepseek-deepseek]
+lead = "deepseek-flash"
+worker = "deepseek-flash"
+duet_prompts = { plan = "prompts/duet-lead-plan.md", review = "prompts/duet-lead-review.md", retry = "prompts/duet-lead-retry.md", final = "prompts/duet-lead-final.md", worker = "agents/duet-worker.md" }
+why = "owner 2026-11-17: DeepSeek on both sides, for proving KADS on real sessions without Claude quota"

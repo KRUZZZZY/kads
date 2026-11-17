@@ -34,6 +34,8 @@ pub struct StreamState {
     /// Stdout lines handed to `on_line`.
     pub events: u64,
     pub last_text: String,
+    /// The message `last_text` holds has ended (a request finished): the next text starts a new answer.
+    pub text_closed: bool,
     pub limit_hint: Option<Outcome>,
     pub seen_ids: HashSet<String>,
 }
@@ -71,6 +73,17 @@ pub trait Adapter: Send + Sync {
         elapsed_s: u64,
         caps: &Caps,
     ) -> Option<Outcome>;
+    /// A session that needs no child process (adapter `clef`: one HTTP exchange). `proof` is what
+    /// `effective_account` returned. `None`, the default, sends the session through the subprocess
+    /// runner (`command`, `on_line`, `detect_limit`).
+    fn run_in_process(
+        &self,
+        _req: &SessionRequest,
+        _cancel: &CancelToken,
+        _proof: Option<AccountProof>,
+    ) -> Option<Result<SessionResult, AdapterError>> {
+        None
+    }
 }
 
 /// Run one session through `adapter`. The account is checked before any spawn.
@@ -83,6 +96,9 @@ pub fn run(
         return Err(AdapterError::NotResumable);
     }
     let proof = adapter.effective_account(req)?;
+    if let Some(done) = adapter.run_in_process(req, cancel, proof.clone()) {
+        return done;
+    }
     let spec = adapter.command(req);
 
     fs::create_dir_all(&req.run_dir)

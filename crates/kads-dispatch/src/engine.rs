@@ -17,6 +17,7 @@ use kads_core::records::{GateResult, Unit};
 use kads_core::timeutil::{fmt_local, TimeWindow};
 use kads_quota::autoscale::{fixer_factor, scale};
 use kads_quota::pace::{self, PaceParams};
+use kads_quota::admit::stale_used_note;
 use kads_quota::{admit, choose_account, AccountChoice, Admit};
 use crate::select::select_agent;
 use serde::Serialize;
@@ -242,9 +243,10 @@ fn evaluate_lane(
 ) -> (GateResult, Option<Start>) {
     let sel = select(cfg, w, index, lane, tick);
     let ctx = Ctx { cfg, w, lane, tick, sel };
+    let advisory = sweep_advisory_line(&ctx);
     for gate in GATES {
         if let Err(b) = run_gate(gate, &ctx) {
-            return (refusal(lane, gate, *b), None);
+            return (with_advisory(refusal(lane, gate, *b), advisory), None);
         }
     }
     match &ctx.sel.outcome {
@@ -293,7 +295,7 @@ fn evaluate_lane(
                 unit: Some(unit.clone()),
                 account,
             };
-            (result, Some(start))
+            (with_advisory(result, advisory), Some(start))
         }
         // Unreachable once the queue gates pass; kept so a logic slip refuses instead of panicking.
         _ => (
@@ -444,16 +446,57 @@ fn gate_sweep(ctx: &Ctx<'_>) -> GateOutcome {
     match &ctx.sel.outcome {
         Outcome::Pick { .. } => Ok(()),
         _ => Err(block(
-            "Terra priority: ordinary work is paused while Terra findings and sweeps are open, and this lane has no Terra unit or exempt feature to take",
+            SWEEP_HOLD_REASON,
             json!({ "exclusive": true, "note": ctx.cfg.policy.sweep_gate.note }),
             "kads train why (the terra gate lines); policy.toml [sweep_gate]",
         )),
     }
 }
 
-/// True when the sweep gate is on and the tick reported it exclusive.
+/// The reason shown when the gate holds a lane (enforce) or would hold it (advisory).
+const SWEEP_HOLD_REASON: &str =
+    "Terra priority: ordinary work is paused while Terra findings and sweeps are open, and this lane has no Terra unit or exempt feature to take";
+
+/// True when the sweep gate is on, in enforce mode, and the tick reported it exclusive. An advisory
+/// gate never refuses, so it is never exclusive here (D-81).
 fn sweep_exclusive(cfg: &ConfigSet, w: &World) -> bool {
+    !cfg.policy.sweep_gate.advisory() && sweep_would_hold(cfg, w)
+}
+
+/// True when the sweep gate is on and the tick reported it exclusive, in either mode: what enforce
+/// mode would do. Used for the advisory line only.
+fn sweep_would_hold(cfg: &ConfigSet, w: &World) -> bool {
     cfg.policy.sweep_gate.enabled && w.signals.get(SWEEP_EXCLUSIVE_SIGNAL) == Some(&true)
+}
+
+/// The advisory line for a lane (D-81, `[sweep_gate].mode = "advisory"`): what enforce mode would do
+/// with this lane while the Terra gate is exclusive. None when enforce is in force, when the gate is
+/// not exclusive, or when the lane's pick is a Terra or exempt unit (enforce would start it too).
+fn sweep_advisory_line(ctx: &Ctx<'_>) -> Option<String> {
+    let gate = &ctx.cfg.policy.sweep_gate;
+    if !gate.advisory() || !sweep_would_hold(ctx.cfg, ctx.w) {
+        return None;
+    }
+    let pick_allowed = match &ctx.sel.outcome {
+        Outcome::Pick { unit, .. } => unit_by_id(ctx.w, unit)
+            .is_some_and(|u| sweep_terra(gate, ctx.cfg, ctx.w, ctx.lane, u) || sweep_exempt(gate, ctx.cfg, ctx.w, ctx.lane, u)),
+        _ => false,
+    };
+    if pick_allowed {
+        return None;
+    }
+    Some(format!("sweep_gate (advisory): Terra exclusive would hold this lane: {SWEEP_HOLD_REASON}"))
+}
+
+/// Puts the advisory line into a gate result's evidence under `advisory`. A no-op when there is none.
+fn with_advisory(mut r: GateResult, line: Option<String>) -> GateResult {
+    if let Some(line) = line {
+        if !r.evidence.is_object() {
+            r.evidence = json!({});
+        }
+        r.evidence["advisory"] = json!(line);
+    }
+    r
 }
 
 /// Whether a unit is a Terra finding for this lane (`[sweep_gate].item_filter`).
@@ -828,7 +871,7 @@ fn gate_account_available(ctx: &Ctx<'_>) -> GateOutcome {
     for (account, verdict) in account_verdicts(ctx) {
         if matches!(verdict, Admit::Unknown | Admit::Disabled | Admit::Identity { .. } | Admit::Manual { .. }) {
             return Err(verdict_block(
-                format!("{}{}", verdict.explain_with(&account, &ctx.w.quota, ctx.w.now), account_source_note(ctx, &account)),
+                format!("{}{}", verdict_text(ctx, &account, &verdict), account_source_note(ctx, &account)),
                 &verdict,
                 json!({ "account": account, "admit": verdict }),
                 format!("accounts.toml: account '{account}'"),
@@ -842,7 +885,7 @@ fn gate_account_brake(ctx: &Ctx<'_>) -> GateOutcome {
     for (account, verdict) in account_verdicts(ctx) {
         if matches!(verdict, Admit::Brake { .. }) {
             return Err(verdict_block(
-                format!("{}{}", verdict.explain_with(&account, &ctx.w.quota, ctx.w.now), account_source_note(ctx, &account)),
+                format!("{}{}", verdict_text(ctx, &account, &verdict), account_source_note(ctx, &account)),
                 &verdict,
                 json!({ "account": account, "admit": verdict, "urgent": ctx.lane.urgent_only }),
                 "accounts.toml brake_five_hour_pct / quotas.toml [[window]] brake_pct",
@@ -857,7 +900,7 @@ fn gate_quota_window(ctx: &Ctx<'_>) -> GateOutcome {
         if matches!(verdict, Admit::Limit { .. } | Admit::Stale { .. } | Admit::Infra { .. } | Admit::Reserve { .. }) {
             let hint = quota_hint(&account, &verdict);
             return Err(verdict_block(
-                format!("{}{}", verdict.explain_with(&account, &ctx.w.quota, ctx.w.now), account_source_note(ctx, &account)),
+                format!("{}{}", verdict_text(ctx, &account, &verdict), account_source_note(ctx, &account)),
                 &verdict,
                 json!({ "account": account, "admit": verdict }),
                 hint,
@@ -985,6 +1028,21 @@ fn gate_pace(ctx: &Ctx<'_>) -> GateOutcome {
         }),
         fix,
     ))
+}
+
+/// An account verdict's explanation, plus the stale note (D-81, `on_stale = "use_last"`) when the
+/// window's sample is stale and still decides the verdict.
+fn verdict_text(ctx: &Ctx<'_>, account: &str, verdict: &Admit) -> String {
+    let mut text = verdict.explain_with(account, &ctx.w.quota, ctx.w.now);
+    let window = match verdict {
+        Admit::Brake { window, .. } => Some(*window),
+        Admit::Limit { window, .. } => *window,
+        _ => None,
+    };
+    if let Some(note) = window.and_then(|w| stale_used_note(ctx.cfg, &ctx.w.quota, account, w, ctx.w.now)) {
+        text.push_str(&format!(" \u{2014} {note}"));
+    }
+    text
 }
 
 fn quota_hint(account: &str, verdict: &Admit) -> String {
@@ -1394,14 +1452,16 @@ fn dep_satisfied(index: &Index<'_>, id: &str) -> bool {
 }
 
 /// Whether an `any_tier` lane (D-49) takes this unit past its tier list: the lane sets `any_tier`,
-/// and the unit's tier is in the `[any_tier]` set. The kind check is the caller's.
+/// and the unit's tier is in the `[any_tier]` set, or the unit has no tier at all (D-72: a unit
+/// submitted by hand carries no tier, and a lane that takes every tier takes it too). The kind
+/// check is the caller's.
 pub fn any_tier_takes(cfg: &ConfigSet, lane: &Lane, u: &Unit) -> bool {
     lane.any_tier && takes_past_tiers(lane, &cfg.any_tier_set(), u)
 }
 
 /// `any_tier_takes` with the `[any_tier]` set already computed (the selection reads it per unit).
 fn takes_past_tiers(lane: &Lane, any_set: &[String], u: &Unit) -> bool {
-    lane.any_tier && u.tier.as_deref().is_some_and(|t| any_set.iter().any(|x| x == t))
+    lane.any_tier && u.tier.as_deref().is_none_or(|t| any_set.iter().any(|x| x == t))
 }
 
 /// Whether a lane's tier list admits a unit with this tier (D-17). An empty list admits any unit.

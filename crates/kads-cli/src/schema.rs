@@ -184,6 +184,12 @@ const PROVIDER: &[Key] = &[
     k("long_notice_h", "number"),
     k("resumable", "bool"),
     k("unverified", "string"),
+    k("url", "string"),
+    k("retries", "int"),
+    k("retry_backoff_s", "number"),
+    k("timeout_s", "int"),
+    k("check_model", "bool"),
+    k("allow_remote", "bool"),
 ];
 
 const MODEL: &[Key] = &[
@@ -310,6 +316,7 @@ const SWEEP_GATE: &[Key] = &[
     k("exclusive_exempt", "string"),
     k("summary", "string"),
     k("note", "string"),
+    k("mode", "string"),
 ];
 const POLICY_KEYS: &[Key] = &[
     k("global", "object"),

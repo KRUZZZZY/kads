@@ -60,8 +60,8 @@ every = "6h"
 name = "ci-watch"
 task = "ci"
 every = "5m"
-# Off: owner stop 2026-10-29. CI watching also needs [ci].enabled, which is off.
-enabled = false
+# On: owner 2026-11-17, CI back on. Watching also needs [ci].enabled and the ci-watch policy.
+enabled = true
 
 [[job]]
 name = "benchmark"

@@ -95,6 +95,10 @@ pub struct Snapshot {
     /// Sweep kinds whose sweep ran to its SUMMARY and reported failures. Their findings are open.
     pub swept_failed: Vec<String>,
     pub exclusive: bool,
+    /// `[sweep_gate].mode = "advisory"` (D-81): the train does not postpone or refuse on this state.
+    /// The reasons are still computed, so the train log and `kads why --train` can say what enforce
+    /// mode would have done.
+    pub advisory: bool,
 }
 
 /// One sweep record as stored in kv.
@@ -310,7 +314,12 @@ pub fn snapshot(
     excludes: &BTreeSet<String>,
     git: &dyn Containment,
 ) -> Result<Snapshot> {
-    let mut out = Snapshot { enabled: active(cfg, base), base: base.to_string(), ..Snapshot::default() };
+    let mut out = Snapshot {
+        enabled: active(cfg, base),
+        base: base.to_string(),
+        advisory: cfg.advisory(),
+        ..Snapshot::default()
+    };
     if !out.enabled {
         return Ok(out);
     }
@@ -396,6 +405,39 @@ pub fn select_candidates(
     maximum: usize,
     git: &dyn Containment,
 ) -> Result<Vec<AcceptedRow>> {
+    let (out, missing) = order_candidates(s, candidates, maximum, git);
+    if !missing.is_empty() {
+        bail!("Terra fixes are accepted but unavailable for this train: {}", missing.join(", "));
+    }
+    Ok(out)
+}
+
+/// [`select_candidates`] for an advisory gate (D-81): the same order, and a missing or wrong-commit
+/// required fix becomes a note (what enforce mode would have refused) instead of a refusal.
+pub fn select_candidates_advisory(
+    s: &Snapshot,
+    candidates: &[AcceptedRow],
+    maximum: usize,
+    git: &dyn Containment,
+    notes: &mut Vec<String>,
+) -> Vec<AcceptedRow> {
+    let (out, missing) = order_candidates(s, candidates, maximum, git);
+    if !missing.is_empty() {
+        notes.push(format!(
+            "sweep_gate (advisory): enforce would refuse this train: Terra fixes are accepted but unavailable: {}",
+            missing.join(", ")
+        ));
+    }
+    out
+}
+
+/// The ordering and the missing required fixes (sorted, de-duplicated) of a candidate list.
+fn order_candidates(
+    s: &Snapshot,
+    candidates: &[AcceptedRow],
+    maximum: usize,
+    git: &dyn Containment,
+) -> (Vec<AcceptedRow>, Vec<String>) {
     let required: BTreeSet<&str> = s.required.iter().map(|r| r.branch.as_str()).collect();
     let mut available: BTreeMap<&str, &AcceptedRow> = BTreeMap::new();
     for row in candidates {
@@ -411,16 +453,12 @@ pub fn select_candidates(
             }
         }
     }
-    if !missing.is_empty() {
-        let list: Vec<String> = missing.into_iter().collect();
-        bail!("Terra fixes are accepted but unavailable for this train: {}", list.join(", "));
-    }
     let first: Vec<AcceptedRow> = candidates.iter().filter(|r| required.contains(r.branch.as_str())).cloned().collect();
     let rest: Vec<AcceptedRow> = candidates.iter().filter(|r| !required.contains(r.branch.as_str())).cloned().collect();
     let room = maximum.saturating_sub(first.len());
     let mut out = first;
     out.extend(rest.into_iter().take(room));
-    Ok(out)
+    (out, missing.into_iter().collect())
 }
 
 /// The reason a train must not be promoted with these merged branches, or None. The gate's own reason

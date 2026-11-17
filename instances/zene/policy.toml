@@ -63,7 +63,8 @@ terms = [
   { term = "ci", order = "desc" },
   # Urgent bugs (unit.urgent).
   { term = "urgent", order = "desc" },
-  # Terra findings (unit.data.terra). The [sweep_gate] below makes them exclusive; this term only orders.
+  # Terra findings (unit.data.terra, or the [sweep_gate] item_filter). Owner 2026-11-17: this ordering
+  # is the whole Terra priority; the sweep gate is advisory and holds nothing.
   { term = "terra", order = "desc" },
   # Owner-pinned or merge-first units (unit.data.pinned).
   { term = "pinned", order = "desc" },
@@ -82,30 +83,9 @@ terms = [
 [any_tier]
 tiers = ["haiku-max", "sonnet-high", "opus-medium", "opus-xhigh", "bug-easy", "bug-urgent", "bug", "bug-hard"]
 
-# ---- account pacing (D-54) ------------------------------------------------------
-# Luna (codex) weekly pacing, the port of qwen/luna_pace.py with its constants: reserve 5%, burn
-# over 2 h, up at 1.2x budget (at most every 30 min), down at 0.7x (at most every 60 min), a pace
-# older than 1 h is ignored. Level 1 pauses scan (patrol) starts; level 2 halves fix; level 3 stops
-# fix; level 4 caps review at 1.
-# LUNA-QA-UNPACED (owner 2026-10-27): reviewers keep LUNA-CAP qa=3, the global max_reviews. Only the
-# fix and scan starts are paced.
-# The weekly usage source is not wired here: no quotas.toml [[probe]] reads the Codex weekly figure
-# yet, so this table stores no pace until one exists (see TRACEABILITY F-103).
-[[pace]]
-account = "codex"
-reserve_pct = 5.0
-burn_window = "2h"
-up = 1.2
-down = 0.7
-up_every = "30m"
-down_every = "60m"
-stale = "1h"
-unpaced = ["review"]
-# Luna fixers are 0 while DeepSeek has an account with quota. The DeepSeek models run on the
-# opencode-go account (providers.toml, provider opencode-go). OpenDesign has no account here, so it
-# is not counted.
-fix_only_when_others_out = true
-others = ["opencode-go"]
+# ---- account pacing --------------------------------------------------------------
+# No [[pace]] table (owner 2026-11-17: Luna pacing removed). A review starts whenever a unit is ready
+# for review, bounded only by [global].max_reviews.
 
 # ---- named rules -----------------------------------------------------------------
 
@@ -137,12 +117,18 @@ note = "LUNA-CAP fix=0: Luna reviews only. LUNA-FIX-URGENT-ONLY is inert while f
 # kind (buttons, session) must complete for the base (its SUMMARY.md is checked); and while either is
 # open, ordinary dispatch is exclusive: a lane starts only Terra units or the exempt feature units.
 [sweep_gate]
+# ADVISORY (owner 2026-11-17): Terra must not block everything. Terra findings are a ranking preference
+# (the `terra` term in [ranking]); nothing is held for a sweep and no train waits for one. The gate stays
+# enabled in advisory mode (D-81) because the `terra` term matches units by the item_filter below only
+# while the gate is enabled. Advisory never refuses dispatch or a train: it only explains (why/plan)
+# and puts required Terra fixes first in a train.
 enabled = true
+mode = "advisory"
 activate_after_train = 26
 kinds = ["buttons", "session"]
 # Terra findings: the Python is_terra rule (qwen/terra_priority.py), cluster starts with "gui-" or
 # angle is "gui-sweep". `starts_with` is case-sensitive, as Python startswith is. The ranking term
-# `terra` still reads data.terra, which is not part of this rule.
+# `terra` is true for a unit this rule matches, or whose data.terra is true (D-81).
 item_filter = 'unit.cluster starts_with "gui-" or unit.angle == "gui-sweep"'
 # The owner's two allowances while exclusive, both features only. Claude feature ladder lanes may run
 # (the lanes flagged difficulty_ladder: opus-1, sonnet-2, opus-2). Work-account feature lanes may use
@@ -150,7 +136,7 @@ item_filter = 'unit.cluster starts_with "gui-" or unit.angle == "gui-sweep"'
 exclusive_exempt = 'unit.kind == "feature" and (lane.account == "work" or lane.difficulty_ladder)'
 # SUMMARY.md each sweep writes ({kind} and {train} are filled in). Set by the Python sweep runner.
 summary = "/home/kruzzzzy/.local/share/zene-bunny-fix/terra-pilot/{kind}/runs/{train}/SUMMARY.md"
-note = "TERRA-PRIORITY.json. Owner 2026-11-05: after train 26 every Terra finding is fixed and accepted before the next train, at priority one, ordinary bug and feature work paused. Owner 2026-11-10: the Claude feature ladder may run and work-account feature sessions use spare capacity when no Terra job exists for that lane. No next-train gate relaxation."
+note = "Owner 2026-11-17: Terra must not block everything; a ranking preference, not a hold (advisory mode: no dispatch exclusivity, no train postponement; required Terra fixes still merge first). History, TERRA-PRIORITY.json. Owner 2026-11-05: after train 26 every Terra finding is fixed and accepted before the next train, at priority one, ordinary bug and feature work paused. Owner 2026-11-10: the Claude feature ladder may run and work-account feature sessions use spare capacity when no Terra job exists for that lane. No next-train gate relaxation."
 
 [[policy]]
 name = "work-after-personal"
@@ -163,34 +149,41 @@ note = "LANES.json work_after_personal_limit (false today)"
 
 # ---- CI, notifications, reliability ----------------------------------------------
 
-# Named CI gates (D-62). Both are disabled: the owner stopped CI pushes and watchers on 2026-10-29.
+# Named CI gates (D-62). Both are enabled: owner 2026-11-17, CI back on (supersedes the 2026-10-29 stop).
 # A CI step runs only when [ci].enabled is true and its named policy is active. Neither policy blocks
 # any lane: its scope names a flag that no lane carries, so enabling it changes no dispatch.
 [[policy]]
 name = "ci-push"
-# Gates the submit step only: the secret scan and [ci].command, the one push.
-enabled = false
+# Gates the submit step only: the secret scan and [ci].command, the one push (ci/* refs and v*-test* tags).
+enabled = true
 effect = "block"
 blocks = { flags = ["ci-gate-only"] }
-note = "Owner stop 2026-10-29: no CI pushes or watchers. NOTE (lead, 2026-11-17): the Python timers zene-train-ci.timer and zene-train-backup.timer are enabled and pushed ci/ refs on 2026-11-15 and 2026-11-16; owner to confirm whether the stop still stands."
+note = "Owner 2026-11-17: CI back on (supersedes the 2026-10-29 stop): push ci/* refs and v*-test* tags to the product remote as often as possible; never main, origin or force; secret scan first; agents fix CI failures."
 owner = "owner"
 
 [[policy]]
 name = "ci-watch"
 # Gates the watch step only: the read-only GitHub calls. Watching does not push.
-enabled = false
+enabled = true
 effect = "block"
 blocks = { flags = ["ci-gate-only"] }
-note = "Owner stop 2026-10-29: no CI pushes or watchers. NOTE (lead, 2026-11-17): the Python timers zene-train-ci.timer and zene-train-backup.timer are enabled and pushed ci/ refs on 2026-11-15 and 2026-11-16; owner to confirm whether the stop still stands."
+note = "Owner 2026-11-17: CI back on (supersedes the 2026-10-29 stop): push ci/* refs and v*-test* tags to the product remote as often as possible; never main, origin or force; secret scan first; agents fix CI failures."
 owner = "owner"
 
 [ci]
-# Off: owner stop 2026-10-29. No CI pushes or watchers. Turning this on needs the named policies
-# above enabled (push_policy for the push, watch_policy for the reads). The commands are the Python
-# train_ci.py equivalents (qwen/train_ci.py); see CONFIG.md "Hosted CI command contracts".
-enabled = false
+# On: owner 2026-11-17. Pushes go to the product remote only, to ci/* branches and v*-test* tags, never
+# main, origin or a force (kads-core config/policy.rs ci_push_refusal refuses anything else before the
+# command runs). Turning this on needs the named policies above enabled (push_policy for the push,
+# watch_policy for the reads). The commands are the Python train_ci.py equivalents (qwen/train_ci.py);
+# see CONFIG.md "Hosted CI command contracts".
+enabled = true
 push_policy = "ci-push"
 watch_policy = "ci-watch"
+# Pushes: "promoted" (the promoted fix base) and "candidate" (each train candidate, after its merges and
+# repairs and before its bar, once per candidate sha; the train does not wait for CI).
+push_on = ["promoted", "candidate"]
+# The git remote the push must name (the product remote; never origin).
+remote = "product"
 # Secret scan before any push (train_ci.py submit, gitleaks argv). Exit 0 is clean; anything else
 # means no push. {base} is the merge-base of the candidate and public_ref.
 secret_scan = ["gitleaks", "git", "--log-opts", "{base}..HEAD", "--redact=100", "--no-banner", "--config", "/home/kruzzzzy/.local/share/zene-bunny-fix/qwen/gitleaks.toml"]

@@ -60,7 +60,23 @@ pub struct SweepGateCfg {
     pub summary: String,
     /// Why the gate is in force; shown with the gate's reasons.
     pub note: String,
+    /// `"enforce"` (the default) holds dispatch and trains as described above. `"advisory"` never
+    /// refuses: dispatch admits any unit, trains are not postponed, and `kads why` and the train log
+    /// record what enforce mode would have done (owner decision 2026-11-17). Required Terra fixes
+    /// still go first in a train. Any other value is refused by validation.
+    pub mode: String,
 }
+
+impl SweepGateCfg {
+    /// True when the gate is advisory: it records what enforce would do and refuses nothing.
+    pub fn advisory(&self) -> bool {
+        self.mode == SWEEP_MODE_ADVISORY
+    }
+}
+
+/// `[sweep_gate].mode` values (validated in kads-core `config/validate.rs`).
+pub const SWEEP_MODE_ENFORCE: &str = "enforce";
+pub const SWEEP_MODE_ADVISORY: &str = "advisory";
 
 impl Default for SweepGateCfg {
     fn default() -> Self {
@@ -72,6 +88,7 @@ impl Default for SweepGateCfg {
             exclusive_exempt: String::new(),
             summary: String::new(),
             note: String::new(),
+            mode: SWEEP_MODE_ENFORCE.into(),
         }
     }
 }
@@ -453,6 +470,13 @@ pub struct CiCfg {
     pub required_runs: Vec<String>,
     /// Pattern that starts CI. Parsed only; nothing reads it.
     pub trigger_pattern: String,
+    /// Which pushes the `command` makes: `"promoted"` (the promoted fix base, the default) and
+    /// `"candidate"` (a train candidate, pushed after its merges and repairs and before its bar, once
+    /// per candidate sha). Any other word is refused by config check.
+    pub push_on: Vec<String>,
+    /// The git remote the push goes to (for example `product`). Empty: the remote is only checked not
+    /// to be `origin`. Set: a `git push` must name it, and any other argv must contain it.
+    pub remote: String,
 }
 
 impl Default for CiCfg {
@@ -473,8 +497,124 @@ impl Default for CiCfg {
             branch_prefix: "ci/".into(),
             required_runs: Vec::new(),
             trigger_pattern: String::new(),
+            push_on: vec!["promoted".into()],
+            remote: String::new(),
         }
     }
+}
+
+/// Whether a destination ref may be written by a `[ci]` push: a `ci/` branch (`refs/heads/ci/...`
+/// or the short `ci/...`) or a `v*-test*` tag (`refs/tags/v...-test...`). Nothing else, so never
+/// `main`, `master`, or any other branch.
+pub fn ci_destination_allowed(dst: &str) -> bool {
+    if let Some(tag) = dst.strip_prefix("refs/tags/") {
+        return tag.starts_with('v') && tag.contains("-test") && !tag.contains('/') && ci_refname_ok(tag);
+    }
+    let branch = dst.strip_prefix("refs/heads/").unwrap_or(dst);
+    branch.starts_with("ci/") && branch.len() > "ci/".len() && ci_refname_ok(branch)
+}
+
+/// The git ref-name rules a `[ci]` destination must also meet (a conservative subset).
+fn ci_refname_ok(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with('-')
+        && !name.starts_with('/')
+        && !name.contains("..")
+        && !name.contains("//")
+        && !name.ends_with('/')
+        && !name.ends_with('.')
+        && !name.ends_with(".lock")
+        && !name.chars().any(|c| c.is_whitespace() || c.is_control() || "~^:?*[\\".contains(c))
+}
+
+/// The refusal for a `[ci]` push whose destination is `reference` (the `ref_template` rendered) and
+/// whose argv is `argv`, or None when the push may run. Checked before any `[ci].command` runs, at
+/// config check (validate.rs) and at each submit (kads-train `ci.rs`). Fail closed.
+pub fn ci_push_refusal(ci: &CiCfg, argv: &[String], reference: &str) -> Option<String> {
+    if !ci_destination_allowed(reference) {
+        return Some(format!("destination {reference:?} is not a ci/ branch or a v*-test* tag"));
+    }
+    ci_argv_refusal(ci, argv, reference)
+}
+
+/// The argv half of [`ci_push_refusal`]: no forcing, deleting or mirroring, no `+`/`:` refspec, every
+/// refspec destination allowed, the reference pushed, and the remote is not `origin` (and is the
+/// configured `remote` when one is set). A `git push` is recognised by its program name (`git`) and
+/// its first argument (`push`); any other argv is checked by the same rules, with the remote as an
+/// element it must contain.
+pub fn ci_argv_refusal(ci: &CiCfg, argv: &[String], reference: &str) -> Option<String> {
+    let Some(program) = argv.first() else {
+        return Some("the push command is empty".into());
+    };
+    if ci.remote.trim() == "origin" {
+        return Some("[ci] remote is origin; the push must go to a non-origin remote".into());
+    }
+    let bare_ref = reference.strip_prefix("refs/heads/").unwrap_or(reference);
+    let git_push = std::path::Path::new(program).file_name().and_then(|n| n.to_str()) == Some("git")
+        && argv.get(1).map(String::as_str) == Some("push");
+    let mut reached = false;
+    for arg in argv.iter().skip(1) {
+        if ["--mirror", "--delete", "--prune", "--receive-pack", "--exec", "--repo"].iter().any(|bad| arg == bad || arg.starts_with(&format!("{bad}="))) {
+            return Some(format!("push argument {arg} is not allowed"));
+        }
+        if arg.starts_with("--force") {
+            return Some(format!("push argument {arg} is a forced push"));
+        }
+        if let Some(cluster) = arg.strip_prefix('-').filter(|_| !arg.starts_with("--")) {
+            if cluster.contains('f') || cluster.contains('d') {
+                return Some(format!("push argument {arg} forces or deletes remote refs"));
+            }
+            continue;
+        }
+        if arg.starts_with('-') {
+            continue;
+        }
+        if arg.starts_with('+') || arg.starts_with(':') {
+            return Some(format!("refspec {arg} is forced or deleting"));
+        }
+        if let Some((_, dst)) = arg.split_once(':') {
+            if !ci_destination_allowed(dst) {
+                return Some(format!("refspec {arg} writes {dst:?}, not a ci/ branch or a v*-test* tag"));
+            }
+            if dst == reference || dst.strip_prefix("refs/heads/") == Some(bare_ref) {
+                reached = true;
+            }
+            continue;
+        }
+        if matches!(arg.as_str(), "origin" | "main" | "master" | "refs/heads/main" | "refs/heads/master") {
+            return Some(format!("argument {arg} names origin or a protected branch"));
+        }
+        if arg == reference || arg == bare_ref {
+            reached = true;
+        }
+    }
+    if !reached {
+        return Some(format!("no push argument names the destination {reference:?}"));
+    }
+    if git_push {
+        let remote = argv[2..].iter().find(|a| !a.starts_with('-'));
+        let Some(remote) = remote else {
+            return Some("git push names no remote".into());
+        };
+        if remote == "origin" || remote.contains('/') || remote.contains(':') {
+            return Some(format!("git push remote {remote:?} is not a configured remote name"));
+        }
+        if !ci.remote.trim().is_empty() && remote != ci.remote.trim() {
+            return Some(format!("git push remote {remote:?} is not the configured [ci] remote {:?}", ci.remote));
+        }
+    } else if !ci.remote.trim().is_empty() && !argv.iter().any(|a| a == ci.remote.trim()) {
+        return Some(format!("the push command does not name the configured [ci] remote {:?}", ci.remote));
+    }
+    None
+}
+
+/// Fills `{name}` placeholders in one argv element from `vals`. A name with no value is left as it is.
+pub fn ci_fill(arg: &str, vals: &[(&str, String)]) -> String {
+    let mut out = arg.to_string();
+    for (name, value) in vals {
+        out = out.replace(&format!("{{{name}}}"), value);
+    }
+    out
 }
 
 /// The placeholders a `[ci]` argv or `ref_template` may use. Any other `{name}` is refused.
@@ -689,4 +829,131 @@ fn block_effect() -> String {
 
 fn always() -> String {
     "true".into()
+}
+
+#[cfg(test)]
+mod ci_guard_tests {
+    //! D-82: the push guard. Each refusal below is one rule of `ci_push_refusal`; each allowed case
+    //! is a destination the guard must let through.
+    use super::*;
+
+    fn cfg() -> CiCfg {
+        CiCfg { push_policy: "ci-push".into(), ..CiCfg::default() }
+    }
+
+    fn argv(parts: &[&str]) -> Vec<String> {
+        parts.iter().map(|p| p.to_string()).collect()
+    }
+
+    #[test]
+    fn ci_branches_and_v_test_tags_are_allowed() {
+        assert!(ci_destination_allowed("ci/m0-train-5-0123456789ab"));
+        assert!(ci_destination_allowed("refs/heads/ci/m0-train-5-0123456789ab"));
+        assert!(ci_destination_allowed("refs/tags/v0.5.0-test1"));
+        assert!(ci_destination_allowed("refs/tags/v0.5.0-test"));
+    }
+
+    #[test]
+    fn other_destinations_are_refused() {
+        for dst in ["main", "master", "refs/heads/main", "refs/heads/master", "origin", "ci/", "refs/heads/feature/x", "refs/tags/v0.5.0", "refs/tags/release-test", "refs/tags/v1/test-x", "ci/a..b", "ci/a b", "ci/a.lock", "", "refs/heads/ci/x:y"] {
+            assert!(!ci_destination_allowed(dst), "{dst:?} must be refused");
+        }
+    }
+
+    #[test]
+    fn a_plain_ci_push_is_allowed() {
+        let a = argv(&["git", "push", "product", "HEAD:refs/heads/ci/m0-train-5-0123456789ab"]);
+        assert_eq!(ci_push_refusal(&cfg(), &a, "ci/m0-train-5-0123456789ab"), None);
+        let mut with_remote = cfg();
+        with_remote.remote = "product".into();
+        assert_eq!(ci_push_refusal(&with_remote, &a, "ci/m0-train-5-0123456789ab"), None);
+    }
+
+    #[test]
+    fn a_destination_outside_ci_is_refused_before_argv() {
+        let a = argv(&["git", "push", "product", "HEAD:refs/heads/main"]);
+        let why = ci_push_refusal(&cfg(), &a, "main").expect("refused");
+        assert!(why.contains("destination"), "{why}");
+    }
+
+    #[test]
+    fn force_and_mirror_and_delete_are_refused() {
+        for bad in ["-f", "--force", "--force-with-lease", "--force-with-lease=x", "--force-if-includes", "--mirror", "--delete", "-d", "-fu", "--prune"] {
+            let a = argv(&["git", "push", bad, "product", "HEAD:refs/heads/ci/x-1"]);
+            assert!(ci_push_refusal(&cfg(), &a, "ci/x-1").is_some(), "{bad} must be refused");
+        }
+    }
+
+    #[test]
+    fn plus_and_colon_refspecs_are_refused() {
+        let plus = argv(&["git", "push", "product", "+HEAD:refs/heads/ci/x-1"]);
+        assert!(ci_push_refusal(&cfg(), &plus, "ci/x-1").unwrap().contains("forced or deleting"));
+        let colon = argv(&["git", "push", "product", ":refs/heads/ci/x-1"]);
+        assert!(ci_push_refusal(&cfg(), &colon, "ci/x-1").unwrap().contains("forced or deleting"));
+    }
+
+    #[test]
+    fn a_refspec_to_main_is_refused_even_with_a_ci_reference() {
+        let a = argv(&["git", "push", "product", "HEAD:refs/heads/ci/x-1", "HEAD:refs/heads/main"]);
+        assert!(ci_push_refusal(&cfg(), &a, "ci/x-1").is_some());
+    }
+
+    #[test]
+    fn origin_is_refused_as_the_remote() {
+        let a = argv(&["git", "push", "origin", "HEAD:refs/heads/ci/x-1"]);
+        assert!(ci_push_refusal(&cfg(), &a, "ci/x-1").unwrap().contains("origin"));
+        let mut c = cfg();
+        c.remote = "origin".into();
+        let b = argv(&["git", "push", "product", "HEAD:refs/heads/ci/x-1"]);
+        assert!(ci_push_refusal(&c, &b, "ci/x-1").unwrap().contains("origin"));
+    }
+
+    #[test]
+    fn a_configured_remote_must_be_the_one_pushed_to() {
+        let mut c = cfg();
+        c.remote = "product".into();
+        let other = argv(&["git", "push", "elsewhere", "HEAD:refs/heads/ci/x-1"]);
+        assert!(ci_push_refusal(&c, &other, "ci/x-1").unwrap().contains("configured [ci] remote"));
+        let none = argv(&["git", "push", "HEAD:refs/heads/ci/x-1"]);
+        assert!(ci_push_refusal(&c, &none, "ci/x-1").is_some());
+        let url = argv(&["git", "push", "https://example.invalid/x.git", "HEAD:refs/heads/ci/x-1"]);
+        assert!(ci_push_refusal(&cfg(), &url, "ci/x-1").is_some());
+    }
+
+    #[test]
+    fn a_non_git_argv_must_name_the_configured_remote() {
+        let mut c = cfg();
+        c.remote = "product".into();
+        let a = argv(&["sh", "/tmp/push.sh", "ci/x-1"]);
+        assert!(ci_push_refusal(&c, &a, "ci/x-1").unwrap().contains("does not name"));
+        let b = argv(&["sh", "/tmp/push.sh", "product", "ci/x-1"]);
+        assert_eq!(ci_push_refusal(&c, &b, "ci/x-1"), None);
+        // Without a configured remote, a non-git argv that carries the reference is allowed.
+        assert_eq!(ci_push_refusal(&cfg(), &a, "ci/x-1"), None);
+    }
+
+    #[test]
+    fn a_push_that_never_names_the_reference_is_refused() {
+        let a = argv(&["git", "push", "product", "HEAD:refs/heads/ci/other-9"]);
+        assert!(ci_push_refusal(&cfg(), &a, "ci/x-1").unwrap().contains("no push argument"));
+    }
+
+    #[test]
+    fn receive_pack_and_exec_are_refused() {
+        let a = argv(&["git", "push", "--receive-pack=/bin/sh", "product", "HEAD:refs/heads/ci/x-1"]);
+        assert!(ci_push_refusal(&cfg(), &a, "ci/x-1").is_some());
+        let b = argv(&["git", "push", "--exec", "product", "HEAD:refs/heads/ci/x-1"]);
+        assert!(ci_push_refusal(&cfg(), &b, "ci/x-1").is_some());
+    }
+
+    #[test]
+    fn an_empty_argv_is_refused() {
+        assert!(ci_push_refusal(&cfg(), &[], "ci/x-1").is_some());
+    }
+
+    #[test]
+    fn ci_fill_replaces_known_names_only() {
+        let vals = [("sha12", "0123456789ab".to_string())];
+        assert_eq!(ci_fill("ci/{train_short}-{sha12}", &vals), "ci/{train_short}-0123456789ab");
+    }
 }

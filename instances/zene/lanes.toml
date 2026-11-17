@@ -188,7 +188,7 @@ needs = { ram_gb = 3.0 }
 name = "duet-features"
 # Opus lead, Haiku worker, on the opus-medium band. Terra downtime may fill it with features.
 kind = "feature"
-enabled = true
+enabled = false
 runner = { pairing = "opus-haiku" }
 account = "work"
 tiers = ["opus-medium", "opus-xhigh"]
@@ -219,7 +219,7 @@ needs = { ram_gb = 3.0 }
 name = "duet-opus-deepseek"
 # Opus lead, DeepSeek worker, on the opus-medium band. Own slot (no concurrency group, 2026-11-16).
 kind = "feature"
-enabled = true
+enabled = false
 runner = { pairing = "opus-deepseek" }
 account = "work"
 tiers = ["opus-medium", "opus-xhigh"]
@@ -234,7 +234,7 @@ needs = { ram_gb = 3.0 }
 name = "duet-deepseek-haiku"
 # DeepSeek lead, Haiku worker, on the easy haiku-max band. The easy concurrency group is dropped (Z6).
 kind = "feature"
-enabled = true
+enabled = false
 runner = { pairing = "deepseek-haiku" }
 account = "work"
 tiers = ["haiku-max"]
@@ -249,7 +249,7 @@ needs = { ram_gb = 3.0 }
 name = "duet-sonnet-deepseek"
 # Sonnet lead, DeepSeek worker, on the sonnet-high band. The medium concurrency group is dropped (Z6).
 kind = "feature"
-enabled = true
+enabled = false
 runner = { pairing = "sonnet-deepseek" }
 account = "work"
 tiers = ["sonnet-high"]
@@ -264,7 +264,7 @@ needs = { ram_gb = 3.0 }
 name = "duet-sonnet-haiku"
 # Sonnet lead, Haiku worker, on the sonnet-high band. The medium concurrency group is dropped (Z6).
 kind = "feature"
-enabled = true
+enabled = false
 runner = { pairing = "sonnet-haiku" }
 account = "work"
 tiers = ["sonnet-high"]
@@ -328,7 +328,7 @@ name = "luna-qa"
 # No cost_rank or any_tier: review selection is not tier-filtered and is not ranked.
 role = "review"
 kind = "any"
-enabled = true
+enabled = false
 runner = { model = "gpt-6-luna", effort = "max" }
 account = "codex"
 max_open = 0
@@ -350,7 +350,7 @@ note = "PATROL-DISABLED 2026-10-24. Enable only on a new owner instruction."
 [[lane]]
 name = "clef"
 # Serves the triage role (the Clef decision). No runner: the agent comes from the role (clef).
-# UNVERIFIED: the Clef provider command is not yet run (see providers.toml, ollama-local).
+# Clef is reached as PY patrol/clef_client.py does (see providers.toml, ollama-local).
 kind = "any"
 enabled = true
 roles = ["triage"]
@@ -367,3 +367,48 @@ roles = ["train-supervise"]
 max_open = 0
 holds_slot_in_review = false
 note = "Sol train supervisor. Not reachable by submit yet: pipeline.toml declares no train-watch trigger, and submit enters at entry[0] (patrol)."
+
+# ---- DeepSeek lanes (owner 2026-11-17: "use deepseek lanes for testing for now, deepseek duets even") ----
+# While KADS is proven on real sessions, every enabled fix and review lane runs DeepSeek V4.1 Flash on
+# the OpenCode Go account, so no Claude or Codex quota is spent. The Claude duet lanes and luna-qa above
+# are disabled for this period only; re-enable them with `kads lane enable <name>` when the owner says.
+
+[[lane]]
+name = "deepseek-1"
+# One DeepSeek session per unit, features and bugs alike.
+kind = "any"
+enabled = true
+runner = { model = "opencode-go/deepseek-v4.1-flash" }
+account = "opencode-go"
+tiers = ["haiku-max", "bug-easy", "bug-urgent", "bug"]
+cost_rank = 1
+any_tier = true
+max_open = 0
+holds_slot_in_review = false
+needs = { ram_gb = 3.0 }
+
+[[lane]]
+name = "duet-deepseek-deepseek"
+# DeepSeek lead and DeepSeek worker (pairing deepseek-deepseek).
+kind = "any"
+enabled = true
+runner = { pairing = "deepseek-deepseek" }
+account = "opencode-go"
+tiers = ["haiku-max", "sonnet-high", "bug-easy", "bug-urgent", "bug"]
+cost_rank = 1
+any_tier = true
+max_open = 0
+holds_slot_in_review = false
+needs = { ram_gb = 3.0 }
+
+[[lane]]
+name = "deepseek-qa"
+# DeepSeek reviews units waiting in review while luna-qa is off.
+role = "review"
+kind = "any"
+enabled = true
+runner = { model = "opencode-go/deepseek-v4.1-flash" }
+account = "opencode-go"
+max_open = 0
+holds_slot_in_review = false
+needs = { ram_gb = 1.5 }

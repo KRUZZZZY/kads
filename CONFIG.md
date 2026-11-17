@@ -362,7 +362,7 @@ profiles and tiers refer to models by their `id`.
 | Key | Type | Default | Meaning |
 |---|---|---|---|
 | `[[provider]]`.name | string | **required** | Provider name, referenced by accounts, models and policy scopes. Unique. |
-| `[[provider]]`.adapter | enum | **required** | Driver code. One of `claude`, `opencode`, `codex`, `fake`, `command`. |
+| `[[provider]]`.adapter | enum | **required** | Driver code. One of `claude`, `opencode`, `codex`, `fake`, `command`, `clef`. `clef` is the local Clef model over HTTP, with no process (see **Adapter clef** below). |
 | `[[provider]]`.command | [string] | `[]` | argv that starts one session. Placeholders are listed in **Command templates**. The prompt always goes on stdin. Required and non-empty when `adapter = "command"`. When the command contains no `{`, the adapter's default tail is used (`adapters/claude.rs:26`, `opencode.rs:30`, `codex.rs:23`). |
 | `[[provider]]`.env | map<string,string> | `{}` | Environment variables set for each session (`adapters/adapter.rs`). |
 | `[[provider]]`.default_account | string | unset | Account that a model of this provider is checked against when the lane's own account is not on this provider (`kads-dispatch/src/engine.rs`, `side_accounts`). Must exist in accounts.toml. |
@@ -372,6 +372,12 @@ profiles and tiers refer to models by their `id`.
 | `[[provider]]`.quiet_s | u64 | `2700` | Watchdog: seconds with no output after the first event before a session is treated as stuck. `0` disables it. |
 | `[[provider]]`.long_notice_h | f64 | `6.0` | Hours after which a running session gets a notice. Each session gets one pipeline-severity Notify event (`supervisor.rs`, `long_session_notices`), sent by the notify hook like any pipeline notice. Nothing is killed. |
 | `[[provider]]`.resumable | bool | `true` | Whether a session can be resumed after a restart. `false` starts each run fresh (`adapters/adapter.rs`). |
+| `[[provider]]`.url | string | unset (adapter `clef`: `http://127.0.0.1:11434/v1/systemone`) | Adapter `clef` only. The endpoint, `http://host:port/path`. Plain `http` only. Refused when the host is not loopback unless `allow_remote = true`. Other adapters refuse this key. |
+| `[[provider]]`.retries | u32 | `4` | Adapter `clef` only. Total POST attempts before the session is an infrastructure outcome (`clef.rs`). `0` is refused. |
+| `[[provider]]`.retry_backoff_s | f64 | `3` | Adapter `clef` only. Seconds slept after failed attempt n (1-based) is `retry_backoff_s * n`. Finite, `0` or more. |
+| `[[provider]]`.timeout_s | u64 | `300` | Adapter `clef` only. Seconds allowed for each socket operation, also the model-check timeout up to 5 s. `0` is refused. |
+| `[[provider]]`.check_model | bool | `true` | Adapter `clef` only. Before each session, `GET /api/tags` must list the model's name before `:` (the model id). Missing or unreachable: infrastructure, "Clef model unavailable". `false` skips the call. |
+| `[[provider]]`.allow_remote | bool | `false` | Adapter `clef` only. Allows a non-loopback host in `url`. Off: such a url is refused at config check and at session start. |
 | `[[provider]]`.unverified | string | `""` | Note saying why this provider's command is not verified yet (for example, a command contract nobody has run). Empty means verified. A non-empty note makes `kads doctor` report an info finding `provider '<name>' is unverified: <note>` for each enabled agent that uses the provider (`kads-cli/src/doctor.rs`). The finding never blocks anything. |
 | `[[model]]`.id | string | **required** | Model id, as lanes and profiles refer to it. Unique. |
 | `[[model]]`.provider | string | **required** | Name of a `[[provider]]`. Must exist. |
@@ -400,8 +406,9 @@ profiles and tiers refer to models by their `id`.
 **Validation**
 
 - Provider names and model ids are each unique.
-- `adapter` must be one of `claude`, `opencode`, `codex`, `fake`, `command`.
+- `adapter` must be one of `claude`, `opencode`, `codex`, `fake`, `command`, `clef`.
 - `adapter = "command"` needs a non-empty `command`.
+- `adapter = "clef"` takes no `command`. Its `url` must be `http://` and loopback unless `allow_remote = true`; `retries` and `timeout_s` at least 1; `retry_backoff_s` finite and 0 or more. The clef-only keys (`url`, `retries`, `retry_backoff_s`, `timeout_s`, `check_model`, `allow_remote`) are refused on any other adapter (`kads-core/src/config/validate.rs` `providers`).
 - `default_account`, when set, must exist.
 - A model's `provider` must exist.
 - Every `[[model.block]]` must parse (days, from, to, tz).
@@ -518,7 +525,7 @@ account, and what a stale number means. Also the autoscaler for fix slots.
 | Key | Type | Default | Meaning |
 |---|---|---|---|
 | `[defaults].stale_after_s` | u64 | `900` | A usage sample older than this is stale. |
-| `[defaults].on_stale` | enum | `assume_limited` | What a stale sample means when the window does not set its own. `assume_ok` admits the account. `assume_limited` blocks it (verdict `Stale`). |
+| `[defaults].on_stale` | enum | `assume_limited` | What a stale sample means when the window does not set its own. `assume_ok` admits the account. `assume_limited` blocks it (verdict `Stale`). `use_last` (D-81) uses the stale sample's numbers as if fresh for the limit and the brake, so staleness alone never blocks; a sample over the limit or the brake still decides, and the dispatch explanation says `stale sample (age Xm) used as last known`. With no sample at all, `use_last` is no verdict. |
 | `[defaults].limit_pct` | f64 | `100.0` | Usage percentage at which a window counts as limited. A window's own `limit_pct` overrides it. |
 | `[defaults].poll_s` | u64 | `300` | Minimum seconds between two polls of a probe. **parsed only.** |
 | `[defaults].max_age_s` | u64 | `600` | Samples older than this are dropped. **parsed only.** |
@@ -538,7 +545,7 @@ account, and what a stale number means. Also the autoscaler for fix slots.
 | `[[window]]`.brake_pct | f64 | unset | Brake for this window. Must be within 0..=100. For `five_hour` it takes precedence over the account's `brake_five_hour_pct`. Other windows use only this value. |
 | `[[window]]`.limit_pct | f64 | unset | Limit for this window. Must be within 0..=100. Overrides `[defaults].limit_pct`. |
 | `[[window]]`.stale_after_s | u64 | unset | Overrides `[defaults].stale_after_s` for this window. |
-| `[[window]]`.on_stale | enum | unset | Overrides `[defaults].on_stale` for this window. |
+| `[[window]]`.on_stale | enum | unset | Overrides `[defaults].on_stale` for this window. Values: `assume_ok`, `assume_limited`, `use_last` (D-81). The zene instance sets `use_last` on both work windows (owner 2026-11-17). |
 | `[reserve].enabled` | bool | `false` | **parsed only.** The reserve gate is not run. Reserve blocks can still be set by an operator (`kads account block --kind reserve`). |
 | `[reserve].cutoff_pct` | f64 | `96.0` | **parsed only.** |
 | `[reserve].horizon_h` | f64 | `24.0` | **parsed only.** |
@@ -565,7 +572,9 @@ seconds nor an RFC 3339 string is a probe error, and no sample is stored: the pr
 value. The sample's `observed_at` is the file's modification time, so a file its writer stops
 rewriting goes stale (`[defaults].stale_after_s`). A sample alone blocks nothing: admission reads only
 the samples of a `[[window]]` that names the probe. A weekly (`seven_day`) sample also feeds the
-account's pace (`[[pace]]`, D-54), which reads the sample whether or not a window names the probe.
+account's pace (`[[pace]]`, D-54), which reads the sample whether or not a window names the probe. The
+zene instance has no codex probe and no `[[pace]]` table (owner 2026-11-17: no Luna pacing); the code and
+its tests stay, and another instance may still configure them.
 
 **Example**
 
@@ -703,6 +712,9 @@ bug = ["bug-easy", "bug", "bug-hard", "defer"]
 
 Global dispatch limits, budgets, review settings, named `[[policy]]` rules, CI and notifications.
 
+The zene instance sets no `[[pace]]` table (owner 2026-11-17: no Luna pacing; reviewers run under the
+`[global].max_reviews` cap only). The table below is the feature's reference, not the instance's config.
+
 Levels (the Python `luna_pace.py` levels): 0 everything as the ceiling says; 1 scan starts paused; 2 fix ceiling halved; 3 no fix starts; 4 review ceiling capped at 1 (unless the review kind is unpaced). Level steps are written to kv `pace.<account>` by the `quota-probe` job, and the dispatch gate `pace` refuses a start that the level caps. A table whose account has no weekly sample stores nothing, so nothing is capped. The ceilings are the global `[global].max_concurrent` (fix, less the fix sessions on other accounts) and `[global].max_reviews` (review); there are no per-account ceilings. Only a lane whose own `account` is the paced account is paced (`kads why` shows `pace ...` when a gate refuses a start). Accounts reached only through an agent or a provider default are not paced.
 
 | Key | Type | Default | Meaning |
@@ -714,10 +726,11 @@ Levels (the Python `luna_pace.py` levels): 0 everything as the ceiling says; 1 s
 | `[global].feature_max_rounds` | u32 | `2` | Feature rework rounds before a feature is escalated. |
 | `[global].features_on` | bool | `true` | `false` stops all feature dispatch (gate `policy_hold`). |
 | `[global].tick` | duration | `"15s"` | How often dispatch runs. Must parse as a duration. |
-| `[ranking].terms` | array of `{ term, order }` | absent: the D-15 order | Lexicographic order over ready fix units, applied within each selection class (own, unowned, queued); the class order itself is unchanged (D-48). Each entry: `term` is one of `ci`, `urgent`, `terra`, `pinned`, `priority`, `pct`, `tier_rank`, `escalation`, `rework`, `age`, `kind`, `round`; `order` is `asc` or `desc` (default `asc`). Absent `[ranking]` gives `urgent desc, priority asc, pct asc, age asc`, the D-15 order, through the same code. Meaning: `ci`, `urgent`, `terra`, `pinned`, `rework` are booleans (`unit.ci`, `unit.urgent`, `unit.data.terra`, `unit.data.pinned`, status `rework` or `retry`); `priority` is `unit.priority`; `pct` is `unit.pct` with unset read as 0.5; `tier_rank` is the index of `unit.tier` in the `[ladder]` of tiers.toml for the unit's kind (`feature`; `bug`, `claim`, `test-fix`; `doctor`), unknown or unset last; `escalation` is `unit.escalation_level`; `age` is `unit.created_at`; `kind` is the index of `unit.kind` in `kind_order`; `round` is `unit.round`. Explanations show the deciding terms only when `[ranking]` is written or `--explain-rank` is passed. `kads rank` prints the full list. |
+| `[ranking].terms` | array of `{ term, order }` | absent: the D-15 order | Lexicographic order over ready fix units, applied within each selection class (own, unowned, queued); the class order itself is unchanged (D-48). Each entry: `term` is one of `ci`, `urgent`, `terra`, `pinned`, `priority`, `pct`, `tier_rank`, `escalation`, `rework`, `age`, `kind`, `round`; `order` is `asc` or `desc` (default `asc`). Absent `[ranking]` gives `urgent desc, priority asc, pct asc, age asc`, the D-15 order, through the same code. Meaning: `ci`, `urgent`, `terra`, `pinned`, `rework` are booleans (`unit.ci`, `unit.urgent`, `unit.data.terra`, `unit.data.pinned`, status `rework` or `retry`; `terra` is also true for a unit that the enabled `[sweep_gate].item_filter` selects, D-81, so the Terra preference holds in advisory mode too); `priority` is `unit.priority`; `pct` is `unit.pct` with unset read as 0.5; `tier_rank` is the index of `unit.tier` in the `[ladder]` of tiers.toml for the unit's kind (`feature`; `bug`, `claim`, `test-fix`; `doctor`), unknown or unset last; `escalation` is `unit.escalation_level`; `age` is `unit.created_at`; `kind` is the index of `unit.kind` in `kind_order`; `round` is `unit.round`. Explanations show the deciding terms only when `[ranking]` is written or `--explain-rank` is passed. `kads rank` prints the full list. |
 | `[ranking].kind_order` | [string] | `[]` | Unit kinds in preference order for the `kind` term. Each must be a unit kind. A kind not listed ranks after every listed one. |
 | `[any_tier].tiers` | [string] | feature tiers + `bug`, `bug-hard`, `bug-easy`, `bug-urgent` | The tiers a lane with `any_tier = true` may take past its own `tiers` list (D-49). Each must be a `[[tier]]` when tiers.toml defines tiers. The table is top-level, not `[policy.any_tier]`, because `[[policy]]` is an array of tables. |
 | `[sweep_gate].enabled` | bool | `false` | Turns the Terra sweep gate on (D-57, a port of `qwen/terra_priority.py`). Off, nothing is gated and no unit is refused. |
+| `[sweep_gate].mode` | enum | `"enforce"` | `"enforce"` holds: dispatch is exclusive while the gate is open, and a train waits for Terra findings and sweeps. `"advisory"` (D-81, owner 2026-11-17) never refuses. Dispatch admits any unit, a train is not postponed, and a missing or wrong-commit required fix is a note. Required Terra fixes still go first in a train. `kads why` and `kads plan` show one line per lane that enforce would hold (`sweep_gate (advisory): Terra exclusive would hold this lane: ...`), and `kads why --train` and the train log record what enforce would have done. Any other value is refused. The zene instance sets `advisory`. |
 | `[sweep_gate].activate_after_train` | integer | `26` | The gate applies to a fix base whose name ends `train-<N>` with N at or above this. A negative value is refused. |
 | `[sweep_gate].kinds` | [string] | `["buttons", "session"]` | Sweep kinds that must each complete for the current base before the next train. Letters, digits, `-` and `_`; listed once. |
 | `[sweep_gate].item_filter` | expression | `"unit.terra"` | Selects the Terra findings: a unit matching it is a Terra finding. Required when enabled; each name must have a known root. The instance uses `unit.cluster starts_with "gui-" or unit.angle == "gui-sweep"`, the Python `is_terra` rule (see `starts_with` under **Condition expressions**). |
@@ -765,7 +778,7 @@ Levels (the Python `luna_pace.py` levels): 0 everything as the ceiling says; 1 s
 | `[[policy]]`.note | string | `""` | Free text. Shown in `kads why` and `kads policy explain`. |
 | `[[policy]]`.owner | string | `""` | Who owns the policy. Returned as evidence when the policy refuses a lane (gate `policy_hold`, `engine.rs`). |
 | `[[policy]]`.expires | date `YYYY-MM-DD` | unset | The policy is out of force after this date. A date that has passed produces a warning. |
-| `[ci].enabled` | bool | `false` | Master switch for hosted CI (D-62, `kads-train/src/ci.rs`). False runs no CI command of any kind: no submit, no watch, no repair record. Zene's instance is off (owner stop 2026-10-29). |
+| `[ci].enabled` | bool | `false` | Master switch for hosted CI (D-62, `kads-train/src/ci.rs`). False runs no CI command of any kind: no submit, no watch, no repair record. Zene's instance is on (owner 2026-11-17: CI back on, `ci/*` pushes only). |
 | `[ci].push_policy` | string | `""` | Named `[[policy]]` that must be active for the submit step, the only step that pushes. Empty, or a name no active policy matches, blocks submit. Required when `enabled` is true (`kads-cli/src/doctor.rs`). |
 | `[ci].watch_policy` | string | `""` | Named `[[policy]]` that must be active for the watch step, which only reads (`runs_command`, `failed_log_command`, `run_log_command`). Watching works without pushing (`watch_allowed`, `kads-train/src/ci.rs`). |
 | `[ci].command` | [string] | `[]` | Submit argv, the push. Placeholders `{train}`, `{train_short}`, `{sha}`, `{sha12}`, `{remote_ref}`. It runs in the CI checkout at the train's sha, with `KADS_CI_BRANCH` and `KADS_CI_SHA` set and no shell. It is not run under `no_push_env`, because pushing is its purpose. Example: `["git", "push", "product", "HEAD:refs/heads/{remote_ref}"]`. Never runs when the secret scan does not pass. |
@@ -780,6 +793,9 @@ Levels (the Python `luna_pace.py` levels): 0 everything as the ceiling says; 1 s
 | `[ci].branch_prefix` | string | `"ci/"` | Only runs whose `head_branch` starts with this prefix count as the candidate's runs. |
 | `[ci].required_runs` | [string] | `[]` | Workflow names that must exist and succeed for a green verdict. A missing one is `waiting-for-actions`. Empty means every run must succeed. |
 | `[ci].trigger_pattern` | string | `""` | Pattern that starts CI. **parsed only.** |
+| `[ci].push_on` | [string] | `["promoted"]` | Which pushes `command` makes. `"promoted"`: the promoted fix base, once per sha (`submit`). `"candidate"`: each train candidate, pushed by the train after its merges and pending repairs and before its bar, once per candidate sha, and the train does not wait for it (`submit_candidate`, D-82). Any other word fails config check. The candidate's record has `candidate: true`; its runs are watched while it is the last record, fix base or not. |
+| `[ci].remote` | string | `""` | The git remote a push must go to. Set: a `git push` must name it (any other argv must contain it). Empty: the remote is only checked not to be `origin` and not to be a URL. `origin` is refused in every case. Zene's instance sets `product`. |
+| `[ci]` push guard | rule | (D-82) | A push is refused unless its destination is `ci/...` (short or `refs/heads/ci/...`) or `refs/tags/v...-test...` (no `/` in the tag name), and never `main` or `master`. The argv may not contain `--force*`, `--mirror`, `--delete`, `--prune`, `--receive-pack`, `--exec`, `--repo`, a short-option cluster with `f` or `d`, a `+` or `:` refspec, or `origin`; every refspec destination must be allowed and one must be the reference. A `git push` is recognised by program `git` and first argument `push`. Refusal is status `refused`, with an event and a notice, before the scan or any command runs. `kads config check` applies the same rules to `ref_template` and `command` with sample values (`kads-core config/policy.rs` `ci_push_refusal`, `ci_argv_refusal`). |
 
 ## Hosted CI command contracts
 
@@ -787,9 +803,11 @@ Hosted CI (D-62, `kads-train/src/ci.rs`, `ci_watch.rs`, `ci_repair.rs`) has thre
 its own gate. None of them pushes except the submit step's `command`, and KADS never runs
 `git push` itself.
 
-- **Submit** (`push_policy` active): once per (train, sha). The train is the fix base (kv
-  `fix_base`), so only the latest promoted train is submitted, and only while no train holds the
-  lock. The scan runs first, then `command`. The attempt is recorded before any command runs, so
+- **Submit** (`push_policy` active, `push_on` lists `promoted`): once per (train, sha). The train is
+  the fix base (kv `fix_base`), so only the latest promoted train is submitted, and only while no train
+  holds the lock. With `push_on` listing `candidate`, the train itself pushes its candidate sha after
+  its merges and repairs (`submit_candidate`, no lock check, D-82); the same (train, sha) is then not
+  pushed again as promoted. A failed push never fails the train. The scan runs first, then `command`. The attempt is recorded before any command runs, so
   a failed attempt is not retried for that sha. Clear kv `ci.status` to try again.
 - **Watch** (`watch_policy` active, `[ci] enabled`): reads the runs of the last submitted candidate
   and classifies each failed run once (kv `ci.handled.<run>:<attempt>`). A failure that is not
@@ -1158,14 +1176,14 @@ gets a `start` result naming the unit it would take. The order is `GATES` in
 |---|---|---|---|
 | 1 | `enabled` | the lane is disabled | `[[lane]].enabled` |
 | 2 | `policy_hold` | (a) the lane is a feature lane and `features_on` is false; (b) the lane's `when` is false or does not parse; (c) an in-force `block` policy's `blocks` scope matches the lane and its `exempt` scope does not | `[global].features_on`; `[[lane]].kind`, `[[lane]].when`; `[[policy]]` `enabled`, `effect`, `when`, `blocks`, `exempt`, `expires` |
-| 3 | `sweep_gate` | while the Terra gate is exclusive (its snapshot says Terra findings or sweeps are open), the lane has no Terra unit or exempt unit to take. Terra units, and exempt units when no Terra unit is available, pass. Off, or not exclusive, it always passes | `[sweep_gate].enabled`, `item_filter`, `exclusive_exempt`, `kinds`, `activate_after_train`; `kads train sweep` and `kads train sweep-run` record the sweeps |
+| 3 | `sweep_gate` | while the Terra gate is exclusive (its snapshot says Terra findings or sweeps are open), the lane has no Terra unit or exempt unit to take. Terra units, and exempt units when no Terra unit is available, pass. Off, not exclusive, or `mode = "advisory"` (D-81: never refuses, the advisory line says what enforce would hold), it always passes | `[sweep_gate].enabled`, `item_filter`, `exclusive_exempt`, `kinds`, `activate_after_train`; `kads train sweep` and `kads train sweep-run` record the sweeps |
 | 4 | `slot_group` | another lane in the same `slot_group` holds a slot: it has a running session, or it holds a unit in review and sets `holds_slot_in_review` | `[[lane]].slot_group`, `[[lane]].holds_slot_in_review` (D-01) |
 | 5 | `max_open` | the lane already holds `max_open` units (running sessions, starts planned this tick, and review holds when `holds_slot_in_review` is true), or it has reached `max_new_units` and holds no rework | `[[lane]].max_open`, `[[lane]].holds_slot_in_review`, `[[lane]].max_new_units` |
 | 6 | `global_cap` | for a fix lane: running fix sessions reach `max_concurrent`, or the slots left after reserves for other kinds are used up. For a review lane: running reviews reach `max_reviews` | `[global].max_concurrent`, `[global].max_reviews`, `[global].reserved` |
 | 7 | `review_backlog` | for a fix lane: running fix sessions reach the cap set by the backlog of units awaiting review | `[autoscale].enabled`, `backlog_slow`, `backlog_hold`; `[global].max_concurrent` (D-09) |
 | 8 | `account_available` | the lane's account, or another account its models run on, is unknown, disabled, under an identity block, or under a manual block | `[[account]].enabled`; `expect_identity` (a mismatch at session start sets the identity block); `kads account block` / `unblock` |
 | 9 | `account_brake` | the account's five-hour window is at or above its brake, and the lane is not urgent | `[[account]].brake_five_hour_pct`; `[[account.period]]`; `[[quotas.window]].brake_pct` |
-| 10 | `quota_window` | the account is limited (usage at `limit_pct` or a limit block), stale with `on_stale = assume_limited`, under an infrastructure block, or under a reserve block. Also refused when a unit pinned to a failover account is not admitted on it | `[defaults].stale_after_s`, `on_stale`, `limit_pct`; `[[window]]` `limit_pct`, `stale_after_s`, `on_stale`, `probe`; `[[probe]]` |
+| 10 | `quota_window` | the account is limited (usage at `limit_pct` or a limit block), stale with `on_stale = assume_limited` (`use_last` never refuses on age, D-81), under an infrastructure block, or under a reserve block. Also refused when a unit pinned to a failover account is not admitted on it | `[defaults].stale_after_s`, `on_stale`, `limit_pct`; `[[window]]` `limit_pct`, `stale_after_s`, `on_stale`, `probe`; `[[probe]]` |
 | 11 | `provider_resting` | a model of the lane is `retired`, or the model or its provider is resting | `[[model]].retired`; `[[provider]].rest_s`, `limited_rest_s` set the rest after trouble or a limit |
 | 12 | `model_slots` | a model of the lane has `slots` sessions in use (running sessions that record the model, plus starts planned this tick on a lane that runs it). Or the unit picked for the lane has a `slots_by_kind` limit for its kind on a model of the lane, and that limit is 0 or is reached | `[[model]].slots`, `[[model]].slots_by_kind` |
 | 13 | `schedule_block` | a model of the lane is inside a `[[model.block]]` window, counting `lead_min` minutes before it | `[[model]].lead_min`; `[[model.block]]` `days`, `from`, `to`, `tz` |
@@ -1181,6 +1199,23 @@ was used, and the models.
 gates, run before a train promotes. They are not the dispatch gates above.
 
 ---
+
+## Adapter clef
+
+`adapter = "clef"` runs one session as one HTTP request to a local Clef model (`crates/kads-adapters/src/clef.rs`).
+No process starts, so the session has no worktree, no sandbox wrapper, no tools and no resume. The provider has no
+`command`; its `url` is the endpoint.
+
+- The session prompt must be one JSON object `{"state": {...}, "questions": {...}}`. Anything else is a
+  `DriverError` before any network call.
+- The request body is `{"model": <the model id>, "state": ..., "questions": ...}`. The session text is the
+  response's `answers` object, after a check that its keys are the question keys and each answer has its type's
+  value (`noul` a number in [0, 1]; `score` a number in [0, criteria-1]; `choice` a `probabilities` object keyed by
+  the criteria, values in [0, 1]).
+- Infrastructure (`Transient`, never an attempt): the model is not in `/api/tags` (when `check_model`), the server
+  is down, or no POST attempt returned a usable answer.
+- The PY values are the defaults: `url`, `retries = 4`, `retry_backoff_s = 3`, `timeout_s = 300`.
+- The contract, the PY files it was read from, and the manual check: `spec/REAL-TRIAL.md`, "Clef contract".
 
 ## Command templates
 

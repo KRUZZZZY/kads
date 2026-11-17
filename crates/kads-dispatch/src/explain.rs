@@ -154,7 +154,15 @@ fn lane_block(cfg: &ConfigSet, w: &World, r: &GateResult, pad: usize) -> String 
     push_field(&mut out, "why:", &r.reason);
     push_field(&mut out, "clears:", &clears_text_at(r, w.now));
     push_field(&mut out, "change:", &r.fix_hint);
+    if let Some(line) = advisory_text(r) {
+        out.push_str(&format!("  {line}\n"));
+    }
     out
+}
+
+/// The advisory line of a lane (D-81, `[sweep_gate].mode = "advisory"`), when the tick set one.
+pub fn advisory_text(r: &GateResult) -> Option<&str> {
+    r.evidence.get("advisory").and_then(Value::as_str)
 }
 
 /// `rank 2 (any_tier)` and the like: a lane's cost line (D-49).
@@ -378,7 +386,7 @@ fn take_refusal(cfg: &ConfigSet, lane: &Lane, u: &Unit) -> Option<Refusal> {
     if !held_here && !tier_admits(lane, u.tier.as_deref()) && !any_tier_takes(cfg, lane, u) {
         let text = match u.tier.as_deref() {
             Some(t) => format!("tier {t} not in lane tiers [{}]", lane.tiers.join(", ")),
-            None => "untiered unit and lane has no max_pct/urgent_only".to_string(),
+            None => "untiered unit and lane has no any_tier, max_pct or urgent_only".to_string(),
         };
         return refuse(false, text);
     }

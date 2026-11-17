@@ -158,14 +158,20 @@ impl EvalCtx<'_> {
     }
 
     fn unit_value(&self, field: &str) -> Option<Value> {
-        let u = self.unit?;
-        Some(match field {
+        unit_fact(self.cfg, self.unit?, field)
+    }
+}
+
+/// One `unit.*` fact of a unit. Needs no world, so the ranking's Terra term can read it (D-81).
+/// `data.<key>` facts read the unit's data object by name.
+pub fn unit_fact(cfg: &ConfigSet, u: &Unit, field: &str) -> Option<Value> {
+    Some(match field {
             "id" => Value::Str(u.id.clone()),
             "kind" => Value::Str(u.kind.as_str().to_string()),
             "tier" => Value::Str(u.tier.clone().unwrap_or_default()),
             "status" => Value::Str(u.status.as_str().to_string()),
-            "step" => Value::Str(position(self.cfg, u).0),
-            "state" => Value::Str(position(self.cfg, u).1.as_str().to_string()),
+            "step" => Value::Str(position(cfg, u).0),
+            "state" => Value::Str(position(cfg, u).1.as_str().to_string()),
             "urgent" => Value::Bool(u.urgent),
             "ci" => Value::Bool(u.ci),
             "pct" => Value::Num(u.pct.unwrap_or(DEFAULT_PCT)),
@@ -177,7 +183,6 @@ impl EvalCtx<'_> {
                 _ => return None,
             },
         })
-    }
 }
 
 fn count(n: usize) -> Value {

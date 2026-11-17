@@ -1,0 +1,240 @@
+# Zene instance, translated from the live Python knobs on 2026-11-17; source: qwen/LANES.json (max_concurrent, work_after_personal_limit), qwen/WORKFLOW.json, qwen/QA-FIX.json, qwen/LUNA-CAP, qwen/FEATURES-ON, qwen/TERRA-PRIORITY.json, qwen/OPENCODE-FREE.json
+# policy.toml: global dispatch limits, budgets, review settings, ranking, named policy rules, CI and
+# notifications.
+
+[global]
+# Fix sessions running at once across all lanes (LANES.json max_concurrent). This is the only
+# concurrency cap: lanes have no max_open or slot group, and models have no slots (owner 2026-11-17).
+max_concurrent = 5
+# Review sessions running at once (LUNA-CAP qa=3).
+max_reviews = 3
+# Bug and feature rework rounds before escalation (the Python MAX_ROUNDS is 2).
+max_rounds_bug = 2
+feature_max_rounds = 2
+# FEATURES-ON is present in qwen/, so feature dispatch is on.
+features_on = true
+# How often dispatch runs.
+tick = "15s"
+
+[budgets]
+# Enforce the per-checkpoint and per-run limits below (WORKFLOW.json enabled).
+enabled = true
+# New sessions started per dispatch cycle (WORKFLOW.json max_new_model_sessions).
+max_new_sessions = 8
+# Implementation attempts per checkpoint before a person looks (WORKFLOW.json).
+implementation_attempts_per_checkpoint = 2
+# Diagnostic sessions per run (WORKFLOW.json max_diagnostics).
+max_diagnostics = 2
+# Integration sessions per run (WORKFLOW.json max_integration_sessions).
+max_integration_sessions = 2
+# Automatic revives of a stuck unit before it is parked. WORKFLOW.json has no value; schema default.
+max_auto_revives = 2
+# Hours before a diagnostic can be retried. WORKFLOW.json has no value; schema default.
+diagnostic_retry_after_h = 6.0
+
+[review]
+# Feature units get a second review stage (feature-verify).
+two_stage_features = true
+# A review must cite evidence matching this (file:line, or exit, rc or ctest with a number).
+evidence_regex = '(?i)([\w./+-]+\.[A-Za-z0-9]+:\d+|\b(exit|rc|ctest)\b\D{0,12}\d+)'
+
+[review.small_fix]
+# QA-FIX.json: Luna may commit one small fix that the focused tests then verify.
+enabled = true
+product_lines = 40
+product_files = 3
+test_lines = 120
+test_files = 4
+commits = 2
+
+[review.diversity]
+# Off: REVIEW-DIVERSITY.json is absent from qwen/.
+enabled = false
+mode = "require"
+max_wait_h = 6.0
+
+# ---- ranking -------------------------------------------------------------------
+# Order of the ready fix units inside each selection class (D-48). Applied in this order, each term
+# breaking ties left by the one before. This is the D-15 order written out, plus the ci, terra, pinned
+# and rework terms.
+[ranking]
+terms = [
+  # Owner-marked CI regressions first (unit.ci).
+  { term = "ci", order = "desc" },
+  # Urgent bugs (unit.urgent).
+  { term = "urgent", order = "desc" },
+  # Terra findings (unit.data.terra). The [sweep_gate] below makes them exclusive; this term only orders.
+  { term = "terra", order = "desc" },
+  # Owner-pinned or merge-first units (unit.data.pinned).
+  { term = "pinned", order = "desc" },
+  # Units already in rework or retry go before fresh ones.
+  { term = "rework", order = "desc" },
+  # Lower priority number first (0 is the most urgent).
+  { term = "priority", order = "asc" },
+  # Easiest first (difficulty pct, unset reads as 0.5). The cheapest capable lane takes the easiest unit.
+  { term = "pct", order = "asc" },
+  # Oldest first.
+  { term = "age", order = "asc" },
+]
+
+# Tiers a lane with any_tier = true may take past its own tiers list (D-49). Every feature tier and
+# every bug tier. The kind filter and max_pct still apply.
+[any_tier]
+tiers = ["haiku-max", "sonnet-high", "opus-medium", "opus-xhigh", "bug-easy", "bug-urgent", "bug", "bug-hard"]
+
+# ---- account pacing --------------------------------------------------------------
+# No [[pace]] table (owner 2026-11-17: Luna pacing removed). A review starts whenever a unit is ready
+# for review, bounded only by [global].max_reviews.
+
+# ---- named rules -----------------------------------------------------------------
+
+[[policy]]
+name = "bugs-hold"
+# Off. The BUGS-HOLD flag file is absent (only BUGS-HOLD.lifted-2026-10-19 exists), so the policy
+# would not be in force in the Python either. Bug work is held today by every bug lane being disabled
+# in lanes.toml. Enable this policy to hold bug work as a policy instead.
+enabled = false
+effect = "block"
+blocks = { kinds = ["bug"] }
+note = "BUGS-HOLD (flag file absent; features only per owner 2026-10-30)"
+
+[[policy]]
+name = "luna-fix-off"
+enabled = true
+effect = "block"
+# LUNA-CAP fix=0: Codex (Luna) takes no fix work. Luna reviews only.
+blocks = { providers = ["openai-codex"], roles = ["fix"] }
+# Sol (train-sol) and the Luna patrol scanner are not fix work, so they are exempt. Without this,
+# the lane default role "fix" plus a Codex model blocks train-sol.
+exempt = { lanes = ["train-sol", "patrol"] }
+note = "LUNA-CAP fix=0: Luna reviews only. LUNA-FIX-URGENT-ONLY is inert while fix=0."
+
+# ---- Terra sweep gate (D-57) -----------------------------------------------------
+# Port of qwen/terra_priority.py and qwen/TERRA-PRIORITY.json. Replaces the old disabled [[policy]]
+# "terra-priority", whose signal producer was never ported. Once the fix base is train 26 or later:
+# every Terra finding needs an accepted fix contained in the base before the next train; each sweep
+# kind (buttons, session) must complete for the base (its SUMMARY.md is checked); and while either is
+# open, ordinary dispatch is exclusive: a lane starts only Terra units or the exempt feature units.
+[sweep_gate]
+# OFF (owner 2026-11-17): Terra must not block everything. Terra findings are a ranking preference
+# (the `terra` term in [ranking]); nothing is held for a sweep and no train waits for one.
+enabled = false
+activate_after_train = 26
+kinds = ["buttons", "session"]
+# Terra findings: the Python is_terra rule (qwen/terra_priority.py), cluster starts with "gui-" or
+# angle is "gui-sweep". `starts_with` is case-sensitive, as Python startswith is. The ranking term
+# `terra` still reads data.terra, which is not part of this rule.
+item_filter = 'unit.cluster starts_with "gui-" or unit.angle == "gui-sweep"'
+# The owner's two allowances while exclusive, both features only. Claude feature ladder lanes may run
+# (the lanes flagged difficulty_ladder: opus-1, sonnet-2, opus-2). Work-account feature lanes may use
+# spare capacity. The engine takes an exempt unit only when no Terra unit is available to that lane.
+exclusive_exempt = 'unit.kind == "feature" and (lane.account == "work" or lane.difficulty_ladder)'
+# SUMMARY.md each sweep writes ({kind} and {train} are filled in). Set by the Python sweep runner.
+summary = "/home/kruzzzzy/.local/share/zene-bunny-fix/terra-pilot/{kind}/runs/{train}/SUMMARY.md"
+note = "TERRA-PRIORITY.json. Owner 2026-11-05: after train 26 every Terra finding is fixed and accepted before the next train, at priority one, ordinary bug and feature work paused. Owner 2026-11-10: the Claude feature ladder may run and work-account feature sessions use spare capacity when no Terra job exists for that lane. No next-train gate relaxation."
+
+[[policy]]
+name = "work-after-personal"
+# Off: LANES.json work_after_personal_limit is false.
+enabled = false
+effect = "block"
+blocks = { accounts = ["work"] }
+when = "not account.personal.limited"
+note = "LANES.json work_after_personal_limit (false today)"
+
+# ---- CI, notifications, reliability ----------------------------------------------
+
+# Named CI gates (D-62). Both are disabled: the owner stopped CI pushes and watchers on 2026-10-29.
+# A CI step runs only when [ci].enabled is true and its named policy is active. Neither policy blocks
+# any lane: its scope names a flag that no lane carries, so enabling it changes no dispatch.
+[[policy]]
+name = "ci-push"
+# Gates the submit step only: the secret scan and [ci].command, the one push.
+enabled = false
+effect = "block"
+blocks = { flags = ["ci-gate-only"] }
+note = "Owner stop 2026-10-29: no CI pushes or watchers. NOTE (lead, 2026-11-17): the Python timers zene-train-ci.timer and zene-train-backup.timer are enabled and pushed ci/ refs on 2026-11-15 and 2026-11-16; owner to confirm whether the stop still stands."
+owner = "owner"
+
+[[policy]]
+name = "ci-watch"
+# Gates the watch step only: the read-only GitHub calls. Watching does not push.
+enabled = false
+effect = "block"
+blocks = { flags = ["ci-gate-only"] }
+note = "Owner stop 2026-10-29: no CI pushes or watchers. NOTE (lead, 2026-11-17): the Python timers zene-train-ci.timer and zene-train-backup.timer are enabled and pushed ci/ refs on 2026-11-15 and 2026-11-16; owner to confirm whether the stop still stands."
+owner = "owner"
+
+[ci]
+# Off: owner stop 2026-10-29. No CI pushes or watchers. Turning this on needs the named policies
+# above enabled (push_policy for the push, watch_policy for the reads). The commands are the Python
+# train_ci.py equivalents (qwen/train_ci.py); see CONFIG.md "Hosted CI command contracts".
+enabled = false
+push_policy = "ci-push"
+watch_policy = "ci-watch"
+# Secret scan before any push (train_ci.py submit, gitleaks argv). Exit 0 is clean; anything else
+# means no push. {base} is the merge-base of the candidate and public_ref.
+secret_scan = ["gitleaks", "git", "--log-opts", "{base}..HEAD", "--redact=100", "--no-banner", "--config", "/home/kruzzzzy/.local/share/zene-bunny-fix/qwen/gitleaks.toml"]
+# The push (train_ci.py: git push product HEAD:refs/heads/<ref>). Runs in the CI checkout at the sha.
+command = ["git", "push", "product", "HEAD:refs/heads/{remote_ref}"]
+# Workflow runs of the candidate (train_ci.py api("actions/runs?head_sha=...")). JSON on stdout.
+runs_command = ["gh", "api", "repos/KRUZZZZY/zene-studio/actions/runs?head_sha={sha}&per_page=100"]
+# Failed-job log of one run (train_ci.py verify/poll: gh run view --log-failed).
+failed_log_command = ["gh", "run", "view", "{run_id}", "--repo", "KRUZZZZY/zene-studio", "--log-failed"]
+# Whole log of one run, read for ctest totals before a green verdict (train_ci.py verify_test_evidence).
+run_log_command = ["gh", "run", "view", "{run_id}", "--repo", "KRUZZZZY/zene-studio", "--log"]
+# train_ci.py failure_kind: a failed log holding one of these is infrastructure, and queues nothing.
+infra_markers = ["No space left on device", "Failed to download", "API rate limit exceeded", "Could not resolve host", "Runner lost communication", "Unable to resolve action", "GitHub Actions is currently unavailable", "Artifact storage quota"]
+# train_ci.py: ci/<train-short>-<sha12>.
+ref_template = "ci/{train_short}-{sha12}"
+# The checkout the candidate is pushed from (train_ci.py TREE). Created at the sha when missing.
+worktree = "/home/kruzzzzy/Documents/AI_KOS_PROJECT/projects/zene-studio-program/zene-ci-submit"
+public_ref = "refs/remotes/product/main"
+branch_prefix = "ci/"
+# train_ci.py poll: green needs both the build and quality-gates runs.
+required_runs = ["build", "quality-gates"]
+
+[notify]
+# argv run for each notification. The text is the last argument. No shell is used.
+command = ["notify-me"]
+# Send pipeline-severity notices at once (info | digest | pipeline).
+min_severity = "pipeline"
+
+[actions]
+# Train actions a supervisor session may request over MCP. None: every action is refused.
+# repair-queue (D-64): the Sol session may submit a verified train repair (structured checks only,
+# refused while [repair] enabled = false). Owner 2026-11-05: Sol may edit, build and submit repairs;
+# the Python gate is qwen/train_sol.py handle(). Its checks run under [repair] sandbox.
+train = ["repair-queue"]
+# Required while any train action is listed (validate.rs). Expiry: the owner renews the date; after
+# it every listed action is refused and audited.
+owner_note = "Owner 2026-11-05: Sol may edit, build and submit repairs (repair-queue only)."
+expires = "2026-12-31"
+
+[reliability]
+# Stall: ready work, a free lane and no session start for this long records a stall event.
+stall_after = "20m"
+notify_stalls = true
+# Lanes with no session start in this many days get an info finding from doctor.
+lane_idle_days = 3
+# A sample rise above this with no KADS session on the account is recorded as external usage.
+external_usage_pct = 5.0
+# A running session with no pid is lost after this.
+session_lost_after = "30m"
+
+[reliability.heartbeat]
+# Age after which each heartbeat counts as stale (doctor warns).
+tick = "5m"
+session = "2h"
+accept = "24h"
+train = "72h"
+quota = "30m"
+
+[reliability.loop_guard]
+# Mirrors the Python knob qwen/STUCK-DETECTOR.json (enabled, action "log"), checked 2026-11-17.
+# A running session whose log repeats gets one [kads] line in session.log; "stop" would also end it.
+enabled = true
+action = "log"
+# The other keys keep their Python defaults: window_lines 600, min_line_len 14, repeat_single 12,
+# repeat_cycle 6, max_period 6, repeat_error 8, check_every_s 120, tail_bytes 262144.
+

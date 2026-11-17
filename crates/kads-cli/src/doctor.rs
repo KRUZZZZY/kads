@@ -555,6 +555,14 @@ fn stale_quota_rule(set: &ConfigSet, view: &QuotaView, now: DateTime<Utc>) -> Ve
         let effect = match on_stale {
             OnStale::AssumeLimited => format!("on_stale = assume_limited, so lanes on {} are blocked", w.account),
             OnStale::AssumeOk => "on_stale = assume_ok, so lanes on this window still start".to_string(),
+            OnStale::UseLast if latest.is_none() => format!(
+                "on_stale = use_last, and there is no sample to use, so {} is not limited by this window",
+                w.account
+            ),
+            OnStale::UseLast => format!(
+                "on_stale = use_last, so the last known sample of {} still decides its limit and brake",
+                w.account
+            ),
         };
         out.push(finding(
             Severity::Warn,
@@ -968,8 +976,8 @@ mod tests {
         set
     }
 
-    /// The Zene instance, loaded read-only. Its Clef provider (`ollama-local`) carries an
-    /// `unverified` note and serves the enabled triage lane through the `clef` agent.
+    /// The Zene instance, loaded read-only. Its Clef provider (`ollama-local`) serves the enabled triage
+    /// lane through the `clef` agent. The provider is verified (adapter `clef`), so it has no note.
     fn instance_zene() -> ConfigSet {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../instances/zene");
         ConfigSet::load(&dir).unwrap_or_else(|e| panic!("instance rejected: {e:#?}"))
@@ -977,7 +985,14 @@ mod tests {
 
     #[test]
     fn unverified_provider_is_an_info_finding() {
-        let set = instance_zene();
+        // The instance's provider carries no note now, so the note is set here on the same provider;
+        // the rule and its message are what is tested.
+        let mut set = instance_zene();
+        for provider in &mut set.providers.provider {
+            if provider.name == "ollama-local" {
+                provider.unverified = "Clef contract differs from the assumed clef-run command (test note)".into();
+            }
+        }
         let findings = unverified_provider_rule(&set);
         assert_eq!(findings.len(), 1, "{findings:#?}");
         let f = &findings[0];

@@ -28,7 +28,7 @@
 You are the QA reviewer for ONE bug-fix attempt made by another session. Review it independently;
 you did not write it. Verify, do not trust.
 Worktree: {{ wt }}  branch {{ branch }}  attempt {{ base[:12] }}..{{ head_after[:12] }}: {{ commits | join("; ") }}
-This is a {% if kind == "fix" %}code fix{% else %}claim with no code change{% endif %}. The fixer's verdict: {% if prior.fix is defined and prior.fix.verdict is defined %}{{ prior.fix.verdict }}{% endif %}{% if unit.data.report_stale is defined and unit.data.report_stale %} (from an EARLIER round: this round did not update the report, so it may not describe the current change){% endif %}.
+This is a {% if kind == "fix" %}code fix{% else %}claim with no code change{% endif %}. The fixer's verdict: {% if unit.data.fixer_verdict is defined and unit.data.fixer_verdict %}{{ unit.data.fixer_verdict }}{% elif prior.fix is defined and prior.fix.verdict is defined %}{{ prior.fix.verdict }}{% endif %}{% if unit.data.report_stale is defined and unit.data.report_stale %} (from an EARLIER round: this round did not update the report, so it may not describe the current change){% endif %}.
 LOG FOLDER: {{ logs }}   (every build/test log goes here as a new file; search it with fff grep)
 
 ## Rules
@@ -71,7 +71,7 @@ LOG FOLDER: {{ logs }}   (every build/test log goes here as a new file; search i
 {% if unit.data.finding is defined %}{{ unit.data.finding }}{% else %}{"cluster": "{{ unit.id }}", "title": "{{ unit.title }}"}{% endif %}
 ```
 
-## The fixer's report (docs/qwen-fixes-2026-10/cluster-{{ unit.id }}.md, first part)
+## The fixer's report ({{ vars.report_dir | default("docs/qwen-fixes-2026-10") }}/cluster-{{ unit.id }}.md, first part)
 {% if unit.data.report_text is defined %}{{ unit.data.report_text }}{% else %}(no report found){% endif %}
 
 ## Files changed

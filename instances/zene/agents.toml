@@ -286,13 +286,13 @@ note = "Patrol scanner (Luna max). PATROL-DISABLED: the patrol lane is off."
 
 [[agent]]
 # Clef is a local decision model. It reads findings and records its decision; no file or shell access.
-# UNVERIFIED: the clef-run command behind its provider has not been run.
+# Its provider is adapter clef: one HTTP request per session, no process (PY patrol/clef_client.py:34-53).
 name = "clef"
 runner = { model = "clef-flash" }
 account = "ollama-local"
 tools = ["kads_task_get", "kads_findings_list", "kads_decision_submit"]
-sandbox = "read-only-scan"
-note = "Triage decision model (Clef flash on the local model server). UNVERIFIED."
+sandbox = "in-process"
+note = "Triage decision model (Clef flash on the local model server). Adapter clef: no worktree, no tools, no MCP; see spec/REAL-TRIAL.md Clef contract."
 
 [[agent]]
 # Luna reviews a fix and submits its verdict. No edits.

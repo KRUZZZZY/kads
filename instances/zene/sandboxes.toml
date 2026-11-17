@@ -30,3 +30,37 @@ worktree = { mode = "detached", from = "integration-tip", readonly = true }
 fs.write = ["{run_dir}", "{tmp}"]
 # Loopback only, so local tools answer and nothing leaves the machine.
 net = "loopback"
+
+[[sandbox]]
+# The jail of every OpenCode session a lane starts itself: built-in fix and review sessions and the
+# turns of a pairing (providers.toml `sandbox`, D-73). The whole filesystem is readable and nothing is
+# writable except the paths below. A write session gets its worktree read-write (and the git paths a
+# commit from a linked worktree needs); a read-only session (a duet lead) gets it read-only.
+name = "opencode-session"
+backend = "bwrap"
+# The session's worktree, its run directory and a temp directory; OpenCode's own login, session store
+# and cache (it runs `--standalone`, so its server and every tool call are inside the jail); and the
+# machine's build caches and the make jobserver the guarded cmake/make shims open. A path that does
+# not exist on this machine is skipped.
+fs.write = [
+  "{worktree}", "{run_dir}", "{tmp}",
+  "~/.local/share/opencode", "~/.local/state/opencode", "~/.cache/opencode",
+  "~/.cache/ccache", "~/.ccache",
+  "~/.local/share/zene-bunny-fix/bunny/locks",
+  "~/.local/share/zene-bunny-fix/bunny/build-pool.lock",
+  "~/.local/share/zene-bunny-fix/bunny/make-jobserver.fifo",
+]
+# The model is remote, so the network stays on. Pushes are blocked by the session environment and by
+# the OpenCode permission table (providers.toml).
+net = "allow"
+env = { allow = ["PATH", "HOME", "LANG", "LC_ALL", "TERM", "USER"], from_account = false }
+++ instances/zene/sandboxes.toml	2026-11-17 17:12:13.492348130 +0000
+
+[[sandbox]]
+# In-process: no child process runs, so there is nothing to wrap and no worktree is made. Adapter clef
+# (ollama-local) makes one HTTP request to the loopback Clef endpoint and reads the prompt it is given.
+name = "in-process"
+backend = "none"
+worktree = { mode = "none" }
+fs.write = ["{run_dir}"]
+net = "loopback"

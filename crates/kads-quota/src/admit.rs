@@ -198,6 +198,29 @@ pub(crate) fn limit_for(cfg: &ConfigSet, account: &str, window: WindowKind) -> f
         .unwrap_or(cfg.quotas.defaults.limit_pct)
 }
 
+/// The note for a window whose latest sample is stale and whose `on_stale` is `use_last`: the sample
+/// still decides the limit and the brake, and the note says so. None when the window is fresh, is
+/// not `use_last`, or has no sample.
+pub fn stale_used_note(cfg: &ConfigSet, view: &QuotaView, account: &str, window: WindowKind, now: DateTime<Utc>) -> Option<String> {
+    let defaults = &cfg.quotas.defaults;
+    let w = cfg.quotas.window.iter().find(|w| w.account == account && w.window == window)?;
+    let on_stale = w.on_stale.unwrap_or(defaults.on_stale);
+    if on_stale != OnStale::UseLast {
+        return None;
+    }
+    let stale_after_s = w.stale_after_s.unwrap_or(defaults.stale_after_s);
+    let latest = view
+        .samples
+        .iter()
+        .filter(|s| s.account == account && s.window == window)
+        .max_by_key(|s| s.observed_at)?;
+    if !older_than(now, latest.observed_at, stale_after_s) {
+        return None;
+    }
+    let age_m = (now - latest.observed_at).num_minutes();
+    Some(format!("stale sample (age {age_m}m) used as last known"))
+}
+
 /// True when `observed` is more than `secs` before `now`.
 pub(crate) fn older_than(now: DateTime<Utc>, observed: DateTime<Utc>, secs: u64) -> bool {
     let limit_ms = i64::try_from(secs.saturating_mul(1000)).unwrap_or(i64::MAX);
@@ -288,7 +311,8 @@ pub fn admit(cfg: &ConfigSet, view: &QuotaView, account: &str, urgent: bool, now
             .iter()
             .filter(|s| s.account == account && s.window == w.window)
             .max_by_key(|s| s.observed_at);
-        let fresh = latest.filter(|s| !older_than(now, s.observed_at, stale_after_s));
+        // `use_last` (D-81) reads the latest sample whatever its age: staleness alone never blocks.
+        let fresh = latest.filter(|s| on_stale == OnStale::UseLast || !older_than(now, s.observed_at, stale_after_s));
         let Some(s) = fresh else {
             if on_stale == OnStale::AssumeLimited {
                 let age_s = latest.map_or(i64::MAX, |s| (now - s.observed_at).num_seconds());
