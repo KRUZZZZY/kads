@@ -1,39 +1,56 @@
 # Resume note: 2026-11-17 evening session (owner: "finish it off, get it working, DeepSeek lanes for testing")
 
-Read after `spec/HANDOVER-2026-11-17.md`. This session ran the first real model sessions under KADS. State is in git
-(`git log` in this directory; the first commit is the tree as it was at the pause).
+Read after `spec/HANDOVER-2026-11-17.md`. Everything is committed in this repository (`git log`). The Python
+pipeline is STILL THE LIVE ONE: no cutover was done, no Python unit was stopped, nothing was pushed.
 
-## What was proved with real sessions (trial, scratch repo, no Claude quota)
-- Trial: `spec/trial/mk-trial.sh` builds `~/kads-trial/{repo,home}` (statkit, two planted bugs; the home is
-  `instances/zene` with only `repo.toml` replaced). `spec/trial/submit-median.sh`, `submit-moving.sh`,
-  `run-until.sh` drive it.
-- A real DeepSeek V4.1 Flash session (OpenCode Go, opencode 2.2.6) fixed the median bug through lane `deepseek-1`:
-  worktree, brief, session, submit check, negative control, in-qa (52 s).
-- The real review ran but its verdict was not read. Fixed since; re-run in progress when this note was written.
+## Proved with real DeepSeek V4.1 Flash sessions (OpenCode Go, opencode 2.2.6, no Claude quota)
+Trial: `spec/trial/mk-trial.sh` builds `~/kads-trial/{repo,home}` (scratch repo `statkit` with two planted bugs; the
+home is `instances/zene` with `repo.toml` replaced, notices to a file, hosted CI off). `submit-median.sh`,
+`submit-moving.sh`, `run-until.sh` drive it.
+- Lane `deepseek-1`: submit -> worktree -> brief -> jailed session -> submit check -> negative control -> jailed
+  review (`deepseek-qa`) -> ACCEPT -> `integrate:waiting`. Passed end to end (fix 2m19s, review 2m04s).
+- Lane `duet-deepseek-deepseek` (DeepSeek lead + DeepSeek worker): plan, worker, lead review and a second worker
+  turn ran for real; the final result was not yet in when this note was written (check `kads --home
+  ~/kads-trial/home unit list` and `state/runs/*c8e9*/duet/summary.json`).
+- NOT yet run for real: the merge train (`kads train run`), a review that sends work back (rework loop), a
+  feature unit, Claude (haiku-exec) and Codex (luna-exec) adapters, Clef.
 
-## Defects found by the real run and fixed
-1. A unit from `kads submit` was written with status `precheck` (first status of the `fix:waiting` group in map
-   order) and no lane took it. `StatusMap::status_for` now prefers the plain status of a group.
-2. An untiered unit was refused by every lane. `any_tier` lanes now take untiered units.
-3. The OpenCode adapter never kept the model's answer, so every review was "no parsable verdict". It now keeps the
-   text of the last message.
-4. The ported QA brief got none of its computed values (fixer label, fixer verdict, branch base, range text,
-   review kind, fix brief path, report dir). The engine now supplies them; the templates read them.
-5. Built-in fix and review sessions ran with NO jail (the reviewer wrote into the worktree). New key
-   `[[provider]].sandbox` (D-73) wraps every lane-run session of a provider in a bwrap profile;
-   `opencode-session` profile added; OpenCode runs `--standalone` so its tools are inside the jail.
+## Defects the real runs exposed, all fixed (see `git log` for the list per commit)
+submitted units written as `precheck`; untiered units refused; OpenCode answers never kept (every review was "no
+verdict"); the QA brief missing all its computed values; lane-run sessions unjailed (D-73 `[[provider]].sandbox`,
+profile `opencode-session`, OpenCode `--standalone`); a pairing lane gave its duet no context; a driver error
+failed the unit for good (D-76); no worktree prepare step (D-74 `[commands] prepare`, `instances/zene/scripts/
+prepare-tree.sh`); no session environment (D-75 `[session_env]`); a branch checked out by the Python pipeline
+could not be worked (D-77); disabled lanes stranded their units (D-78); import treated batched/claimed units as
+ready (52 units would have been restarted).
 
-## Instance changes (owner decisions of 2026-11-17)
-- DeepSeek lanes added and enabled: `deepseek-1`, `duet-deepseek-deepseek` (pairing `deepseek-deepseek`),
-  `deepseek-qa`. The five Claude duet lanes and `luna-qa` are disabled for the test period.
-- `[sweep_gate] enabled = false` (Terra is a ranking term only). `[[pace]]` and the codex weekly probe removed.
+## The earlier build agents
+The 17:03 cron of the previous context restarted the Opus lead and a Haiku worker in this same tree. They were
+stopped at about 17:21 (TaskStop on acacb974f9b1a9a05 and a9f4e473e6d75d36c) because two writers on one tree
+collided and the work account was at 97% weekly. What they had merged is kept and builds: Y1 Clef adapter
+(`kads-adapters/src/clef.rs`, D-80), Y2 sweep gate advisory mode, Terra ranking by filter, `on_stale = "use_last"`
+(D-81), Y4 CI on with a push guard (D-82). Their notes: `spec/lane-notes/y1-clef.md`, `y2-relax.md`, `y4-ci.md`.
+D-72..D-82 are NOT yet written into `spec/DECISIONS.md`. Y5 (legacy repairs) was killed mid-way; nothing of it
+landed (`target/lanes/y5-repairs` is its scratch). Y6 (usage trackers) not started.
+`cargo test --workspace`: 1412 passed, 0 failed at 17:26 (before the last two commits; re-run).
 
-## Known gaps still open (in priority order)
-1. No worktree prepare step: the Python `prepare_tree` configures cmake and builds `zene` before a session
-   (`qwen/qwenfix.py:1119`). KADS only runs `git worktree add`. Needs `[commands] prepare` + a Zene script.
-2. The trial home sends real notifications (`[notify] command = notify-me`) and its `ci` task touched the real
-   `zene-ci-submit` path. mk-trial must blank both.
-3. Duet (DeepSeek + DeepSeek) not yet run for real. Rework loop, accept, train not yet run for real.
-4. Event timestamps inside one fix use the tick's start time (cosmetic).
-5. Phase Y items not started: Clef adapter, CI on, legacy repairs rebase, usage tracker evaluation, cutover.
-6. `cargo test --workspace` after these changes: one stale assertion fixed; re-run needed.
+## Shadow against the real queue (read-only import into `target/shadow2`)
+`kads import-legacy` then `kads plan`: KADS's dispatchable features = the Python ready queue (135) + 6 in-flight
+reworks, no extras, none missing. It would start Q050-492 on `deepseek-1` and Q050-498.1 on
+`duet-deepseek-deepseek`.
+
+## Before cutover (in order)
+1. Finish the trial: duet result, `kads train run` on the trial, one rework round, one feature unit.
+2. One real Zene unit in a COPY home with `kads run --once` while the Python fix loop is stopped for that unit
+   only is not possible (shared queue). So: a supervised first live cycle IS the cutover. Do CUTOVER.md phase 2
+   with `[global] max_concurrent = 1` first, watch one unit through prepare (cmake configure + build of zene in
+   a fresh worktree, 20-60 min, several GB), session, checks and review, then raise it.
+3. Unverified for Zene: `prepare-tree.sh` has never run; the jail's write list for a cmake build (ccache dir,
+   jobserver fifo) is from reading the Python, not from a run; feature brief paths (`vars.tools_root`
+   feature_check.py) rely on the Python checkout staying on disk; worktrees are never removed by KADS (disk).
+4. Keep running after cutover: `zene-jobserver.service`, `zene-usage-monitor.timer` (KADS quota probes read its
+   files), task preparation and Clef ranking (`zene-task-pipeline.service`) which feed the ready queue; KADS does
+   not prepare tasks. A periodic `import-legacy` (idempotent) is the bridge for newly prepared tasks; not wired.
+5. Git packed-refs: a jailed commit prints `Unable to create .../packed-refs.lock: Read-only file system`; the
+   commit succeeds. Ref deletion inside the jail would fail.
+6. Event times inside one fix or review use the tick's start time (cosmetic).
