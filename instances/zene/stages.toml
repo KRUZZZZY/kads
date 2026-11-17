@@ -1,0 +1,61 @@
+# Zene instance, translated from the live Python knobs on 2026-11-17; source: qwen/TERRA-PRIORITY.json, qwen/PATROL-DISABLED, qwen/PATROL-HOLD and examples/zene/stages.toml
+# stages.toml: pipeline stages that are not worker lanes: finders, triage, checks, metrics.
+# The patrol and triage now run as the patrol-scan and triage roles (pipeline.toml), so the two
+# Python-era stages below stay disabled and document the old wiring.
+
+[[stage]]
+name = "patrol-finder"
+kind = "finder"
+# Off: PATROL-DISABLED (owner 2026-10-24: bug sweeps permanently off until re-enabled).
+# The pipeline's patrol-scan role replaces this stage when patrol is re-enabled.
+enabled = false
+command = ["bash", "/home/kruzzzzy/.local/share/zene-bunny-fix/qwen/patrol-run.sh"]
+outputs = ["findings"]
+schedule = "every 10m"
+# Runs under the codex login (the finder is a Luna run).
+needs = { account = "codex" }
+
+[[stage]]
+name = "triage"
+kind = "triage"
+# Off with the patrol. The triage role in pipeline.toml does this work.
+enabled = false
+command = ["python3", "/home/kruzzzzy/.local/share/zene-bunny-fix/patrol/triage_new.py", "--once"]
+inputs = ["findings"]
+outputs = ["queue"]
+schedule = "every 10m"
+
+[[stage]]
+name = "terra-snapshot"
+kind = "check"
+# Off. It declares signal:terra_exclusive for the terra-priority policy, but its producer (the
+# Python terra_priority.py) is not ported. Until this stage is wired, doctor reports the policy as
+# having no producer. Enable after the terra-snapshot stage is ported (D-52).
+enabled = false
+command = ["python3", "/home/kruzzzzy/.local/share/zene-bunny-fix/qwen/terra_priority.py", "--json"]
+outputs = ["signal:terra_exclusive"]
+schedule = "every 5m"
+
+[[stage]]
+name = "submit-check"
+kind = "check"
+enabled = true
+# Built-in submit check run by the queue.
+run = "internal:submit_check"
+schedule = "manual"
+
+[[stage]]
+name = "negctl"
+kind = "check"
+enabled = true
+# Built-in negative control: a fix must change product code and fail without the change.
+run = "internal:negctl"
+schedule = "manual"
+
+[[stage]]
+name = "benchmark"
+kind = "metric"
+enabled = true
+# Built-in benchmark run; its result is recorded as a metric. Also a job in schedule.toml at 06:00.
+run = "internal:benchmark"
+schedule = "at 06:00"

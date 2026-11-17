@@ -1,0 +1,48 @@
+# LEGACY PROMPT train.doctor-brief (verbatim copy)
+# source: train_doctor.py:217-256
+# builder: brief(st) in train_doctor.py:203, called from train_doctor.py:321 (run)
+# dynamic inputs (python names, as they appear as {placeholders} in the body): base, new, st['streak'], st['why'], MAX_EXCLUDE, DOCTOR_WT, st.get('log'), excerpt(text), files (chr(10).join), suspects (diff blocks of merges touching named files), rows (merge branches), tried (earlier attempts); {{ }} are literal braces
+# output goes to: train_doctor.verdict() (train_doctor.py:294): last fenced json block with key exclude (list); branches must be merged on the failed train, at most MAX_EXCLUDE=3; applied by port_job + train restart
+# receiver: ladder of models (doctor ladder: Claude Opus 5.5 medium via haiku-exec read-only, Muse Spark 1.3 high, GPT 6.1 Sol medium read-only ephemeral, a free OpenCode model, local Qwen); the same brief goes to whichever rung runs
+# composition: sent as prompt_context.stamp(brief) in session() (train_doctor.py:262); body is the return f-string, first line carries return f"""
+# ---- verbatim body follows ----
+    return f"""You are the train doctor for Zene Studio's automatic merge train (an LMMS-derived C++/Qt DAW).
+
+The train merges accepted fix branches onto the fix base {base} as branch {new}, then builds and tests it. It has now
+failed {st['streak']} times in a row the same way, and its own culprit search could not pin a merge:
+
+  {st['why']}
+
+Your job is DIAGNOSIS ONLY. Name the merged branch (or branches, at most {MAX_EXCLUDE}) that must come off the train so it
+builds and passes, with evidence. The loop then takes them off and queues a port job for each, so a fixer re-applies
+that fix by hand on the newest line - nothing is lost. Typical cause: two branches that are each fine alone but break
+together (one changes a declaration, signature or behaviour; the other was written against the old one). Prefer the
+branch whose code is stale against the other (usually the one written against older code), and the fewest branches.
+
+You have a code-only checkout of {new} at {DOCTOR_WT} (no build tree). You may read and search it; do not edit,
+build or run anything, and do not touch any other directory.
+
+## Error excerpt (from {st.get('log')})
+```
+{excerpt(text)}
+```
+
+## Files the error names
+{chr(10).join('- ' + f for f in files) or '- (none found)'}
+
+## Merges on {new} that touch those files
+{chr(10).join(suspects) or '(none of the merges touches a named file - look at the full list and the checkout)'}
+
+## Every merge on {new} (oldest first)
+{chr(10).join('- ' + r['branch'] for r in reversed(rows))}
+
+## Earlier doctor attempts on this failure
+{tried}
+
+## Answer
+End your reply with exactly one fenced json block and nothing after it:
+```json
+{{"exclude": [{{"branch": "bugs/qwen-...", "why": "one sentence with file:line evidence"}}], "confident": true}}
+```
+Use an empty list only if you are sure no merged branch is the cause, and say what is instead.
+"""

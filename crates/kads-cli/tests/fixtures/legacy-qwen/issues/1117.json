@@ -1,0 +1,70 @@
+{
+  "id": "1117",
+  "status": "ready",
+  "events": [
+    {
+      "key": "/home/kruzzzzy/.local/share/zene-bunny-fix/qwen/runs/1117.r1",
+      "kind": "implementation",
+      "alias": "1117",
+      "at": "2026-10-24T19:18:42",
+      "model": "opencode/free",
+      "run_dir": "/home/kruzzzzy/.local/share/zene-bunny-fix/qwen/runs/1117.r1",
+      "state": "finished",
+      "session_group": "/home/kruzzzzy/.local/share/zene-bunny-fix/qwen/runs/1117.r1",
+      "cancelled": true,
+      "minutes": null,
+      "head_after": null,
+      "rc": null,
+      "qwen_verdict": null
+    },
+    {
+      "key": "19c52e0abdfb4a699ebb1fd79d852fab",
+      "kind": "infrastructure",
+      "at": "2026-10-24T19:23:12",
+      "reason": "Preparation failed before a model session: 1117: free endpoints unavailable; unchanged job remains queued"
+    },
+    {
+      "key": "release:1792867183318277946",
+      "kind": "released",
+      "at": "2026-10-24T19:39:43",
+      "reason": "usage-limit pause misrecorded as blocked-build"
+    },
+    {
+      "key": "/home/kruzzzzy/.local/share/zene-bunny-fix/qwen/runs/1117.r1:5113311beba94958b26cd5f1f299ab2c",
+      "kind": "implementation",
+      "alias": "1117",
+      "at": "2026-10-24T20:16:05",
+      "model": "gpt-6-luna",
+      "run_dir": "/home/kruzzzzy/.local/share/zene-bunny-fix/qwen/runs/1117.r1",
+      "state": "finished",
+      "session_group": "/home/kruzzzzy/.local/share/zene-bunny-fix/qwen/runs/1117.r1:5113311beba94958b26cd5f1f299ab2c",
+      "cancelled": false,
+      "minutes": 11.5,
+      "head_after": "1d3261b7aa3a447423945cac561c339265023121",
+      "rc": 0,
+      "qwen_verdict": "ALREADY-FIXED"
+    },
+    {
+      "key": "/home/kruzzzzy/.local/share/zene-bunny-fix/qwen/runs/1117.r1/qa-logs",
+      "kind": "review",
+      "alias": "1117",
+      "at": "2026-10-24T20:40:04",
+      "model": "gpt-6-luna",
+      "run_dir": "/home/kruzzzzy/.local/share/zene-bunny-fix/qwen/runs/1117.r1/qa-logs",
+      "state": "finished",
+      "session_group": "/home/kruzzzzy/.local/share/zene-bunny-fix/qwen/runs/1117.r1/qa-logs",
+      "cancelled": false,
+      "minutes": 3.34,
+      "head_after": null,
+      "rc": 0,
+      "qwen_verdict": null
+    }
+  ],
+  "checkpoints": [],
+  "aliases": [
+    "1117"
+  ],
+  "title": "Setting crossfader position and side creates two undo steps",
+  "updated_at": "2026-10-24T20:43:25",
+  "reason": "Released 2026-10-24: blocked by a usage-limit pause, not a build failure (workflow_runtime fix)."
+}

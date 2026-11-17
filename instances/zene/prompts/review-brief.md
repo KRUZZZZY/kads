@@ -1,0 +1,2 @@
+{# D-55: the brief of role `review` (builtin:review). A feature unit gets the feature QA brief, every other unit the QA brief. Both carry the blocking rules, the evidence format, the small-fix and negative-control text inline. The engine appends the answer format to this brief, since this file does not render it. #}
+{% if unit.kind == "feature" %}{% include "prompts/qwen-qa-feature-brief.md" %}{% else %}{% include "prompts/qwen-qa-brief.md" %}{% endif %}

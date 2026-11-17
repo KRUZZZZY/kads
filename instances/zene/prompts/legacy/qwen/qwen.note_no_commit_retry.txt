@@ -1,0 +1,11 @@
+# LEGACY PROMPT qwen.note_no_commit_retry (verbatim copy)
+# source: qwenfix.py:2006-2008
+# builder: fix_one() retry when a session committed nothing (qwenfix.py:2005-2008)
+# dynamic inputs (python names, as they appear as {placeholders} in the body): rc (session exit code), leftovers (uncommitted edits were saved and reverted)
+# output goes to: the committed report
+# receiver: fix-loop builder session
+# composition: a note: concatenation of an f-string, an optional parenthetical and a closing sentence
+# ---- verbatim body follows ----
+                 "notes": f"Your previous session (rc={rc}) ended without committing anything"
+                          + (" (uncommitted edits were saved and reverted)" if leftovers else "")
+                          + ". Finish the procedure this time, including the committed report."}

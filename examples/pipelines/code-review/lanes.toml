@@ -1,0 +1,47 @@
+# lanes.toml: where steps run. A lane is a concurrency container. These lanes have no `runner`:
+# the agents come from the roles a lane serves (DESIGN-ROLES D-39). Each lane names its roles.
+
+[[lane]]
+# Lane name, shown in status views and referenced by pipeline steps that pin a lane.
+name = "scan-lane"
+# Roles this lane serves. The explicit list wins over the legacy `role` field (fix | review),
+# which defaults to fix and is otherwise ignored here.
+roles = ["scan"]
+# Account the lane's sessions run under. Must match the providers of its agents.
+account = "codex"
+# Sessions this lane runs at once.
+max_open = 1
+
+[[lane]]
+name = "triage-lane"
+roles = ["triage"]
+account = "ollama-local"
+max_open = 1
+
+[[lane]]
+name = "fix-lane"
+roles = ["fix"]
+account = "work"
+# Two fixes at once; each one is a duet of Opus and DeepSeek.
+max_open = 2
+# Only units with one of these tiers (from tiers.toml) run on this lane.
+tiers = ["bug-easy", "bug-medium", "bug-hard"]
+
+[[lane]]
+name = "review-lane"
+role = "review"
+roles = ["review"]
+account = "codex"
+max_open = 2
+
+[[lane]]
+name = "integrate-lane"
+roles = ["integrate"]
+account = "work"
+max_open = 1
+
+[[lane]]
+name = "supervise-lane"
+roles = ["supervise"]
+account = "codex"
+max_open = 1

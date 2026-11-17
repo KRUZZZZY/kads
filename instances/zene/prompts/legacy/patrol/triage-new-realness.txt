@@ -1,0 +1,14 @@
+# LEGACY PROMPT patrol.triage-new-realness (verbatim copy)
+# source: triage_new.py:73,784-788
+# builder: inline in triage_pass() at triage_new.py:784-788; posted by OllamaModels.ask (triage_new.py:395, a thin wrapper of classify.post) at triage_new.py:792 with classify.QUESTIONS (see classify-realness). clef_text() (triage_new.py:148-150) strips Luna's own 'difficulty:' line with LUNA_DIFFICULTY_LINE (:73) before the text is sent
+# dynamic inputs (python names, as they appear as {placeholders} in the body): classify.CONTRACTS, revision, path, classify.source_context(source,[f],8000), original (source_context(...,6000) or 'IDENTICAL to current code'), refs, clef_text(f['text'])[:3000]
+# output goes to: classify.disposition(answers) at triage_new.py:793-795 (thresholds under classify-realness); a disposition other than likely_open_bug / needs_context drops the finding (triage_new.py:810-811). Clef answers JSON {answers:{<key>:{noul:<probability 0..1>}}}; score questions answer {score:<index 0..4 into criteria>}; the client raises if the answer keys differ from the question keys
+# receiver: local Clef (clef-flash via Ollama, custom endpoint http://127.0.0.1:11434/v1/systemone); request body {model, state, questions}
+# composition: same state keys as classify-realness; the only difference is that the finding text has Luna's difficulty line removed (Luna's rating must not leak into Clef's)
+# ---- verbatim body follows ----
+LUNA_DIFFICULTY_LINE = re.compile(r"^[ \t]*difficulty:[^\n]*\n?", re.I | re.M)
+        state = {"contracts": classify.CONTRACTS, "current_revision": revision, "file": path,
+                 "current_code": classify.source_context(source, [f], 8000),
+                 "original_code": "IDENTICAL to current code" if original == source else
+                 classify.source_context(original, [f], 6000),
+                 "prior_review_evidence": refs, "finding": clef_text(f["text"])[:3000]}

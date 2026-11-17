@@ -1,0 +1,15 @@
+# LEGACY PROMPT patrol.bug-difficulty-sort (verbatim copy)
+# source: patrol/bug_difficulty_sort.py:39-43 (QUESTION) followed by patrol/bug_difficulty_sort.py:99-100 (criteria A and B of the 'harder' choice question)
+# builder: module constant QUESTION; Comparator.ask(a, b) builds the request at patrol/bug_difficulty_sort.py:96-101; called from Comparator.harder() (patrol/bug_difficulty_sort.py:120,122), from merge_sort/insert
+# dynamic inputs (python names, as they appear as {placeholders} in the body): none in the text; state = {bug_a: text(items[a]), bug_b: text(items[b])} where text() = '<title>. File: <file>. <body without BUG n: prefix>'[:1400] (bug_difficulty_sort.py:82-84)
+# output goes to: Clef question type 'choice' named 'harder'; parser reads answers['harder']['probabilities']['A'] = P(bug_a harder) (bug_difficulty_sort.py:105); sorted into qwen/BUG-RANK.json percentile
+# receiver: local Clef (clef-flash, /v1/systemone)
+# composition: the file body is range 39-43 (QUESTION) followed by range 99-100 (criteria A and B, the two keys of the choice question); presentation order of the pair is a pair-stable random flip
+# ---- verbatim body follows ----
+QUESTION = ("These are two bug reports for a large C++20/Qt digital audio workstation (an LMMS fork with realtime "
+            "audio threads, plug-in hosting, undo, project files and an agent control API). Which bug is MORE "
+            "DIFFICULT to fix correctly: it needs deeper reasoning, realtime/concurrency or audio-DSP correctness, "
+            "changes across several subsystems, or subtle edge cases, so that a weaker coding agent would likely "
+            "fail? Judge the difficulty of a correct fix with a regression test, not the bug's importance.")
+                                         "criteria": {"A": "bug_a is harder to fix correctly",
+                                                      "B": "bug_b is harder to fix correctly"}}}}

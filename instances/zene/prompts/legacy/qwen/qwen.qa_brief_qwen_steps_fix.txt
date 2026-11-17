@@ -1,0 +1,18 @@
+# LEGACY PROMPT qwen.qa_brief_qwen_steps_fix (verbatim copy)
+# source: qwen/qwenfix.py:2789-2798
+# builder: qa_brief_qwen() qwen/qwenfix.py:2788-2798 (steps variable, kind fix)
+# dynamic inputs (python names, as they appear as {placeholders} in the body): logs, wt, a, b, product (list of product files), ROOT
+# output goes to: inserted into qwen.qa_brief_qwen as {steps}
+# receiver: Qwen reviewer
+# composition: python f-string; step 3 is replaced by qwen.qa_brief_qwen_steps_red_proof when the loop already holds a valid mechanical negative-control proof
+# ---- verbatim body follows ----
+        steps = f"""1. Read the diff below against the finding. Read only the surrounding functions you need (fff, path={wt}).
+2. Build the touched targets and the tests, logging to the LOG FOLDER:
+   `cmake --build build --target zene <Tests> > {logs}/build-1.log 2>&1; echo EXIT=$?`, then from build/tests
+   `ctest -R '^<Test>$' --output-on-failure > {logs}/test-green.log 2>&1; echo EXIT=$?` - must PASS.
+3. RED PROOF: `git -C {wt} diff {a[:12]}..{b[:12]} -- {' '.join(product) or '<product files>'} > {logs}/fix.patch && git -C {wt} apply -R {logs}/fix.patch`,
+   rebuild, run the test into {logs}/test-red.log - it must FAIL. Then `git -C {wt} apply {logs}/fix.patch`,
+   rebuild, run again - PASS. Search the logs with the fff grep tool (path = LOG FOLDER).
+4. `python3 {ROOT}/feature_check.py {wt}` (unpiped EXIT). Complexity and file-length are red on the train on purpose;
+   they block only when the table lists an item NEW in a file this change touches.
+5. Go through the checklist, then give the verdict."""

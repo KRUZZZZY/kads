@@ -1,0 +1,1069 @@
+//! Typed configuration for the KADS queue: one struct per TOML file, loaded together and
+//! validated together. Every file is parsed with `deny_unknown_fields`, so a misspelt key is an
+//! error with a file, line and column instead of being silently ignored.
+
+pub mod accounts;
+pub mod agents;
+pub mod edit;
+pub mod lanes;
+pub mod pairings;
+pub mod pipeline;
+pub mod policy;
+pub mod providers;
+pub mod quotas;
+pub mod repo;
+pub mod roles;
+pub mod sandboxes;
+pub mod schedule;
+pub mod stages;
+pub mod tiers;
+pub mod validate;
+pub mod watch;
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use serde::de::DeserializeOwned;
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
+
+pub use accounts::{Account, AccountsFile, BrakePeriod, FailoverEdge};
+pub use agents::{Agent, AgentsFile, Budget, OneOrMany, Subagent, SubagentMode};
+pub use lanes::{Lane, LanesFile, Needs, Runner};
+pub use pairings::{Pairing, PairingsFile, Profile};
+pub use pipeline::{PipelineFile, PipelineHead, StatusMap, Step, StepBudget, Trigger};
+pub use policy::{ActionsCfg, NotifyTarget, Policy, PolicyFile, Scope, NOTIFY_CATEGORIES};
+pub use providers::{BlockWindow, ModelCfg, Price, Provider, ProvidersFile};
+pub use quotas::QuotasFile;
+pub use repo::{BuildPoolCfg, RepoFile};
+pub use roles::{OnInvalid, Role, RoleKind, RoleNeeds, RolesFile, Select, SuperviseCfg};
+pub use sandboxes::{Sandbox, SandboxesFile};
+pub use schedule::{active_pause, ActivePause, JobCfg, PauseTarget, PauseWindow, QuietHours, ScheduleFile};
+pub use stages::{StageCfg, StageNeeds, StagesFile};
+pub use tiers::{Ladders, Tier, TiersFile};
+
+use crate::model::{Effort, LaneRole, StepState, UnitKind, UnitStatus};
+
+/// The config files, in load order. `repo.toml` is required; the rest default when absent.
+pub const FILES: [&str; 10] = [
+    "repo.toml",
+    "lanes.toml",
+    "providers.toml",
+    "accounts.toml",
+    "quotas.toml",
+    "pairings.toml",
+    "tiers.toml",
+    "policy.toml",
+    "stages.toml",
+    "schedule.toml",
+];
+
+/// The roles-model files (DESIGN-ROLES §1). Optional, loaded like [`FILES`] but kept out of it:
+/// `kads init` writes exactly [`FILES`], and a config without these files runs the classic
+/// pipeline (see [`ConfigSet::classic_default`]).
+pub const ROLE_FILES: [&str; 4] = ["agents.toml", "roles.toml", "pipeline.toml", "sandboxes.toml"];
+
+/// The embedded classic roles and pipeline (D-26), used when neither roles.toml nor
+/// pipeline.toml is present.
+const CLASSIC: &str = include_str!("classic.toml");
+
+/// Every file the config set reads, in load order.
+fn all_files() -> impl Iterator<Item = &'static str> {
+    FILES.iter().copied().chain(ROLE_FILES.iter().copied())
+}
+
+/// Shape of classic.toml: roles and pipeline sections in one file.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ClassicDoc {
+    #[serde(default)]
+    role: Vec<Role>,
+    #[serde(default)]
+    pipeline: Option<PipelineHead>,
+    #[serde(default)]
+    trigger: Vec<Trigger>,
+    #[serde(default)]
+    step: Vec<Step>,
+    #[serde(default)]
+    status_map: BTreeMap<String, String>,
+}
+
+/// The classic roles and pipeline from the embedded classic.toml.
+pub fn classic_roles_and_pipeline() -> (RolesFile, PipelineFile) {
+    let doc: ClassicDoc = parse_file("classic.toml", CLASSIC)
+        .unwrap_or_else(|e| panic!("embedded classic.toml must parse: {e}"));
+    (
+        RolesFile { role: doc.role },
+        PipelineFile { pipeline: doc.pipeline, trigger: doc.trigger, step: doc.step, status_map: doc.status_map },
+    )
+}
+
+/// One problem in one config file. `line` and `col` are 1-based; 0 means "no position".
+#[derive(Debug, Clone, PartialEq, thiserror::Error)]
+#[error("{file}:{line}:{col}: {message}")]
+pub struct ConfigError {
+    pub file: String,
+    pub line: usize,
+    pub col: usize,
+    pub message: String,
+}
+
+/// A fully parsed and validated configuration directory.
+/// Where a session's account came from (D-56). Shown by `kads why` and the doctor.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AccountSource {
+    /// The lane's own `account` (lanes.toml).
+    Lane,
+    /// The agent's `account` (agents.toml), or the lane's own runner read as `lane:<name>`.
+    Agent(String),
+    /// The default account of the provider that serves the agent's model. For a pairing, the lead's model.
+    Provider { provider: String, model: String },
+}
+
+impl std::fmt::Display for AccountSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            AccountSource::Lane => write!(f, "lane account"),
+            AccountSource::Agent(agent) => write!(f, "agent {agent}"),
+            AccountSource::Provider { provider, model } => {
+                write!(f, "provider {provider} default for model {model}")
+            }
+        }
+    }
+}
+
+/// A session's account and its source (D-56).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionAccount {
+    pub account: String,
+    pub source: AccountSource,
+}
+
+#[derive(Debug, Clone)]
+pub struct ConfigSet {
+    pub dir: PathBuf,
+    pub repo: RepoFile,
+    pub lanes: LanesFile,
+    pub providers: ProvidersFile,
+    pub accounts: AccountsFile,
+    pub quotas: QuotasFile,
+    pub pairings: PairingsFile,
+    pub tiers: TiersFile,
+    pub policy: PolicyFile,
+    pub stages: StagesFile,
+    pub schedule: ScheduleFile,
+    pub agents: AgentsFile,
+    pub roles: RolesFile,
+    pub pipeline: PipelineFile,
+    pub sandboxes: SandboxesFile,
+    /// True when neither roles.toml nor pipeline.toml exists: `roles` and `pipeline` are then the
+    /// embedded classic set (D-26).
+    pub classic_default: bool,
+    /// File name -> raw text, for each config file that existed. Feeds [`ConfigSet::fingerprint`].
+    pub sources: BTreeMap<String, String>,
+    /// Non-fatal findings from [`validate::validate`], e.g. a tier no enabled lane uses.
+    pub warnings: Vec<String>,
+}
+
+/// Parse one TOML file into `T`. On failure the error carries the position of the offending
+/// byte in `text` (when toml reports one) and toml's own message.
+pub fn parse_file<T: DeserializeOwned>(file: &str, text: &str) -> Result<T, ConfigError> {
+    toml::from_str::<T>(text).map_err(|e| {
+        let (line, col) = match e.span() {
+            Some(span) => line_col(text, span.start),
+            None => (0, 0),
+        };
+        ConfigError { file: file.to_string(), line, col, message: e.message().to_string() }
+    })
+}
+
+/// 1-based (line, column) of a byte offset. Columns count characters.
+fn line_col(text: &str, offset: usize) -> (usize, usize) {
+    let mut off = offset.min(text.len());
+    while !text.is_char_boundary(off) {
+        off -= 1;
+    }
+    let before = &text[..off];
+    let line = before.matches('\n').count() + 1;
+    let line_start = before.rfind('\n').map_or(0, |i| i + 1);
+    let col = before[line_start..].chars().count() + 1;
+    (line, col)
+}
+
+/// 1-based line of the first line of `text` that contains `needle`, or 1 if none does.
+pub fn line_of(text: &str, needle: &str) -> usize {
+    text.lines().position(|l| l.contains(needle)).map_or(1, |i| i + 1)
+}
+
+impl ConfigSet {
+    /// Load every config file from `dir`, then validate the set.
+    pub fn load(dir: &Path) -> Result<ConfigSet, Vec<ConfigError>> {
+        let sources = read_sources(dir)?;
+        from_sources(dir, &sources)
+    }
+
+    /// SHA-256 (hex) over `name\0text\0` for each source, in file-name order. Changes whenever
+    /// any config file's text changes.
+    pub fn fingerprint(&self) -> String {
+        let mut h = Sha256::new();
+        for (name, text) in &self.sources {
+            h.update(name.as_bytes());
+            h.update([0u8]);
+            h.update(text.as_bytes());
+            h.update([0u8]);
+        }
+        format!("{:x}", h.finalize())
+    }
+
+    pub fn lane(&self, name: &str) -> Option<&Lane> {
+        self.lanes.lane.iter().find(|l| l.name == name)
+    }
+
+    pub fn model(&self, id: &str) -> Option<&ModelCfg> {
+        self.providers.model.iter().find(|m| m.id == id)
+    }
+
+    pub fn provider(&self, name: &str) -> Option<&Provider> {
+        self.providers.provider.iter().find(|p| p.name == name)
+    }
+
+    pub fn account(&self, name: &str) -> Option<&Account> {
+        self.accounts.account.iter().find(|a| a.name == name)
+    }
+
+    pub fn pairing(&self, name: &str) -> Option<&Pairing> {
+        self.pairings.pairing.get(name)
+    }
+
+    pub fn profile(&self, name: &str) -> Option<&Profile> {
+        self.pairings.profile.get(name)
+    }
+
+    pub fn tier(&self, name: &str) -> Option<&Tier> {
+        self.tiers.tier.iter().find(|t| t.name == name)
+    }
+
+    pub fn policy_named(&self, name: &str) -> Option<&Policy> {
+        self.policy.policy.iter().find(|p| p.name == name)
+    }
+
+    /// The tiers a lane with `any_tier = true` may take past its tier list (D-49): the `[any_tier]`
+    /// tiers when written, else every tier of kind feature plus the Claude bug tiers.
+    pub fn any_tier_set(&self) -> Vec<String> {
+        if let Some(tiers) = self.policy.any_tier.as_ref().and_then(|a| a.tiers.as_ref()) {
+            return tiers.clone();
+        }
+        let mut out: Vec<String> = self
+            .tiers
+            .tier
+            .iter()
+            .filter(|t| t.kind == UnitKind::Feature)
+            .map(|t| t.name.clone())
+            .collect();
+        for bug in policy::DEFAULT_ANY_TIER_BUGS {
+            if !out.iter().any(|t| t == bug) {
+                out.push((*bug).to_string());
+            }
+        }
+        out
+    }
+
+    /// The models a lane runs, as (side, model id, effort). A `model` runner gives one "solo"
+    /// side. A `pairing` runner gives "lead" and "worker" sides, each resolved through the
+    /// pairing to its profile. Unknown pairing or profile names are skipped.
+    ///
+    /// A lane without a runner (D-39) runs the agents of the roles it serves: each agent's models
+    /// are listed under the agent's name, and each subagent's under `<agent>/<subagent>`. The gates
+    /// that match a lane's providers and accounts read these the same way.
+    pub fn lane_models(&self, lane: &Lane) -> Vec<(String, String, Option<Effort>)> {
+        let Some(runner) = &lane.runner else {
+            let mut out = Vec::new();
+            for role in self.lane_roles(lane).iter().filter_map(|r| self.role(r)) {
+                for name in &role.agents {
+                    let Some(agent) = self.agent_view(name) else { continue };
+                    out.extend(self.runner_sides(name, &agent.runner));
+                    for sub in &agent.subagent {
+                        out.extend(self.runner_sides(&format!("{name}/{}", sub.name), &sub.runner));
+                    }
+                }
+            }
+            return out;
+        };
+        let mut out = Vec::new();
+        if let Some(model) = &runner.model {
+            out.push(("solo".to_string(), model.clone(), runner.effort));
+        }
+        if let Some(pairing) = runner.pairing.as_deref().and_then(|n| self.pairing(n)) {
+            for (side, profile_name) in [("lead", &pairing.lead), ("worker", &pairing.worker)] {
+                if let Some(profile) = self.profile(profile_name) {
+                    out.push((side.to_string(), profile.model.clone(), profile.effort));
+                }
+            }
+        }
+        out
+    }
+
+    /// The models one runner block resolves to, under `side`. Same shape as [`ConfigSet::lane_models`]
+    /// for a lane runner, with the pairing sides named `<side>:lead` and `<side>:worker`.
+    fn runner_sides(&self, side: &str, runner: &Runner) -> Vec<(String, String, Option<Effort>)> {
+        let mut out = Vec::new();
+        if let Some(model) = &runner.model {
+            out.push((side.to_string(), model.clone(), runner.effort));
+        }
+        if let Some(pairing) = runner.pairing.as_deref().and_then(|n| self.pairing(n)) {
+            for (part, profile_name) in [("lead", &pairing.lead), ("worker", &pairing.worker)] {
+                if let Some(profile) = self.profile(profile_name) {
+                    out.push((format!("{side}:{part}"), profile.model.clone(), profile.effort));
+                }
+            }
+        }
+        out
+    }
+
+    /// The provider that serves a model id, if both exist.
+    pub fn model_provider(&self, model_id: &str) -> Option<&Provider> {
+        self.model(model_id).and_then(|m| self.provider(&m.provider))
+    }
+
+    pub fn role(&self, name: &str) -> Option<&Role> {
+        self.roles.role.iter().find(|r| r.name == name)
+    }
+
+    /// The outcomes a role may report (DESIGN-ROLES §4.2). The role's own `outcomes` win. Else the
+    /// `outcome` enum of its output schema, when the schema declares one. Else the kind's defaults.
+    /// A schema that cannot be read or parsed is skipped here; validation reports it.
+    pub fn role_outcomes(&self, role: &Role) -> Vec<String> {
+        if !role.outcomes.is_empty() {
+            return role.outcomes.clone();
+        }
+        if !role.output.is_empty() {
+            let schema = std::fs::read_to_string(self.dir.join(&role.output))
+                .ok()
+                .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok());
+            if let Some(outcomes) = schema.as_ref().and_then(crate::jsonschema::outcome_enum) {
+                return outcomes;
+            }
+        }
+        role.declared_outcomes()
+    }
+
+    /// A declared agent from agents.toml. Use [`ConfigSet::agent_view`] to also resolve
+    /// `pairing:<p>` and `lane:<l>` names.
+    pub fn agent(&self, name: &str) -> Option<&Agent> {
+        self.agents.agent.iter().find(|a| a.name == name)
+    }
+
+    pub fn sandbox(&self, name: &str) -> Option<&Sandbox> {
+        self.sandboxes.sandbox.iter().find(|s| s.name == name)
+    }
+
+    pub fn step(&self, name: &str) -> Option<&Step> {
+        self.pipeline.step.iter().find(|s| s.name == name)
+    }
+
+    /// The agent a role name refers to, in the form the engine uses (DESIGN-ROLES §2.1):
+    /// a declared agent; `pairing:<p>` synthesised as a lead agent with a `partner` subagent; or
+    /// `lane:<l>` synthesised from the lane's own runner (D-28). `None` when nothing matches.
+    pub fn agent_view(&self, name: &str) -> Option<Agent> {
+        if let Some(p) = name.strip_prefix("pairing:") {
+            return self.pairing_agent(name, p);
+        }
+        if let Some(l) = name.strip_prefix("lane:") {
+            let lane = self.lane(l)?;
+            let runner = lane.runner.clone().unwrap_or_default();
+            if let Some(p) = runner.pairing.as_deref() {
+                let mut agent = self.pairing_agent(name, p)?;
+                agent.account = lane.account.clone();
+                return Some(agent);
+            }
+            return Some(Agent {
+                name: name.to_string(),
+                runner,
+                account: lane.account.clone(),
+                ..Agent::default()
+            });
+        }
+        self.agent(name).cloned()
+    }
+
+    /// The account a session of `lane` runs under when the agent `agent` runs it (D-56), and where
+    /// that account came from. Order: the lane's own `account`; else the agent's `account`; else the
+    /// default account of the provider that serves the agent's model (a pairing's lead model).
+    /// `agent` is any name [`ConfigSet::agent_view`] resolves. None means the lane's own runner, the
+    /// implicit agent `lane:<name>`. None: the session runs under no account at all.
+    pub fn resolve_session_account(&self, lane: &Lane, agent: Option<&str>) -> Option<SessionAccount> {
+        if let Some(account) = &lane.account {
+            return Some(SessionAccount { account: account.clone(), source: AccountSource::Lane });
+        }
+        let name = agent.map_or_else(|| format!("lane:{}", lane.name), str::to_string);
+        let view = self.agent_view(&name)?;
+        if let Some(account) = &view.account {
+            return Some(SessionAccount { account: account.clone(), source: AccountSource::Agent(name) });
+        }
+        let model = self.runner_model(&view.runner)?;
+        let provider = self.model_provider(&model)?;
+        let account = provider.default_account.clone()?;
+        Some(SessionAccount {
+            account,
+            source: AccountSource::Provider { provider: provider.name.clone(), model },
+        })
+    }
+
+    /// The account name of [`ConfigSet::resolve_session_account`], without its source.
+    pub fn session_account(&self, lane: &Lane, agent: Option<&str>) -> Option<String> {
+        self.resolve_session_account(lane, agent).map(|r| r.account)
+    }
+
+    /// The model a runner block serves: its `model`, or a pairing's lead model.
+    fn runner_model(&self, runner: &Runner) -> Option<String> {
+        runner.model.clone().or_else(|| {
+            let pairing = self.pairing(runner.pairing.as_deref()?)?;
+            Some(self.profile(&pairing.lead)?.model.clone())
+        })
+    }
+
+    /// The agents a lane's sessions may run as, before a unit is picked (D-56): for each role the
+    /// lane serves, the role's agents, or `lane:<name>` (the lane's own runner) when the role names
+    /// none. Deduplicated, in role order.
+    pub fn lane_agents(&self, lane: &Lane) -> Vec<String> {
+        let own = format!("lane:{}", lane.name);
+        let mut out: Vec<String> = Vec::new();
+        for role in self.lane_roles(lane).iter().filter_map(|r| self.role(r)) {
+            let names = if role.agents.is_empty() { vec![own.clone()] } else { role.agents.clone() };
+            for name in names {
+                if !out.contains(&name) {
+                    out.push(name);
+                }
+            }
+        }
+        if out.is_empty() {
+            out.push(own);
+        }
+        out
+    }
+
+    /// Expand a pairing into a lead agent (the lead profile's model and effort) with one
+    /// `partner` subagent (the worker profile).
+    fn pairing_agent(&self, name: &str, pairing: &str) -> Option<Agent> {
+        let pairing = self.pairing(pairing)?;
+        let lead = self.profile(&pairing.lead)?;
+        let worker = self.profile(&pairing.worker)?;
+        Some(Agent {
+            name: name.to_string(),
+            runner: Runner { pairing: None, model: Some(lead.model.clone()), effort: lead.effort },
+            context_cap: lead.context_cap,
+            max_requests: lead.max_requests,
+            subagent: vec![Subagent {
+                name: "partner".to_string(),
+                runner: Runner { pairing: None, model: Some(worker.model.clone()), effort: worker.effort },
+                prompt: OneOrMany::default(),
+                mode: SubagentMode::Delegate,
+                max_calls: 5,
+                budget: Budget::default(),
+                when: String::new(),
+                tools: Vec::new(),
+            }],
+            ..Agent::default()
+        })
+    }
+
+    /// Roles a lane serves (D-28): its explicit `roles`, else every role of kind `work` for a
+    /// `role = "fix"` lane or of kind `review` for a `role = "review"` lane.
+    pub fn lane_roles(&self, lane: &Lane) -> Vec<String> {
+        if let Some(explicit) = &lane.roles {
+            return explicit.clone();
+        }
+        let kind = match lane.role {
+            LaneRole::Fix => RoleKind::Work,
+            LaneRole::Review => RoleKind::Review,
+        };
+        self.roles.role.iter().filter(|r| r.kind == kind).map(|r| r.name.clone()).collect()
+    }
+
+    /// Steps a lane serves: steps whose role the lane serves and whose `lane` pin, if any, is
+    /// this lane.
+    pub fn lane_steps(&self, lane: &Lane) -> Vec<String> {
+        let roles = self.lane_roles(lane);
+        self.pipeline
+            .step
+            .iter()
+            .filter(|s| roles.contains(&s.role) && (s.lane.is_none() || s.lane.as_deref() == Some(lane.name.as_str())))
+            .map(|s| s.name.clone())
+            .collect()
+    }
+
+    /// The pipeline's status map as typed pairs. Entries that do not parse are skipped here;
+    /// [`validate::validate`] reports them at load, so a loaded set has none.
+    pub fn status_map(&self) -> StatusMap {
+        let entries = self
+            .pipeline
+            .status_map
+            .iter()
+            .filter_map(|(k, v)| StatusMap::parse_entry(k, v).ok())
+            .collect();
+        StatusMap::from_entries(entries)
+    }
+
+    /// The `(step, state)` a classic unit status sits at, through the pipeline's status map.
+    pub fn unit_position(&self, status: UnitStatus) -> Option<(String, StepState)> {
+        self.status_map().position(status)
+    }
+}
+
+/// Read every existing config file in `dir` (absent files are skipped). Any file that exists
+/// but cannot be read is reported as a [`ConfigError`] with line 0.
+pub(crate) fn read_sources(dir: &Path) -> Result<BTreeMap<String, String>, Vec<ConfigError>> {
+    let mut sources = BTreeMap::new();
+    let mut read_errors = Vec::new();
+    for name in all_files() {
+        match std::fs::read_to_string(dir.join(name)) {
+            Ok(text) => {
+                sources.insert(name.to_string(), text);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => read_errors.push(ConfigError {
+                file: name.to_string(),
+                line: 0,
+                col: 0,
+                message: format!("cannot read: {e}"),
+            }),
+        }
+    }
+    if read_errors.is_empty() {
+        Ok(sources)
+    } else {
+        Err(read_errors)
+    }
+}
+
+/// Parse and validate a config set from in-memory text. Keys of `sources` that are not in
+/// [`FILES`] are ignored. Every parse error in every file is returned, not just the first.
+pub fn from_sources(dir: &Path, sources: &BTreeMap<String, String>) -> Result<ConfigSet, Vec<ConfigError>> {
+    let sources: BTreeMap<String, String> = sources
+        .iter()
+        .filter(|(k, _)| all_files().any(|f| f == k.as_str()))
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    let mut errs = Vec::new();
+
+    let repo: RepoFile = if sources.contains_key("repo.toml") {
+        take(&sources, "repo.toml", &mut errs)
+    } else {
+        errs.push(ConfigError {
+            file: "repo.toml".to_string(),
+            line: 0,
+            col: 0,
+            message: "missing (run `kads init`)".to_string(),
+        });
+        RepoFile::default()
+    };
+    let lanes = take(&sources, "lanes.toml", &mut errs);
+    let providers = take(&sources, "providers.toml", &mut errs);
+    let accounts = take(&sources, "accounts.toml", &mut errs);
+    let quotas = take(&sources, "quotas.toml", &mut errs);
+    let pairings = take(&sources, "pairings.toml", &mut errs);
+    let tiers = take(&sources, "tiers.toml", &mut errs);
+    let policy = take(&sources, "policy.toml", &mut errs);
+    let stages = take(&sources, "stages.toml", &mut errs);
+    let schedule = take(&sources, "schedule.toml", &mut errs);
+    let agents = take(&sources, "agents.toml", &mut errs);
+    let sandboxes = take(&sources, "sandboxes.toml", &mut errs);
+
+    // roles.toml and pipeline.toml are a pair. Neither present means the classic pipeline.
+    let has_roles = sources.contains_key("roles.toml");
+    let has_pipeline = sources.contains_key("pipeline.toml");
+    let classic_default = !has_roles && !has_pipeline;
+    if has_roles != has_pipeline {
+        let file = if has_roles { "roles.toml" } else { "pipeline.toml" };
+        errs.push(ConfigError {
+            file: file.to_string(),
+            line: 0,
+            col: 0,
+            message: "roles.toml and pipeline.toml must be provided together".to_string(),
+        });
+    }
+    let (roles, pipeline) = if classic_default {
+        classic_roles_and_pipeline()
+    } else {
+        (take(&sources, "roles.toml", &mut errs), take(&sources, "pipeline.toml", &mut errs))
+    };
+    if !errs.is_empty() {
+        return Err(errs);
+    }
+
+    let mut set = ConfigSet {
+        dir: dir.to_path_buf(),
+        repo,
+        lanes,
+        providers,
+        accounts,
+        quotas,
+        pairings,
+        tiers,
+        policy,
+        stages,
+        schedule,
+        agents,
+        roles,
+        pipeline,
+        sandboxes,
+        classic_default,
+        sources,
+        warnings: Vec::new(),
+    };
+    set.warnings = validate::validate(&set)?;
+    Ok(set)
+}
+
+/// Parse one optional file. Absent means the type's default; a parse error is recorded and the
+/// default is returned so that the remaining files are still checked.
+fn take<T: DeserializeOwned + Default>(
+    sources: &BTreeMap<String, String>,
+    file: &str,
+    errs: &mut Vec<ConfigError>,
+) -> T {
+    match sources.get(file) {
+        None => T::default(),
+        Some(text) => parse_file(file, text).unwrap_or_else(|e| {
+            errs.push(e);
+            T::default()
+        }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{LaneKind, LaneRole, OnStale};
+    use crate::config::policy::LaneView;
+
+    const REPO: &str = "[repo]\nname = \"x\"\npath = \"/tmp/x\"\n";
+    /// One fake provider serving models `m`, `gpt-x` and `deepseek-y`, so lanes validate.
+    const FAKE_PROVIDERS: &str = "\
+[[provider]]
+name = \"fake\"
+adapter = \"fake\"
+
+[[model]]
+id = \"m\"
+provider = \"fake\"
+
+[[model]]
+id = \"gpt-x\"
+provider = \"fake\"
+
+[[model]]
+id = \"deepseek-y\"
+provider = \"fake\"
+";
+    /// A pairing `p` (lead `p-lead`, worker `p-worker`) over model `m`.
+    const FAKE_PAIRINGS: &str = "\
+[profile.p-lead]
+model = \"m\"
+
+[profile.p-worker]
+model = \"m\"
+
+[pairing.p]
+lead = \"p-lead\"
+worker = \"p-worker\"
+";
+
+    fn src(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
+        pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+    }
+
+    fn dir() -> &'static Path {
+        Path::new(".")
+    }
+
+    #[test]
+    fn minimal_repo_loads_and_everything_else_is_default() {
+        let set = from_sources(dir(), &src(&[("repo.toml", REPO)])).unwrap();
+        assert_eq!(set.repo.repo.name, "x");
+        assert_eq!(set.repo.repo.path, "/tmp/x");
+        assert_eq!(set.repo.repo.base_branch, "main");
+        assert_eq!(set.repo.repo.fix_base, "");
+        assert_eq!(set.repo.repo.upstream_base, None);
+        assert_eq!(set.repo.branches, repo::Branches::default());
+        assert_eq!(set.repo.branches.bug, "bugs/kads-{id}");
+        assert_eq!(set.repo.commands, repo::Commands::default());
+        assert!(set.repo.gate.is_empty());
+        assert_eq!(set.repo.rules, repo::Rules::default());
+        assert_eq!(set.repo.product, repo::Product::default());
+        assert_eq!(set.repo.negctl, repo::NegctlCfg::default());
+        assert_eq!(set.repo.negctl.product_globs, vec!["**/*".to_string()]);
+        assert_eq!(set.repo.train, repo::TrainCfg::default());
+        assert_eq!(set.repo.train.max_merges, 40);
+        assert_eq!(set.repo.resources, repo::Resources::default());
+        assert_eq!(set.repo.paths, repo::Paths::default());
+        assert_eq!(set.repo.report, repo::ReportCfg::default());
+        assert_eq!(set.repo.report.dir, "docs/kads-reports");
+        assert_eq!(set.lanes, LanesFile::default());
+        assert_eq!(set.providers, ProvidersFile::default());
+        assert_eq!(set.accounts, AccountsFile::default());
+        assert_eq!(set.quotas, QuotasFile::default());
+        assert_eq!(set.pairings, PairingsFile::default());
+        assert_eq!(set.tiers, TiersFile::default());
+        assert_eq!(set.policy, PolicyFile::default());
+        assert_eq!(set.stages, StagesFile::default());
+        assert_eq!(set.schedule, ScheduleFile::default());
+        assert_eq!(set.policy.global.max_concurrent, 5);
+        assert_eq!(set.quotas.defaults.on_stale, OnStale::AssumeLimited);
+        assert_eq!(set.sources.len(), 1);
+    }
+
+    #[test]
+    fn lane_defaults_hold() {
+        let lanes = "[[lane]]\nname = \"f1\"\nrunner = { pairing = \"p\" }\nslot_group = \"medium\"\n";
+        let set = from_sources(
+            dir(),
+            &src(&[
+                ("repo.toml", REPO),
+                ("lanes.toml", lanes),
+                ("providers.toml", FAKE_PROVIDERS),
+                ("pairings.toml", FAKE_PAIRINGS),
+            ]),
+        )
+        .unwrap();
+        let lane = set.lane("f1").unwrap();
+        assert!(lane.enabled);
+        assert_eq!(lane.max_open, 1);
+        assert!(!lane.holds_slot_in_review);
+        assert_eq!(lane.needs.ram_gb, 3.0);
+        assert_eq!(lane.needs.disk_gb, 0.0);
+        assert_eq!(lane.kind, LaneKind::Any);
+        assert_eq!(lane.role, LaneRole::Fix);
+        assert_eq!(lane.priority, 50);
+        assert_eq!(lane.slot_group, "medium");
+        let runner = lane.runner.as_ref().expect("lane runner");
+        assert_eq!(runner.pairing.as_deref(), Some("p"));
+        assert_eq!(runner.model, None);
+    }
+
+    #[test]
+    fn unknown_key_is_an_error_with_its_line() {
+        let lanes = "[[lane]]\nname = \"a\"\nrunner = { model = \"m\" }\nbogus = 1\n";
+        let errs = from_sources(dir(), &src(&[("repo.toml", REPO), ("lanes.toml", lanes)])).unwrap_err();
+        assert_eq!(errs.len(), 1, "{errs:?}");
+        assert_eq!(errs[0].file, "lanes.toml");
+        assert_eq!(errs[0].line, 4, "{errs:?}");
+        assert!(errs[0].message.contains("bogus"), "{errs:?}");
+    }
+
+    #[test]
+    fn syntax_errors_in_two_files_are_both_reported() {
+        let policy = "[[policy]\nname = \"x\"\n";
+        let tiers = "[[tier]\nname = \"t\"\n";
+        let errs = from_sources(
+            dir(),
+            &src(&[("repo.toml", REPO), ("policy.toml", policy), ("tiers.toml", tiers)]),
+        )
+        .unwrap_err();
+        assert_eq!(errs.len(), 2, "{errs:?}");
+        let files: Vec<&str> = errs.iter().map(|e| e.file.as_str()).collect();
+        assert!(files.contains(&"policy.toml"), "{errs:?}");
+        assert!(files.contains(&"tiers.toml"), "{errs:?}");
+        assert!(errs.iter().all(|e| e.line >= 1), "{errs:?}");
+    }
+
+    #[test]
+    fn missing_repo_toml_is_reported() {
+        let errs = from_sources(dir(), &src(&[])).unwrap_err();
+        assert_eq!(
+            errs,
+            vec![ConfigError {
+                file: "repo.toml".into(),
+                line: 0,
+                col: 0,
+                message: "missing (run `kads init`)".into(),
+            }]
+        );
+    }
+
+    #[test]
+    fn lane_models_resolves_pairing_and_solo() {
+        let pairings = "\
+[profile.lead-m]
+model = \"gpt-x\"
+effort = \"high\"
+
+[profile.worker-m]
+model = \"deepseek-y\"
+
+[pairing.p]
+lead = \"lead-m\"
+worker = \"worker-m\"
+";
+        let lanes = "\
+[[lane]]
+name = \"duet\"
+runner = { pairing = \"p\" }
+
+[[lane]]
+name = \"solo\"
+runner = { model = \"m\", effort = \"low\" }
+";
+        let providers = "\
+[[provider]]
+name = \"fake\"
+adapter = \"fake\"
+
+[[model]]
+id = \"gpt-x\"
+provider = \"fake\"
+
+[[model]]
+id = \"deepseek-y\"
+provider = \"fake\"
+
+[[model]]
+id = \"m\"
+provider = \"fake\"
+";
+        let mut set = from_sources(
+            dir(),
+            &src(&[
+                ("repo.toml", REPO),
+                ("pairings.toml", pairings),
+                ("providers.toml", providers),
+                ("lanes.toml", lanes),
+            ]),
+        )
+        .unwrap();
+        // A lane whose pairing does not exist is rejected by validation, so it is added after
+        // loading; lane_models must still return nothing for it.
+        set.lanes.lane.push(Lane {
+            name: "lost".into(),
+            runner: Some(Runner { pairing: Some("nope".into()), ..Runner::default() }),
+            ..Lane::default()
+        });
+        assert_eq!(
+            set.lane_models(set.lane("duet").unwrap()),
+            vec![
+                ("lead".to_string(), "gpt-x".to_string(), Some(Effort::High)),
+                ("worker".to_string(), "deepseek-y".to_string(), None),
+            ]
+        );
+        assert_eq!(
+            set.lane_models(set.lane("solo").unwrap()),
+            vec![("solo".to_string(), "m".to_string(), Some(Effort::Low))]
+        );
+        assert!(set.lane_models(set.lane("lost").unwrap()).is_empty());
+    }
+
+    #[test]
+    fn scope_truth_table() {
+        let tiers = vec!["medium".to_string()];
+        let flags = vec!["x".to_string()];
+        let lane = LaneView {
+            name: "f1",
+            kind: LaneKind::Feature,
+            role: LaneRole::Fix,
+            tiers: &tiers,
+            providers: vec!["claude".to_string()],
+            flags: &flags,
+            account: Some("work"),
+        };
+        let scope = |f: &dyn Fn(&mut Scope)| {
+            let mut s = Scope::default();
+            f(&mut s);
+            s
+        };
+        let empty = Scope::default();
+        assert!(empty.is_empty());
+        assert!(empty.matches_all(&lane), "empty scope matches every lane");
+        assert!(!empty.matches_any(&lane), "empty scope matches nothing with any");
+
+        // (scope, expected matches_all, expected matches_any)
+        let cases: Vec<(Scope, bool, bool)> = vec![
+            (scope(&|s| s.kinds = vec![LaneKind::Feature]), true, true),
+            (scope(&|s| s.kinds = vec![LaneKind::Bug]), false, false),
+            (scope(&|s| s.tiers = vec!["medium".into()]), true, true),
+            (scope(&|s| s.tiers = vec!["high".into()]), false, false),
+            (scope(&|s| s.providers = vec!["claude".into()]), true, true),
+            (scope(&|s| s.flags = vec!["x".into()]), true, true),
+            (scope(&|s| s.lanes = vec!["zz".into()]), false, false),
+            (scope(&|s| s.lanes = vec!["f1".into()]), true, true),
+            (scope(&|s| s.accounts = vec!["work".into()]), true, true),
+            (scope(&|s| s.accounts = vec!["spare".into()]), false, false),
+            // Mixed: one dimension hits, one misses.
+            (scope(&|s| { s.kinds = vec![LaneKind::Feature]; s.roles = vec![LaneRole::Review]; }), false, true),
+            (scope(&|s| { s.kinds = vec![LaneKind::Bug]; s.tiers = vec!["medium".into()]; }), false, true),
+            (scope(&|s| { s.roles = vec![LaneRole::Review]; s.accounts = vec!["spare".into()]; }), false, false),
+            (scope(&|s| { s.providers = vec!["claude".into()]; s.flags = vec!["x".into()]; }), true, true),
+        ];
+        for (i, (s, all, any)) in cases.iter().enumerate() {
+            assert_eq!(s.matches_all(&lane), *all, "case {i} matches_all: {s:?}");
+            assert_eq!(s.matches_any(&lane), *any, "case {i} matches_any: {s:?}");
+        }
+    }
+
+    #[test]
+    fn fingerprint_changes_when_one_source_changes() {
+        let a = from_sources(dir(), &src(&[("repo.toml", REPO), ("providers.toml", FAKE_PROVIDERS)])).unwrap();
+        let same = from_sources(dir(), &src(&[("repo.toml", REPO), ("providers.toml", FAKE_PROVIDERS)])).unwrap();
+        let changed = from_sources(
+            dir(),
+            &src(&[
+                ("repo.toml", REPO),
+                ("providers.toml", FAKE_PROVIDERS),
+                ("lanes.toml", "[[lane]]\nname = \"a\"\nrunner = { model = \"m\" }\n"),
+            ]),
+        )
+        .unwrap();
+        assert_eq!(a.fingerprint(), same.fingerprint());
+        assert_ne!(a.fingerprint(), changed.fingerprint());
+        assert_eq!(a.fingerprint().len(), 64);
+    }
+
+    #[test]
+    fn small_helpers() {
+        assert_eq!(line_of("a\nb\nc", "c"), 3);
+        assert_eq!(line_of("a\nb", "zzz"), 1);
+        assert_eq!(line_col("ab\ncd", 4), (2, 2));
+    }
+
+    /// A repo, one fake model and one pairing, enough for the roles model to validate.
+    const ROLE_BASE: &[(&str, &str)] = &[("repo.toml", REPO), ("providers.toml", FAKE_PROVIDERS), ("pairings.toml", FAKE_PAIRINGS)];
+
+    fn with(extra: &[(&str, &str)]) -> BTreeMap<String, String> {
+        let mut m = src(ROLE_BASE);
+        m.extend(src(extra));
+        m
+    }
+
+    #[test]
+    fn no_role_files_means_the_classic_pipeline() {
+        let set = from_sources(dir(), &src(&[("repo.toml", REPO)])).unwrap();
+        assert!(set.classic_default);
+        let steps: Vec<&str> = set.pipeline.step.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(steps, ["fix", "review", "integrate"]);
+        assert_eq!(set.pipeline.pipeline.as_ref().map(|h| h.name.as_str()), Some("classic"));
+        assert_eq!(set.pipeline.pipeline.as_ref().map(|h| h.entry.clone()), Some(vec!["fix".to_string()]));
+        assert_eq!(set.role("fix").map(|r| r.engine.as_str()), Some("builtin:fix"));
+        assert_eq!(set.role("integrate").map(|r| r.engine.as_str()), Some("internal:train"));
+        // Role files are not in the fingerprinted FILES list, so the classic set stays sourceless.
+        assert!(!set.sources.contains_key("roles.toml"));
+        assert!(set.agents.agent.is_empty() && set.sandboxes.sandbox.is_empty());
+    }
+
+    #[test]
+    fn classic_status_map_matches_d27() {
+        let set = from_sources(dir(), &src(&[("repo.toml", REPO)])).unwrap();
+        let map = set.status_map();
+        assert_eq!(map.position(UnitStatus::InQa), Some(("review".to_string(), StepState::Waiting)));
+        assert_eq!(map.position(UnitStatus::Fixing), Some(("fix".to_string(), StepState::Running)));
+        assert_eq!(map.position(UnitStatus::Queued), Some(("fix".to_string(), StepState::Waiting)));
+        assert_eq!(map.position(UnitStatus::Integrated), Some(("complete".to_string(), StepState::Done)));
+        assert_eq!(map.position(UnitStatus::Held), Some(("hold".to_string(), StepState::Held)));
+        assert_eq!(map.position(UnitStatus::DriverError), Some(("fail".to_string(), StepState::Failed)));
+        assert_eq!(map.position(UnitStatus::Dropped), Some(("drop".to_string(), StepState::Dropped)));
+        assert_eq!(map.status_for("review", StepState::Running), Some(UnitStatus::Reviewing));
+        assert_eq!(map.entries().len(), UnitStatus::ALL.len(), "every classic status is mapped");
+        assert_eq!(set.unit_position(UnitStatus::Accepted), Some(("integrate".to_string(), StepState::Waiting)));
+    }
+
+    #[test]
+    fn only_one_of_roles_and_pipeline_is_an_error() {
+        let roles_only = from_sources(dir(), &src(&[("repo.toml", REPO), ("roles.toml", "")])).unwrap_err();
+        assert_eq!(roles_only.len(), 1, "{roles_only:?}");
+        assert_eq!(roles_only[0].file, "roles.toml");
+        assert_eq!(roles_only[0].message, "roles.toml and pipeline.toml must be provided together");
+
+        let pipeline_only = from_sources(dir(), &src(&[("repo.toml", REPO), ("pipeline.toml", "")])).unwrap_err();
+        assert_eq!(pipeline_only.len(), 1, "{pipeline_only:?}");
+        assert_eq!(pipeline_only[0].file, "pipeline.toml");
+    }
+
+    #[test]
+    fn explicit_roles_and_pipeline_replace_the_classic_set() {
+        let roles = "[[role]]\nname = \"scan\"\nkind = \"scan\"\nengine = \"command\"\ncommand = [\"scan.sh\"]\n";
+        let pipeline = "[pipeline]\nname = \"p\"\nentry = [\"scan\"]\n\n[[step]]\nname = \"scan\"\nrole = \"scan\"\nnext = { done = \"complete\", empty = \"complete\" }\n";
+        let set = from_sources(dir(), &src(&[("repo.toml", REPO), ("roles.toml", roles), ("pipeline.toml", pipeline)]))
+            .unwrap();
+        assert!(!set.classic_default);
+        assert!(set.role("fix").is_none());
+        assert_eq!(set.pipeline.step.len(), 1);
+        assert_eq!(set.sources.get("roles.toml").map(String::as_str), Some(roles));
+    }
+
+    #[test]
+    fn lane_translation_uses_legacy_role_when_roles_is_absent() {
+        let set = from_sources(dir(), &src(&[("repo.toml", REPO)])).unwrap();
+        let review = Lane { name: "r".into(), role: LaneRole::Review, ..Lane::default() };
+        let fix = Lane { name: "f".into(), role: LaneRole::Fix, ..Lane::default() };
+        assert_eq!(set.lane_roles(&review), vec!["review".to_string()]);
+        assert_eq!(set.lane_roles(&fix), vec!["fix".to_string()]);
+        assert_eq!(set.lane_steps(&review), vec!["review".to_string()]);
+        assert_eq!(set.lane_steps(&fix), vec!["fix".to_string()]);
+    }
+
+    #[test]
+    fn explicit_lane_roles_override_the_legacy_role() {
+        let set = from_sources(dir(), &src(&[("repo.toml", REPO)])).unwrap();
+        let lane = Lane { name: "x".into(), role: LaneRole::Review, roles: Some(vec!["integrate".into()]), ..Lane::default() };
+        assert_eq!(set.lane_roles(&lane), vec!["integrate".to_string()]);
+        assert_eq!(set.lane_steps(&lane), vec!["integrate".to_string()]);
+    }
+
+    #[test]
+    fn lane_steps_respects_a_step_pin() {
+        let roles = "[[role]]\nname = \"w\"\nkind = \"work\"\n";
+        let pipeline = "\
+[pipeline]
+name = \"p\"
+entry = [\"a\", \"b\"]
+
+[[step]]
+name = \"a\"
+role = \"w\"
+lane = \"pinned\"
+next = { pass = \"b\", fail = \"b\", escalate = \"b\", hold = \"b\" }
+
+[[step]]
+name = \"b\"
+role = \"w\"
+next = { pass = \"complete\", fail = \"complete\", escalate = \"complete\", hold = \"complete\" }
+";
+        let lanes = "[[lane]]\nname = \"pinned\"\nrunner = { model = \"m\" }\n";
+        let set = from_sources(
+            dir(),
+            &with(&[("roles.toml", roles), ("pipeline.toml", pipeline), ("lanes.toml", lanes)]),
+        )
+        .unwrap();
+        let other = Lane { name: "other".into(), ..Lane::default() };
+        let pinned = Lane { name: "pinned".into(), ..Lane::default() };
+        assert_eq!(set.lane_steps(&other), vec!["b".to_string()]);
+        assert_eq!(set.lane_steps(&pinned), vec!["a".to_string(), "b".to_string()]);
+    }
+
+    #[test]
+    fn agent_view_expands_a_pairing_into_a_partner_subagent() {
+        let set = from_sources(dir(), &with(&[])).unwrap();
+        let agent = set.agent_view("pairing:p").expect("pairing resolves");
+        assert_eq!(agent.name, "pairing:p");
+        assert_eq!(agent.runner.model.as_deref(), Some("m"));
+        assert_eq!(agent.runner.pairing, None);
+        assert_eq!(agent.subagent.len(), 1);
+        let partner = &agent.subagent[0];
+        assert_eq!(partner.name, "partner");
+        assert_eq!(partner.runner.model.as_deref(), Some("m"));
+        assert_eq!(partner.mode, SubagentMode::Delegate);
+        assert_eq!(partner.max_calls, 5);
+        assert!(set.agent_view("pairing:missing").is_none());
+    }
+
+    #[test]
+    fn agent_view_resolves_declared_and_lane_agents() {
+        let agents = "[[agent]]\nname = \"lead\"\nrunner = { model = \"m\" }\n";
+        let lanes = "[[lane]]\nname = \"f1\"\nrunner = { model = \"m\", effort = \"low\" }\n";
+        let set = from_sources(dir(), &with(&[("agents.toml", agents), ("lanes.toml", lanes)])).unwrap();
+        assert_eq!(set.agent_view("lead").unwrap().runner.model.as_deref(), Some("m"));
+        let lane_agent = set.agent_view("lane:f1").unwrap();
+        assert_eq!(lane_agent.runner.effort, Some(Effort::Low));
+        assert!(lane_agent.subagent.is_empty());
+        assert!(set.agent_view("lane:nope").is_none());
+        assert!(set.agent_view("nobody").is_none());
+    }
+}

@@ -1,0 +1,5 @@
+{# PORT qwen.qa_unfounded_note from prompts/legacy/qwen/qwen.qa_unfounded_note.txt #}
+{# NOTE written into the QA record when a second rejection also names no evidenced failure and the work is accepted (ACCEPT-NOTE); reaches a model only as a 'non-blocking note' in later notes #}
+{# PORT-GAP: rec['qa_unfounded'] (set by the loop when the first rejection had no evidenced blocking entry) is read from unit.data.qa_unfounded.{verdict,summary}; not a prior.review field because it is loop state #}
+{# PORT-GAP: the second review's verdict and summary are read from prior.review #}
+{% set ur = prior.review if prior.review is defined else {} %}{% if unit.data.qa_unfounded is defined and unit.data.qa_unfounded %}(a {% if unit.data.qa_unfounded.verdict is defined %}{{ unit.data.qa_unfounded.verdict }}{% endif %} and then a {% if ur.verdict is defined %}{{ ur.verdict }}{% endif %} named no evidenced failure; accepted under the owner's rule) {% if ur.summary is defined %}{{ ur.summary }}{% endif %}{% endif %}

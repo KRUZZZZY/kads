@@ -1,0 +1,25 @@
+# LEGACY PROMPT qwen.review_hooks_author_note (verbatim copy)
+# source: review_hooks.py:44-60
+# builder: review_hooks.author_note(wt, base, folder, unit) (review_hooks.py:41-60), called from fix_one qwenfix.py:1694; appended to the brief at qwenfix.py:1740 (opencode resume brief) and qwenfix.py:1783 (every brief)
+# dynamic inputs (python names, as they appear as {placeholders} in the body): folder (run_dir/workflow-evidence), command (shlex.join of 'python3 <ROOT>/workflow_capture.py init <folder> --repo <wt> --base <base> --label <unit>'), ROOT
+# output goes to: the model reads it; no parser (workflow_capture.py records an evidence bundle)
+# receiver: fix-loop builder session (Qwen via mcode, OpenCode free models, Claude lane via haiku-exec, or Luna), one fresh session per fix round (both bugs and features; advisory)
+# composition: an f-string that starts with a newline; the body here starts at the f-string line 44. Appended to {brief} after all other parts
+# ---- verbatim body follows ----
+    return f"""
+## Reachable workflow proof and prevention
+Read the program's plans/REVIEW-EVIDENCE.md. For the affected behaviour, map user intent to
+the real widget/command, state transition and observable assertion. Reuse the existing Qt
+or control harness. A handler call does not prove GUI wiring; a screenshot does not prove
+audio correctness, undo or realtime safety. Use artifacts appropriate to the claim.
+After your final source changes are committed, you can capture a reusable evidence bundle
+outside git at {folder}. Start with `{command}` (add --build and --binary for the actual
+build inputs), then use `python3 {ROOT / 'workflow_capture.py'} --help` and its record/run
+commands. Preserve raw logs, unpiped exit codes and limitations; use a fresh bundle if
+source/build inputs change. Keep the existing red/green proof and independent QA.
+For a confirmed correction, inspect sibling paths and record the narrow prevention:
+existing/new API, regression or static check with controls, or a concrete follow-up.
+Do not invent a global ban or expand the fix to implement unrelated prevention work.
+The bundle is advisory: absent historical evidence or report wording alone is not a new
+pre-submit failure or rework category. Integrity of a file is not semantic proof.
+"""

@@ -1,0 +1,9 @@
+# LEGACY PROMPT qwen.feature_brief_packet (verbatim copy)
+# source: qwenfix.py:1359-1359
+# builder: feature_brief() packet scoping override (qwenfix.py:1358-1359)
+# dynamic inputs (python names, as they appear as {placeholders} in the body): json.dumps(packet, indent=1) [the prepared task packet: feature_ladder.read(item[task_packet]) or feature_ladder.packet_for(...)]
+# output goes to: the model reads it; no parser
+# receiver: fix-loop builder session (Qwen via mcode, OpenCode free models, Claude lane via haiku-exec, or Luna), one fresh session per fix round (feature units with a prepared task packet; the packet was written by a read-only Luna preparer, see commit f4ae6a7)
+# composition: replaces {scoping} entirely (stage note and scoping brief are dropped) when a packet exists. The statement's Python line is one concatenation: '\n## Verified prepared task ...\n' + json + '\nThe preparer is ...'
+# ---- verbatim body follows ----
+        scoping = "\n## Verified prepared task and immutable QA requirements\n" + json.dumps(packet, indent=1) + "\nThe preparer is a small read-only model. Resolve its questions from the product specification and existing contracts; do not invent missing requirements. Its uncertainty is not a failure verdict. Report a precise BLOCKED only if the required outcome truly cannot be established. You own the implementation design.\n"

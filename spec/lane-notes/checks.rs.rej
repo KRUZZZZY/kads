@@ -1,0 +1,113 @@
+--- crates/kads-job/src/checks.rs	2026-11-17 02:05:29.370307999 +0000
++++ crates/kads-job/src/checks.rs	2026-11-17 02:40:09.405066155 +0000
+@@ -562,11 +564,110 @@
+     pub test_globs: &'a [String],
+     pub product_globs: &'a [String],
+     pub not_product_globs: &'a [String],
++    /// `[[negctl.submit_rule]]` pattern rules. Empty: no pattern rows.
++    pub submit_rules: &'a [SubmitRule],
+     pub external_command: &'a str,
+     pub run_dir: &'a Path,
+     pub timeout: Duration,
+ }
+ 
++/// Added lines of a diff: `{file: [(hunk function context, added line)]}`.
++pub type AddedLines = BTreeMap<String, Vec<(String, String)>>;
++
++/// Parses a -U0 diff into the added lines of each file, each with its hunk's function context
++/// (the text after the second `@@`). PY `submit_check.added_by_file`.
++pub fn added_by_file(diff: &str) -> AddedLines {
++    let mut out: AddedLines = BTreeMap::new();
++    let mut cur: Option<String> = None;
++    let mut ctx = String::new();
++    for l in diff.lines() {
++        if let Some(f) = l.strip_prefix("+++ b/") {
++            cur = Some(f.to_string());
++        } else if l.starts_with("@@") {
++            ctx = l.rsplit("@@").next().unwrap_or("").trim().to_string();
++        } else if let Some(f) = cur.as_ref().filter(|_| l.starts_with('+') && !l.starts_with("+++")) {
++            out.entry(f.clone()).or_default().push((ctx.clone(), l[1..].to_string()));
++        }
++    }
++    out
++}
++
++/// Whether `rule` reads the added lines of `file`: its `files` globs, or every file when none are set.
++fn rule_reads(rule: &SubmitRule, file: &str) -> bool {
++    rule.files.is_empty() || any_match(&rule.files, file)
++}
++
++fn truncate_chars(s: &str, n: usize) -> String {
++    s.chars().take(n).collect()
++}
++
++/// The added lines (in the rule's files) that match the rule's line pattern, with the hunk context
++/// filter and the comment filter applied. Each hit is `file [context]: line`. Errors on a bad pattern.
++pub fn rule_hits(rule: &SubmitRule, added: &AddedLines) -> Result<Vec<String>, String> {
++    let line = Regex::new(&rule.line).map_err(|e| format!("rule {}: bad line pattern: {e}", rule.name))?;
++    let context = match rule.context.trim() {
++        "" => None,
++        pat => Some(Regex::new(pat).map_err(|e| format!("rule {}: bad context pattern: {e}", rule.name))?),
++    };
++    let mut hits = Vec::new();
++    for (file, lines) in added.iter().filter(|(f, _)| rule_reads(rule, f)) {
++        for (ctx, text) in lines {
++            let t = text.trim();
++            if !rule.include_comments && (t.starts_with("//") || t.starts_with('*') || t.starts_with("/*")) {
++                continue;
++            }
++            if context.as_ref().is_some_and(|c| !c.is_match(ctx)) {
++                continue;
++            }
++            if line.is_match(t) {
++                hits.push(format!("{file} [{}]: {}", truncate_chars(ctx, 50), truncate_chars(t, 70)));
++            }
++        }
++    }
++    Ok(hits)
++}
++
++/// The pattern rule rows of a submit check (PY `submit_check.check`, realtime/POSIX/GUI rows).
++/// A rule with `kinds` set applies only to those kinds. A forbid rule passes with no hit; a require
++/// rule applies only when a changed file matches its `files` and passes with one hit in them.
++fn rule_items(rules: &[SubmitRule], kind: UnitKind, changed: &[String], diff: &AddedLines) -> Vec<CheckItem> {
++    let mut items = Vec::new();
++    for rule in rules.iter().filter(|r| r.kinds.is_empty() || r.kinds.contains(&kind)) {
++        let label = if rule.label.trim().is_empty() { rule.name.clone() } else { rule.label.clone() };
++        let bad = if rule.fail { Level::Fail } else { Level::Warn };
++        let hint = if rule.hint.trim().is_empty() { String::new() } else { format!(" - {}", rule.hint) };
++        let hits = match rule_hits(rule, diff) {
++            Ok(h) => h,
++            Err(e) => {
++                items.push(item(Level::Fail, &label, e));
++                continue;
++            }
++        };
++        match rule.mode {
++            RuleMode::Forbid => {
++                if hits.is_empty() {
++                    items.push(item(Level::Pass, &label, ""));
++                } else {
++                    let more = if hits.len() > 4 { format!(" (+{} more)", hits.len() - 4) } else { String::new() };
++                    items.push(item(bad, &label, format!("{}{more}{hint}", hits[..hits.len().min(4)].join("; "))));
++                }
++            }
++            RuleMode::Require => {
++                if rule.files.is_empty() || !changed.iter().any(|f| any_match(&rule.files, f)) {
++                    continue;
++                }
++                if hits.is_empty() {
++                    let files = rule.files.iter().take(2).cloned().collect::<Vec<_>>().join(", ");
++                    items.push(item(bad, &label, format!("no matching line in the added lines of {files}{hint}")));
++                } else {
++                    items.push(item(Level::Pass, &label, ""));
++                }
++            }
++        }
++    }
++    items
++}
++
+ fn verdict_words(kind: UnitKind) -> &'static [&'static str] {
+     match kind {
+         UnitKind::Feature => &["IMPLEMENTED", "BLOCKED"],

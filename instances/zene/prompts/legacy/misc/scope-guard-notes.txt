@@ -1,0 +1,14 @@
+# LEGACY PROMPT misc.scope-guard-notes (verbatim copy)
+# source: scope_guard.py:91-96 (two notes.append calls inside evaluate())
+# builder: evaluate(item, changed, numstat, report_text, cfg) in scope_guard.py:81, via submit_check.check() as the 'patch stays inside the finding's scope' row
+# dynamic inputs (python names, as they appear as {placeholders} in the body): bad[:5] (joined with ', ' plus ' ...' when more than 5), lines, cfg['max_product_lines']
+# output goes to: WARN or FAIL row detail in the pre-submit check (FAIL only when SCOPE-GUARD.json fail is true); knob file qwen/SCOPE-GUARD.json, off unless enabled
+# receiver: the bug-fix implementer session (feature units are never checked)
+# composition: the notes are joined with '; ' into one row detail
+# ---- verbatim body follows ----
+        notes.append(f"product files outside the finding's neighbourhood and not named in the report: "
+                     f"{', '.join(bad[:5])}{' ...' if len(bad) > 5 else ''} - say in the report why each must change, "
+                     "or revert it (reviewers reject unexplained scope growth)")
+    if lines > cfg["max_product_lines"]:
+        notes.append(f"{lines} product lines changed (limit {cfg['max_product_lines']}): is this one fix, or should part "
+                     "of it be a separate issue?")

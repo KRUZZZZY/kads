@@ -1,0 +1,12 @@
+# LEGACY PROMPT train.ci-sol-reason (verbatim copy)
+# source: train_ci.py:174-177
+# builder: the why argument of train_sol.note_failure(...) at train_ci.py:173-177
+# dynamic inputs (python names, as they appear as {placeholders} in the body): run['name'], sha, run.get('html_url'), bugs, ROOT, evidence[0] (optional)
+# output goes to: becomes job['why'] in the Sol queue and is printed inside sol-brief under 'What failed'
+# receiver: GPT 6.1 Sol (as part of sol-brief)
+# composition: string pieces joined with +; line 175 holds a conditional fragment for evidence; lines 173 and 177's trailing text is call syntax; the body is the string literals
+# ---- verbatim body follows ----
+            f"Hosted CI {run['name']} failed at pinned SHA {sha}; {run.get('html_url')}; "
+            f"bug queue {bugs}; evidence under {ROOT / 'train-ci' / sha}; " + (f"see {evidence[0]}. " if evidence else "") +
+            "Supervise reproduction and existing repair queues; ordinary product fixes go to Haiku/DeepSeek/free, Sonnet escalation. "
+            "Distinguish infrastructure from product failures; preserve tests, independent review and release gates.")

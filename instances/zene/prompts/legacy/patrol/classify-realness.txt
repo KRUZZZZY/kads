@@ -1,0 +1,26 @@
+# LEGACY PROMPT patrol.classify-realness (verbatim copy)
+# source: classify.py:40-53,279-282
+# builder: classify.QUESTIONS (classify.py:41-53, with REAL at :40) and the state dict built in classify.main(); posted by classify.post at classify.py:283; triage_new.py:792 posts the same classify.QUESTIONS
+# dynamic inputs (python names, as they appear as {placeholders} in the body): contracts (see classify-contracts), revision, path, source_context(source,[finding],8000), original (source_context(...,6000) or 'IDENTICAL to current code'), matched[i], finding['text'][:3000]
+# output goes to: classify.disposition(answers) at classify.py:56-67: real=answers['real']['score'] (0..4, default 2), still_present/false_positive/already_fixed = answers[k]['noul'] (default 0.5); thresholds false>=0.75&real<=1.5 -> likely_false_positive; fixed>=0.75&present<=0.25&real>=2 -> already_fixed; present>=0.75&real>=3&false<=0.25 -> likely_open_bug; else needs_context. Clef answers JSON {answers:{<key>:{noul:<probability 0..1>}}}; score questions answer {score:<index 0..4 into criteria>}; the client raises if the answer keys differ from the question keys
+# receiver: local Clef (clef-flash via Ollama, custom endpoint http://127.0.0.1:11434/v1/systemone); request body {model, state, questions}
+# composition: state keys: contracts, current_revision, file, current_code, original_code, prior_review_evidence, finding; questions: real (type score, criteria REAL), still_present, false_positive, already_fixed (type noul)
+# ---- verbatim body follows ----
+REAL = ["Almost certainly not a bug", "Unlikely to be a bug", "Plausible", "Likely a real bug", "Almost certainly a real bug"]
+QUESTIONS = {
+    "real": {"type": "score", "criteria": REAL, "instructions":
+        "How likely is the ORIGINAL finding a real bug, given the original code and intended contracts? "
+        "An intended behaviour or unsupported C++17 build assumption is not a bug. Later repairs do not make an originally real bug false."},
+    "still_present": {"type": "noul", "instructions":
+        "Does the current code still contain the defect this finding describes?"},
+    "false_positive": {"type": "noul", "instructions":
+        "Is the original finding a false positive, contradicted by the original code or an explicit intended contract? "
+        "Insufficient context alone is not evidence that the report is false."},
+    "already_fixed": {"type": "noul", "instructions":
+        "Was the original defect real but demonstrably repaired in the current code? "
+        "Require evidence of a repair; do not equate an original false positive with already fixed."},
+}
+            state = {"contracts": CONTRACTS, "current_revision": revision, "file": path,
+                     "current_code": source_context(source, [finding], 8000),
+                     "original_code": "IDENTICAL to current code" if original == source else source_context(original, [finding], 6000),
+                     "prior_review_evidence": matched[i], "finding": finding["text"][:3000]}

@@ -1,0 +1,23 @@
+# LEGACY PROMPT patrol.triage-judge (verbatim copy)
+# source: triage.py:25-30,58-66
+# builder: triage.judge(host, finding, code), called from triage.py:126; posts to /v1/systemone. Legacy first-generation triage (superseded by classify.py)
+# dynamic inputs (python names, as they appear as {placeholders} in the body): finding['text'][:4000], code (code_at(repo, path, line) i.e. 80 numbered lines of the file at HEAD, or '(the file is not in the tree any more)')
+# output goes to: triage.rank_of (triage.py:139-144): still_present noul, real score, severity choice, area choice are combined as present*(real+1)*(severe+1); choice answers are read as answers[k]['choice'] (the chosen criterion key). Clef answers JSON {answers:{<key>:{noul:<probability 0..1>}}}; score questions answer {score:<index 0..4 into criteria>}; the client raises if the answer keys differ from the question keys
+# receiver: local Clef (clef-flash via Ollama, custom endpoint http://127.0.0.1:11434/v1/systemone); request body {model, state, questions}
+# composition: REAL, SEVERITY and AREA are module dicts (triage.py:25-30) used as criteria of the questions built in judge()
+# ---- verbatim body follows ----
+REAL = ["Almost certainly not a bug", "Unlikely to be a bug", "Plausible", "Likely a real bug", "Almost certainly a real bug"]
+SEVERITY = {"crash": "Crash, hang, memory corruption or data loss", "audio": "Wrong or glitching audio, or the realtime rule broken",
+            "behaviour": "A feature does the wrong thing or undo is wrong", "ui": "Cosmetic or wording only", "perf": "Slowness only"}
+AREA = {"engine": "Audio engine, mixer, devices, plug-in hosting", "editing": "Arranger, clips, notes, automation",
+        "commands": "The control commands, undo journal, scripting", "interface": "Widgets, menus, dialogs, panels",
+        "files": "Saving, loading, import, export, rendering"}
+def judge(host, finding, code):
+    questions = {
+        "still_present": {"type": "noul", "instructions": "Does the current code still contain the defect the finding describes?"},
+        "real": {"type": "score", "instructions": "How likely is the finding a real bug, given the code?", "criteria": REAL},
+        "severity": {"type": "choice", "instructions": "If real, how bad is it?", "criteria": SEVERITY},
+        "area": {"type": "choice", "instructions": "Which part of the program is it in?", "criteria": AREA},
+    }
+    state = {"finding": finding["text"][:4000], "current_code": code or "(the file is not in the tree any more)"}
+    return post(host, "/v1/systemone", {"model": "clef-flash", "state": state, "questions": questions}).get("answers", {})

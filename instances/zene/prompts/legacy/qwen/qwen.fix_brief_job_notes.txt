@@ -1,0 +1,12 @@
+# LEGACY PROMPT qwen.fix_brief_job_notes (verbatim copy)
+# source: qwenfix.py:1394-1397
+# builder: fix_brief() rework for merge-train jobs (qwenfix.py:1392-1397)
+# dynamic inputs (python names, as they appear as {placeholders} in the body): notes [starts with 'PORT JOB' or 'TEST FIX JOB'; TEST FIX JOB text is built by merge_train.py:598-606]
+# output goes to: inlined as {rework} of qwen.fix_brief
+# receiver: fix-loop builder session (Qwen via mcode, OpenCode free models, Claude lane via haiku-exec, or Luna), one fresh session per fix round (bug units filed by the merge train)
+# composition: chosen when not an integration job and notes starts with PORT JOB or TEST FIX JOB
+# ---- verbatim body follows ----
+        rework = f"""
+## FIRST: what this job is (filed by the merge train - read it before the finding below)
+{notes}
+"""

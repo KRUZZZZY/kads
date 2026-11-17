@@ -1,0 +1,9 @@
+# LEGACY PROMPT pipeline.workflow-runtime-checkpoint-retained (verbatim copy)
+# source: workflow_runtime.py:231
+# builder: run(job, rework_file, engine, fix_one, driver) at workflow_runtime.py:206 (the line is 231)
+# dynamic inputs (python names, as they appear as {placeholders} in the body): json.dumps(plan,indent=2) where plan = L.get(item).get('diagnostic_plan'); appended only if 'DIAGNOSTIC CHECKPOINT' is not already in the notes
+# output goes to: job['notes'] for the next fix_one() session
+# receiver: the implementer session about to run (any fix engine)
+# composition: string concatenation: previous job notes + this heading + the stored plan as indented JSON
+# ---- verbatim body follows ----
+            job['notes'] = str(job.get('notes') or '') + '\n\nDIAGNOSTIC CHECKPOINT — retained across model switches:\n' + json.dumps(plan,indent=2)

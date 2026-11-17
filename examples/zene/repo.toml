@@ -1,0 +1,135 @@
+# repo.toml: the repository the queue works on, how branches are named, the gates a
+# train must pass, the train bar, resource floors and where reports go.
+# Every file in this directory is a `kads init` template; keys are documented inline.
+
+[repo]
+# Short name used in logs, digests and report titles.
+name = "zene-studio"
+# Absolute path of the git checkout the queue reads and merges into.
+path = "/home/kruzzzzy/Documents/AI_KOS_PROJECT/projects/zene-studio-program/zene-cachyos"
+# Branch that trains merge back into; the default target for integration.
+base_branch = "main"
+# Line that bug fixes branch from (the current train's integration base).
+fix_base = "050/m0-train-35"
+# Directory where per-lane git worktrees are created.
+worktree_root = "/home/kruzzzzy/Documents/AI_KOS_PROJECT/projects/zene-studio-program"
+# Optional: upstream branch to rebase onto. Unset here.
+# upstream_base = "origin/main"
+
+[branches]
+# Each template takes {id} (unit id); train also takes {n}; integration takes {id} and {target}.
+bug = "bugs/qwen-{id}"
+feature = "feat/050-{id}-oc"
+port = "bugs/qwen-{id}-port"
+integration = "integration/{id}-{target}"
+train = "050/m0-train-{n}"
+
+[commands]
+# Run from the repo root. Used by lanes to build and test a change.
+build = "cmake --build build --target zene -j4"
+# Full test run (all tests).
+test = "ctest --timeout 900"
+# Focused run; {tests} is replaced by a regex of test names. --no-tests=error makes a pattern
+# that matches nothing fail, so a reversal cannot pass by running zero tests.
+test_focused = "ctest -R '{tests}' --timeout 600 --no-tests=error"
+
+[[gate]]
+# Gates run in order before a train can promote. Name is shown in the gate table.
+name = "all-gates"
+command = "bash tests/run-all-gates.sh"
+# Process exit codes that count as a pass for this gate (default [0]). See tests/run-all-gates.sh for what each code means.
+ok_exit = [0, 1, 3]
+# Gate row names (first column of the gate output) that are not counted.
+exclude = ["1"]
+# Seconds before the gate is killed and counted as failed.
+timeout_s = 7200
+# Optional, default 0: number of re-runs after a failure.
+# retry = 0
+# Optional: regex that reads one result row per line from the gate output. Default matches "NAME ... PASS|FAIL|SKIP".
+# row_regex = '^\s*(\S+)\s+\S+\s+(PASS|FAIL|SKIP)\s*$'
+
+[rules]
+# Repo files that every lane is asked to read before it starts.
+files = ["AGENTS.md", "plans/CLAUDE-READ-FIRST.md"]
+# Optional: heading inside the first rules file that holds the review checklist.
+# checklist_section = "Checklist"
+
+[product]
+# One-line description given to every prompt so agents know what they are changing.
+description = "Zene Studio 0.5.0: an LMMS-derived DAW (C++20, Qt 6, GPLv2-or-later) with an agent control surface"
+# Language and toolchain shown to agents.
+language = "C++20 / Qt 6"
+# Hard rule for audio-thread code; reviewers check changes against it.
+realtime_rule = "No allocation or locking on audio paths."
+
+[negctl]
+# Negative-control check: which changed files count as product code (the fix must touch these).
+product_globs = ["src/**", "include/**", "plugins/**"]
+# Changed files matching these do not count as product code.
+not_product_globs = ["tests/**", "docs/**", "data/manual/**", "tools/mcp-zene-control/**"]
+# Files that count as tests. A test-only change cannot prove a product fix.
+test_globs = ["tests/**"]
+# Build command for the negative control. {targets} is replaced by the targets the change needs.
+build_command = "cmake --build build --target {targets} -j4"
+# Test command for the negative control. {regex} selects tests; {junit} is the report file.
+test_command = "ctest -R '{regex}' --timeout 600 --output-junit {junit}"
+# Seconds allowed for the whole negative-control run.
+timeout_s = 3600
+
+[train]
+# Full bar run before a train promotes. {jobs} is replaced by bar_jobs.
+bar_command = "ctest -j{jobs} --timeout 900"
+# Parallel jobs for the bar. Lower this if the machine thrashes.
+bar_jobs = 8
+# Lowest value the bar's parallel job count may be reduced to.
+# bar_jobs_floor = 2
+# Minimum accepted candidates before a train is cut.
+# min_candidates = 25
+# Hours a train waits for candidates before it goes anyway.
+# max_wait_h = 24.0
+# Hours a cohort waits before it is cut.
+# cohort_max_wait_h = 24.0
+# Maximum branches merged in one train.
+# max_merges = 40
+# Reverts allowed in one train before it stops.
+# max_reverts = 6
+# Bisect runs per train when the bar fails.
+# bisect_per_run = 2
+# Consecutive doctor failures that stop the train (schema field).
+# doctor_streak = 2
+# Exclusions the doctor may add in one pass (schema field).
+# doctor_max_exclusions = 3
+# Test names that already fail on the base line (file, one per line). Known failures, not regressions.
+baseline_file = "merge/baseline-failures.txt"
+# Lanes held out of the next train (file, one name per line).
+exclude_file = "merge/MERGE-EXCLUDE.txt"
+# Lanes merged first, in file order (file, one name per line).
+first_file = "merge/MERGE-FIRST.txt"
+# Generated files: the train does not hand-merge these (schema field; see the train code for handling).
+generated_files = ["README.md", "docs/release-notes.md"]
+# Checkout the train merges into. Same as repo.path here.
+worktree = "/home/kruzzzzy/Documents/AI_KOS_PROJECT/projects/zene-studio-program/zene-cachyos"
+
+[resources]
+# Minimum free RAM (GB) before new sessions are started.
+ram_floor_gb = 6.0
+# Higher RAM floor used while the gaming command below reports a game is running.
+ram_floor_gaming_gb = 12.0
+# Command whose presence means a game is running. Empty list disables the gaming floor.
+gaming_command = ["gamemoded", "-s"]
+# Minimum free disk (GB) on disk_path before new work starts.
+disk_floor_gb = 40.0
+# Filesystem path checked against disk_floor_gb.
+disk_path = "/home/kruzzzzy/Documents/AI_KOS_PROJECT/projects/zene-studio-program"
+
+[paths]
+# Directory of the previous (Python) pipeline's files, kept for reference and import.
+legacy_dir = "/home/kruzzzzy/.local/share/zene-bunny-fix/qwen"
+# Queue state, run logs and prompt templates, relative to the queue root. Defaults shown.
+# state_dir = "state"
+# runs_dir = "runs"
+# prompts_dir = "prompts"
+
+[report]
+# Directory in the repo that receives fix reports (path relative to repo.path).
+dir = "docs/qwen-fixes-2026-10"

@@ -1,0 +1,66 @@
+# roles.toml: the "job". A role says what kind of work it is, which agents may fill it, its
+# prompt, its output schema and where its output goes. Steps in pipeline.toml run roles.
+
+[[role]]
+# Role name, referenced by pipeline steps and lanes.
+name = "scan"
+# What the engine does for it: scan | decide | work | review | check | integrate | supervise | human.
+kind = "scan"
+# Agents that may fill the role. One agent here, so the choice is fixed.
+agents = ["luna-scanner"]
+# Prompt template, relative to this directory. Rendered with the closed context (DESIGN-ROLES §6).
+prompt = "prompts/scan.md"
+# JSON Schema the answer and the MCP submissions must satisfy.
+output = "schemas/findings.json"
+# A named channel: each finding becomes a child unit of the scanned unit.
+output_to = "findings"
+# Longest a single session may run.
+timeout = "45m"
+# Invalid output: retry-once | fail | hold.
+on_invalid = "retry-once"
+
+[[role]]
+name = "triage"
+# A decision model: it sorts and dedupes the findings and returns JSON, it does not edit code.
+kind = "decide"
+agents = ["clef"]
+prompt = "prompts/triage.md"
+output = "schemas/triage-decision.json"
+# Deterministic fallback when the decision stays invalid: a bug goes to the medium tier.
+fallback = "route:bug-medium"
+
+[[role]]
+name = "fix"
+# A work role changes the repository for one unit.
+kind = "work"
+agents = ["opus-deepseek-duet"]
+prompt = "prompts/fix.md"
+output = "schemas/work-result.json"
+# Checks the engine runs on a passing result (internal:submit_check, internal:negctl). None here.
+checks = []
+
+[[role]]
+name = "review"
+# An independent session judges the fix. Its verdict decides whether the unit integrates.
+kind = "review"
+agents = ["luna-reviewer"]
+prompt = "prompts/review.md"
+output = "schemas/review.json"
+# A rejection must cite evidence (file:line or an exit code). Keep this on.
+evidence = true
+
+[[role]]
+name = "integrate"
+# Merges an accepted fix into the train branch.
+kind = "integrate"
+agents = ["sonnet-deepseek"]
+prompt = "prompts/integrate.md"
+output = "schemas/work-result.json"
+
+[[role]]
+name = "supervise"
+# A long-lived session that watches the merge train. One read-only session until R7.
+kind = "supervise"
+agents = ["sol-supervisor"]
+prompt = "prompts/supervise.md"
+output = "schemas/supervise.json"

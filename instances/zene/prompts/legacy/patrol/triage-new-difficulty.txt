@@ -1,0 +1,17 @@
+# LEGACY PROMPT patrol.triage-new-difficulty (verbatim copy)
+# source: triage_new.py:58-61,812-816
+# builder: DIFFICULTY_SCOPE constant (triage_new.py:58-61) and dstate in triage_pass() (triage_new.py:812-816); posted at triage_new.py:820 with difficulty_v2.QUESTIONS (see difficulty-v2). Only for findings whose realness is likely_open_bug or needs_context
+# dynamic inputs (python names, as they appear as {placeholders} in the body): classify.CONTRACTS, revision, path, classify.source_context(source,[f],18000), clef_text(f['text']), prior_report_evidence (always []), scope (DIFFICULTY_SCOPE), dependency_evidence (lane == 'script' and amendments file exists)
+# output goes to: difficulty.label(answers, bool(path)) at triage_new.py:822-823 (easy/hard/needs_context thresholds under difficulty-v1); context_required = context noul < 0.75; difficulty_agree compares with Luna's own easy/hard/unsure. Clef answers JSON {answers:{<key>:{noul:<probability 0..1>}}}; score questions answer {score:<index 0..4 into criteria>}; the client raises if the answer keys differ from the question keys
+# receiver: local Clef (clef-flash via Ollama, custom endpoint http://127.0.0.1:11434/v1/systemone); request body {model, state, questions}
+# composition: state keys: contracts, revision, file, current_code, finding, prior_report_evidence, scope; no reviewed_commit_hunks; dependency_evidence only for the script lane
+# ---- verbatim body follows ----
+DIFFICULTY_SCOPE = ("Difficulty CONDITIONAL on the hypothesis being real. Preserving behavior means intended "
+                    "contracts/unrelated behavior, NOT preserving erroneous behavior. Defect correction and "
+                    "deterministic quick refutation are allowed. This call does not establish realness or "
+                    "permission to weaken tests.")
+        dstate = {"contracts": classify.CONTRACTS, "revision": revision, "file": path,
+                  "current_code": classify.source_context(source, [f], 18000), "finding": clef_text(f["text"]),
+                  "prior_report_evidence": [], "scope": DIFFICULTY_SCOPE}
+        if lane == "script" and amendments.exists():
+            dstate["dependency_evidence"] = json.loads(amendments.read_text()).get("script_dependency_fact", "")

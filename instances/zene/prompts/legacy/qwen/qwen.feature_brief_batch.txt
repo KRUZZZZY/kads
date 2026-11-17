@@ -1,0 +1,20 @@
+# LEGACY PROMPT qwen.feature_brief_batch (verbatim copy)
+# source: qwenfix.py:1334-1345
+# builder: feature_brief() batch_text (qwenfix.py:1330-1345): f-string head concatenated with one per-unit block per companion unit
+# dynamic inputs (python names, as they appear as {placeholders} in the body): ids (list of cluster ids, first is the item), len(ids), REPORT_DIR (module constant 'docs/qwen-fixes-2026-10'), s, b[cluster] and the b fields cluster,title,goal,acceptance,type,size,priority,area,why,member_ids (json.dumps indent=1), feature_ladder.read(b[task_packet]) (json.dumps indent=1) OR the scoping brief file BRIEFS/<b[cluster]>.md (research/reviews/feature-briefs)
+# output goes to: per-unit report lines '<id>: IMPLEMENTED' / '<id>: BLOCKED' in the cluster report, parsed by the loop
+# receiver: fix-loop builder session (Qwen via mcode, OpenCode free models, Claude lane via haiku-exec, or Luna), one fresh session per fix round (feature batch units)
+# composition: built only when item[batch] is non-empty; inlined as {batch_text} of qwen.feature_brief. The Python after the head f-string appends, per companion b: '\n### Unit <cluster>\n```json\n<json>\n```\n' then either 'Prepared task packet:\n<json>' (task_packet) or 'Scoping brief:\n<file text>\n' (file exists) or nothing
+# ---- verbatim body follows ----
+        batch_text = (f"""
+## THIS JOB IS A FEATURE BATCH: {len(ids)} units that go in the same place ({', '.join(ids)})
+Their scoping briefs name the same source files, so build them TOGETHER on this one branch: read every unit and brief
+first, then design the shared pieces once (one model, one command family, one widget, one helper) so the code stays
+coherent - no copy-paste per unit, no structure the next unit has to undo. Each unit still needs its own acceptance
+tests, its own docs/050-features/<id>.md and its own commits (name the unit in each commit message). In
+{REPORT_DIR}/cluster-{s}.md put ONE LINE PER UNIT, exactly `<id>: IMPLEMENTED` or `<id>: BLOCKED` (with the reason),
+then each unit's acceptance table. A unit you cannot finish: report it BLOCKED and leave none of its half-done code on
+the branch (it goes back to the queue on its own).
+""" + "".join(f"\n### Unit {b['cluster']}\n```json\n{json.dumps({k: b.get(k) for k in ('cluster', 'title', 'goal', 'acceptance', 'type', 'size', 'priority', 'area', 'why', 'member_ids')}, ensure_ascii=False, indent=1)}\n```\n"
+              + (("Prepared task packet:\n" + json.dumps(feature_ladder.read(b["task_packet"]), indent=1)) if b.get("task_packet") else ((f"Scoping brief:\n{(BRIEFS / (str(b['cluster']) + '.md')).read_text()}\n") if (BRIEFS / (str(b['cluster']) + '.md')).exists() else ""))
+              for b in batch))

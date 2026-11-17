@@ -1,0 +1,27 @@
+# tiers.toml: difficulty tiers for units. The triage decision sorts each bug into a tier; lanes
+# and the escalation ladder name tiers.
+
+[[tier]]
+# Tier name, referenced by triage, lanes and the ladder.
+name = "bug-easy"
+# Unit kind this tier applies to (bug | feature).
+kind = "bug"
+# Difficulty cut point (0..1): the range this tier stands for. The triage decision chooses the
+# tier per unit; the engine does not recompute it from this number.
+below = 0.34
+
+[[tier]]
+name = "bug-medium"
+kind = "bug"
+below = 0.67
+
+[[tier]]
+name = "bug-hard"
+kind = "bug"
+# Everything above the bug-medium cut point.
+below = 1.01
+
+[ladder]
+# Escalation order for bug units. A unit that fails at one tier moves to the next. "human"
+# parks the unit for a person.
+bug = ["bug-easy", "bug-medium", "bug-hard", "human"]

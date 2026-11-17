@@ -1,0 +1,10 @@
+# LEGACY PROMPT patrol.difficulty-recheck (verbatim copy)
+# source: difficulty_review_recheck.py:42-43
+# builder: inline in difficulty_review_recheck.main(); posted at difficulty_review_recheck.py:44 with difficulty.QUESTIONS (the v1 questions, see difficulty-v1). Anchors for finding['text'] are built at :28-41
+# dynamic inputs (python names, as they appear as {placeholders} in the body): classify.CONTRACTS, rev, path, item.get('source_context_override') or classify.source_context(source,[finding],20000), patch[:16000] (reviewed_commit_hunks), item['text'], item['report_evidence'], facts script_dependency_fact (lane == 'script' only)
+# output goes to: same as difficulty-v1: difficulty.label over answers[k]['noul'] (easy/hard/context). Clef answers JSON {answers:{<key>:{noul:<probability 0..1>}}}; score questions answer {score:<index 0..4 into criteria>}; the client raises if the answer keys differ from the question keys
+# receiver: local Clef (clef-flash via Ollama, custom endpoint http://127.0.0.1:11434/v1/systemone); request body {model, state, questions}
+# composition: state keys: contracts, revision, file, current_code, reviewed_commit_hunks, finding, prior_report_evidence, task (literal); dependency_evidence conditional.
+# ---- verbatim body follows ----
+  state={'contracts':classify.CONTRACTS,'revision':rev,'file':path,'current_code':item.get('source_context_override') or classify.source_context(source,[finding],20000),'reviewed_commit_hunks':patch[:16000],'finding':item['text'],'prior_report_evidence':item['report_evidence'],'task':'Difficulty recheck with additional exact reviewed hunk evidence. Diff may include removed code; current pinned source is authoritative. Do not dismiss cases merely because first-pass context was insufficient. Easy still requires local deterministic patch and meaningful runnable red/green regression; architecture, concurrency, RT coordination, design decisions remain hard.'}
+  if item['lane']=='script':state['dependency_evidence']=json.loads((out/'review-amendments.json').read_text()).get('script_dependency_fact','')

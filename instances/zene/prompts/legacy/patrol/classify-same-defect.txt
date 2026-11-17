@@ -1,0 +1,13 @@
+# LEGACY PROMPT patrol.classify-same-defect (verbatim copy)
+# source: classify.py:297-301
+# builder: inline in classify.main(); posted by classify.post at classify.py:302. The same question text is dedup.QUESTION (dedup.py:30-32), posted at triage_new.py:733-734 as SAME_QUESTION (triage_new.py:66) and at dedup.py:107
+# dynamic inputs (python names, as they appear as {placeholders} in the body): findings[a]['text'][:2500], findings[b]['text'][:2500] (state keys finding_a, finding_b)
+# output goes to: answers['same']['noul'] >= 0.85 joins the two findings into one cluster (classify.py:307; triage_new uses dedup LO/HI/T thresholds). Clef answers JSON {answers:{<key>:{noul:<probability 0..1>}}}; score questions answer {score:<index 0..4 into criteria>}; the client raises if the answer keys differ from the question keys
+# receiver: local Clef (clef-flash via Ollama, custom endpoint http://127.0.0.1:11434/v1/systemone); request body {model, state, questions}
+# composition: state {finding_a, finding_b}; one question 'same' of type noul
+# ---- verbatim body follows ----
+            state = {"finding_a": findings[a]["text"][:2500], "finding_b": findings[b]["text"][:2500]}
+            questions = {"same": {"type": "noul", "instructions":
+                "Do the two findings describe the SAME root cause in the SAME place? "
+                "Shared file, theme, symptom or proposed fix alone is insufficient. Distinct operations "
+                "or independent defects count as different. Judge original claims regardless of whether fixed."}}

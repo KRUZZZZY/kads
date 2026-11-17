@@ -1,0 +1,428 @@
+diff -ruN -x target -x .git base/CONFIG.md work/CONFIG.md
+--- base/CONFIG.md	2026-11-17 02:19:27.861958380 +0000
++++ work/CONFIG.md	2026-11-17 02:25:05.760857677 +0000
+@@ -562,11 +562,13 @@
+ | `[pairing.<name>].worker` | string | **required** | Name of a `[profile.*]` for the worker (edits, builds, tests). Must exist. |
+ | `[pairing.<name>].why` | string | `""` | Free text. |
+ | `[pairing.<name>].max_cycles` | u32 | unset | Overrides `[limits].max_cycles` for this pairing. |
++| `[pairing.<name>].duet_prompts` | table | `{}` | Prompt files a duet of this pairing renders for its turns instead of the built-in text (D-65). Keys `plan`, `review`, `retry`, `final` (the lead) and `worker`, as for `[[agent]].duet_prompts`; each a path relative to the config directory, all optional. Used by every lane whose `runner.pairing` names this pairing. An agent whose runner names the pairing and sets its own `duet_prompts` uses that table instead, whole (not key by key). Set on the pairing only, not on `[profile.*]`: a profile is a model, used as lead in one pairing and as worker in others, so its turns would not be the same. |
+ 
+ **Validation**
+ 
+ - Every profile's `model` must be a `[[model]]`.
+ - Every pairing's `lead` and `worker` must be defined profiles.
++- Every file in a pairing's `duet_prompts` must exist, and must render with every `duet` key set (checked by `kads config check`, as for agents, D-61).
+ 
+ **Example**
+ 
+@@ -1298,6 +1300,8 @@
+ - **Duet prompts (D-61).** A duet runner renders the files of its agent's `duet_prompts` with `duet` set to
+   the turn's values and `vars.max_packets_per_plan` and `vars.worker_max_requests` set to the duet's limits.
+   `fix-template.md` in a run folder lists the prompt files a role prompt was composed from (D-61).
++  A duet of a pairing with `duet_prompts` (D-65) renders the pairing's files, so every lane whose
++  `runner.pairing` names it runs them. The agent's own table, when it names one, is used instead.
+ - **Strict undefined.** Any name outside the context is an error, not a blank. Under minijinja 2.24
+   strict mode this includes `{{ nonexistent }}`, a missing key of an existing map such as
+   `{{ unit.nope }}`, a truth test of a missing key (`{% if unit.nope %}`) and iterating an undefined
+diff -ruN -x target -x .git base/crates/kads-cli/src/runners.rs work/crates/kads-cli/src/runners.rs
+--- base/crates/kads-cli/src/runners.rs	2026-11-17 02:19:27.868694191 +0000
++++ work/crates/kads-cli/src/runners.rs	2026-11-17 02:24:56.493834233 +0000
+@@ -159,11 +159,22 @@
+ }
+ 
+ /// The runner of an agent (generic roles). A pairing runner renders the agent's `duet_prompts` for its
+-/// turns, when it names some (D-61). Otherwise the same as [`build_runner_for`].
++/// turns when it names some (D-61), else the pairing's own (D-65). Otherwise the same as [`build_runner_for`].
+ pub fn build_agent_runner(cfg: &ConfigSet, agent: &Agent, who: &str) -> Result<(Box<dyn SessionRunner>, String, Caps)> {
+     build_runner_with(cfg, &agent.runner, who, Some(&agent.duet_prompts))
+ }
+ 
++/// The prompt files a pairing's duet renders for its turns (D-61, D-65). The agent's `duet_prompts`
++/// when it names one, else the pairing's own table in pairings.toml. `None` keeps the built-in text of
++/// every turn.
++pub fn duet_templates(cfg: &ConfigSet, pairing: &str, agent_prompts: Option<&DuetPrompts>) -> Option<DuetTemplates> {
++    let files = agent_prompts
++        .filter(|p| !p.entries().is_empty())
++        .or_else(|| cfg.pairing(pairing).map(|p| &p.duet_prompts))
++        .filter(|p| !p.entries().is_empty())?;
++    Some(DuetTemplates { dir: cfg.dir.clone(), files: files.clone() })
++}
++
+ fn build_runner_with(
+     cfg: &ConfigSet,
+     runner: &Runner,
+@@ -187,9 +198,7 @@
+             }))
+         };
+         let mut duet = duet_from_config(cfg, pairing, &make)?;
+-        duet.templates = duet_prompts
+-            .filter(|p| !p.entries().is_empty())
+-            .map(|p| DuetTemplates { dir: cfg.dir.clone(), files: p.clone() });
++        duet.templates = duet_templates(cfg, pairing, duet_prompts);
+         let lead = cfg
+             .pairing(pairing)
+             .and_then(|p| cfg.profile(&p.lead))
+@@ -235,3 +244,64 @@
+     }
+     PathBuf::from(path)
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use kads_core::prompt::{duet_sample, render_in, PromptContext};
++
++    /// The shipped Zene instance, loaded as the supervisor loads it.
++    fn instance() -> ConfigSet {
++        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../instances/zene");
++        ConfigSet::load(&dir).unwrap_or_else(|e| panic!("{e:#?}"))
++    }
++
++    #[test]
++    fn a_pairings_duet_prompts_apply_when_the_agent_names_none() {
++        let cfg = instance();
++        for agent in [None, Some(&DuetPrompts::default())] {
++            let t = duet_templates(&cfg, "opus-haiku", agent).expect("the pairing's templates");
++            assert_eq!(t.dir, cfg.dir);
++            assert_eq!(t.files.plan.as_deref(), Some("prompts/duet-lead-plan.md"));
++            assert_eq!(t.files.final_report.as_deref(), Some("prompts/duet-lead-final.md"));
++            assert_eq!(t.files.worker.as_deref(), Some("agents/duet-worker.md"));
++        }
++    }
++
++    #[test]
++    fn an_agents_duet_prompts_override_the_pairings_as_a_whole() {
++        let cfg = instance();
++        let agent = DuetPrompts { plan: Some("agents/own-plan.md".into()), ..DuetPrompts::default() };
++        let t = duet_templates(&cfg, "opus-haiku", Some(&agent)).expect("the agent's templates");
++        assert_eq!(t.files.plan.as_deref(), Some("agents/own-plan.md"));
++        assert_eq!(t.files.review, None, "the pairing's review is not merged in");
++    }
++
++    #[test]
++    fn a_pairing_without_duet_prompts_keeps_the_built_in_text() {
++        let mut cfg = instance();
++        cfg.pairings.pairing.get_mut("opus-haiku").expect("pairing").duet_prompts = DuetPrompts::default();
++        assert!(duet_templates(&cfg, "opus-haiku", None).is_none());
++        assert!(duet_templates(&cfg, "opus-haiku", Some(&DuetPrompts::default())).is_none());
++        assert!(duet_templates(&cfg, "no-such-pairing", None).is_none());
++    }
++
++    #[test]
++    fn a_pairing_with_duet_prompts_renders_the_plan_template_with_the_brief() {
++        let cfg = instance();
++        let t = duet_templates(&cfg, "opus-haiku", None).expect("the pairing's templates");
++        let path = t.files.plan.clone().expect("a plan template");
++        let text = std::fs::read_to_string(t.dir.join(&path)).expect("the plan template");
++        let mut duet = duet_sample();
++        if let serde_json::Value::Object(map) = &mut duet {
++            map.insert("brief".to_string(), serde_json::json!("BRIEF-MARKER: add a.txt and b.txt"));
++        }
++        let mut ctx = PromptContext::sample(&cfg, "", None, "");
++        ctx.duet = duet;
++        if let serde_json::Value::Object(vars) = &mut ctx.vars {
++            vars.insert("max_packets_per_plan".to_string(), serde_json::json!(6));
++        }
++        let rendered = render_in(&[(path.clone(), text)], &ctx, Some(&t.dir)).expect("the plan template renders");
++        assert!(rendered.text.contains("BRIEF-MARKER: add a.txt and b.txt"), "{}", rendered.text);
++    }
++}
+diff -ruN -x target -x .git base/crates/kads-cli/src/schema.rs work/crates/kads-cli/src/schema.rs
+--- base/crates/kads-cli/src/schema.rs	2026-11-17 02:07:15.340080123 +0000
++++ work/crates/kads-cli/src/schema.rs	2026-11-17 02:24:05.608706779 +0000
+@@ -87,6 +87,7 @@
+     k("cost_cap_usd", "number"),
+     k("note", "string"),
+     kt("subagent", "object[]", SUBAGENT),
++    kt("duet_prompts", "object", DUET_PROMPTS),
+ ];
+ 
+ const ROLE: &[Key] = &[
+@@ -252,6 +253,16 @@
+     k("worker", "string"),
+     k("why", "string"),
+     k("max_cycles", "int"),
++    kt("duet_prompts", "object", DUET_PROMPTS),
++];
++
++/// `duet_prompts` of an agent or a pairing (D-61, D-65): the duet's turn templates.
++const DUET_PROMPTS: &[Key] = &[
++    k("plan", "string"),
++    k("review", "string"),
++    k("retry", "string"),
++    k("final", "string"),
++    k("worker", "string"),
+ ];
+ 
+ const LANES_KEYS: &[Key] = &[kt("lane", "object[]", LANE)];
+diff -ruN -x target -x .git base/crates/kads-core/src/config/pairings.rs work/crates/kads-core/src/config/pairings.rs
+--- base/crates/kads-core/src/config/pairings.rs	2026-11-16 17:11:02.643759070 +0000
++++ work/crates/kads-core/src/config/pairings.rs	2026-11-17 02:23:39.051641166 +0000
+@@ -5,6 +5,7 @@
+ 
+ use serde::{Deserialize, Serialize};
+ 
++use super::agents::DuetPrompts;
+ use crate::model::Effort;
+ 
+ #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+@@ -87,8 +88,29 @@
+     pub why: String,
+     #[serde(default)]
+     pub max_cycles: Option<u32>,
++    /// Prompt files a duet of this pairing renders for its turns instead of the built-in text (D-65).
++    /// The agent that runs the pairing overrides this table when it names one of its own (D-61).
++    #[serde(default)]
++    pub duet_prompts: DuetPrompts,
+ }
+ 
+ fn yes() -> bool {
+     true
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::config::parse_file;
++
++    #[test]
++    fn pairing_duet_prompts_are_optional_and_name_their_turns() {
++        let text = "[pairing.a]\nlead = \"l\"\nworker = \"w\"\nduet_prompts = { plan = \"p.md\", final = \"f.md\" }\n\n[pairing.b]\nlead = \"l\"\nworker = \"w\"\n";
++        let f: PairingsFile = parse_file("pairings.toml", text).unwrap();
++        let d = &f.pairing["a"].duet_prompts;
++        assert_eq!(d.entries(), vec![("plan", "p.md"), ("final", "f.md")]);
++        assert!(f.pairing["b"].duet_prompts.entries().is_empty());
++        let err = parse_file::<PairingsFile>("pairings.toml", "[pairing.a]\nlead = \"l\"\nworker = \"w\"\nduet_prompts = { lead = \"x.md\" }\n").unwrap_err();
++        assert!(err.message.contains("lead"), "{err}");
++    }
++}
+diff -ruN -x target -x .git base/crates/kads-core/src/config/validate.rs work/crates/kads-core/src/config/validate.rs
+--- base/crates/kads-core/src/config/validate.rs	2026-11-17 02:19:27.871814892 +0000
++++ work/crates/kads-core/src/config/validate.rs	2026-11-17 02:25:54.442981929 +0000
+@@ -528,6 +528,20 @@
+             if set.profile(&p.worker).is_none() {
+                 self.err(PAIRINGS, &needles, format!("pairing '{name}': worker profile '{}' is not defined", p.worker));
+             }
++            // D-65: a pairing's duet renders its duet_prompts with every `duet` key set, as an agent's do
++            // (D-61). Checked here, not in prompt_templates, so the classic default set is checked too.
++            self.prompt_files(PAIRINGS, &format!("pairing '{name}' duet_prompts"), &p.duet_prompts.paths());
++            let mut ctx = PromptContext::sample(set, "", None, "");
++            ctx.duet = crate::prompt::duet_sample();
++            for (key, path) in p.duet_prompts.entries() {
++                let Ok(text) = std::fs::read_to_string(set.dir.join(path)) else {
++                    continue;
++                };
++                if let Err(msg) = crate::prompt::render_one(path, &text, &ctx, Some(&set.dir)) {
++                    let who = format!("pairing '{name}' duet_prompts.{key}");
++                    self.err(PAIRINGS, &quoted(path), format!("template error in {who}: {msg}"));
++                }
++            }
+         }
+     }
+ 
+@@ -1758,6 +1772,29 @@
+         assert_error(&errs, "lanes.toml", "pairing 'nope'");
+     }
+ 
++    /// D-65: a pairing's `duet_prompts` names files that must exist, and each must render with every
++    /// `duet` key set. A good template passes.
++    #[test]
++    fn pairing_duet_prompts_must_exist_and_render() {
++        let dir = tempfile::tempdir().expect("config dir");
++        std::fs::create_dir_all(dir.path().join("prompts")).expect("prompts dir");
++        std::fs::write(dir.path().join("prompts/ok.md"), "PLAN {{ duet.brief }}").expect("good template");
++        std::fs::write(dir.path().join("prompts/bad.md"), "REVIEW {{ nonexistent }}").expect("bad template");
++
++        let with = |duet: &str| format!("{PAIRINGS}duet_prompts = {{ {duet} }}\n");
++        let good = with("plan = \"prompts/ok.md\"");
++        let set = from_sources(dir.path(), &sources(&[("pairings.toml", &good)])).unwrap_or_else(|e| panic!("{e:#?}"));
++        assert_eq!(set.pairing("duet").expect("pairing").duet_prompts.paths(), vec!["prompts/ok.md".to_string()]);
++
++        let missing = with("plan = \"prompts/none.md\"");
++        let errs = from_sources(dir.path(), &sources(&[("pairings.toml", &missing)])).expect_err("missing file");
++        assert_error(&errs, "pairings.toml", "pairing 'duet' duet_prompts: prompt file `prompts/none.md` not found");
++
++        let bad = with("review = \"prompts/bad.md\"");
++        let errs = from_sources(dir.path(), &sources(&[("pairings.toml", &bad)])).expect_err("template error");
++        assert_error(&errs, "pairings.toml", "template error in pairing 'duet' duet_prompts.review");
++    }
++
+     #[test]
+     fn claude_lane_without_account_is_an_error() {
+         let lanes = LANES.replace("account = \"personal\"\n", "");
+diff -ruN -x target -x .git base/instances/zene/agents.toml work/instances/zene/agents.toml
+--- base/instances/zene/agents.toml	2026-11-17 02:19:27.880469942 +0000
++++ work/instances/zene/agents.toml	2026-11-17 02:24:16.094732861 +0000
+@@ -9,8 +9,9 @@
+ # Account: the account of the lane that uses the pairing, and "work" when no lane uses it. When a
+ # pairing is used by lanes on both work and personal, personal is chosen (opus-haiku: duet-bugs).
+ # Prompt files: agents/duet-lead.md and agents/duet-worker.md are the standing role texts. duet_prompts
+-# (D-61) names the minijinja turn templates a pairing's duet renders instead of its built-in text. They take
+-# effect only when the agent's runner names a pairing; these agents run their lead's model with a partner
++# (D-61) names the minijinja turn templates a duet renders instead of its built-in text. They take
++# effect only when the agent's runner names a pairing (D-65: the pairing's own duet_prompts apply when the
++# agent names none); these agents run their lead's model with a partner
+ # subagent, so the duet runner reads them only where a lane or agent names the pairing (lanes.toml).
+ 
+ # ---- duet agents, one per pairing ----------------------------------------------------
+diff -ruN -x target -x .git base/instances/zene/pairings.toml work/instances/zene/pairings.toml
+--- base/instances/zene/pairings.toml	2026-11-17 00:55:23.056399103 +0000
++++ work/instances/zene/pairings.toml	2026-11-17 02:24:16.077732819 +0000
+@@ -85,70 +85,86 @@
+ effort = "high"
+ 
+ # ---- pairings: lead plans and reviews, worker edits, builds and tests --------
++# duet_prompts (D-65) on each pairing: the turn templates its duet renders (the same files as the duet-*
++# agents in agents.toml). A pairing's duet_prompts apply to every lane that names the pairing.
+ 
+ [pairing.opus-haiku]
+ lead = "opus-medium"
+ worker = "haiku-high"
++duet_prompts = { plan = "prompts/duet-lead-plan.md", review = "prompts/duet-lead-review.md", retry = "prompts/duet-lead-retry.md", final = "prompts/duet-lead-final.md", worker = "agents/duet-worker.md" }
+ why = "Fusion default: Opus plans and reviews, Haiku edits, builds and tests in short fresh packets"
+ 
+ [pairing.opus-haikumax]
+ lead = "opus-medium"
+ worker = "haiku-max"
++duet_prompts = { plan = "prompts/duet-lead-plan.md", review = "prompts/duet-lead-review.md", retry = "prompts/duet-lead-retry.md", final = "prompts/duet-lead-final.md", worker = "agents/duet-worker.md" }
+ 
+ [pairing.opus-sonnet]
+ lead = "opus-medium"
+ worker = "sonnet-high"
++duet_prompts = { plan = "prompts/duet-lead-plan.md", review = "prompts/duet-lead-review.md", retry = "prompts/duet-lead-retry.md", final = "prompts/duet-lead-final.md", worker = "agents/duet-worker.md" }
+ 
+ [pairing.opus-deepseek]
+ lead = "opus-medium"
+ worker = "deepseek-flash"
++duet_prompts = { plan = "prompts/duet-lead-plan.md", review = "prompts/duet-lead-review.md", retry = "prompts/duet-lead-retry.md", final = "prompts/duet-lead-final.md", worker = "agents/duet-worker.md" }
+ why = "Opus reads a lot and writes little; DeepSeek writes the code (cheap output tokens)"
+ 
+ [pairing.deepseek-opus]
+ lead = "deepseek-flash"
+ worker = "opus-medium"
++duet_prompts = { plan = "prompts/duet-lead-plan.md", review = "prompts/duet-lead-review.md", retry = "prompts/duet-lead-retry.md", final = "prompts/duet-lead-final.md", worker = "agents/duet-worker.md" }
+ why = "the reverse: DeepSeek drives and plans, Opus implements"
+ 
+ [pairing.sonnet-haiku]
+ lead = "sonnet-high"
+ worker = "haiku-high"
++duet_prompts = { plan = "prompts/duet-lead-plan.md", review = "prompts/duet-lead-review.md", retry = "prompts/duet-lead-retry.md", final = "prompts/duet-lead-final.md", worker = "agents/duet-worker.md" }
+ 
+ [pairing.haiku-haiku]
+ lead = "haiku-high"
+ worker = "haiku-high"
++duet_prompts = { plan = "prompts/duet-lead-plan.md", review = "prompts/duet-lead-review.md", retry = "prompts/duet-lead-retry.md", final = "prompts/duet-lead-final.md", worker = "agents/duet-worker.md" }
+ why = "control: no frontier lead"
+ 
+ [pairing.deepseek-haiku]
+ lead = "deepseek-flash"
+ worker = "haiku-high"
++duet_prompts = { plan = "prompts/duet-lead-plan.md", review = "prompts/duet-lead-review.md", retry = "prompts/duet-lead-retry.md", final = "prompts/duet-lead-final.md", worker = "agents/duet-worker.md" }
+ why = "owner 2026-11-13: cheapest guided pair - DeepSeek plans and reviews, Haiku edits, builds and tests"
+ 
+ [pairing.sol-luna]
+ lead = "sol-medium"
+ worker = "luna-high"
++duet_prompts = { plan = "prompts/duet-lead-plan.md", review = "prompts/duet-lead-review.md", retry = "prompts/duet-lead-retry.md", final = "prompts/duet-lead-final.md", worker = "agents/duet-worker.md" }
+ why = "owner 2026-11-13: OpenAI-only pair - Sol leads, Luna workers"
+ 
+ [pairing.fable-haiku]
+ lead = "fable-low"
+ worker = "haiku-high"
++duet_prompts = { plan = "prompts/duet-lead-plan.md", review = "prompts/duet-lead-review.md", retry = "prompts/duet-lead-retry.md", final = "prompts/duet-lead-final.md", worker = "agents/duet-worker.md" }
+ why = "owner 2026-11-13: Rune Phase 0 - Fable 5.2 low leads, Haiku works (no lane runs it; Fable removed from the ladder 2026-11-10)"
+ 
+ [pairing.sonnet-deepseek]
+ lead = "sonnet-high"
+ worker = "deepseek-flash"
++duet_prompts = { plan = "prompts/duet-lead-plan.md", review = "prompts/duet-lead-review.md", retry = "prompts/duet-lead-retry.md", final = "prompts/duet-lead-final.md", worker = "agents/duet-worker.md" }
+ why = "owner 2026-11-14 matrix: Sonnet plans and reviews, DeepSeek writes the code"
+ 
+ [pairing.opus-terra]
+ lead = "opus-high"
+ worker = "terra-high"
++duet_prompts = { plan = "prompts/duet-lead-plan.md", review = "prompts/duet-lead-review.md", retry = "prompts/duet-lead-retry.md", final = "prompts/duet-lead-final.md", worker = "agents/duet-worker.md" }
+ why = "owner 2026-11-14: hard-task pair - Opus high leads, GPT-6.1 Terra works"
+ 
+ [pairing.opus-high-deepseek]
+ lead = "opus-high"
+ worker = "deepseek-flash"
++duet_prompts = { plan = "prompts/duet-lead-plan.md", review = "prompts/duet-lead-review.md", retry = "prompts/duet-lead-retry.md", final = "prompts/duet-lead-final.md", worker = "agents/duet-worker.md" }
+ why = "owner 2026-11-14: hard-task pair - Opus high leads (xhigh dropped: too costly for the gain), DeepSeek writes the code"
+ 
+ [pairing.opus-high-deepseek-free]
+ lead = "opus-high"
+ worker = "deepseek-free"
++duet_prompts = { plan = "prompts/duet-lead-plan.md", review = "prompts/duet-lead-review.md", retry = "prompts/duet-lead-retry.md", final = "prompts/duet-lead-final.md", worker = "agents/duet-worker.md" }
+ why = "Owner 2026-11-15: Opus high plans and reviews; free DeepSeek V4.1 Flash implements. No OpenAI model selected."
+diff -ruN -x target -x .git base/LANE-NOTES.md work/LANE-NOTES.md
+--- base/LANE-NOTES.md	1970-01-01 01:00:00.000000000 +0100
++++ work/LANE-NOTES.md	2026-11-17 02:28:28.119384702 +0000
+@@ -0,0 +1,67 @@
++# Lane notes: w1c-pairing
++
++## Decision D-65 (for spec/DECISIONS.md, lead to add)
++
++| # | Decision | Why | Status |
++|---|---|---|---|
++| D-65 | Pairing duet prompts. (a) `[pairing.<name>].duet_prompts` (`kads-core` `config/pairings.rs`, the same `DuetPrompts` table as `[[agent]].duet_prompts`) names the minijinja turn files a duet of that pairing renders. `kads-cli` `runners::duet_templates` picks the table: the agent's own `duet_prompts` when it names one (the whole table, not key by key), else the pairing's; a duet with neither keeps the built-in text. Lane runners (`build_runner`, the lanes that take `runner.pairing`) and agent runners both reach it. (b) `validate::pairings` checks each file exists and renders in strict mode with every `duet` key set (as D-61 does for agents), and runs for the classic default set too. (c) The Zene instance sets the five files the duet-* agents name on all 14 pairings of `pairings.toml`. (d) Profiles do not take it: a profile is a model, and `haiku-high` is the worker of five pairings and the lead of one. (e) `agents/duet-context.md` stays unwired (see below). | The pairing-based duet lanes built their runner without the instance prompts, so the built-in templates were what ran; the lead decided the ported prompts must run there. A profile-level table would give a lead's plan turn to a worker role. | proposed (lead to confirm) |
++
++## Changes (WORK only)
++
++- `crates/kads-core/src/config/pairings.rs`: `Pairing.duet_prompts` (`#[serde(default)]`).
++- `crates/kads-core/src/config/validate.rs`: `pairings()` runs `prompt_files` and a strict render (`duet_sample`) on each pairing's `duet_prompts`. Messages: `pairing '<p>' duet_prompts: prompt file ... not found` and `template error in pairing '<p>' duet_prompts.<key>: ...`.
++- `crates/kads-cli/src/runners.rs`: new `pub fn duet_templates(cfg, pairing, agent_prompts)`; `build_runner_with` uses it in place of the agent-only table. Behaviour with no table is unchanged (`None`).
++- `crates/kads-cli/src/schema.rs`: `duet_prompts` added to the pairing key table, and to the agent key table (D-61 left it out of the agent table).
++- `instances/zene/pairings.toml`: a `duet_prompts = {...}` line after the `worker` key of all 14 `[pairing.*]` entries (same five files as the duet-* agents); header comment.
++- `instances/zene/agents.toml`: header comment updated (the agents' `duet_prompts` are inert because their runner is a model; the pairing's table now carries the same files for lanes).
++- `CONFIG.md`: `[pairing.<name>].duet_prompts` row, a validation bullet, and a sentence in the "Duet prompts" bullet.
++- `LANE-NOTES.md`: this file (new).
++
++## Tests added (6)
++
++- `kads-core` `config::pairings::tests::pairing_duet_prompts_are_optional_and_name_their_turns`: parses the table, absent key is empty, unknown key `lead` is rejected.
++- `kads-core` `config::validate::tests::pairing_duet_prompts_must_exist_and_render`: a good file loads; a missing file and a template with an unknown name are each reported with the pairing name.
++- `kads-cli` `runners::tests::a_pairings_duet_prompts_apply_when_the_agent_names_none`: the instance's `opus-haiku` gives the plan, final and worker files, with or without an empty agent table.
++- `kads-cli` `runners::tests::an_agents_duet_prompts_override_the_pairings_as_a_whole`: an agent's table replaces the pairing's; the pairing's `review` is not merged in.
++- `kads-cli` `runners::tests::a_pairing_without_duet_prompts_keeps_the_built_in_text`: with no table on the pairing or the agent, `duet_templates` is `None`; an unknown pairing is `None`.
++- `kads-cli` `runners::tests::a_pairing_with_duet_prompts_renders_the_plan_template_with_the_brief`: renders the instance `prompts/duet-lead-plan.md` with `duet.brief` set and checks the brief appears in the output.
++
++The byte-identical built-in text is covered by the existing `kads-job` hash test (`duet::tests::built_in_turn_texts_are_byte_identical_to_the_recorded_text`), which is unchanged; the new `None` test shows a pairing without a table reaches that text.
++
++## Test counts (TEST-PORT)
++
++No TEST-PORT rows changed, so no count deltas. No TRACEABILITY rows changed.
++
++## Commands and results
++
++- `cargo test -p kads-core -p kads-cli --lib`: EXIT=0, 41 + 139 passed.
++- `cargo test --workspace --no-fail-fast` (log `WORK/target/w-pairing-ws.out`): EXIT=101 (the one known failure). Totals: 1168 passed, 1 failed. The failure is `kads-mcp` `socket_round_trip_handshake_then_messages`, "path must be shorter than SUN_LEN" (lane-only, as LANE-RULES says). Count check: 1163 baseline + 6 new = 1169 = 1168 + 1.
++- `cargo test -p kads-cli --test parity`: EXIT=0, 2 passed. `spec/` and `spec/parity/` are unchanged (`diff -rq base/spec work/spec` is empty).
++- `cargo clippy --workspace --all-targets -- -D warnings` (log `WORK/target/w-pairing-clippy.out`): EXIT=0.
++- Shadow config check: `S=WORK/target/tmp/shadow-1794882469` (copy of `instances/zene`), `WORK/target/debug/kads --home $S config check` printed `config ok (2aecf8380cd9)`, EXIT=0. The check also printed seven warnings (lane `train-sol` max_open, four tiers with no enabled lane, two roles not served). None is about duet prompts; I did not compare them against base.
++- Negative check, on a second shadow `WORK/target/tmp/shadow-neg-*` with `prompts/duet-lead-review.md` renamed: EXIT=1, and each of the 14 pairings is reported with `prompt file ... not found`. The validation is live on the instance.
++
++## Unwired: `agents/duet-context.md`
++
++Not wired, for three reasons:
++1. Its gate is `unit.data.lead_resumed is not defined`. KADS never sets that key; D-61 sets `lead_resumed` on the `duet` object only. So the block would print on resumed turns too.
++2. It reads `channel.duet_history`. `channel` is built from role output targets (`kads-core/src/prompt.rs:131`), so KADS never sets `duet_history`; the packet history would always be "(none yet)".
++3. An agent's prompt list is composed once per step and becomes `duet.brief` for every turn of the duet. A digest listed there cannot be switched by the lead's resume state, and it would repeat the brief.
++
++The fresh-session brief itself is covered: `duet-lead-review.md` and `duet-lead-final.md` put `duet.brief` in when `duet.lead_resumed` is absent. Gap, not fixed here: the PY fresh-session digest also gave the plan summary and the packet history. `duet-lead-review.md` does not render `duet.history` (only the final report does), so a fresh lead session on a review turn does not see the packet history. Lead to decide whether to add `duet.history` to the review template.
++
++## Deviations from the brief
++
++- The brief allowed the table on a profile "if pairings have shared profiles". I put it on the pairing only (see D-65 (d)).
++- The agent table overrides the pairing's table as a whole, not key by key. This is the simplest rule and matches "the agent path"; a per-key merge was not built.
++- The `kads-core` check for pairings runs in `pairings()`, not `prompt_templates()`. `prompt_templates` is skipped for the classic default set, so a check there would not cover a pairing in a config without roles and pipeline files. The agent check from D-61 is still in `prompt_templates` and so still skips the classic set; I did not change that.
++- Schema: `duet_prompts` added to the agent table too (D-61 omitted it). Not asked for; it is one table.
++
++## Known cosmetic limit
++
++A bad file shared by several pairings is reported on the first identical line (`pairings.toml:94` for all 14 in the negative check). The message names the pairing, so it is traceable.
++
++## Not verified
++
++- The duet run itself was not exercised end to end with a lane. The render test uses the instance plan template with `duet.brief` set, and the validation runs the same render. No model call was made.
++- Whether the fresh-session brief fallback is enough for the review and final turns is a judgment from reading the templates, not a run.

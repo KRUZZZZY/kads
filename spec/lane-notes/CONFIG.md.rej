@@ -1,0 +1,10 @@
+--- CONFIG.md	2026-11-17 02:35:51.830608187 +0000
++++ CONFIG.md	2026-11-17 02:44:21.694830262 +0000
+@@ -135,6 +135,7 @@
+ | `[negctl].build_command` | string | `""` | Build for the negative control. `{targets}` is replaced with an empty string (`checks.rs:207`). Empty skips the build. |
+ | `[negctl].test_command` | string | `""` | Test for the negative control. `{regex}` selects the tests and `{junit}` is the report file (`checks.rs:210-212`). Empty means the check is not judged. |
+ | `[negctl].timeout_s` | u64 | `3600` | Seconds allowed for the whole negative-control run. |
++| `[[negctl.submit_rules]]` | [table] | `[]` | Submit-check pattern rules over the added lines of a unit's diff (`checks.rs`, `rule_hits`, `rule_items`). Each rule: `name`; `label` (row label, default `name`); `kinds` (unit kinds, empty = all); `files` (globs of the files it reads, empty = all); `line` (Rust regex on each added line, required); `context` (regex on the hunk's function context, empty = any); `mode`: `forbid` (any hit is a WARN) or `require` (applies when a changed file matches `files`; passes with one matching line); `include_comments` (default false: lines starting `//`, `*` or `/*` are skipped); `hint` (appended to the detail when the rule does not pass); `fail` (FAIL instead of WARN). A rule with no `line` or a bad pattern is a FAIL row. The Zene instance carries the three PY rules (realtime-audio-path, posix-absolute-path, gui-drive) in `instances/zene/repo.toml`. None configured: no rows are added. |
+ | `[train].min_candidates` | u32 | `25` | Accepted candidates needed before a train is cut (`train.rs:178`). |
+ | `[train].max_wait_h` | f64 | `24.0` | Hours a train waits for candidates before it goes anyway (`train.rs:179`). |
+ | `[train].max_merges` | u32 | `40` | Most branches merged in one train (`train.rs:200`). |

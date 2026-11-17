@@ -1,0 +1,11 @@
+# LEGACY PROMPT qwen.fix_resume_luna (verbatim copy)
+# source: qwenfix.py:1779-1781
+# builder: fix_one() brief for a resumed Luna light-engine session (qwenfix.py:1774-1782)
+# dynamic inputs (python names, as they appear as {placeholders} in the body): issue_ledger.issue_id(item), job[notes]
+# output goes to: the updated report
+# receiver: Luna (codex GPT 6 Luna max) session, resumed
+# composition: REPLACES the brief when the light engine is luna and job[resume] is a luna session of the same model
+# ---- verbatim body follows ----
+            brief = (f"Continue issue {issue_ledger.issue_id(item)} on the existing branch; preserve correct work. "
+                     f"Address all evidenced blockers together, rebuild the focused targets, and update the same report.\n"
+                     + str(job.get("notes") or ""))

@@ -1,0 +1,22 @@
+# LEGACY PROMPT qwen.qa_blocking_categories (verbatim copy)
+# source: qwen/qwenfix.py:2393-2406
+# builder: BLOCKING (module constant) qwen/qwenfix.py:2393-2406
+# dynamic inputs (python names, as they appear as {placeholders} in the body): none
+# output goes to: category names are validated by founded_rejection() qwen/qwenfix.py:2430; interpolated into qwen.qa_blocking_rule as {cats}
+# receiver: Luna reviewer (codex exec -m gpt-6-luna via light_cmd) or Haiku 5.5 second reviewer (haiku-exec), qwen/qwenfix.py:2907-2914; the same text for both; also Qwen reviewer
+# composition: dict iterated in order, one line '  - {k}: {v}' each
+# ---- verbatim body follows ----
+BLOCKING = {
+    "not-fixed": "the bug, or an acceptance criterion, still fails",
+    "regression": "something that worked before now fails",
+    "crash-or-data-loss": "a crash, hang, corruption, or saved data lost or changed",
+    "realtime": "the audio thread now allocates, frees, locks, waits, does I/O or logs",
+    "ci-compile": "does not compile on a CI platform (Qt 5.15, MSVC, macOS 10.15, clang windows-arm64) - point at the API",
+    "test-proves-nothing": "the regression passes with the product change reversed, or is not deterministic",
+    "weakened-check": "a test, assertion, gate, ratchet or baseline is weakened, skipped or re-anchored",
+    "new-gate-item": "feature_check.py lists an item NEW in a file this change touches",
+    "missing-path": "an acceptance criterion has no working GUI or agent path",
+    "out-of-scope": "behaviour outside the finding or unit changes",
+    "bug-exists": "(claims) the fixer says it is not a bug, but it is",
+    "wrong-approach": "(REJECT) the approach cannot work; rework would not save it",
+}

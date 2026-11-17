@@ -1,0 +1,57 @@
+{
+ "item": {
+  "cluster": 1247,
+  "members": [
+   1247
+  ],
+  "finding_id": 1247,
+  "lane": "cmds2",
+  "worktree": "/home/kruzzzzy/Documents/AI_KOS_PROJECT/projects/zene-studio-program/zene-bunny-cmds2",
+  "revision": "57038e5231a2604245b31aa70753ea172f52b66c",
+  "title": "The setlist is written in memory but not saved to the config file",
+  "file": "src/core/ControlCommandsSessionPerform.cpp",
+  "line": 0,
+  "text": "BUG 10: The setlist is written in memory but not saved to the config file\n  where: `src/core/ControlCommandsSessionPerform.cpp`:232\n  what: `storeSetlist()` calls `ConfigManager::setValue()` without `saveConfigFile()`. Its undo and redo callbacks use the same function.\n  when: Set or advance the setlist, then restart the application. The updated list or index may be lost.\n  fix: Save the config after writing the setlist, including from undo and redo.\n  confidence: high",
+  "original_revision": "e5a603132",
+  "assignments": [
+   {
+    "lane": "cmds2",
+    "batch": "batch-15",
+    "brief": "/home/kruzzzzy/.local/share/zene-bunny-fix/bunny/lanes/cmds2/batches/batch-15.md",
+    "sha256": "3c9ef2e9ee1a1773175c14fb714b560a950215f58f769771fd368d7533e77db9"
+   }
+  ],
+  "report_evidence": [],
+  "prior_disposition": "likely_open_bug",
+  "difficulty": "needs_context",
+  "context_required": false,
+  "question_version": 2,
+  "conditional_on_realness": true,
+  "resolved_path": "src/core/ControlCommandsSessionPerform.cpp",
+  "answers": {
+   "easy": {
+    "type": "noul",
+    "noul": 0.5553906423845706
+   },
+   "hard": {
+    "type": "noul",
+    "noul": 0.038276077104056866
+   },
+   "context": {
+    "type": "noul",
+    "noul": 0.8691169631033165
+   }
+  },
+  "context_sha256": "2511a2f4dfa21742e261d07f15bbdc91204ab5f0e8f097137944baa85c850a6e",
+  "model": "clef-flash:latest",
+  "model_digest": "2aa4d39fd93b09c84236c5721a4a482c9c376ec32028f7a800b192d33adaad45",
+  "clef_tier": "needs_context",
+  "bug_pct": 0.5665,
+  "urgency_pct": 0.8129,
+  "issue_id": "1247",
+  "escalation_level": 2,
+  "claude_tier": "bug"
+ },
+ "round": 6,
+ "notes": "ESCALATED (level 2) after: no commits after 5 rounds. Earlier attempts by other fixers did not succeed; start fresh from the current code and read their reviews below.\n\n"
+}

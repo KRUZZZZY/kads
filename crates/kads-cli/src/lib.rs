@@ -1,0 +1,262 @@
+//! The `kads` command line: argument model, the config-home context, and one module per
+//! subcommand group. `main.rs` parses [`cli::Cli`] and hands it to [`run`].
+
+pub mod change;
+pub mod check;
+pub mod cli;
+pub mod ctx;
+pub mod dispatch_cmds;
+pub mod doctor;
+pub mod import;
+pub mod init;
+pub mod lane;
+pub mod log;
+pub mod mcp_cmds;
+pub mod ops_cmds;
+pub mod pipeline_cmds;
+pub mod policy;
+pub mod reliability;
+pub mod render;
+pub mod roles_cmds;
+pub mod runners;
+pub mod sandbox_cmds;
+pub mod schema;
+pub mod sim;
+pub mod stats;
+pub mod status;
+pub mod supervisor;
+pub mod task_cmds;
+pub mod templates;
+pub mod ui_cmds;
+
+use cli::{AgentCmd, Cmd, ConfigCmd, LaneCmd, PipelineCmd, PolicyCmd, PromptCmd, RoleCmd, StepCmd};
+use ctx::Ctx;
+
+/// Run one parsed command line. Returns the process exit code: 0 on success, 1 when the command
+/// ran but failed (a rejected edit, an invalid config, a missing name).
+pub fn run(cli: cli::Cli) -> anyhow::Result<i32> {
+    let ctx = Ctx::resolve(cli.home, &cli.instance)?;
+    let now = cli.now;
+    match cli.command {
+        Cmd::Init { force, template } => init::run(&ctx, force, &template),
+        Cmd::Config { command } => match command {
+            ConfigCmd::Check { explain_legacy } => check::run(&ctx, explain_legacy),
+            ConfigCmd::Schema { file, out } => schema::run(file.as_deref(), out.as_deref()),
+            ConfigCmd::History { since } => task_cmds::config_history(&ctx, now.as_deref(), since.as_deref()),
+        },
+        Cmd::Log(args) => log::run(&ctx, &args),
+        Cmd::Task { id, json, md } => task_cmds::task(&ctx, &id, json, md),
+        Cmd::Tasks {
+            step,
+            state,
+            outcome,
+            role,
+            since,
+            json,
+        } => task_cmds::tasks(
+            &ctx,
+            now.as_deref(),
+            &task_cmds::TasksOpts {
+                step,
+                state,
+                outcome,
+                role,
+                since,
+                json,
+            },
+        ),
+        Cmd::Export { since, format } => task_cmds::export(&ctx, now.as_deref(), since.as_deref(), &format),
+        Cmd::Decisions {
+            unit,
+            role,
+            since,
+            json,
+            report,
+        } => task_cmds::decisions(
+            &ctx,
+            now.as_deref(),
+            &task_cmds::DecisionsOpts {
+                unit,
+                role,
+                since,
+                json,
+                report,
+            },
+        ),
+        Cmd::Prompt { command } => match command {
+            PromptCmd::Render { unit, step, agent } => {
+                task_cmds::prompt_render(&ctx, now.as_deref(), &unit, &step, agent.as_deref())
+            }
+            PromptCmd::Diff { run_a, run_b } => task_cmds::prompt_diff(&ctx, run_a, run_b),
+        },
+        Cmd::Lane { command } => match command {
+            LaneCmd::List { json } => lane::list(&ctx, json),
+            LaneCmd::Show { name } => lane::show(&ctx, &name),
+            LaneCmd::Enable { name } => lane::set_enabled(&ctx, &name, true),
+            LaneCmd::Disable { name } => lane::set_enabled(&ctx, &name, false),
+            LaneCmd::Set { name, assignments } => lane::set(&ctx, &name, &assignments),
+            LaneCmd::Add {
+                name,
+                pairing,
+                model,
+                effort,
+                account,
+            } => lane::add(
+                &ctx,
+                &name,
+                &lane::Runner {
+                    pairing,
+                    model,
+                    effort,
+                    account,
+                },
+            ),
+            LaneCmd::Remove { name } => lane::remove(&ctx, &name),
+            LaneCmd::Clone { src, new } => lane::clone(&ctx, &src, &new),
+        },
+        Cmd::Role { command } => match command {
+            RoleCmd::List => roles_cmds::role_list(&ctx),
+            RoleCmd::Show { name } => roles_cmds::role_show(&ctx, &name),
+            RoleCmd::Add {
+                name,
+                kind,
+                agent,
+                prompt,
+                output,
+                engine,
+                command,
+            } => roles_cmds::role_add(
+                &ctx,
+                roles_cmds::RoleAdd {
+                    name: &name,
+                    kind: &kind,
+                    agent: agent.as_deref(),
+                    prompt: prompt.as_deref(),
+                    output: output.as_deref(),
+                    engine: engine.as_deref(),
+                    command: &command,
+                },
+            ),
+            RoleCmd::Clone { src, new } => roles_cmds::role_clone(&ctx, &src, &new),
+            RoleCmd::Rm { name } => roles_cmds::role_rm(&ctx, &name),
+            RoleCmd::Set { name, assignments } => roles_cmds::role_set(&ctx, &name, &assignments),
+        },
+        Cmd::Agent { command } => match command {
+            AgentCmd::List => roles_cmds::agent_list(&ctx),
+            AgentCmd::Show { name } => roles_cmds::agent_show(&ctx, &name),
+            AgentCmd::Add {
+                name,
+                model,
+                effort,
+                pairing,
+                account,
+            } => roles_cmds::agent_add(
+                &ctx,
+                &name,
+                &roles_cmds::AgentRunner {
+                    model,
+                    effort,
+                    pairing,
+                    account,
+                },
+            ),
+            AgentCmd::Clone { src, new } => roles_cmds::agent_clone(&ctx, &src, &new),
+            AgentCmd::Rm { name } => roles_cmds::agent_rm(&ctx, &name),
+            AgentCmd::Set { name, assignments } => roles_cmds::agent_set(&ctx, &name, &assignments),
+        },
+        Cmd::Step { command } => match command {
+            StepCmd::List => roles_cmds::step_list(&ctx),
+            StepCmd::Add {
+                name,
+                role,
+                after,
+                next,
+                from,
+            } => roles_cmds::step_add(&ctx, &name, &role, after.as_deref(), &next, &from),
+            StepCmd::Rm { name } => roles_cmds::step_rm(&ctx, &name),
+            StepCmd::Move { name, after } => roles_cmds::step_move(&ctx, &name, after.as_deref()),
+            StepCmd::Set { name, assignments } => roles_cmds::step_set(&ctx, &name, &assignments),
+        },
+        Cmd::Pipeline { command } => match command {
+            PipelineCmd::Show { graph, mermaid } => roles_cmds::pipeline_show(&ctx, graph, mermaid),
+            PipelineCmd::Set { assignments } => roles_cmds::pipeline_set(&ctx, &assignments),
+        },
+        Cmd::Policy { command } => match command {
+            PolicyCmd::List { json } => policy::list(&ctx, json),
+            PolicyCmd::Enable { name } => policy::set_enabled(&ctx, &name, true),
+            PolicyCmd::Disable { name } => policy::set_enabled(&ctx, &name, false),
+            PolicyCmd::Explain { name } => policy::explain(&ctx, &name),
+        },
+        Cmd::Status { json, view_model } => status::run(&ctx, json, view_model, now.as_deref()),
+        Cmd::Tui { refresh } => ui_cmds::tui(&ctx, &refresh),
+        Cmd::ImportLegacy {
+            path,
+            dry_run,
+            json,
+        } => import::run(&ctx, &path, dry_run, json),
+        Cmd::Why {
+            lane,
+            unit,
+            train,
+            all,
+            json,
+            explain_rank,
+        } => dispatch_cmds::why(
+            &ctx,
+            now.as_deref(),
+            &dispatch_cmds::WhyOpts {
+                lane,
+                unit,
+                train,
+                all,
+                json,
+                explain_rank,
+            },
+        ),
+        Cmd::Slots { json, explain_rank } => dispatch_cmds::slots(&ctx, now.as_deref(), json, explain_rank),
+        Cmd::Plan {
+            json,
+            record,
+            explain_rank,
+        } => dispatch_cmds::plan(&ctx, now.as_deref(), json, record, explain_rank),
+        Cmd::Rank { lane, limit } => dispatch_cmds::rank(&ctx, now.as_deref(), lane.as_deref(), limit),
+        Cmd::Quota { command } => ops_cmds::quota(&ctx, now.as_deref(), command),
+        Cmd::Account { command } => ops_cmds::account(&ctx, now.as_deref(), command),
+        Cmd::Autopilot { command } => ops_cmds::autopilot(&ctx, now.as_deref(), command),
+        Cmd::Train { command } => ops_cmds::train(&ctx, now.as_deref(), command),
+        Cmd::Stage { command } => ops_cmds::stage(&ctx, now.as_deref(), command),
+        Cmd::Notify { check, text } => ops_cmds::notify(&ctx, now.as_deref(), check, text.as_deref()),
+        Cmd::Unit { command } => ops_cmds::unit(&ctx, now.as_deref(), command),
+        Cmd::Submit {
+            kind,
+            target,
+            json_stdin,
+        } => pipeline_cmds::submit(&ctx, now.as_deref(), &kind, &target, json_stdin),
+        Cmd::Resolve {
+            unit,
+            outcome,
+            note,
+            list,
+        } => pipeline_cmds::resolve(&ctx, now.as_deref(), unit.as_deref(), outcome.as_deref(), note.as_deref(), list),
+        Cmd::Bench { since, markdown } => ops_cmds::bench(&ctx, now.as_deref(), since.as_deref(), markdown),
+        Cmd::Stats { since, by, json } => stats::run(&ctx, now.as_deref(), &stats::StatsOpts { since, by, json }),
+        Cmd::Digest { since, weekly } => ops_cmds::digest(&ctx, now.as_deref(), since.as_deref(), weekly),
+        Cmd::Backup { out_dir } => ops_cmds::backup(&ctx, now.as_deref(), &out_dir),
+        Cmd::Doctor { json } => doctor::run(&ctx, now.as_deref(), json),
+        Cmd::Sim {
+            dir,
+            scenario,
+            keep,
+            json,
+        } => sim::run(&dir, &scenario, keep, json, now.as_deref()),
+        Cmd::Run { once } => {
+            let at = now.as_deref().map(|s| dispatch_cmds::parse_now(Some(s))).transpose()?;
+            supervisor::run(&ctx, once, at)?;
+            Ok(0)
+        }
+        Cmd::Stop { queue } => supervisor::stop(&ctx, now.as_deref(), queue),
+        Cmd::Reload => supervisor::request(&ctx, now.as_deref(), "reload"),
+        Cmd::Mcp(args) => mcp_cmds::run(&ctx, args, now.as_deref()),
+        Cmd::Sandbox { command } => sandbox_cmds::run(&ctx, command),
+    }
+}

@@ -1,0 +1,14 @@
+{
+ "checked_at": 1794850279.488745,
+ "usage": {
+  "five_hour": {
+   "percent": 24.0,
+   "resets_at": "2026-11-16T21:00:00.413193+00:00"
+  },
+  "seven_day": {
+   "percent": 61.0,
+   "resets_at": "2026-11-18T00:00:00.413221+00:00"
+  }
+ },
+ "five_hour_brake_percent": 40
+}

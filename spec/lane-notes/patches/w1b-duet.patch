@@ -1,0 +1,2151 @@
+diff -ruN -x target -x .git base/CONFIG.md work/CONFIG.md
+--- base/CONFIG.md	2026-11-17 01:59:23.729171604 +0000
++++ work/CONFIG.md	2026-11-17 02:18:14.604702448 +0000
+@@ -1131,6 +1131,7 @@
+ | `[[agent]]`.max_requests | u32 | unset | Request cap for one session. |
+ | `[[agent]]`.cost_cap_usd | f64 | unset | Cost cap for one session, in USD. |
+ | `[[agent]]`.note | string | `""` | Free text for people. |
++| `[[agent]]`.duet_prompts | table | `{}` | Prompt files a duet renders for its turns instead of the built-in text (D-61). Keys `plan`, `review`, `retry`, `final` (the lead) and `worker`, each a path relative to the config directory, all optional. Read only when the agent's runner names a `pairing`; an agent running a model ignores it. Each file is a minijinja template rendered with the unit's context and the `duet` object of the turn (`duet.brief`, `duet.packet`, `duet.lead_resumed`, ...); `vars.max_packets_per_plan` and `vars.worker_max_requests` are the duet's limits. Checked by `kads config check`: the file must exist and render with every `duet` key set. |
+ | `[[agent.subagent]]`.name | string | **required** | Name the parent calls. Unique within its agent. |
+ | `[[agent.subagent]]`.runner | table | **required** | As `[[agent]]`.runner. |
+ | `[[agent.subagent]]`.prompt | string or array | `[]` | Prompt files for the subagent. |
+@@ -1150,6 +1151,7 @@
+ | `[[role]]`.select | enum | `ladder` | How an agent is chosen: `ladder`, `round-robin`, `cheapest-available` or `expr`. |
+ | `[[role]]`.select_expr | expression | `""` | Required when `select = "expr"`. |
+ | `[[role]]`.prompt | string or array | `[]` | Prompt template files. |
++| `[[role]]`.prompt_by_adapter | table of string or array | `{}` | Prompt files added after the role's prompt when the session's adapter kind is the key, for example `claude = ["prompts/qwen-claude-trailer.md"]` (D-61). Rendered the same way. A session whose adapter is not listed gets nothing added, so a role without the key is unchanged. Applies to a `builtin:fix` brief (the adapter is its runner's) and to a generic role's session. Checked by `kads config check`. |
+ | `[[role]]`.variant | string | `""` | Expression that picks one prompt variant per unit. |
+ | `[[role]]`.input | expression | `""` | Which units or artefacts the role consumes. |
+ | `[[role]]`.output | path | `""` | JSON Schema for the role's result, relative to the config directory. |
+@@ -1253,6 +1255,7 @@
+   | `tools` | The tool documentation, one tool per line. |
+   | `vars` | The `[prompt_vars]` table of repo.toml (strings), with `report_dir` from `[report].dir` (D-55). Always present. |
+   | `brief` | The values a `builtin:fix` or `builtin:review` brief is built from (empty `{}` for other roles). The keys are the placeholders of the built-in template: `unit_id`, `title`, `kind`, `text`, `acceptance`, `notes`, `rules`, `report_path`, `verdict_words`, `branch`, `base`, `product` for fix; `focus`, `range`, `diffstat`, `verdicts`, `categories`, `evidence_rule`, `small_fix`, `negctl`, `previous_reviews`, `unfounded`, `output_format` and the shared ones for review (D-55). |
++  | `duet` | The values of one duet turn (D-61), set by the duet runner for the prompts of `duet_prompts` only: `brief`, `max` (the plan's packet limit), `packet`, `packet_id`, `worktree`, `handoff`, `worker_status`, `worker_stopped`, `commits`, `diff_stat`, `dirty`, `diff`, `queue`, `reason`, `plan`, `notes`, `git_log`, `git_status`, `history` (a list), and the flags `lead_resumed`, `lead_stopped`, `lead_readonly`, each present only when it holds. Empty `{}` everywhere else. |
+ 
+ - **Includes (D-55).** `{% include "prompts/x.md" %}` renders another file with the same context. The
+   path is relative to the config directory. An absolute path, or any path containing `..`, is refused
+@@ -1262,6 +1265,12 @@
+   also carries `worktree`, `logs`, `branch`, `base` (fix) and `worktree`, `branch`, `base`, `head_after`,
+   `diff_stat`, `small_fix` (review). Without `prompt` the built-in placeholder template is used, unchanged.
+   A review prompt that does not render `brief.output_format` gets the answer format appended.
++- **Adapter prompts (D-61).** A `builtin:fix` role's `prompt_by_adapter` files for the session's adapter are
++  appended to its brief, after its own prompt; the brief's `unit.data` also carries `model`. A generic role's
++  session gets the same files, in the same way.
++- **Duet prompts (D-61).** A duet runner renders the files of its agent's `duet_prompts` with `duet` set to
++  the turn's values and `vars.max_packets_per_plan` and `vars.worker_max_requests` set to the duet's limits.
++  `fix-template.md` in a run folder lists the prompt files a role prompt was composed from (D-61).
+ - **Strict undefined.** Any name outside the context is an error, not a blank. Under minijinja 2.24
+   strict mode this includes `{{ nonexistent }}`, a missing key of an existing map such as
+   `{{ unit.nope }}`, a truth test of a missing key (`{% if unit.nope %}`) and iterating an undefined
+diff -ruN -x target -x .git base/crates/kads-adapters/src/lib.rs work/crates/kads-adapters/src/lib.rs
+--- base/crates/kads-adapters/src/lib.rs	2026-11-16 23:59:04.594606372 +0000
++++ work/crates/kads-adapters/src/lib.rs	2026-11-17 02:08:17.625839394 +0000
+@@ -35,7 +35,7 @@
+ pub use script::ScriptAdapter;
+ pub use template::{expand, TemplateVars};
+ pub use types::{
+-    AccountProof, AccountSpec, AdapterError, Caps, CancelToken, Outcome, SessionRequest,
++    AccountProof, AccountSpec, AdapterError, Caps, CancelToken, DuetInput, Outcome, SessionRequest,
+     SessionResult, StopReason, Usage,
+ };
+ 
+diff -ruN -x target -x .git base/crates/kads-adapters/src/sandbox.rs work/crates/kads-adapters/src/sandbox.rs
+--- base/crates/kads-adapters/src/sandbox.rs	2026-11-16 23:54:08.675812602 +0000
++++ work/crates/kads-adapters/src/sandbox.rs	2026-11-17 02:15:15.175917647 +0000
+@@ -73,9 +73,27 @@
+ /// Build the wrapper for one session under `profile`. Creates the run directory and its temp
+ /// directory, which the profile binds.
+ pub fn wrap(profile: &Sandbox, ctx: &SandboxCtx) -> Result<Wrapper, String> {
++    wrap_with(profile, ctx, false)
++}
++
++/// [`wrap`] with the worktree bound read-only even when the profile writes it (D-61: a duet's lead
++/// turns, whose worker turns keep the writable binding). The git admin paths of the worktree are
++/// bound read-only as well, so the session can still read the history. Only the `bwrap` backend
++/// binds a worktree, so any other backend is refused.
++pub fn wrap_read_only_worktree(profile: &Sandbox, ctx: &SandboxCtx) -> Result<Wrapper, String> {
++    if profile.backend != "bwrap" {
++        return Err(format!(
++            "sandbox {}: a read-only worktree needs backend bwrap (this one is {})",
++            profile.name, profile.backend
++        ));
++    }
++    wrap_with(profile, ctx, true)
++}
++
++fn wrap_with(profile: &Sandbox, ctx: &SandboxCtx, read_only_worktree: bool) -> Result<Wrapper, String> {
+     let mut w = Wrapper { prefix: Vec::new(), env_allow: Some(env_allow(profile, ctx)), notes: Vec::new() };
+     match profile.backend.as_str() {
+-        "bwrap" => bwrap(profile, ctx, &mut w)?,
++        "bwrap" => bwrap(profile, ctx, &mut w, read_only_worktree)?,
+         "haiku-exec" => {
+             if ctx.adapter != "claude" {
+                 return Err(format!(
+@@ -202,8 +220,10 @@
+     Ok(())
+ }
+ 
+-fn bwrap(profile: &Sandbox, ctx: &SandboxCtx, w: &mut Wrapper) -> Result<(), String> {
++fn bwrap(profile: &Sandbox, ctx: &SandboxCtx, w: &mut Wrapper, read_only_worktree: bool) -> Result<(), String> {
+     let name = profile.name.as_str();
++    // The worktree is bound read-only when the profile says so, or when the caller asks for it (D-61).
++    let worktree_ro = profile.worktree.readonly || read_only_worktree;
+     // Checked before anything is created: a refused run leaves no directories behind.
+     if let Some(wt) = &ctx.worktree {
+         check_not_under_masked_tmp(wt)?;
+@@ -239,7 +259,7 @@
+     let mut writable: Vec<String> = Vec::new();
+     for entry in &profile.fs.write {
+         let path = expand(entry, ctx).map_err(|e| format!("sandbox {name}: fs.write '{entry}': {e}"))?;
+-        if entry.trim() == "{worktree}" && profile.worktree.readonly {
++        if entry.trim() == "{worktree}" && worktree_ro {
+             read_only.push(path);
+         } else {
+             writable.push(path);
+@@ -285,7 +305,8 @@
+             w.notes.push(format!("extra_ro {d}: not present, not mounted"));
+         }
+     }
+-    if !writable.contains(&chdir) {
++    // The chdir is read-only unless a writable bind covers it; a read-only worktree is bound above already.
++    if !writable.contains(&chdir) && !read_only.contains(&chdir) {
+         p.extend(["--ro-bind".to_string(), chdir.clone(), chdir.clone()]);
+     }
+     for path in &writable {
+@@ -293,10 +314,12 @@
+     }
+     // The git paths of a writable worktree (D-42) come after the fs.write binds and before the account
+     // directories, so an account mount still wins if it ever overlaps one of them.
++    // Read-only when the worktree is: the same paths, so a read-only session can still run git.
+     if writes_worktree(profile) && ctx.worktree.is_some() {
++        let flag = if worktree_ro { "--ro-bind" } else { "--bind" };
+         for path in &ctx.git_write {
+             let d = path.display().to_string();
+-            p.extend(["--bind".to_string(), d.clone(), d]);
++            p.extend([flag.to_string(), d.clone(), d]);
+         }
+     }
+     for dir in &ctx.account_dirs {
+@@ -580,6 +603,44 @@
+     }
+ 
+     #[test]
++    fn a_read_only_worktree_binds_it_and_its_git_paths_read_only_and_leaves_the_rest_alone() {
++        let dir = tmp_dir("lead-ro");
++        let mut c = ctx(&dir);
++        let gitdir = dir.join("repo").join(".git").join("worktrees").join("wt");
++        c.git_write = vec![gitdir.clone()];
++        let prof = profile("bwrap");
++        let worker = wrap(&prof, &c).unwrap().prefix;
++        let lead = wrap_read_only_worktree(&prof, &c).unwrap().prefix;
++        let wt = c.worktree.clone().unwrap().display().to_string();
++        let git = gitdir.display().to_string();
++        let run = c.run_dir.display().to_string();
++        let has = |p: &[String], flag: &str, path: &str| p.windows(3).any(|t| t[0] == flag && t[1] == path);
++
++        // The worker keeps the writable binds of the worktree and its git paths.
++        assert!(has(&worker, "--bind", &wt) && has(&worker, "--bind", &git), "{worker:?}");
++        // The lead binds both read-only, and neither writable.
++        assert!(has(&lead, "--ro-bind", &wt) && has(&lead, "--ro-bind", &git), "{lead:?}");
++        assert!(!has(&lead, "--bind", &wt) && !has(&lead, "--bind", &git), "{lead:?}");
++        // The run directory stays writable for the lead.
++        assert!(has(&lead, "--bind", &run), "{lead:?}");
++        // Otherwise the argv is the same: two --bind tokens become --ro-bind, nothing else moves.
++        let count = |p: &[String], flag: &str| p.iter().filter(|a| a.as_str() == flag).count();
++        assert_eq!(count(&lead, "--bind") + 2, count(&worker, "--bind"), "{lead:?}\n{worker:?}");
++        assert_eq!(count(&lead, "--ro-bind"), count(&worker, "--ro-bind") + 2, "{lead:?}\n{worker:?}");
++        assert_eq!(lead.len(), worker.len());
++        assert_eq!(lead.last().unwrap(), "--");
++        assert!(lead.windows(2).any(|t| t[0] == "--chdir" && t[1] == wt), "{lead:?}");
++    }
++
++    #[test]
++    fn a_read_only_worktree_is_refused_for_a_backend_that_binds_no_worktree() {
++        let dir = tmp_dir("lead-ro-refused");
++        let c = ctx(&dir);
++        let err = wrap_read_only_worktree(&profile("haiku-exec"), &c).unwrap_err();
++        assert!(err.contains("needs backend bwrap"), "{err}");
++    }
++
++    #[test]
+     fn placeholders_expand_and_unresolved_ones_are_errors() {
+         let dir = tmp_dir("placeholders");
+         let mut c = ctx(&dir);
+diff -ruN -x target -x .git base/crates/kads-adapters/src/types.rs work/crates/kads-adapters/src/types.rs
+--- base/crates/kads-adapters/src/types.rs	2026-11-16 21:29:14.576786521 +0000
++++ work/crates/kads-adapters/src/types.rs	2026-11-17 02:08:09.849779204 +0000
+@@ -7,6 +7,7 @@
+ 
+ use chrono::{DateTime, Utc};
+ use kads_core::model::{Effort, LaneRole, WindowKind};
++use kads_core::prompt::PromptContext;
+ use serde::{Deserialize, Serialize};
+ 
+ /// The account a session must run under (one `[[account]]` entry).
+@@ -45,6 +46,17 @@
+     }
+ }
+ 
++/// What a duet runner needs from its caller beyond the request (D-61): the unit's prompt context, which
++/// its duet prompts render against, and the argv prefix its lead turns run under when they bind the
++/// worktree read-only. Other runners ignore it.
++#[derive(Clone, Debug)]
++pub struct DuetInput {
++    pub prompt_context: Box<PromptContext>,
++    /// The lead's sandbox prefix, when the lead binds the worktree read-only. `None` means the lead
++    /// runs under the request's own `sandbox_prefix`.
++    pub lead_sandbox_prefix: Option<Vec<String>>,
++}
++
+ /// Everything one session needs. Built by the dispatcher, consumed by `run`.
+ #[derive(Clone, Debug)]
+ pub struct SessionRequest {
+@@ -74,6 +86,8 @@
+     /// Environment names the child may keep when a sandbox filters the environment. `None` keeps
+     /// the whole allowlisted environment.
+     pub env_allow: Option<Vec<String>>,
++    /// What a duet runner needs from the caller (D-61). `None` for every other session.
++    pub duet: Option<DuetInput>,
+ }
+ 
+ #[derive(Default, Clone, Debug, Serialize, Deserialize, PartialEq)]
+diff -ruN -x target -x .git base/crates/kads-adapters/tests/adapters.rs work/crates/kads-adapters/tests/adapters.rs
+--- base/crates/kads-adapters/tests/adapters.rs	2026-11-16 23:59:09.536619581 +0000
++++ work/crates/kads-adapters/tests/adapters.rs	2026-11-17 02:08:24.631879079 +0000
+@@ -63,6 +63,7 @@
+         extra_args: Vec::new(),
+         sandbox_prefix: Vec::new(),
+         env_allow: None,
++        duet: None,
+     }
+ }
+ 
+diff -ruN -x target -x .git base/crates/kads-adapters/tests/no_push.rs work/crates/kads-adapters/tests/no_push.rs
+--- base/crates/kads-adapters/tests/no_push.rs	2026-11-16 21:29:18.460972095 +0000
++++ work/crates/kads-adapters/tests/no_push.rs	2026-11-17 02:08:24.631341039 +0000
+@@ -207,5 +207,6 @@
+         extra_args: Vec::new(),
+         sandbox_prefix: Vec::new(),
+         env_allow: None,
++        duet: None,
+     }
+ }
+diff -ruN -x target -x .git base/crates/kads-adapters/tests/runner.rs work/crates/kads-adapters/tests/runner.rs
+--- base/crates/kads-adapters/tests/runner.rs	2026-11-16 21:29:18.464205294 +0000
++++ work/crates/kads-adapters/tests/runner.rs	2026-11-17 02:08:24.631554229 +0000
+@@ -66,6 +66,7 @@
+         extra_args: Vec::new(),
+         sandbox_prefix: Vec::new(),
+         env_allow: None,
++        duet: None,
+     }
+ }
+ 
+diff -ruN -x target -x .git base/crates/kads-adapters/tests/sandbox.rs work/crates/kads-adapters/tests/sandbox.rs
+--- base/crates/kads-adapters/tests/sandbox.rs	2026-11-16 21:45:45.474792801 +0000
++++ work/crates/kads-adapters/tests/sandbox.rs	2026-11-17 02:08:24.633658997 +0000
+@@ -105,6 +105,7 @@
+         extra_args: Vec::new(),
+         sandbox_prefix: prefix,
+         env_allow,
++        duet: None,
+     }
+ }
+ 
+diff -ruN -x target -x .git base/crates/kads-cli/src/runners.rs work/crates/kads-cli/src/runners.rs
+--- base/crates/kads-cli/src/runners.rs	2026-11-16 21:51:10.306381214 +0000
++++ work/crates/kads-cli/src/runners.rs	2026-11-17 02:09:59.851587194 +0000
+@@ -11,9 +11,10 @@
+     adapter_for, codex, AccountSpec, AdapterError, Caps, CancelToken, ClaudeAdapter, FakeAdapter,
+     SessionRequest, SessionResult, Usage,
+ };
+-use kads_core::config::{ConfigSet, Lane, Profile, Runner};
++use kads_core::config::agents::DuetPrompts;
++use kads_core::config::{Agent, ConfigSet, Lane, Profile, Runner};
+ use kads_core::model::Effort;
+-use kads_job::duet::duet_from_config;
++use kads_job::duet::{duet_from_config, DuetTemplates};
+ use kads_job::run::{AdapterRunner, SessionRunner};
+ 
+ /// Runs `inner` with the request shaped by a lane or a pairing profile: effort, caps, the
+@@ -151,9 +152,24 @@
+     build_runner_for(cfg, runner, &format!("lane '{}'", lane.name))
+ }
+ 
+-/// The runner for a `runner` block (a lane's, or an agent's). `who` names the block in errors.
++/// The runner for a `runner` block (a lane's, or a subagent's). `who` names the block in errors.
+ /// Same contract as [`build_runner`].
+ pub fn build_runner_for(cfg: &ConfigSet, runner: &Runner, who: &str) -> Result<(Box<dyn SessionRunner>, String, Caps)> {
++    build_runner_with(cfg, runner, who, None)
++}
++
++/// The runner of an agent (generic roles). A pairing runner renders the agent's `duet_prompts` for its
++/// turns, when it names some (D-61). Otherwise the same as [`build_runner_for`].
++pub fn build_agent_runner(cfg: &ConfigSet, agent: &Agent, who: &str) -> Result<(Box<dyn SessionRunner>, String, Caps)> {
++    build_runner_with(cfg, &agent.runner, who, Some(&agent.duet_prompts))
++}
++
++fn build_runner_with(
++    cfg: &ConfigSet,
++    runner: &Runner,
++    who: &str,
++    duet_prompts: Option<&DuetPrompts>,
++) -> Result<(Box<dyn SessionRunner>, String, Caps)> {
+     if let Some(pairing) = &runner.pairing {
+         let make = |profile: &Profile| -> Result<Box<dyn SessionRunner>> {
+             let parts = model_parts(cfg, &profile.model)?;
+@@ -170,7 +186,10 @@
+                 env,
+             }))
+         };
+-        let duet = duet_from_config(cfg, pairing, &make)?;
++        let mut duet = duet_from_config(cfg, pairing, &make)?;
++        duet.templates = duet_prompts
++            .filter(|p| !p.entries().is_empty())
++            .map(|p| DuetTemplates { dir: cfg.dir.clone(), files: p.clone() });
+         let lead = cfg
+             .pairing(pairing)
+             .and_then(|p| cfg.profile(&p.lead))
+diff -ruN -x target -x .git base/crates/kads-cli/src/supervisor.rs work/crates/kads-cli/src/supervisor.rs
+--- base/crates/kads-cli/src/supervisor.rs	2026-11-17 01:49:02.074669261 +0000
++++ work/crates/kads-cli/src/supervisor.rs	2026-11-17 02:09:59.852906138 +0000
+@@ -43,7 +43,7 @@
+ use crate::dispatch_cmds::{parse_now, tick};
+ use crate::doctor::{self, Severity};
+ use crate::reliability;
+-use crate::runners::{account_spec, build_runner, build_runner_for};
++use crate::runners::{account_spec, build_agent_runner, build_runner};
+ 
+ /// Pid file, inside the state directory.
+ pub const PID_FILE: &str = "kads.pid";
+@@ -731,7 +731,7 @@
+     let agent = select_agent(set, role, unit, lane, world)
+         .ok_or_else(|| anyhow!("role '{}' names no agent that fits unit {}", role.name, unit.id))?;
+     let view = set.agent_view(&agent).ok_or_else(|| anyhow!("agent '{agent}' is not declared in agents.toml"))?;
+-    let built = build_runner_for(set, &view.runner, &format!("agent '{agent}'"))?;
++    let built = build_agent_runner(set, &view, &format!("agent '{agent}'"))?;
+     // The start's account is the engine's pick (D-56). Without one, the agent's own resolution.
+     let account = start
+         .account
+diff -ruN -x target -x .git base/crates/kads-core/src/config/agents.rs work/crates/kads-core/src/config/agents.rs
+--- base/crates/kads-core/src/config/agents.rs	2026-11-16 19:38:15.321893135 +0000
++++ work/crates/kads-core/src/config/agents.rs	2026-11-17 02:07:49.661205443 +0000
+@@ -63,6 +63,50 @@
+     pub note: String,
+     #[serde(default)]
+     pub subagent: Vec<Subagent>,
++    /// Prompt files a duet runner renders for its lead and worker turns instead of its built-in
++    /// templates (D-61). Read only when the agent's runner names a pairing.
++    #[serde(default)]
++    pub duet_prompts: DuetPrompts,
++}
++
++/// `duet_prompts` of an agent (D-61): one minijinja template per duet turn, each a path relative to
++/// the config directory. A template is rendered with the unit's prompt context and the `duet`
++/// object the runner sets for that turn. An absent key keeps the built-in text of that turn.
++#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
++#[serde(deny_unknown_fields, default)]
++pub struct DuetPrompts {
++    /// The lead's planning turn.
++    pub plan: Option<String>,
++    /// The lead's review of one packet.
++    pub review: Option<String>,
++    /// The lead's second ask after a reply that did not parse.
++    pub retry: Option<String>,
++    /// The lead's final report (TOML key `final`).
++    #[serde(rename = "final")]
++    pub final_report: Option<String>,
++    /// The worker's turn on one packet.
++    pub worker: Option<String>,
++}
++
++impl DuetPrompts {
++    /// Every configured `(key, path)` in a fixed order.
++    pub fn entries(&self) -> Vec<(&'static str, &str)> {
++        [
++            ("plan", self.plan.as_deref()),
++            ("review", self.review.as_deref()),
++            ("retry", self.retry.as_deref()),
++            ("final", self.final_report.as_deref()),
++            ("worker", self.worker.as_deref()),
++        ]
++        .into_iter()
++        .filter_map(|(key, path)| path.map(|p| (key, p)))
++        .collect()
++    }
++
++    /// The configured paths, in the order of [`DuetPrompts::entries`].
++    pub fn paths(&self) -> Vec<String> {
++        self.entries().into_iter().map(|(_, p)| p.to_string()).collect()
++    }
+ }
+ 
+ #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+@@ -146,6 +190,18 @@
+     }
+ 
+     #[test]
++    fn duet_prompts_are_optional_and_name_their_turns() {
++        let text = "[[agent]]\nname = \"a\"\nduet_prompts = { plan = \"p.md\", final = \"f.md\" }\n\n[[agent]]\nname = \"b\"\n";
++        let f: AgentsFile = parse_file("agents.toml", text).unwrap();
++        let d = &f.agent[0].duet_prompts;
++        assert_eq!(d.entries(), vec![("plan", "p.md"), ("final", "f.md")]);
++        assert_eq!(d.final_report.as_deref(), Some("f.md"));
++        assert!(f.agent[1].duet_prompts.entries().is_empty());
++        let err = parse_file::<AgentsFile>("agents.toml", "[[agent]]\nname = \"a\"\nduet_prompts = { lead = \"x.md\" }\n").unwrap_err();
++        assert!(err.message.contains("lead"), "{err}");
++    }
++
++    #[test]
+     fn unknown_agent_key_is_rejected() {
+         let err = parse_file::<AgentsFile>("agents.toml", "[[agent]]\nname = \"a\"\nbogus = 1\n").unwrap_err();
+         assert!(err.message.contains("bogus"), "{err}");
+diff -ruN -x target -x .git base/crates/kads-core/src/config/roles.rs work/crates/kads-core/src/config/roles.rs
+--- base/crates/kads-core/src/config/roles.rs	2026-11-16 23:00:51.977369855 +0000
++++ work/crates/kads-core/src/config/roles.rs	2026-11-17 02:13:22.054303647 +0000
+@@ -2,6 +2,8 @@
+ //! fill it, its prompt, its output schema and its outcome vocabulary. DESIGN-ROLES §3.
+ //! Loaded only when present; without roles.toml and pipeline.toml the classic roles apply.
+ 
++use std::collections::BTreeMap;
++
+ use serde::{Deserialize, Serialize};
+ 
+ use super::agents::OneOrMany;
+@@ -27,6 +29,10 @@
+     pub select_expr: String,
+     #[serde(default)]
+     pub prompt: OneOrMany,
++    /// Prompt files added after the role's prompt when the session's adapter kind is the key (for
++    /// example `claude`), rendered the same way (D-61). Empty keeps the prompt as it is.
++    #[serde(default)]
++    pub prompt_by_adapter: BTreeMap<String, OneOrMany>,
+     #[serde(default)]
+     pub variant: String,
+     /// Which units the role consumes (expression; checked by the engine, not here).
+@@ -216,6 +222,14 @@
+     }
+ 
+     #[test]
++    fn prompt_by_adapter_names_the_files_for_each_adapter_kind() {
++        let r = role("name = \"fix\"\nkind = \"work\"\nprompt_by_adapter = { claude = [\"a.md\", \"b.md\"], opencode = \"c.md\" }\n");
++        assert_eq!(r.prompt_by_adapter.get("claude"), Some(&OneOrMany(vec!["a.md".into(), "b.md".into()])));
++        assert_eq!(r.prompt_by_adapter.get("opencode"), Some(&OneOrMany(vec!["c.md".into()])));
++        assert!(role("name = \"x\"\nkind = \"work\"\n").prompt_by_adapter.is_empty());
++    }
++
++    #[test]
+     fn declared_outcomes_follow_the_kind_unless_overridden() {
+         let cases = [
+             ("work", vec!["pass", "fail", "escalate", "hold"]),
+diff -ruN -x target -x .git base/crates/kads-core/src/config/validate.rs work/crates/kads-core/src/config/validate.rs
+--- base/crates/kads-core/src/config/validate.rs	2026-11-17 01:49:02.075999074 +0000
++++ work/crates/kads-core/src/config/validate.rs	2026-11-17 02:08:03.428231734 +0000
+@@ -1243,6 +1243,9 @@
+             let mut files: Vec<(&str, String)> = Vec::new();
+             if let Some(r) = set.role(role) {
+                 files.extend(r.prompt.0.iter().map(|p| (ROLES, p.clone())));
++                for paths in r.prompt_by_adapter.values() {
++                    files.extend(paths.0.iter().map(|p| (ROLES, p.clone())));
++                }
+             }
+             if let Some(a) = set.agent_view(agent) {
+                 files.extend(a.prompt.0.iter().map(|p| (AGENTS, p.clone())));
+@@ -1262,6 +1265,21 @@
+             }
+         }
+ 
++        // A duet prompt is rendered with the `duet` object of a duet turn (D-61), set to every key.
++        for a in &set.agents.agent {
++            let mut ctx = PromptContext::sample(set, "", None, &a.name);
++            ctx.duet = crate::prompt::duet_sample();
++            for (key, path) in a.duet_prompts.entries() {
++                let Ok(text) = std::fs::read_to_string(set.dir.join(path)) else {
++                    continue;
++                };
++                if let Err(msg) = crate::prompt::render_one(path, &text, &ctx, Some(&set.dir)) {
++                    let who = format!("agent `{}` duet_prompts.{key}", a.name);
++                    self.err(AGENTS, &quoted(path), format!("template error in {who}: {msg}"));
++                }
++            }
++        }
++
+         for step in &set.pipeline.step {
+             if step.prompt_extra.trim().is_empty() {
+                 continue;
+@@ -1446,6 +1464,9 @@
+                 self.check_expr(ROLES, &needles, &format!("{who}: select_expr"), &r.select_expr);
+             }
+             self.prompt_files(ROLES, &who, &r.prompt.0);
++            for paths in r.prompt_by_adapter.values() {
++                self.prompt_files(ROLES, &who, &paths.0);
++            }
+             if !r.output.trim().is_empty() {
+                 for msg in self.schema_problems(&who, &r.output) {
+                     self.err(ROLES, &kv("output", &r.output), msg);
+@@ -1460,6 +1481,7 @@
+         for a in &set.agents.agent {
+             let who = format!("agent `{}`", a.name);
+             self.prompt_files(AGENTS, &who, &a.prompt.0);
++            self.prompt_files(AGENTS, &format!("{who} duet_prompts"), &a.duet_prompts.paths());
+             for s in &a.subagent {
+                 let swho = format!("{who} subagent `{}`", s.name);
+                 self.prompt_files(AGENTS, &swho, &s.prompt.0);
+diff -ruN -x target -x .git base/crates/kads-core/src/prompt.rs work/crates/kads-core/src/prompt.rs
+--- base/crates/kads-core/src/prompt.rs	2026-11-17 01:47:28.364497186 +0000
++++ work/crates/kads-core/src/prompt.rs	2026-11-17 02:18:14.581902869 +0000
+@@ -22,7 +22,7 @@
+ use serde_json::{json, Value};
+ use sha2::{Digest, Sha256};
+ 
+-use crate::config::ConfigSet;
++use crate::config::{ConfigSet, Role};
+ use crate::model::UnitKind;
+ use crate::records::Unit;
+ 
+@@ -60,6 +60,29 @@
+     /// The values a `builtin:fix` or `builtin:review` brief is built from ([`FIX_BRIEF_KEYS`],
+     /// [`REVIEW_BRIEF_KEYS`]). `{}` for any other role.
+     pub brief: Value,
++    /// The values of one duet turn (D-61): the brief, packet, review text and flags a duet prompt
++    /// reads. Set by the duet runner for its own prompts only; `{}` everywhere else.
++    pub duet: Value,
++}
++
++/// The string values a duet turn can set (see `kads-job::duet`), for `kads config check`.
++pub const DUET_STRING_KEYS: &[&str] = &[
++    "brief", "worktree", "max", "packet", "packet_id", "handoff", "worker_status", "worker_stopped", "commits", "diff_stat",
++    "dirty", "diff", "queue", "reason", "plan", "notes", "git_log", "git_status",
++];
++
++/// The `duet` object a duet prompt is checked against: every string key of [`DUET_STRING_KEYS`] and
++/// every flag set, so a template that names any of them renders.
++pub fn duet_sample() -> Value {
++    let mut map = serde_json::Map::new();
++    for key in DUET_STRING_KEYS {
++        map.insert((*key).to_string(), json!(format!("sample {key}")));
++    }
++    map.insert("history".to_string(), json!(["sample history"]));
++    for flag in ["lead_resumed", "lead_stopped", "lead_readonly"] {
++        map.insert(flag.to_string(), json!(true));
++    }
++    Value::Object(map)
+ }
+ 
+ /// The `brief` values a `builtin:fix` prompt receives, in the order the built-in placeholder
+@@ -143,6 +166,7 @@
+             tools,
+             vars: prompt_vars(cfg),
+             brief,
++            duet: json!({}),
+         }
+     }
+ }
+@@ -266,6 +290,21 @@
+     pub variant: Option<String>,
+ }
+ 
++/// Adds the prompt files `role` lists for `adapter` (its `prompt_by_adapter` entry, D-61) after the
++/// parts already composed. An empty `adapter`, or one the role does not list, adds nothing.
++pub fn append_adapter_parts(cfg: &ConfigSet, role: &Role, adapter: &str, comp: &mut Composition) -> Result<(), String> {
++    if adapter.is_empty() {
++        return Ok(());
++    }
++    let Some(paths) = role.prompt_by_adapter.get(adapter) else {
++        return Ok(());
++    };
++    for path in &paths.0 {
++        comp.parts.push((path.clone(), read_part(cfg, path)?));
++    }
++    Ok(())
++}
++
+ /// Render composed parts against `ctx`, joined with a blank line. A failure names the source
+ /// file and line, and the unknown variable where one is named. Includes are not resolved: use
+ /// [`render_in`] for a prompt that includes files.
+@@ -469,7 +508,7 @@
+     #[test]
+     fn the_context_serialises_every_documented_key() {
+         let v = serde_json::to_value(minimal_context()).unwrap();
+-        for key in ["unit", "repo", "role", "agent", "step", "lane", "round", "prior", "channel", "rules", "schema", "tools", "vars", "brief"] {
++        for key in ["unit", "repo", "role", "agent", "step", "lane", "round", "prior", "channel", "rules", "schema", "tools", "vars", "brief", "duet"] {
+             assert!(v.get(key).is_some(), "missing {key}");
+         }
+     }
+@@ -491,6 +530,7 @@
+             tools: String::new(),
+             vars: json!({"report_dir": "docs/kads-reports"}),
+             brief: json!({}),
++            duet: json!({}),
+         }
+     }
+ }
+diff -ruN -x target -x .git base/crates/kads-job/src/agent_run/supervise.rs work/crates/kads-job/src/agent_run/supervise.rs
+--- base/crates/kads-job/src/agent_run/supervise.rs	2026-11-16 23:03:28.114500449 +0000
++++ work/crates/kads-job/src/agent_run/supervise.rs	2026-11-17 02:10:12.320028317 +0000
+@@ -223,6 +223,7 @@
+                 kind: LedgerKind::Agent,
+                 session_group: format!("{step}:{}", child.run_id),
+                 sandbox: wrapper,
++                duet: None,
+             };
+             let session_log = child.dir.join("session.log");
+             let log_offset = fs::metadata(&session_log).map(|m| m.len()).unwrap_or(0);
+diff -ruN -x target -x .git base/crates/kads-job/src/agent_run.rs work/crates/kads-job/src/agent_run.rs
+--- base/crates/kads-job/src/agent_run.rs	2026-11-17 01:47:28.382497264 +0000
++++ work/crates/kads-job/src/agent_run.rs	2026-11-17 02:09:50.590814000 +0000
+@@ -14,13 +14,16 @@
+ 
+ use anyhow::{anyhow, bail, Result};
+ use chrono::{DateTime, Utc};
+-use kads_adapters::sandbox::{git_config_path, git_write_paths, scan_violations, wrap as wrap_sandbox, writes_worktree, SandboxCtx, Wrapper};
+-use kads_adapters::{write_mcp_config, AccountSpec, AdapterError, Caps, CancelToken, Outcome, SessionRequest, SessionResult, Usage};
++use kads_adapters::sandbox::{
++    git_config_path, git_write_paths, scan_violations, wrap as wrap_sandbox, wrap_read_only_worktree, writes_worktree, SandboxCtx,
++    Wrapper,
++};
++use kads_adapters::{write_mcp_config, AccountSpec, AdapterError, Caps, CancelToken, DuetInput, Outcome, SessionRequest, SessionResult, Usage};
+ use kads_core::config::sandboxes::Sandbox;
+ use kads_core::config::{ConfigSet, OnInvalid, Role, RoleKind};
+ use kads_core::jsonschema;
+ use kads_core::model::{BlockKind, EventKind, LaneRole, StepState};
+-use kads_core::prompt::{compose_detailed, render_composition_in};
++use kads_core::prompt::{append_adapter_parts, compose_detailed, render_composition_in};
+ use kads_core::records::{AccountBlock, EventRecord, SessionRecord, Unit};
+ use kads_dispatch::position::waits_for_children;
+ use kads_quota::resources::free_disk_gb;
+@@ -273,6 +276,8 @@
+     session_group: String,
+     /// The sandbox wrapper of this attempt, when the agent has a profile.
+     sandbox: Option<&'a Wrapper>,
++    /// What a duet runner needs for this attempt (D-61); other runners ignore it.
++    duet: Option<&'a DuetInput>,
+ }
+ 
+ /// How one session ended, from the runner's point of view.
+@@ -446,6 +451,14 @@
+         },
+         None => None,
+     };
++    // D-61: a duet's lead turns bind the worktree read-only when its worker turns bind it writable.
++    let lead_prefix: Option<Vec<String>> = match profile {
++        Some(p) if has_tree && p.backend == "bwrap" && writes_worktree(p) => match wrap_read_only_worktree(p, &sandbox_ctx) {
++            Ok(w) => Some(w.prefix),
++            Err(e) => return hold_at_worktree(store, ctx, &mut writer, format!("sandbox: {e}")),
++        },
++        _ => None,
++    };
+     if let (Some(p), Some(w)) = (profile, &wrapper) {
+         writer.set(
+             "sandbox",
+@@ -463,8 +476,11 @@
+ 
+     // The prompt: exactly what `kads prompt render` shows for this unit and step.
+     let prompt_ctx = dossier::prompt_context(&*store, cfg, &unit, &role.name, step, &ctx.agent)?;
+-    let composition = compose_detailed(cfg, &ctx.agent, &role.name, Some(step), unit_id).map_err(|e| anyhow!(e))?;
++    let mut composition = compose_detailed(cfg, &ctx.agent, &role.name, Some(step), unit_id).map_err(|e| anyhow!(e))?;
++    // D-61: the role's prompt files for this session's adapter come after its own prompt.
++    append_adapter_parts(cfg, role, &ctx.runner.name(), &mut composition).map_err(|e| anyhow!(e))?;
+     let rendered = render_composition_in(&composition, &prompt_ctx, Some(&cfg.dir)).map_err(|e| anyhow!(e))?;
++    let duet = DuetInput { prompt_context: Box::new(prompt_ctx.clone()), lead_sandbox_prefix: lead_prefix };
+     track_prompt_changes(&*store, &composition.parts, now)?;
+     writer.write_prompt(&rendered)?;
+     // A supervise step runs its sessions as child runs of this one (see `supervise`).
+@@ -499,6 +515,7 @@
+             kind: ledger_kind,
+             session_group: format!("{step}:{}", writer.run_id),
+             sandbox: wrapper.as_ref(),
++            duet: Some(&duet),
+         };
+         let session_log = writer.dir.join("session.log");
+         let log_offset = fs::metadata(&session_log).map(|m| m.len()).unwrap_or(0);
+@@ -875,6 +892,7 @@
+         extra_args: mcp.args.clone(),
+         sandbox_prefix: turn.sandbox.map(|w| w.prefix.clone()).unwrap_or_default(),
+         env_allow: turn.sandbox.and_then(|w| w.env_allow.clone()),
++        duet: turn.duet.cloned(),
+     };
+     let called = match ctx.runner.run(&request(turn.resume.clone()), &ctx.cancel) {
+         Err(AdapterError::NotResumable) if turn.resume.is_some() => ctx.runner.run(&request(None), &ctx.cancel),
+diff -ruN -x target -x .git base/crates/kads-job/src/brief.rs work/crates/kads-job/src/brief.rs
+--- base/crates/kads-job/src/brief.rs	2026-11-17 01:47:28.366497195 +0000
++++ work/crates/kads-job/src/brief.rs	2026-11-17 02:09:40.698979334 +0000
+@@ -11,7 +11,7 @@
+ use kads_core::config::policy::SmallFix;
+ use kads_core::config::{ConfigSet, Role};
+ use kads_core::model::{BlockCategory, UnitKind, Verdict};
+-use kads_core::prompt::{compose_role, render_composition_in, Composition, PromptContext};
++use kads_core::prompt::{append_adapter_parts, compose_role, render_composition_in, Composition, PromptContext};
+ use kads_core::records::Unit;
+ use kads_store::Store;
+ use serde_json::{json, Map, Value};
+@@ -89,13 +89,17 @@
+ }
+ 
+ /// What a fix brief is built from besides the unit: the branch, the fix base, the notes of earlier
+-/// rounds, and the paths of this run (the worktree and the run's logs folder).
++/// rounds, and the paths of this run (the worktree and the run's logs folder). `adapter` is the kind of
++/// the session's runner (`claude`, `opencode`, ...) and `model` its model; both pick the
++/// `prompt_by_adapter` files of the role and the Claude commit trailer (D-61). Empty when unknown.
+ pub struct FixBrief<'a> {
+     pub branch: &'a str,
+     pub base: &'a str,
+     pub notes: &'a str,
+     pub worktree: &'a Path,
+     pub logs: &'a Path,
++    pub adapter: &'a str,
++    pub model: &'a str,
+ }
+ 
+ /// Whether a role of `engine` declares a prompt, so its brief comes from prompt files (D-55).
+@@ -103,21 +107,50 @@
+     prompted_role(cfg, engine).is_some()
+ }
+ 
+-/// The brief for one fix session at `round` (D-55). A `builtin:fix` role that declares a prompt
+-/// gives the brief: its prompt files, rendered with the unit's closed context, the values of
+-/// [`fix_vars`] as `brief`, and the unit's `data` carrying the worktree, the logs folder, the
+-/// branch and the base (the keys the ported prompts read). Without one this is exactly [`fix_brief`].
++/// The composed prompt parts of a fix brief: the role's prompt, then the `prompt_by_adapter` files for
++/// `adapter` (D-61). The brief and the run's record of its sources both use it.
++fn fix_composition(cfg: &ConfigSet, role: &Role, unit_id: &str, adapter: &str) -> Result<Composition> {
++    let mut comp = compose_role(cfg, &role.name, unit_id).map_err(|e| anyhow!(e))?;
++    append_adapter_parts(cfg, role, adapter, &mut comp).map_err(|e| anyhow!(e))?;
++    Ok(comp)
++}
++
++/// What `fix-template.md` records for a run (D-55 follow-up). With a `builtin:fix` prompt the brief is
++/// built from prompt files, so the record lists those files in composition order. Without one it is
++/// the placeholder template, as before.
++pub fn fix_template_record(cfg: &ConfigSet, unit_id: &str, adapter: &str) -> String {
++    let Some(role) = prompted_role(cfg, "builtin:fix") else {
++        return fix_template(cfg);
++    };
++    match fix_composition(cfg, role, unit_id, adapter) {
++        Ok(comp) => {
++            let mut out = format!("# Prompt files the brief was composed from (role `{}`)\n\n", role.name);
++            for (source, _) in &comp.parts {
++                out.push_str(&format!("- {source}\n"));
++            }
++            out
++        }
++        Err(e) => format!("# The prompt files could not be listed: {e}\n"),
++    }
++}
++
++/// The brief for one fix session at `round` (D-55). A `builtin:fix` role that declares a prompt gives
++/// the brief: its prompt files, then the files its `prompt_by_adapter` lists for the session's adapter
++/// (D-61), rendered with the unit's closed context, the values of [`fix_vars`] as `brief`, and the
++/// unit's `data` carrying the worktree, the logs folder, the branch, the base and the model (the keys
++/// the ported prompts read). Without a prompt this is exactly [`fix_brief`].
+ pub fn fix_brief_for(cfg: &ConfigSet, store: &Store, unit: &Unit, input: &FixBrief, round: u32) -> Result<String> {
+     let Some(role) = prompted_role(cfg, "builtin:fix") else {
+         return Ok(fix_brief(cfg, unit, input.branch, input.base, input.notes));
+     };
+-    let comp = compose_role(cfg, &role.name, &unit.id).map_err(|e| anyhow!(e))?;
++    let comp = fix_composition(cfg, role, &unit.id, input.adapter)?;
+     let vars = fix_vars(cfg, unit, input.branch, input.base, input.notes);
+     let data = vec![
+         ("worktree", json!(input.worktree.display().to_string())),
+         ("logs", json!(input.logs.display().to_string())),
+         ("branch", json!(input.branch)),
+         ("base", json!(input.base)),
++        ("model", json!(input.model)),
+     ];
+     let bc = BriefCtx { round, brief: brief_object(&vars), data };
+     render_brief(cfg, store, &role.name, comp, unit, bc)
+@@ -135,7 +168,15 @@
+             let round = unit.round + 1;
+             let wt = run::worktree_path(cfg, &repo, &unit.id);
+             let logs = cfg.dir.join(&cfg.repo.paths.runs_dir).join(format!("{}.r{round}", run::slug(&unit.id))).join("logs");
+-            let input = FixBrief { branch: &branch, base: &base, notes: &run::notes_of(unit), worktree: &wt, logs: &logs };
++            let input = FixBrief {
++                branch: &branch,
++                base: &base,
++                notes: &run::notes_of(unit),
++                worktree: &wt,
++                logs: &logs,
++                adapter: "",
++                model: "",
++            };
+             fix_brief_for(cfg, store, unit, &input, round)
+         }
+         "builtin:review" => {
+diff -ruN -x target -x .git base/crates/kads-job/src/diagnose.rs work/crates/kads-job/src/diagnose.rs
+--- base/crates/kads-job/src/diagnose.rs	2026-11-17 00:40:28.548475300 +0000
++++ work/crates/kads-job/src/diagnose.rs	2026-11-17 02:08:24.632179898 +0000
+@@ -231,6 +231,7 @@
+         extra_args: Vec::new(),
+         sandbox_prefix: Vec::new(),
+         env_allow: None,
++        duet: None,
+     };
+     let result = match ctx.runner.run(&req, &ctx.cancel) {
+         Ok(r) => r,
+diff -ruN -x target -x .git base/crates/kads-job/src/duet.rs work/crates/kads-job/src/duet.rs
+--- base/crates/kads-job/src/duet.rs	2026-11-16 21:29:18.472866341 +0000
++++ work/crates/kads-job/src/duet.rs	2026-11-17 02:18:14.580709033 +0000
+@@ -19,9 +19,11 @@
+ use kads_adapters::{
+     AdapterError, CancelToken, Caps, Outcome, SessionRequest, SessionResult, StopReason, Usage,
+ };
++use kads_core::config::agents::DuetPrompts;
+ use kads_core::config::pairings::{DuetLimits, LeanTools};
+ use kads_core::config::{ConfigSet, Profile};
+-use serde_json::{json, Value};
++use kads_core::prompt::{render_in, PromptContext};
++use serde_json::{json, Map, Value};
+ 
+ use crate::checks::git;
+ use crate::run::SessionRunner;
+@@ -107,6 +109,39 @@
+ COMMITS:
+ <<commits>>"#;
+ 
++/// The prompt files a duet renders in place of its built-in templates (D-61), with the directory the
++/// files and their `{% include %}`s resolve against (the config directory).
++#[derive(Debug, Clone)]
++pub struct DuetTemplates {
++    pub dir: PathBuf,
++    pub files: DuetPrompts,
++}
++
++/// One turn of the duet, for the template that may replace its built-in text.
++#[derive(Clone, Copy, Debug)]
++enum Phase {
++    Plan,
++    Review,
++    Retry,
++    Final,
++    Worker,
++}
++
++fn template_path(files: &DuetPrompts, phase: Phase) -> Option<&str> {
++    match phase {
++        Phase::Plan => files.plan.as_deref(),
++        Phase::Review => files.review.as_deref(),
++        Phase::Retry => files.retry.as_deref(),
++        Phase::Final => files.final_report.as_deref(),
++        Phase::Worker => files.worker.as_deref(),
++    }
++}
++
++/// The lead's own sandbox prefix, when the caller gave one (D-61).
++fn lead_prefix(req: &SessionRequest) -> Option<&[String]> {
++    req.duet.as_ref().and_then(|d| d.lead_sandbox_prefix.as_deref())
++}
++
+ /// A duet: a lead and a worker, each a runner already bound to its profile by the caller.
+ pub struct DuetRunner {
+     pub label: String,
+@@ -120,6 +155,9 @@
+     pub lead_resumable: bool,
+     /// Wait before the one retry of a transient failure.
+     pub transient_retry_delay: Duration,
++    /// The prompt files that replace the built-in text of some turns (D-61). `None` keeps every turn's
++    /// built-in text.
++    pub templates: Option<DuetTemplates>,
+ }
+ 
+ /// Builds a duet from `pairings.toml`. `make` turns each profile into a runner (the supervisor
+@@ -162,6 +200,7 @@
+         tools: cfg.pairings.lean_tools.clone(),
+         lead_resumable,
+         transient_retry_delay: TRANSIENT_RETRY_DELAY,
++        templates: None,
+     })
+ }
+ 
+@@ -317,6 +356,8 @@
+ struct Work {
+     label: &'static str,
+     worker_status: String,
++    /// The cap that stopped the worker, when one did.
++    stopped: Option<String>,
+     before: String,
+     after: String,
+     handoff: String,
+@@ -409,10 +450,12 @@
+         let max_packets = self.limits.max_packets_per_plan as usize;
+         let max_cycles = self.limits.max_cycles;
+         let max_text = max_packets.to_string();
+-        let plan_prompt = fill(
++        let plan_builtin = fill(
+             PLAN_TEMPLATE,
+             &[("brief", req.prompt.as_str()), ("max", max_text.as_str())],
+         );
++        let plan_duet = self.duet_object(req, Side::Lead, req.resume.is_some(), vec![("max", max_text.clone())]);
++        let plan_prompt = self.prompt_text(req, Phase::Plan, plan_builtin, plan_duet)?;
+         let plan = self.lead_json(
+             st,
+             req,
+@@ -491,7 +534,17 @@
+     ) -> Result<Work, Halt> {
+         let before = head_of(&req.cwd)?;
+         let packet_text = pretty(packet);
+-        let prompt = fill(WORKER_TEMPLATE, &[("packet", packet_text.as_str())]);
++        let builtin = fill(WORKER_TEMPLATE, &[("packet", packet_text.as_str())]);
++        let duet = self.duet_object(
++            req,
++            Side::Worker,
++            false,
++            vec![
++                ("packet", packet_text.clone()),
++                ("worktree", req.cwd.display().to_string()),
++            ],
++        );
++        let prompt = self.prompt_text(req, Phase::Worker, builtin, duet)?;
+         let spec = CallSpec {
+             side: Side::Worker,
+             kind: "worker",
+@@ -511,16 +564,14 @@
+         accept(&ran.outcome)?;
+         // Anything left after `accept` is a session stopped by a cap: its work counts as partial.
+         let capped = matches!(ran.outcome, Outcome::Killed { .. });
++        let stopped = capped.then(|| outcome_detail(&ran.outcome));
+         Ok(Work {
+             label: if capped { "partial" } else { "completed" },
+-            worker_status: if capped {
+-                format!(
+-                    "stopped by a cap ({}); treat the packet as partial",
+-                    outcome_detail(&ran.outcome)
+-                )
+-            } else {
+-                "ran to the end of its session".to_string()
++            worker_status: match &stopped {
++                Some(detail) => format!("stopped by a cap ({detail}); treat the packet as partial"),
++                None => "ran to the end of its session".to_string(),
+             },
++            stopped,
+             before,
+             after,
+             handoff: clip(&ran.text, self.limits.handoff_chars as usize),
+@@ -547,7 +598,8 @@
+         let packet_text = pretty(packet);
+         let commits = work.commits.join("\n");
+         let queued: Vec<String> = queue.iter().map(packet_id).collect();
+-        let prompt = fill(
++        let queued_text = or_none(&queued.join(", "));
++        let builtin = fill(
+             REVIEW_TEMPLATE,
+             &[
+                 ("packet", packet_text.as_str()),
+@@ -557,13 +609,30 @@
+                 ("stat", or_none(&stat).as_str()),
+                 ("dirty", or_none(&dirty).as_str()),
+                 ("diff", or_none(&diff).as_str()),
+-                ("queued", or_none(&queued.join(", ")).as_str()),
++                ("queued", queued_text.as_str()),
+             ],
+         );
++        let resume = self.lead_resume(st);
++        let mut values = vec![
++            ("packet", packet_text.clone()),
++            ("packet_id", packet_id(packet)),
++            ("worker_status", work.worker_status.clone()),
++            ("handoff", or_none(&work.handoff)),
++            ("commits", or_none(&commits)),
++            ("diff_stat", or_none(&stat)),
++            ("dirty", or_none(&dirty)),
++            ("diff", or_none(&diff)),
++            ("queue", queued_text.clone()),
++        ];
++        if let Some(detail) = &work.stopped {
++            values.push(("worker_stopped", detail.clone()));
++        }
++        let duet = self.duet_object(req, Side::Lead, resume.is_some(), values);
++        let prompt = self.prompt_text(req, Phase::Review, builtin, duet)?;
+         let ask = LeadAsk {
+             kind: "lead-review",
+             prompt: &prompt,
+-            resume: self.lead_resume(st),
++            resume,
+             verdicts: &["next", "done", "blocked"],
+         };
+         self.lead_json(st, req, cancel, ask)
+@@ -577,7 +646,7 @@
+     ) -> Result<String, Halt> {
+         let notes = st.notes.join("\n");
+         let commits = st.commit_lines.join("\n");
+-        let prompt = fill(
++        let builtin = fill(
+             FINAL_TEMPLATE,
+             &[
+                 ("brief", req.prompt.as_str()),
+@@ -588,6 +657,26 @@
+             ],
+         );
+         let resume = self.lead_resume(st);
++        // The working tree is read only for a template: the built-in report does not show it.
++        let status = match self.templates {
++            Some(_) => git(&req.cwd, &["status", "--short"]).unwrap_or_default(),
++            None => String::new(),
++        };
++        let mut duet = self.duet_object(
++            req,
++            Side::Lead,
++            resume.is_some(),
++            vec![
++                ("reason", st.reason.clone()),
++                ("plan", or_none(&st.plan_summary)),
++                ("notes", or_none(&notes)),
++                ("commits", or_none(&commits)),
++                ("git_log", or_none(&commits)),
++                ("git_status", or_none(&status)),
++            ],
++        );
++        duet.insert("history".to_string(), json!(st.notes));
++        let prompt = self.prompt_text(req, Phase::Final, builtin, duet)?;
+         let spec = CallSpec {
+             side: Side::Lead,
+             kind: "lead-final",
+@@ -623,10 +712,16 @@
+                 return Ok(v);
+             }
+             let resume = self.lead_resume(st);
+-            let retry_prompt = if resume.is_some() {
+-                ANSWER_NOW.to_string()
++            let resumed = resume.is_some();
++            let mut duet = self.duet_object(req, Side::Lead, resumed, Vec::new());
++            if matches!(ran.outcome, Outcome::Killed { .. }) {
++                duet.insert("lead_stopped".to_string(), json!(true));
++            }
++            let answer = self.prompt_text(req, Phase::Retry, ANSWER_NOW.to_string(), duet)?;
++            let retry_prompt = if resumed {
++                answer
+             } else {
+-                format!("{}\n\n{ANSWER_NOW}", ask.prompt)
++                format!("{}\n\n{answer}", ask.prompt)
+             };
+             let retry = CallSpec {
+                 side: Side::Lead,
+@@ -645,6 +740,72 @@
+         })
+     }
+ 
++    /// The text of one turn. A turn whose phase names a file in the duet's templates (D-61) is that
++    /// file, rendered against the unit's context with `duet` as the `duet` object and the duet's limits
++    /// as `vars`. Any other turn keeps its built-in text, `builtin`.
++    fn prompt_text(
++        &self,
++        req: &SessionRequest,
++        phase: Phase,
++        builtin: String,
++        duet: Map<String, Value>,
++    ) -> Result<String, Halt> {
++        let Some(templates) = &self.templates else {
++            return Ok(builtin);
++        };
++        let Some(path) = template_path(&templates.files, phase) else {
++            return Ok(builtin);
++        };
++        let Some(input) = &req.duet else {
++            return Err(Halt::Fail(AdapterError::Other(format!(
++                "duet prompt {path}: the caller gave the duet no unit context to render it against"
++            ))));
++        };
++        let file = templates.dir.join(path);
++        let text = fs::read_to_string(&file).map_err(|e| Halt::Fail(io_error(&file, &e)))?;
++        let mut ctx: PromptContext = (*input.prompt_context).clone();
++        ctx.duet = Value::Object(duet);
++        if let Value::Object(vars) = &mut ctx.vars {
++            vars.insert("max_packets_per_plan".to_string(), json!(self.limits.max_packets_per_plan));
++            if self.limits.worker_max_requests > 0 {
++                vars.insert("worker_max_requests".to_string(), json!(self.limits.worker_max_requests));
++            }
++        }
++        let rendered = render_in(&[(path.to_string(), text)], &ctx, Some(&templates.dir))
++            .map_err(|e| Halt::Fail(AdapterError::Other(e)))?;
++        Ok(rendered.text)
++    }
++
++    /// The `duet` object of one turn (D-61): the run's brief, the turn's own values and the flags that
++    /// say how the turn runs. A flag is present only when it holds, so a template tests it with `is
++    /// defined`.
++    fn duet_object(
++        &self,
++        req: &SessionRequest,
++        side: Side,
++        resumed: bool,
++        values: Vec<(&str, String)>,
++    ) -> Map<String, Value> {
++        let mut map = Map::new();
++        map.insert("brief".to_string(), json!(req.prompt));
++        for (key, value) in values {
++            map.insert(key.to_string(), json!(value));
++        }
++        if resumed {
++            map.insert("lead_resumed".to_string(), json!(true));
++        }
++        if side == Side::Lead && self.lead_readonly(req) {
++            map.insert("lead_readonly".to_string(), json!(true));
++        }
++        map
++    }
++
++    /// Whether the lead is read-only (D-61): its turns bind the worktree read-only, or its adapter is
++    /// OpenCode, which the Python duet ran read-only by a prompt prefix.
++    fn lead_readonly(&self, req: &SessionRequest) -> bool {
++        lead_prefix(req).is_some() || self.lead.name() == "opencode"
++    }
++
+     fn lead_resume(&self, st: &State) -> Option<String> {
+         if self.lead_resumable {
+             st.lead_session.clone()
+@@ -738,8 +899,12 @@
+             command: req.command.clone(),
+             tools: Some(tools.clone()),
+             extra_args: req.extra_args.clone(),
+-            sandbox_prefix: req.sandbox_prefix.clone(),
++            sandbox_prefix: match (spec.side, lead_prefix(req)) {
++                (Side::Lead, Some(prefix)) => prefix.to_vec(),
++                _ => req.sandbox_prefix.clone(),
++            },
+             env_allow: req.env_allow.clone(),
++            duet: None,
+         };
+ 
+         let guard = match spec.side {
+@@ -1103,3 +1268,31 @@
+ fn io_error(path: &Path, e: &std::io::Error) -> AdapterError {
+     AdapterError::Other(format!("{}: {e}", path.display()))
+ }
++
++#[cfg(test)]
++mod tests {
++    use sha2::{Digest, Sha256};
++
++    use super::*;
++
++    fn sha(text: &str) -> String {
++        format!("{:x}", Sha256::digest(text.as_bytes()))
++    }
++
++    /// The built-in turn texts are the ones the duet has always sent (D-61): a duet without
++    /// `duet_prompts` keeps them byte for byte. The hashes are of the texts before D-61.
++    #[test]
++    fn built_in_turn_texts_are_byte_identical_to_the_recorded_text() {
++        assert_eq!(sha(PLAN_TEMPLATE), "304a406badfd93a75541e3f016d59c4ea17e91a539e1a2f65fcd58f606155d2a");
++        assert_eq!(sha(WORKER_TEMPLATE), "f35b4f958c03e5faa0a6ce7b673b137c92db3d7d6e0dff814292c2694ddd93d0");
++        assert_eq!(sha(REVIEW_TEMPLATE), "8a132ab51d9e186f428913ca977e50dbc5da0c2c0540070930939a971fc0ba6c");
++        assert_eq!(sha(FINAL_TEMPLATE), "a4f32d58c95e44fbdabbbb4bd18e837d447098974a7281ab4dfce983332f74ca");
++        assert_eq!(sha(ANSWER_NOW), "dd322cd5ea0e56fb4afae90133fcba1d13f4ab3c3e62a2d1b02f4485ecee2ea9");
++    }
++
++    #[test]
++    fn fill_leaves_unknown_placeholders_and_inserted_text_alone() {
++        assert_eq!(fill("a <<x>> <<y>>", &[("x", "<<y>>")]), "a <<y>> <<y>>");
++        assert_eq!(fill("open <<never closed", &[]), "open <<never closed");
++    }
++}
+diff -ruN -x target -x .git base/crates/kads-job/src/review_job.rs work/crates/kads-job/src/review_job.rs
+--- base/crates/kads-job/src/review_job.rs	2026-11-17 01:47:28.367497199 +0000
++++ work/crates/kads-job/src/review_job.rs	2026-11-17 02:08:24.633347700 +0000
+@@ -284,6 +284,7 @@
+         extra_args: Vec::new(),
+         sandbox_prefix: Vec::new(),
+         env_allow: None,
++        duet: None,
+     };
+     let result = match ctx.runner.run(&req, &ctx.cancel) {
+         Ok(r) => r,
+diff -ruN -x target -x .git base/crates/kads-job/src/run.rs work/crates/kads-job/src/run.rs
+--- base/crates/kads-job/src/run.rs	2026-11-17 01:47:28.368161119 +0000
++++ work/crates/kads-job/src/run.rs	2026-11-17 02:09:40.700112447 +0000
+@@ -241,11 +241,20 @@
+     let run_name = format!("{}.r{}", slug(unit_id), round);
+     let run_dir = ctx.runs_root.join(&run_name);
+     let logs = run_dir.join("logs");
++    let adapter = ctx.runner.name();
+     let brief_text = brief::fix_brief_for(
+         cfg,
+         &*store,
+         prev,
+-        &brief::FixBrief { branch: &branch, base: &base, notes: &notes, worktree: &wt, logs: &logs },
++        &brief::FixBrief {
++            branch: &branch,
++            base: &base,
++            notes: &notes,
++            worktree: &wt,
++            logs: &logs,
++            adapter: &adapter,
++            model: &ctx.model,
++        },
+         round,
+     )?;
+ 
+@@ -263,9 +272,9 @@
+         stashed = true;
+     }
+ 
+-    // 5. The brief, and the template it came from.
++    // 5. The brief, and the template it came from (or, with a role prompt, the prompt files).
+     fs::write(run_dir.join("brief.md"), &brief_text)?;
+-    fs::write(run_dir.join("fix-template.md"), brief::fix_template(cfg))?;
++    fs::write(run_dir.join("fix-template.md"), brief::fix_template_record(cfg, unit_id, &adapter))?;
+ 
+     // 6. Ledger row and session record.
+     let account_name = ctx.account.as_ref().map(|a| a.name.clone());
+@@ -345,6 +354,7 @@
+         extra_args: Vec::new(),
+         sandbox_prefix: Vec::new(),
+         env_allow: None,
++        duet: None,
+     };
+     let result = match ctx.runner.run(&req, &ctx.cancel) {
+         Ok(r) => r,
+diff -ruN -x target -x .git base/crates/kads-job/src/subagent.rs work/crates/kads-job/src/subagent.rs
+--- base/crates/kads-job/src/subagent.rs	2026-11-16 21:53:50.564542194 +0000
++++ work/crates/kads-job/src/subagent.rs	2026-11-17 02:08:24.632704797 +0000
+@@ -257,6 +257,7 @@
+         extra_args: Vec::new(),
+         sandbox_prefix: Vec::new(),
+         env_allow: None,
++        duet: None,
+     };
+     let result = match runner.run(&request, &CancelToken::default()) {
+         Ok(result) => result,
+diff -ruN -x target -x .git base/crates/kads-job/tests/builtin_brief.rs work/crates/kads-job/tests/builtin_brief.rs
+--- base/crates/kads-job/tests/builtin_brief.rs	2026-11-17 01:47:28.368599544 +0000
++++ work/crates/kads-job/tests/builtin_brief.rs	2026-11-17 02:16:30.770580996 +0000
+@@ -103,6 +103,73 @@
+ 
+ const REVIEW_PROMPT: &str = "KIND={{ brief.kind }} BRANCH={{ brief.branch }} VERDICTS={{ brief.verdicts }}";
+ 
++/// roles.toml as `roles(true)`, with the fix role's Claude prompts (D-61) added.
++fn roles_with_adapter_prompts() -> String {
++    roles(true).replace(
++        "prompt = \"prompts/fix-test.md\"\n",
++        "prompt = \"prompts/fix-test.md\"\nprompt_by_adapter = { claude = [\"prompts/trailer-test.md\", \"prompts/note-test.md\"] }\n",
++    )
++}
++
++const TRAILER_PROMPT: &str = "TRAILER {{ unit.data.model | default(\"-\") }} for {{ brief.unit_id }}";
++const NOTE_PROMPT: &str = "NOTE {{ unit.data.branch | default(\"-\") }}";
++
++fn fix_input<'a>(wt: &'a Path, logs: &'a Path, adapter: &'a str, model: &'a str) -> FixBrief<'a> {
++    FixBrief { branch: "bugs/u1", base: "main", notes: "", worktree: wt, logs, adapter, model }
++}
++
++#[test]
++fn a_claude_session_gets_its_adapter_prompts_after_the_role_prompt_and_others_do_not() {
++    let dir = config_dir(&[
++        ("roles.toml", &roles_with_adapter_prompts()),
++        ("prompts/trailer-test.md", TRAILER_PROMPT),
++        ("prompts/note-test.md", NOTE_PROMPT),
++    ]);
++    let cfg = load(dir.path());
++    let store = Store::open_in_memory().unwrap();
++    let wt = PathBuf::from("/wt/u1");
++    let logs = PathBuf::from("/runs/u1.r2/logs");
++    let role_only = "BRANCH=bugs/u1 BASE=main ID=u1 UNIT=u1 ROUND=2 WT=/wt/u1 REPORT=reports PIPE=/srv/pipeline LOGS=/runs/u1.r2/logs";
++
++    let claude = brief::fix_brief_for(&cfg, &store, &unit(), &fix_input(&wt, &logs, "claude", "claude-opus-5-5"), 2).unwrap();
++    assert_eq!(claude, format!("{role_only}\n\nTRAILER claude-opus-5-5 for u1\n\nNOTE bugs/u1"));
++
++    for adapter in ["opencode", "fake", ""] {
++        let other = brief::fix_brief_for(&cfg, &store, &unit(), &fix_input(&wt, &logs, adapter, "m"), 2).unwrap();
++        assert_eq!(other, role_only, "adapter {adapter:?}");
++    }
++}
++
++#[test]
++fn the_run_record_lists_the_prompt_files_of_the_session_and_the_placeholder_without_one() {
++    let dir = config_dir(&[
++        ("roles.toml", &roles_with_adapter_prompts()),
++        ("prompts/trailer-test.md", TRAILER_PROMPT),
++        ("prompts/note-test.md", NOTE_PROMPT),
++    ]);
++    let cfg = load(dir.path());
++    assert_eq!(
++        brief::fix_template_record(&cfg, "u1", "claude"),
++        "# Prompt files the brief was composed from (role `fix`)\n\n- prompts/fix-test.md\n- prompts/trailer-test.md\n- prompts/note-test.md\n"
++    );
++    assert_eq!(
++        brief::fix_template_record(&cfg, "u1", "opencode"),
++        "# Prompt files the brief was composed from (role `fix`)\n\n- prompts/fix-test.md\n"
++    );
++
++    let plain = config_dir(&[("roles.toml", &roles(false))]);
++    let cfg = load(plain.path());
++    assert_eq!(brief::fix_template_record(&cfg, "u1", "claude"), brief::fix_template(&cfg));
++    assert_eq!(brief::fix_template(&cfg), brief::DEFAULT_FIX_TEMPLATE);
++}
++
++#[test]
++fn a_prompt_by_adapter_file_that_is_missing_is_refused_at_load() {
++    let dir = config_dir(&[("roles.toml", &roles_with_adapter_prompts()), ("prompts/trailer-test.md", TRAILER_PROMPT)]);
++    let err = ConfigSet::load(dir.path()).expect_err("the missing note file is refused");
++    assert!(format!("{err:?}").contains("prompts/note-test.md"), "{err:?}");
++}
++
+ fn unit() -> Unit {
+     let now = Utc.with_ymd_and_hms(2026, 11, 17, 12, 0, 0).unwrap();
+     Unit::new("u1", UnitKind::Bug, "A bug", now)
+@@ -119,7 +186,7 @@
+     let store = Store::open_in_memory().unwrap();
+     let wt = PathBuf::from("/wt/u1");
+     let logs = PathBuf::from("/runs/u1.r2/logs");
+-    let input = FixBrief { branch: "bugs/u1", base: "main", notes: "", worktree: &wt, logs: &logs };
++    let input = FixBrief { branch: "bugs/u1", base: "main", notes: "", worktree: &wt, logs: &logs, adapter: "", model: "" };
+     let text = brief::fix_brief_for(&cfg, &store, &unit(), &input, 2).unwrap();
+     assert_eq!(
+         text,
+@@ -134,7 +201,7 @@
+     let store = Store::open_in_memory().unwrap();
+     let wt = PathBuf::from("/wt/u1");
+     let logs = PathBuf::from("/runs/u1.r1/logs");
+-    let input = FixBrief { branch: "bugs/u1", base: "main", notes: "", worktree: &wt, logs: &logs };
++    let input = FixBrief { branch: "bugs/u1", base: "main", notes: "", worktree: &wt, logs: &logs, adapter: "", model: "" };
+     let built = brief::fix_brief_for(&cfg, &store, &unit(), &input, 1).unwrap();
+     let old = brief::fix_brief(&cfg, &unit(), "bugs/u1", "main", "");
+     assert_eq!(built, old);
+diff -ruN -x target -x .git base/crates/kads-job/tests/duet.rs work/crates/kads-job/tests/duet.rs
+--- base/crates/kads-job/tests/duet.rs	2026-11-16 21:29:18.471579570 +0000
++++ work/crates/kads-job/tests/duet.rs	2026-11-17 02:12:55.965505786 +0000
+@@ -6,15 +6,20 @@
+ use std::sync::Arc;
+ use std::time::Duration;
+ 
++use std::sync::atomic::{AtomicBool, Ordering};
++use std::sync::Mutex;
++
+ use kads_adapters::{
+-    AdapterError, CancelToken, Caps, FakeAdapter, FakeStep, Outcome, SessionRequest, SessionResult,
+-    Usage,
++    AdapterError, CancelToken, Caps, DuetInput, FakeAdapter, FakeStep, Outcome, SessionRequest,
++    SessionResult, StopReason, Usage,
+ };
++use kads_core::config::agents::DuetPrompts;
+ use kads_core::config::pairings::{DuetLimits, LeanTools};
+ use kads_core::model::LaneRole;
+-use kads_job::duet::DuetRunner;
++use kads_core::prompt::PromptContext;
++use kads_job::duet::{DuetRunner, DuetTemplates};
+ use kads_job::run::SessionRunner;
+-use serde_json::Value;
++use serde_json::{json, Value};
+ use tempfile::TempDir;
+ 
+ const PLAN_FENCED: &str = r#"I read the code and split the work.
+@@ -127,6 +132,7 @@
+         extra_args: Vec::new(),
+         sandbox_prefix: Vec::new(),
+         env_allow: None,
++        duet: None,
+     }
+ }
+ 
+@@ -195,6 +201,7 @@
+         tools: LeanTools::default(),
+         lead_resumable: true,
+         transient_retry_delay: Duration::ZERO,
++        templates: None,
+     };
+     Built {
+         runner,
+@@ -480,3 +487,335 @@
+     assert!(reason.contains("blocked"), "{reason}");
+     assert_eq!(summary["cycles"], 0);
+ }
++
++/// A minimal unit context for the duet's own prompts (the duet sets `duet` and `vars` per turn).
++fn prompt_context() -> PromptContext {
++    PromptContext {
++        unit: json!({"id": "Q-TEST", "title": "t", "data": {}}),
++        repo: json!({"name": "r"}),
++        role: json!({"name": "fix"}),
++        agent: json!({"name": "duet"}),
++        step: json!({"name": "fix"}),
++        lane: json!({"name": "duet-test"}),
++        round: 1,
++        prior: json!({}),
++        channel: json!({}),
++        rules: String::new(),
++        schema: String::new(),
++        tools: String::new(),
++        vars: json!({}),
++        brief: json!({}),
++        duet: json!({}),
++    }
++}
++
++/// The request with the caller's duet input: the unit context and, optionally, the lead's own prefix.
++fn with_duet(mut req: SessionRequest, lead_prefix: Option<Vec<String>>) -> SessionRequest {
++    req.duet = Some(DuetInput {
++        prompt_context: Box::new(prompt_context()),
++        lead_sandbox_prefix: lead_prefix,
++    });
++    req
++}
++
++/// A config directory holding the given template files, and the templates that name them.
++fn templates_in(dir: &Path, files: &[(&str, &str)], prompts: DuetPrompts) -> DuetTemplates {
++    for (name, text) in files {
++        let path = dir.join(name);
++        fs::create_dir_all(path.parent().expect("parent")).expect("template dir");
++        fs::write(path, text).expect("template file");
++    }
++    DuetTemplates {
++        dir: dir.to_path_buf(),
++        files: prompts,
++    }
++}
++
++/// The prompts the duet sent for turns of one kind (`lead-plan`, `worker`, ...), in call order.
++/// A retry is the kind with a `-retry` suffix, so `lead-plan` does not match it.
++fn prompts_of(run: &Path, kind: &str) -> Vec<String> {
++    let mut dirs: Vec<PathBuf> = fs::read_dir(run.join("duet"))
++        .expect("duet dir")
++        .flatten()
++        .map(|e| e.path())
++        .filter(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.ends_with(&format!("-{kind}"))))
++        .collect();
++    dirs.sort();
++    dirs.iter()
++        .map(|d| fs::read_to_string(d.join("prompt.md")).expect("prompt.md"))
++        .collect()
++}
++
++/// The two-packet scenario of `two_packets_then_report`, with its scripted replies.
++fn two_packet_steps() -> (Vec<FakeStep>, Vec<FakeStep>) {
++    (
++        vec![
++            step(PLAN_FENCED, 100, 20, Some("lead-s1")),
++            step(REVIEW_NEXT, 10, 2, None),
++            step(REVIEW_DONE, 10, 2, None),
++            step("# Final\n\nBoth files were added.", 30, 5, None),
++        ],
++        vec![
++            commit("a.txt", "a\n", "packet P1", "STATUS: done\nCOMMITS: P1"),
++            commit("b.txt", "b\n", "packet P2", "STATUS: done\nCOMMITS: P2"),
++        ],
++    )
++}
++
++const PLAN_TEMPLATE_TEST: &str = "PLAN brief=[{{ duet.brief }}] max=[{{ vars.max_packets_per_plan }}] \
++resumed=[{% if duet.lead_resumed is defined %}yes{% else %}no{% endif %}] \
++ro=[{% if duet.lead_readonly is defined %}yes{% else %}no{% endif %}]";
++const WORKER_TEMPLATE_TEST: &str = "WORKER packet=[{{ duet.packet }}] wt=[{{ duet.worktree }}] cap=[{{ vars.worker_max_requests }}]";
++const REVIEW_TEMPLATE_TEST: &str = "REVIEW id=[{{ duet.packet_id }}] queue=[{{ duet.queue }}] \
++stopped=[{{ duet.worker_stopped | default('none') }}] stat=[{{ duet.diff_stat }}]";
++const FINAL_TEMPLATE_TEST: &str = "FINAL reason=[{{ duet.reason }}] git=[{{ duet.git_log }}] \
++hist=[{% for h in duet.history %}{{ h }};{% endfor %}]";
++
++#[test]
++fn instance_templates_get_the_brief_packet_queue_and_limits() {
++    let fx = fixture();
++    let cfg = tempfile::tempdir().expect("config dir");
++    let files = [
++        ("prompts/plan.md", PLAN_TEMPLATE_TEST),
++        ("prompts/worker.md", WORKER_TEMPLATE_TEST),
++        ("prompts/review.md", REVIEW_TEMPLATE_TEST),
++        ("prompts/final.md", FINAL_TEMPLATE_TEST),
++    ];
++    let prompts = DuetPrompts {
++        plan: Some("prompts/plan.md".into()),
++        worker: Some("prompts/worker.md".into()),
++        review: Some("prompts/review.md".into()),
++        final_report: Some("prompts/final.md".into()),
++        retry: None,
++    };
++    let (lead, worker) = two_packet_steps();
++    let mut built = build(lead, worker, DuetLimits::default(), false);
++    built.runner.templates = Some(templates_in(cfg.path(), &files, prompts));
++
++    let res = built
++        .runner
++        .run(&with_duet(request(&fx, "Add a.txt and b.txt."), None), &CancelToken::default())
++        .expect("the duet returns a result");
++    assert_eq!(res.outcome, Outcome::Completed { rc: 0 });
++
++    assert_eq!(
++        prompts_of(&fx.run, "lead-plan"),
++        ["PLAN brief=[Add a.txt and b.txt.] max=[6] resumed=[no] ro=[no]"]
++    );
++    let workers = prompts_of(&fx.run, "worker");
++    assert_eq!(workers.len(), 2);
++    assert!(workers[0].starts_with("WORKER packet=[{"), "{}", workers[0]);
++    assert!(workers[0].contains("\"id\": \"P1\""), "{}", workers[0]);
++    assert!(workers[0].ends_with(&format!("wt=[{}] cap=[60]", fx.repo.display())), "{}", workers[0]);
++    let reviews = prompts_of(&fx.run, "lead-review");
++    assert_eq!(reviews.len(), 2);
++    assert!(reviews[0].starts_with("REVIEW id=[P1] queue=[P2] stopped=[none] stat=["), "{}", reviews[0]);
++    assert!(reviews[0].contains("a.txt"), "{}", reviews[0]);
++    let finals = prompts_of(&fx.run, "lead-final");
++    assert_eq!(finals.len(), 1);
++    assert!(finals[0].starts_with("FINAL reason=[the lead judged the task done] git=["), "{}", finals[0]);
++    assert!(finals[0].contains("packet P1"), "{}", finals[0]);
++    assert!(finals[0].contains("hist=[packet P1: completed - a.txt is in place;packet P2:"), "{}", finals[0]);
++}
++
++#[test]
++fn a_retry_template_replaces_the_answer_text_in_both_session_modes() {
++    let retry = "RETRY resumed=[{% if duet.lead_resumed is defined %}yes{% else %}no{% endif %}] \
++stopped=[{% if duet.lead_stopped is defined %}yes{% else %}no{% endif %}]";
++    let prompts = DuetPrompts {
++        retry: Some("prompts/retry.md".into()),
++        ..DuetPrompts::default()
++    };
++
++    // Resumed: the retry is the answer text alone, and the lead was not stopped.
++    let fx = fixture();
++    let cfg = tempfile::tempdir().expect("config dir");
++    let lead = vec![
++        step(NOT_JSON, 10, 2, Some("lead-s0")),
++        step(PLAN_BLOCKED, 10, 2, None),
++        step("# Final", 10, 2, None),
++    ];
++    let mut built = build(lead, vec![], DuetLimits::default(), false);
++    built.runner.templates = Some(templates_in(cfg.path(), &[("prompts/retry.md", retry)], prompts.clone()));
++    let mut req = request(&fx, "Build the thing.");
++    req.resume = Some("lead-prev".to_string());
++    built
++        .runner
++        .run(&with_duet(req, None), &CancelToken::default())
++        .expect("the duet returns a result");
++    assert_eq!(prompts_of(&fx.run, "lead-plan-retry"), ["RETRY resumed=[yes] stopped=[no]"]);
++
++    // Fresh, and the first reply came from a lead the caps stopped: the original prompt, then the answer.
++    let fx = fixture();
++    let killed_first = KillFirst {
++        inner: Arc::new(FakeAdapter::new(vec![
++            step(NOT_JSON, 10, 2, None),
++            step(PLAN_BLOCKED, 10, 2, None),
++            step("# Final", 10, 2, None),
++        ])),
++        done: AtomicBool::new(false),
++    };
++    let mut built = build(vec![], vec![], DuetLimits::default(), false);
++    built.runner.lead = Box::new(killed_first);
++    built.runner.templates = Some(templates_in(cfg.path(), &[("prompts/retry.md", retry)], prompts));
++    built
++        .runner
++        .run(&with_duet(request(&fx, "Build the thing."), None), &CancelToken::default())
++        .expect("the duet returns a result");
++    let retry_prompt = prompts_of(&fx.run, "lead-plan-retry");
++    assert_eq!(retry_prompt.len(), 1);
++    assert!(retry_prompt[0].starts_with("You are the LEAD in a lead/worker pair."), "{}", retry_prompt[0]);
++    assert!(retry_prompt[0].ends_with("\n\nRETRY resumed=[no] stopped=[yes]"), "{}", retry_prompt[0]);
++}
++
++/// The lead's first session comes back as if the caps had stopped it; the rest run as scripted.
++struct KillFirst {
++    inner: Arc<FakeAdapter>,
++    done: AtomicBool,
++}
++
++impl SessionRunner for KillFirst {
++    fn run(&self, req: &SessionRequest, cancel: &CancelToken) -> Result<SessionResult, AdapterError> {
++        let mut res = self.inner.run_fake(req, cancel)?;
++        if !self.done.swap(true, Ordering::SeqCst) {
++            res.outcome = Outcome::Killed {
++                reason: StopReason::RequestCap { cap: 1 },
++            };
++        }
++        Ok(res)
++    }
++
++    fn name(&self) -> String {
++        "fake".to_string()
++    }
++}
++
++/// Records every request it runs, and runs it on a shared FakeAdapter under a chosen name.
++struct Recording {
++    inner: Arc<FakeAdapter>,
++    name: &'static str,
++    seen: Arc<Mutex<Vec<SessionRequest>>>,
++}
++
++impl SessionRunner for Recording {
++    fn run(&self, req: &SessionRequest, cancel: &CancelToken) -> Result<SessionResult, AdapterError> {
++        self.seen.lock().expect("lock").push(req.clone());
++        self.inner.run_fake(req, cancel)
++    }
++
++    fn name(&self) -> String {
++        self.name.to_string()
++    }
++}
++
++#[test]
++fn lead_turns_run_under_the_lead_prefix_and_worker_turns_under_the_request_prefix() {
++    let fx = fixture();
++    let cfg = tempfile::tempdir().expect("config dir");
++    let prompts = DuetPrompts {
++        plan: Some("prompts/plan.md".into()),
++        ..DuetPrompts::default()
++    };
++    let (lead, worker) = two_packet_steps();
++    let lead_fake = Arc::new(FakeAdapter::new(lead));
++    let worker_fake = Arc::new(FakeAdapter::new(worker));
++    let lead_seen = Arc::new(Mutex::new(Vec::new()));
++    let worker_seen = Arc::new(Mutex::new(Vec::new()));
++    let mut built = build(vec![], vec![], DuetLimits::default(), false);
++    built.runner.lead = Box::new(Recording { inner: lead_fake, name: "claude", seen: lead_seen.clone() });
++    built.runner.worker = Box::new(Recording { inner: worker_fake, name: "claude", seen: worker_seen.clone() });
++    built.runner.templates = Some(templates_in(cfg.path(), &[("prompts/plan.md", PLAN_TEMPLATE_TEST)], prompts));
++
++    let lead_prefix = vec!["bwrap".to_string(), "--ro-bind".into(), "/wt".into(), "/wt".into(), "--".into()];
++    let worker_prefix = vec!["bwrap".to_string(), "--bind".into(), "/wt".into(), "/wt".into(), "--".into()];
++    let mut req = with_duet(request(&fx, "Add a.txt and b.txt."), Some(lead_prefix.clone()));
++    req.sandbox_prefix = worker_prefix.clone();
++    let res = built.runner.run(&req, &CancelToken::default()).expect("the duet returns a result");
++    assert_eq!(res.outcome, Outcome::Completed { rc: 0 });
++
++    let lead_seen = lead_seen.lock().expect("lock");
++    assert!(!lead_seen.is_empty());
++    for r in lead_seen.iter() {
++        assert!(!r.write, "a lead turn is never writable");
++        assert_eq!(r.sandbox_prefix, lead_prefix);
++    }
++    let worker_seen = worker_seen.lock().expect("lock");
++    assert_eq!(worker_seen.len(), 2);
++    for r in worker_seen.iter() {
++        assert!(r.write);
++        assert_eq!(r.sandbox_prefix, worker_prefix);
++    }
++    // The lead's plan says it is read-only, because its turns are bound read-only.
++    assert_eq!(
++        prompts_of(&fx.run, "lead-plan"),
++        ["PLAN brief=[Add a.txt and b.txt.] max=[6] resumed=[no] ro=[yes]"]
++    );
++}
++
++#[test]
++fn an_opencode_lead_is_read_only_by_its_prompt_and_keeps_the_request_prefix() {
++    let fx = fixture();
++    let cfg = tempfile::tempdir().expect("config dir");
++    let prompts = DuetPrompts {
++        plan: Some("prompts/plan.md".into()),
++        ..DuetPrompts::default()
++    };
++    let (lead, worker) = two_packet_steps();
++    let lead_seen = Arc::new(Mutex::new(Vec::new()));
++    let mut built = build(vec![], worker, DuetLimits::default(), false);
++    built.runner.lead = Box::new(Recording {
++        inner: Arc::new(FakeAdapter::new(lead)),
++        name: "opencode",
++        seen: lead_seen.clone(),
++    });
++    built.runner.templates = Some(templates_in(cfg.path(), &[("prompts/plan.md", PLAN_TEMPLATE_TEST)], prompts));
++    let mut req = with_duet(request(&fx, "Add a.txt and b.txt."), None);
++    req.sandbox_prefix = vec!["bwrap".to_string(), "--".to_string()];
++    built.runner.run(&req, &CancelToken::default()).expect("the duet returns a result");
++
++    assert_eq!(
++        prompts_of(&fx.run, "lead-plan"),
++        ["PLAN brief=[Add a.txt and b.txt.] max=[6] resumed=[no] ro=[yes]"]
++    );
++    for r in lead_seen.lock().expect("lock").iter() {
++        assert_eq!(r.sandbox_prefix, req.sandbox_prefix);
++    }
++}
++
++#[test]
++fn the_shipped_instance_prompts_render_for_every_turn() {
++    let fx = fixture();
++    let instance = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../instances/zene");
++    let prompts = DuetPrompts {
++        plan: Some("prompts/duet-lead-plan.md".into()),
++        review: Some("prompts/duet-lead-review.md".into()),
++        retry: Some("prompts/duet-lead-retry.md".into()),
++        final_report: Some("prompts/duet-lead-final.md".into()),
++        worker: Some("agents/duet-worker.md".into()),
++    };
++    let (lead, worker) = two_packet_steps();
++    let mut built = build(lead, worker, DuetLimits::default(), false);
++    built.runner.templates = Some(DuetTemplates { dir: instance, files: prompts });
++    let lead_prefix = vec!["bwrap".to_string(), "--".to_string()];
++
++    let res = built
++        .runner
++        .run(&with_duet(request(&fx, "Add a.txt and b.txt."), Some(lead_prefix)), &CancelToken::default())
++        .expect("the duet returns a result");
++    assert_eq!(res.outcome, Outcome::Completed { rc: 0 }, "a shipped prompt failed to render");
++
++    let plan = prompts_of(&fx.run, "lead-plan");
++    assert!(plan[0].contains("Read-only role: do not edit"), "{}", plan[0]);
++    assert!(plan[0].contains("<brief>\nAdd a.txt and b.txt.\n</brief>"), "{}", plan[0]);
++    assert!(plan[0].contains("Give at most 6 packets now."), "{}", plan[0]);
++    let workers = prompts_of(&fx.run, "worker");
++    assert!(workers[0].contains("You are the WORKER."), "{}", workers[0]);
++    assert!(workers[0].contains("\"id\": \"P1\""), "{}", workers[0]);
++    assert!(workers[0].contains(&fx.repo.display().to_string()), "{}", workers[0]);
++    assert!(workers[0].contains("hard stop at 60 model requests"), "{}", workers[0]);
++    let reviews = prompts_of(&fx.run, "lead-review");
++    assert!(reviews[0].contains("Packet P1 came back from the worker."), "{}", reviews[0]);
++    assert!(reviews[0].contains("Remaining planned packets: P2"), "{}", reviews[0]);
++    let finals = prompts_of(&fx.run, "lead-final");
++    assert!(finals[0].contains("The work has stopped: the lead judged the task done."), "{}", finals[0]);
++}
+diff -ruN -x target -x .git base/crates/kads-job/tests/run_fix.rs work/crates/kads-job/tests/run_fix.rs
+--- base/crates/kads-job/tests/run_fix.rs	2026-11-17 00:58:36.952867039 +0000
++++ work/crates/kads-job/tests/run_fix.rs	2026-11-17 02:14:12.125228872 +0000
+@@ -156,7 +156,14 @@
+         .to_string(),
+     );
+     for (name, text) in extra {
+-        sources.insert((*name).to_string(), (*text).to_string());
++        if name.ends_with(".toml") {
++            sources.insert((*name).to_string(), (*text).to_string());
++        } else {
++            // A prompt file: the config check reads it from the config directory.
++            let path = cfg_dir.join(name);
++            fs::create_dir_all(path.parent().expect("parent")).unwrap();
++            fs::write(path, text).unwrap();
++        }
+     }
+     let cfg = from_sources(&cfg_dir, &sources).unwrap_or_else(|e| panic!("config rejected: {e:?}"));
+     Fixture { dir, repo, worktrees, cfg }
+@@ -565,6 +572,49 @@
+     assert_eq!((classic.step, classic.state), (None, None));
+ }
+ 
++/// A run folder file of every run under the runs root, joined.
++fn run_files_text(fx: &Fixture, name: &str) -> String {
++    let mut out = String::new();
++    let Ok(dirs) = fs::read_dir(fx.dir.path().join("runs")) else {
++        return out;
++    };
++    for entry in dirs.flatten() {
++        if let Ok(text) = fs::read_to_string(entry.path().join(name)) {
++            out.push_str(&text);
++        }
++    }
++    out
++}
++
++#[test]
++fn a_role_prompt_is_recorded_by_its_files_and_its_adapter_prompt_is_appended() {
++    // The fake adapter's name is "fake", so the role's `fake` entry applies to this session (D-61).
++    let fx = fixture_with(&[
++        (
++            "roles.toml",
++            "[[role]]\nname = \"fix\"\nkind = \"work\"\nengine = \"builtin:fix\"\nprompt = \"prompts/fix.md\"\n\
++             prompt_by_adapter = { fake = [\"prompts/note.md\"] }\n",
++        ),
++        ("pipeline.toml", "[pipeline]\nname = \"test\"\nentry = [\"fix\"]\n\n[[step]]\nname = \"fix\"\nrole = \"fix\"\n\
++             next = { pass = \"complete\", fail = \"complete\", escalate = \"complete\", hold = \"complete\" }\n"),
++        ("prompts/fix.md", "FIX BRIEF for {{ brief.unit_id }}"),
++        ("prompts/note.md", "NOTE for the fake adapter"),
++    ]);
++    let mut store = store_with(&[unit_of("608", UnitKind::Bug, "bug-easy", 0)]);
++    let runner = FakeAdapter::new(vec![good_step("608")]);
++
++    let out = fix(&fx, &mut store, &runner, "608", Some(work_account(&fx, "")));
++    assert_eq!(out, FixOutcome::InQa);
++
++    let brief = run_files_text(&fx, "brief.md");
++    assert_eq!(brief, "FIX BRIEF for 608\n\nNOTE for the fake adapter");
++    let record = run_files_text(&fx, "fix-template.md");
++    assert_eq!(
++        record,
++        "# Prompt files the brief was composed from (role `fix`)\n\n- prompts/fix.md\n- prompts/note.md\n"
++    );
++}
++
+ /// The brief text of every run folder under the runs root, joined.
+ fn briefs_text(fx: &Fixture) -> String {
+     let mut out = String::new();
+diff -ruN -x target -x .git base/instances/zene/agents/duet-lead-readonly.md work/instances/zene/agents/duet-lead-readonly.md
+--- base/instances/zene/agents/duet-lead-readonly.md	2026-11-17 00:59:47.743040648 +0000
++++ work/instances/zene/agents/duet-lead-readonly.md	2026-11-17 02:10:53.164168588 +0000
+@@ -1,4 +1,4 @@
+ {# PORT duet.adapters_readonly from prompts/legacy/duet/adapters-readonly.txt. Optimised in step 2 (see spec/PROMPT-PORT.md, "Optimisation notes: duet-lead-readonly"). -#}
+-{# List this file only for a lead whose runner is an OpenCode model (DeepSeek). The Claude lead is held read-only by its tool list, and the Codex lead has no such line in Python. -#}
+-{# PORT-GAP: the Python version is a prefix added by run_opencode() when write is False. No context key expresses "this lead is opencode"; the agents.toml entry chooses the file. -#}
++{# PY listed this file only for an OpenCode lead, whose runner had no read-only tool list. The duet prompts include it when duet.lead_readonly is set (D-61). -#}
++{# D-61: included by the duet prompts when duet.lead_readonly is set: the lead's worktree is bound read-only (bwrap), or its adapter is OpenCode. -#}
+ Read-only role: do not edit, create or delete files, and do not commit. Read files and run read-only commands only. The worker edits this same work tree, so a write from you would change files under its packet.
+diff -ruN -x target -x .git base/instances/zene/agents/duet-worker.md work/instances/zene/agents/duet-worker.md
+--- base/instances/zene/agents/duet-worker.md	2026-11-17 01:47:28.369215556 +0000
++++ work/instances/zene/agents/duet-worker.md	2026-11-17 02:10:42.820056023 +0000
+@@ -1,10 +1,10 @@
+ {# PORT duet.worker from prompts/legacy/duet/worker.txt. Optimised in step 2 (see spec/PROMPT-PORT.md, "Optimisation notes: duet-worker"). -#}
+ {# Standing role text for every duet WORKER, whatever the model (Claude, DeepSeek, GPT Luna or Terra). One fresh session per packet. Plain wording on purpose: the same file reaches non-Claude workers. -#}
+-{# PORT-GAP: unit.data.worktree is the worker's work tree (guarded; the same tree the lead reads). -#}
++{# D-61: duet.worktree is the worker's work tree (guarded; the same tree the lead reads). -#}
+ {# PORT-GAP: vars.quiet_run is the quiet runner path (module constant duet.py:46). Set in repo.toml [prompt_vars] (D-55). Without it the worker is told to call the bare name quiet-run. -#}
+-{# PORT-GAP: unit.data.packet is the lead's packet as indented JSON text (json.dumps indent=1 in Python). The minijinja build has no tojson, so the KADS side must supply the text. -#}
++{# D-61: duet.packet is the lead's packet as indented JSON text, supplied by the duet runner. -#}
+ {# PORT-GAP: vars.worker_max_requests is the request cap (worker profile max_requests, else [limits].worker_max_requests, default 60). Defaults to 60 when the key is absent. -#}
+-You are the WORKER. Do exactly this one packet in the work tree {% if unit.data.worktree is defined %}{{ unit.data.worktree }}{% endif %}, then stop and report. A lead model planned the packet and will review your result. Nobody is watching this session and you cannot ask questions, so when you are blocked, stop and report it.
++You are the WORKER. Do exactly this one packet in the work tree {% if duet.worktree is defined %}{{ duet.worktree }}{% endif %}, then stop and report. A lead model planned the packet and will review your result. Nobody is watching this session and you cannot ask questions, so when you are blocked, stop and report it.
+ 
+ You have no other context. Do not explore beyond what the packet needs.
+ 
+@@ -22,7 +22,7 @@
+ - Do not survey. The packet names the files and line ranges. Do not read or grep big registries (tests/fork-sources.txt, tests/CMakeLists.txt) beyond the lines the packet names. If a build tool or log folder fails for a permission reason, report it in ERRORS and carry on with what you can.
+ 
+ Packet:
+-{% if unit.data.packet is defined %}{{ unit.data.packet }}{% endif %}
++{% if duet.packet is defined %}{{ duet.packet }}{% endif %}
+ 
+ Your final message is at most 40 lines, in exactly this shape:
+ STATUS: done | partial | blocked
+diff -ruN -x target -x .git base/instances/zene/agents.toml work/instances/zene/agents.toml
+--- base/instances/zene/agents.toml	2026-11-17 00:56:44.981595293 +0000
++++ work/instances/zene/agents.toml	2026-11-17 02:11:00.597236090 +0000
+@@ -8,8 +8,10 @@
+ # directly (lanes.toml); these agents serve generic roles that name them.
+ # Account: the account of the lane that uses the pairing, and "work" when no lane uses it. When a
+ # pairing is used by lanes on both work and personal, personal is chosen (opus-haiku: duet-bugs).
+-# Prompt files: only the two duet prompts that already exist are referenced (agents/duet-lead.md and
+-# agents/duet-worker.md). The other prompt keys are empty; another packet wires them.
++# Prompt files: agents/duet-lead.md and agents/duet-worker.md are the standing role texts. duet_prompts
++# (D-61) names the minijinja turn templates a pairing's duet renders instead of its built-in text. They take
++# effect only when the agent's runner names a pairing; these agents run their lead's model with a partner
++# subagent, so the duet runner reads them only where a lane or agent names the pairing (lanes.toml).
+ 
+ # ---- duet agents, one per pairing ----------------------------------------------------
+ 
+@@ -18,6 +20,7 @@
+ runner = { model = "claude-opus-5-5", effort = "medium" }
+ account = "personal"
+ prompt = "agents/duet-lead.md"
++duet_prompts = { plan = "prompts/duet-lead-plan.md", review = "prompts/duet-lead-review.md", retry = "prompts/duet-lead-retry.md", final = "prompts/duet-lead-final.md", worker = "agents/duet-worker.md" }
+ tools = ["kads.*"]
+ sandbox = "worktree-rw"
+ note = "Lead Opus medium, worker Haiku high (context 100K). Used by duet-features (work) and duet-bugs (personal)."
+@@ -35,6 +38,7 @@
+ runner = { model = "claude-opus-5-5", effort = "medium" }
+ account = "work"
+ prompt = "agents/duet-lead.md"
++duet_prompts = { plan = "prompts/duet-lead-plan.md", review = "prompts/duet-lead-review.md", retry = "prompts/duet-lead-retry.md", final = "prompts/duet-lead-final.md", worker = "agents/duet-worker.md" }
+ tools = ["kads.*"]
+ sandbox = "worktree-rw"
+ note = "Lead Opus medium, worker Haiku max. No lane uses it."
+@@ -52,6 +56,7 @@
+ runner = { model = "claude-opus-5-5", effort = "medium" }
+ account = "work"
+ prompt = "agents/duet-lead.md"
++duet_prompts = { plan = "prompts/duet-lead-plan.md", review = "prompts/duet-lead-review.md", retry = "prompts/duet-lead-retry.md", final = "prompts/duet-lead-final.md", worker = "agents/duet-worker.md" }
+ tools = ["kads.*"]
+ sandbox = "worktree-rw"
+ note = "Lead Opus medium, worker Sonnet high. No lane uses it."
+@@ -69,6 +74,7 @@
+ runner = { model = "claude-opus-5-5", effort = "medium" }
+ account = "work"
+ prompt = "agents/duet-lead.md"
++duet_prompts = { plan = "prompts/duet-lead-plan.md", review = "prompts/duet-lead-review.md", retry = "prompts/duet-lead-retry.md", final = "prompts/duet-lead-final.md", worker = "agents/duet-worker.md" }
+ tools = ["kads.*"]
+ sandbox = "worktree-rw"
+ note = "Lead Opus medium, worker DeepSeek V4.1 Flash. Used by duet-opus-deepseek (work)."
+@@ -88,6 +94,7 @@
+ max_requests = 90
+ account = "work"
+ prompt = "agents/duet-lead.md"
++duet_prompts = { plan = "prompts/duet-lead-plan.md", review = "prompts/duet-lead-review.md", retry = "prompts/duet-lead-retry.md", final = "prompts/duet-lead-final.md", worker = "agents/duet-worker.md" }
+ tools = ["kads.*"]
+ sandbox = "worktree-rw"
+ note = "Lead DeepSeek V4.1 Flash, worker Opus medium. No lane uses it."
+@@ -105,6 +112,7 @@
+ runner = { model = "claude-sonnet-5-5", effort = "high" }
+ account = "work"
+ prompt = "agents/duet-lead.md"
++duet_prompts = { plan = "prompts/duet-lead-plan.md", review = "prompts/duet-lead-review.md", retry = "prompts/duet-lead-retry.md", final = "prompts/duet-lead-final.md", worker = "agents/duet-worker.md" }
+ tools = ["kads.*"]
+ sandbox = "worktree-rw"
+ note = "Lead Sonnet high, worker Haiku high. Used by duet-sonnet-haiku (work)."
+@@ -123,6 +131,7 @@
+ context_cap = 100000
+ account = "work"
+ prompt = "agents/duet-lead.md"
++duet_prompts = { plan = "prompts/duet-lead-plan.md", review = "prompts/duet-lead-review.md", retry = "prompts/duet-lead-retry.md", final = "prompts/duet-lead-final.md", worker = "agents/duet-worker.md" }
+ tools = ["kads.*"]
+ sandbox = "worktree-rw"
+ note = "Control pairing: no frontier lead. No lane uses it."
+@@ -142,6 +151,7 @@
+ max_requests = 90
+ account = "work"
+ prompt = "agents/duet-lead.md"
++duet_prompts = { plan = "prompts/duet-lead-plan.md", review = "prompts/duet-lead-review.md", retry = "prompts/duet-lead-retry.md", final = "prompts/duet-lead-final.md", worker = "agents/duet-worker.md" }
+ tools = ["kads.*"]
+ sandbox = "worktree-rw"
+ note = "Lead DeepSeek V4.1 Flash, worker Haiku high. Used by duet-deepseek-haiku (work)."
+@@ -159,6 +169,7 @@
+ runner = { model = "gpt-6.1-sol", effort = "medium" }
+ account = "codex"
+ prompt = "agents/duet-lead.md"
++duet_prompts = { plan = "prompts/duet-lead-plan.md", review = "prompts/duet-lead-review.md", retry = "prompts/duet-lead-retry.md", final = "prompts/duet-lead-final.md", worker = "agents/duet-worker.md" }
+ tools = ["kads.*"]
+ sandbox = "worktree-rw"
+ note = "OpenAI-only pair: lead Sol medium, worker Luna high. No lane uses it."
+@@ -176,6 +187,7 @@
+ runner = { model = "claude-fable-5-2", effort = "low" }
+ account = "work"
+ prompt = "agents/duet-lead.md"
++duet_prompts = { plan = "prompts/duet-lead-plan.md", review = "prompts/duet-lead-review.md", retry = "prompts/duet-lead-retry.md", final = "prompts/duet-lead-final.md", worker = "agents/duet-worker.md" }
+ tools = ["kads.*"]
+ sandbox = "worktree-rw"
+ note = "Lead Fable low, worker Haiku high. Fable was removed from the ladder 2026-11-10; no lane uses it."
+@@ -193,6 +205,7 @@
+ runner = { model = "claude-sonnet-5-5", effort = "high" }
+ account = "work"
+ prompt = "agents/duet-lead.md"
++duet_prompts = { plan = "prompts/duet-lead-plan.md", review = "prompts/duet-lead-review.md", retry = "prompts/duet-lead-retry.md", final = "prompts/duet-lead-final.md", worker = "agents/duet-worker.md" }
+ tools = ["kads.*"]
+ sandbox = "worktree-rw"
+ note = "Lead Sonnet high, worker DeepSeek V4.1 Flash. Used by duet-sonnet-deepseek (work)."
+@@ -210,6 +223,7 @@
+ runner = { model = "claude-opus-5-5", effort = "high" }
+ account = "personal"
+ prompt = "agents/duet-lead.md"
++duet_prompts = { plan = "prompts/duet-lead-plan.md", review = "prompts/duet-lead-review.md", retry = "prompts/duet-lead-retry.md", final = "prompts/duet-lead-final.md", worker = "agents/duet-worker.md" }
+ tools = ["kads.*"]
+ sandbox = "worktree-rw"
+ note = "Lead Opus high, worker GPT-6.1 Terra high. Used by duet-opus-terra (personal)."
+@@ -227,6 +241,7 @@
+ runner = { model = "claude-opus-5-5", effort = "high" }
+ account = "personal"
+ prompt = "agents/duet-lead.md"
++duet_prompts = { plan = "prompts/duet-lead-plan.md", review = "prompts/duet-lead-review.md", retry = "prompts/duet-lead-retry.md", final = "prompts/duet-lead-final.md", worker = "agents/duet-worker.md" }
+ tools = ["kads.*"]
+ sandbox = "worktree-rw"
+ note = "Lead Opus high, worker DeepSeek V4.1 Flash. Used by duet-hard (personal)."
+@@ -244,6 +259,7 @@
+ runner = { model = "claude-opus-5-5", effort = "high" }
+ account = "work"
+ prompt = "agents/duet-lead.md"
++duet_prompts = { plan = "prompts/duet-lead-plan.md", review = "prompts/duet-lead-review.md", retry = "prompts/duet-lead-retry.md", final = "prompts/duet-lead-final.md", worker = "agents/duet-worker.md" }
+ tools = ["kads.*"]
+ sandbox = "worktree-rw"
+ note = "Lead Opus high, worker free DeepSeek (Zen). Used by duet-work-deepseek-free (work)."
+diff -ruN -x target -x .git base/instances/zene/prompts/duet-lead-final.md work/instances/zene/prompts/duet-lead-final.md
+--- base/instances/zene/prompts/duet-lead-final.md	2026-11-17 01:00:12.705102157 +0000
++++ work/instances/zene/prompts/duet-lead-final.md	2026-11-17 02:10:53.164114201 +0000
+@@ -1,21 +1,21 @@
+ {# PORT duet.lead_final from prompts/legacy/duet/lead-final.txt. Optimised in step 2 (see spec/PROMPT-PORT.md, "Optimisation notes: duet-lead-final"). -#}
+-{# PORT-GAP: Python put the lead-context digest (role, brief, history) in front of the final report when the lead session was not resumed. Here that digest is agents/duet-context.md, which no agent lists yet. So a fresh final call gets the brief alone, from unit.data.brief, in the block below. -#}
+-{# PORT-GAP: unit.data.stop_reason (why the loop stopped), git_log (git log --oneline start_head..HEAD, else '(none)') and git_status (git status --short, else '(clean)') are runtime values, guarded with the Python fallbacks. -#}
+-{# PORT-GAP: channel.duet_history is the packet history (guarded, else '(none)'). Records render as maps, not JSON lines, because the template has no tojson. -#}
+-{% if unit.data.lead_resumed is not defined and unit.data.brief is defined %}<brief>
+-{{ unit.data.brief }}
++{# D-61: the duet runner renders this file for the final report when the agent's duet_prompts names it. duet.reason is why the loop stopped; duet.git_log (git log --oneline of the commits this run made, else '(none)'), duet.git_status (git status --short, else '(clean)') and duet.history (the packet history, one line each) are computed by the duet engine. -#}
++{% if duet.lead_readonly is defined %}{% include "agents/duet-lead-readonly.md" %}
++{% endif -%}
++{% if duet.lead_resumed is not defined and duet.brief is defined %}<brief>
++{{ duet.brief }}
+ </brief>
+ 
+-{% endif %}The work has stopped: {% if unit.data.stop_reason is defined %}{{ unit.data.stop_reason }}{% endif %}.
++{% endif %}The work has stopped: {% if duet.reason is defined %}{{ duet.reason }}{% endif %}.
+ 
+ Commits since the start:
+-{% if unit.data.git_log is defined %}{{ unit.data.git_log }}{% else %}(none){% endif %}
++{% if duet.git_log is defined %}{{ duet.git_log }}{% else %}(none){% endif %}
+ 
+ Working tree status (uncommitted changes, if any):
+-{% if unit.data.git_status is defined %}{{ unit.data.git_status }}{% else %}(clean){% endif %}
++{% if duet.git_status is defined %}{{ duet.git_status }}{% else %}(clean){% endif %}
+ 
+ Packet history:
+-{% if channel.duet_history is defined and channel.duet_history %}{% for h in channel.duet_history %}{{ h }}{% if not loop.last %}
++{% if duet.history is defined and duet.history %}{% for h in duet.history %}{{ h }}{% if not loop.last %}
+ {% endif %}{% endfor %}{% else %}(none){% endif %}
+ 
+ Write the final report the brief asks for, in the brief's format. Build it from the evidence: worker reports, commits and logs. Read logs or files when you need to confirm a claim. Be honest about anything not done or not verified. Reply with the report only.
+diff -ruN -x target -x .git base/instances/zene/prompts/duet-lead-plan.md work/instances/zene/prompts/duet-lead-plan.md
+--- base/instances/zene/prompts/duet-lead-plan.md	2026-11-17 01:47:28.369894745 +0000
++++ work/instances/zene/prompts/duet-lead-plan.md	2026-11-17 02:10:53.163982952 +0000
+@@ -1,14 +1,13 @@
+ {# PORT duet.lead_plan from prompts/legacy/duet/lead-plan.txt (the resumed-round prefix is duet.plan_resumed_prefix, prompts/legacy/duet/plan-resumed-prefix.txt). Optimised in step 2 (see spec/PROMPT-PORT.md, "Optimisation notes: duet-lead-plan"). -#}
+-{# PORT-GAP: the lead role text is agents/duet-lead.md, listed before this file. Python put the resumed-round prefix before the role text; KADS puts agent text first, so the prefix follows it here. -#}
+-{# PORT-GAP: the resumed-round prefix is switched on by unit.data.lead_resumed (set when the lead session is continued; Python used Duet.resumed / HAIKU_RESUME). -#}
+-{# PORT-GAP: unit.data.brief is the task brief of the duet run. -#}
+-{# PORT-GAP: vars.max_packets_per_plan is [limits].max_packets_per_plan (default 6). -#}
+-{# PORT-GAP: the reply shape is the lead plan's own JSON (verdict plan|blocked, summary, packets, blocked_reason), kept literal. If the KADS role declares an output schema, {{ schema }} could replace the literal line. -#}
+-{% if unit.data.lead_resumed is defined %}A new round: the brief below supersedes your earlier instructions where they differ. It usually carries the review of your team's last round.
++{# D-61: the duet runner renders this file for the lead's planning turn when the agent's duet_prompts names it. duet.brief is the task brief, duet.lead_resumed is set when the lead session is continued, duet.lead_readonly when the lead is read-only. vars.max_packets_per_plan is [limits].max_packets_per_plan. -#}
++{# PORT-GAP: the lead role text is agents/duet-lead.md. Python put the resumed-round prefix before the role text; KADS puts the agent's text in the brief, so the prefix follows the read-only note here. -#}
++{% if duet.lead_readonly is defined %}{% include "agents/duet-lead-readonly.md" %}
++{% endif -%}
++{% if duet.lead_resumed is defined %}A new round: the brief below supersedes your earlier instructions where they differ. It usually carries the review of your team's last round.
+ 
+ {% endif %}The task brief:
+ <brief>
+-{% if unit.data.brief is defined %}{{ unit.data.brief }}{% endif %}
++{{ duet.brief | default("") }}
+ </brief>
+ 
+ Read what you need, then plan. Include as packets the verification the brief demands: a regression test first where it asks for RED/GREEN evidence, then tests, gates, and the evidence the report needs.
+diff -ruN -x target -x .git base/instances/zene/prompts/duet-lead-retry.md work/instances/zene/prompts/duet-lead-retry.md
+--- base/instances/zene/prompts/duet-lead-retry.md	2026-11-17 01:00:15.627109366 +0000
++++ work/instances/zene/prompts/duet-lead-retry.md	2026-11-17 02:10:42.819957424 +0000
+@@ -1,5 +1,3 @@
+ {# PORT duet.lead_retry from prompts/legacy/duet/lead-retry.txt. Optimised in step 2 (see spec/PROMPT-PORT.md, "Optimisation notes: duet-lead-retry"). -#}
+-{# Sent when the lead's reply did not parse as JSON (duet.py:205-222). Only the added sentences are here. The re-sent original prompt (fresh session) is re-rendered by KADS, not repeated here. -#}
+-{# PORT-GAP: the stopped-for-reading sentence is switched on by unit.data.lead_stopped (the lead hit its request cap, Python res.killed). -#}
+-{# PORT-GAP: the resumed-versus-fresh switch is unit.data.lead_resumed. The retry itself is KADS's on_invalid = retry-once, which may send its own text. -#}
+-{% if unit.data.lead_stopped is defined %}You were stopped for reading too much. Do not read or search any more. Answer now from what you have already read, and say in the summary what you could not check. {% endif %}{% if unit.data.lead_resumed is defined %}Your last reply could not be parsed. Reply again with exactly one JSON object in the format asked, and nothing else.{% else %}Reply with exactly one JSON object.{% endif %}
++{# Sent when the lead's reply did not parse as JSON (duet.py:205-222). Only the added sentences are here. D-61: the duet runner sends this text as its retry; a fresh session gets the original prompt first, then this text. duet.lead_stopped is set when the lead was stopped by a cap (Python res.killed); duet.lead_resumed when the session is continued. -#}
++{% if duet.lead_stopped is defined %}You were stopped for reading too much. Do not read or search any more. Answer now from what you have already read, and say in the summary what you could not check. {% endif %}{% if duet.lead_resumed is defined %}Your last reply could not be parsed. Reply again with exactly one JSON object in the format asked, and nothing else.{% else %}Reply with exactly one JSON object.{% endif %}
+diff -ruN -x target -x .git base/instances/zene/prompts/duet-lead-review.md work/instances/zene/prompts/duet-lead-review.md
+--- base/instances/zene/prompts/duet-lead-review.md	2026-11-17 01:00:08.843092631 +0000
++++ work/instances/zene/prompts/duet-lead-review.md	2026-11-17 02:10:53.164067893 +0000
+@@ -1,33 +1,33 @@
+ {# PORT duet.lead_review from prompts/legacy/duet/lead-review.txt (the KILLED note is duet.worker_killed_note, prompts/legacy/duet/worker-killed-note.txt). Optimised in step 2 (see spec/PROMPT-PORT.md, "Optimisation notes: duet-lead-review"). -#}
+-{# PORT-GAP: Python put the lead-context digest (role, brief, history) in front of each review when the lead session was not resumed. Here that digest is agents/duet-context.md, which no agent lists yet. So a fresh review gets the brief alone, from unit.data.brief, in the block below. -#}
+-{# PORT-GAP: unit.data.packet_id, packet (the packet JSON, indent=1), handoff (the worker's final message clipped to [limits].handoff_chars), diff_stat (git diff --stat vs the packet's base, untracked files and commit list), diff (git diff clipped to [limits].review_diff_chars) and queue (remaining packets as 'id: goal[:80]' joined by ', ') are runtime values computed by the duet engine. No context key. -#}
+-{# PORT-GAP: the worker-stopped NOTE is shown when unit.data.worker_stopped is set (the stop reason). -#}
++{# D-61: the duet runner renders this file for each packet review when the agent's duet_prompts names it. duet.brief is the task brief; duet.lead_resumed is set when the lead session is continued (the brief is then not repeated). duet.packet_id, packet, handoff (clipped to [limits].handoff_chars), diff_stat, diff (clipped to [limits].review_diff_chars), queue and worker_stopped are computed by the duet engine. -#}
+ {# PORT-GAP: the verdict shape is the lead review's own JSON (verdict next|done|blocked, notes, packets, keep_queue), kept literal. -#}
+-{% if unit.data.lead_resumed is not defined and unit.data.brief is defined %}<brief>
+-{{ unit.data.brief }}
++{% if duet.lead_readonly is defined %}{% include "agents/duet-lead-readonly.md" %}
++{% endif -%}
++{% if duet.lead_resumed is not defined and duet.brief is defined %}<brief>
++{{ duet.brief }}
+ </brief>
+ 
+-{% endif %}Packet {% if unit.data.packet_id is defined %}{{ unit.data.packet_id }}{% endif %} came back from the worker.
++{% endif %}Packet {% if duet.packet_id is defined %}{{ duet.packet_id }}{% endif %} came back from the worker.
+ 
+ <packet>
+-{% if unit.data.packet is defined %}{{ unit.data.packet }}{% endif %}
++{% if duet.packet is defined %}{{ duet.packet }}{% endif %}
+ </packet>
+ 
+ <worker_report>
+-{% if unit.data.handoff is defined %}{{ unit.data.handoff }}{% endif %}
++{% if duet.handoff is defined %}{{ duet.handoff }}{% endif %}
+ </worker_report>
+-{% if unit.data.worker_stopped is defined %}
+-NOTE: duet stopped the worker early ({{ unit.data.worker_stopped }}). Treat the packet as partial. Whatever the worker had not committed is in the diff below, or lost. Do not re-issue the whole packet. Check git log and status, then send only what is missing, split into smaller packets that each commit when green.
++{% if duet.worker_stopped is defined %}
++NOTE: duet stopped the worker early ({{ duet.worker_stopped }}). Treat the packet as partial. Whatever the worker had not committed is in the diff below, or lost. Do not re-issue the whole packet. Check git log and status, then send only what is missing, split into smaller packets that each commit when green.
+ {% endif %}
+ <diff_stat since this packet started>
+-{% if unit.data.diff_stat is defined %}{{ unit.data.diff_stat }}{% endif %}
++{% if duet.diff_stat is defined %}{{ duet.diff_stat }}{% endif %}
+ </diff_stat>
+ 
+ <diff>
+-{% if unit.data.diff is defined %}{{ unit.data.diff }}{% endif %}
++{% if duet.diff is defined %}{{ duet.diff }}{% endif %}
+ </diff>
+ 
+-Remaining planned packets: {% if unit.data.queue is defined %}{{ unit.data.queue }}{% else %}none{% endif %}
++Remaining planned packets: {% if duet.queue is defined %}{{ duet.queue }}{% else %}none{% endif %}
+ 
+ Check the result against the packet and the brief. Where the report or the diff is not enough evidence, read the files or logs yourself. Trust evidence, not claims.
+ 
+diff -ruN -x target -x .git base/instances/zene/prompts/fix-brief.md work/instances/zene/prompts/fix-brief.md
+--- base/instances/zene/prompts/fix-brief.md	2026-11-17 01:47:28.370375837 +0000
++++ work/instances/zene/prompts/fix-brief.md	2026-11-17 02:11:10.161754733 +0000
+@@ -1,2 +1,2 @@
+-{# D-55: the brief of role `fix` (builtin:fix). A feature unit gets the feature brief (qwen-fix-feature-brief.md: its unit head, then the completion tail that FEATURE-BRIEF-V2 carries, byte-identical to qwen-fix-feature-brief-v2.md). Every other unit (bug, claim, test-fix, port, integration) gets the bug brief, which carries the rework, integration, merge-train job, batch, scoping, task-packet and lessons text under the same guards as the legacy fix_brief. The Claude commit trailer and the Claude "This run" note are not included (see LANE-NOTES.md). #}
++{# D-55: the brief of role `fix` (builtin:fix). A feature unit gets the feature brief (qwen-fix-feature-brief.md: its unit head, then the completion tail that FEATURE-BRIEF-V2 carries, byte-identical to qwen-fix-feature-brief-v2.md). Every other unit (bug, claim, test-fix, port, integration) gets the bug brief, which carries the rework, integration, merge-train job, batch, scoping, task-packet and lessons text under the same guards as the legacy fix_brief. The Claude commit trailer and the Claude "This run" note come from the role's prompt_by_adapter for a Claude session (D-61, roles.toml). #}
+ {% if unit.kind == "feature" %}{% include "prompts/qwen-fix-feature-brief.md" %}{% else %}{% include "prompts/qwen-fix-bug-brief.md" %}{% endif %}
+diff -ruN -x target -x .git base/instances/zene/prompts/qwen-claude-trailer.md work/instances/zene/prompts/qwen-claude-trailer.md
+--- base/instances/zene/prompts/qwen-claude-trailer.md	2026-11-17 01:05:18.570865410 +0000
++++ work/instances/zene/prompts/qwen-claude-trailer.md	2026-11-17 02:11:10.161364022 +0000
+@@ -1,4 +1,5 @@
+-{# OPTIMISED (step 2) of qwen.claude_trailer: no wording change; the faithful port (prompts/faithful/qwen-claude-trailer.md) is already minimal. Change log: spec/PROMPT-PORT.md "Optimisation notes: qwen-claude-trailer". -#}
+-{# PORT-GAP: fix_one() rewrites the commit trailer of the RENDERED brief (a text replacement of the literal 'Co-Authored-By: Zene fix-loop agent <noreply@zene.invalid>' line) for Claude lanes only. A template cannot edit its own output, so the KADS side needs a post-render transform on Claude-lane sessions, or the Claude-lane agent carries this line as an extra prompt file. This file renders the replacement line; it is not a standalone prompt. -#}
+-{# PORT-GAP: Python keys the name on lane["model"] (the queue's lane model). KADS exposes the agent that runs the session as {{ agent }}; this port reads agent.runner.model (may be none). An unlisted model renders as its raw model id (the Python default). Lane-level routing is not in the context. -#}
+-{% set trailer_models = {"claude-opus-5-5": "Claude Opus 5.5", "claude-sonnet-5-5": "Claude Sonnet 5.5"} %}{% set trailer_name = trailer_models[agent.runner.model] if agent.runner.model in trailer_models else agent.runner.model %}Co-Authored-By: {{ trailer_name }} <noreply@anthropic.com>
++{# OPTIMISED (step 2) of qwen.claude_trailer; faithful port: prompts/faithful/qwen-claude-trailer.md. Change log: spec/PROMPT-PORT.md "Optimisation notes: qwen-claude-trailer". -#}
++{# D-61: appended to the brief of the fix role for a Claude session (roles.toml, prompt_by_adapter.claude). PY rewrote the literal trailer line of the brief in place (qwenfix.py:1764); the KADS brief appends it, so the text says it replaces the trailer above. The name is the model's: unit.data.model for a built-in fix brief, else the agent's model (the same mapping as PY). -#}
++{% set trailer_models = {"claude-opus-5-5": "Claude Opus 5.5", "claude-sonnet-5-5": "Claude Sonnet 5.5"} %}{% set model = unit.data.model if unit.data.model is defined else (agent.runner.model if agent.runner is defined else "") %}{% set trailer_name = trailer_models[model] if model in trailer_models else model %}
++Commit trailer for this run. It replaces the Zene fix-loop trailer above in every commit message you write. End each commit message with this line:
++Co-Authored-By: {{ trailer_name }} <noreply@anthropic.com>
+diff -ruN -x target -x .git base/instances/zene/prompts/qwen-fix-claude-run-note.md work/instances/zene/prompts/qwen-fix-claude-run-note.md
+--- base/instances/zene/prompts/qwen-fix-claude-run-note.md	2026-11-17 01:05:18.573865418 +0000
++++ work/instances/zene/prompts/qwen-fix-claude-run-note.md	2026-11-17 02:16:57.895892190 +0000
+@@ -1,5 +1,5 @@
+ {# OPTIMISED (step 2) of qwen.fix_run_note_claude. Faithful port: prompts/faithful/qwen-fix-claude-run-note.md. Change log: spec/PROMPT-PORT.md "Optimisation notes: qwen-fix-claude-run-note". -#}
+-{# PORT-GAP: appended to the brief (brief += ...) for Claude lanes only, after the role prompt; the KADS side wires it as prompt_extra of the Claude-lane steps. The text begins with a newline, which is kept. -#}
++{# D-61: appended to the brief of the fix role for a Claude session (roles.toml, prompt_by_adapter.claude), after the trailer; PY appended it for Claude lanes only (qwenfix.py:1767). The text begins with a newline, which is kept. -#}
+ 
+ ## This run
+ You are a Claude lane. Use at most -j4: the lanes, Luna and the fix loop share one machine's RAM. Delete nothing outside your worktree, because other sessions use the same machine. Commit on your branch. Never push.
+diff -ruN -x target -x .git base/instances/zene/roles.toml work/instances/zene/roles.toml
+--- base/instances/zene/roles.toml	2026-11-17 01:47:28.377497243 +0000
++++ work/instances/zene/roles.toml	2026-11-17 02:11:10.161659392 +0000
+@@ -13,6 +13,8 @@
+ engine = "builtin:fix"
+ # D-55: the brief is this prompt (feature or bug, by kind), rendered with the unit context.
+ prompt = "prompts/fix-brief.md"
++# D-61: a Claude session gets the commit trailer and the run note after the brief (PY: qwenfix.py:1763-1767).
++prompt_by_adapter = { claude = ["prompts/qwen-claude-trailer.md", "prompts/qwen-fix-claude-run-note.md"] }
+ note = "Implementation session for one unit (the fix outcome table stays in the built-in engine)."
+ 
+ [[role]]
+diff -ruN -x target -x .git base/LANE-NOTES.md work/LANE-NOTES.md
+--- base/LANE-NOTES.md	1970-01-01 01:00:00.000000000 +0100
++++ work/LANE-NOTES.md	2026-11-17 02:18:14.605615818 +0000
+@@ -0,0 +1,70 @@
++# Lane w1b-duet: notes for the lead
++
++## Decision D-61 (for WORK/spec/DECISIONS.md; not edited in the lane)
++
++| Decision | Why | Status |
++|---|---|---|
++| D-61 | Duet prompts, read-only lead, adapter prompts, run record. (a) `[[agent]].duet_prompts` (`kads-core` `config/agents.rs`, `DuetPrompts`) names minijinja files for the duet's plan, review, retry, final and worker turns. A pairing runner renders a named file with the unit's `PromptContext` and a `duet` object set for that turn (`brief`, `max`, `packet`, `packet_id`, `worktree`, `handoff`, `worker_stopped`, `commits`, `diff_stat`, `dirty`, `diff`, `queue`, `reason`, `plan`, `notes`, `git_log`, `git_status`, `history`, and the flags `lead_resumed`, `lead_stopped`, `lead_readonly`, set only when they hold). `vars.max_packets_per_plan` and `vars.worker_max_requests` are the duet's limits for that render. A turn with no key keeps the built-in text, byte for byte (`duet::tests`). (b) A duet lead's turns bind the worktree read-only under bwrap (`sandbox::wrap_read_only_worktree`; its git admin paths read-only too). The worker keeps the writable binding. The lead's prompts include `agents/duet-lead-readonly.md` when `duet.lead_readonly` holds (read-only lead, or an OpenCode lead, as PY's prefix). (c) `[[role]].prompt_by_adapter` (`kads-core` `config/roles.rs`) lists prompt files appended after the role's prompt when the session's adapter kind (the runner's name) matches. It applies to a `builtin:fix` brief and to a generic role's session. The Zene fix role lists the Claude trailer and the Claude run note for `claude`. (d) `fix-template.md` in a run folder lists the prompt files when a `builtin:fix` role prompt composed the brief (`brief::fix_template_record`); without one it is the placeholder template as before. | The ported duet prompts used `unit.data.*` keys no engine set; the built-in duet ignored agent prompts. PY ran opencode leads read-only by prefix and the KADS lead could write its worktree under bwrap. The Claude trailer and run note were never reached by the fix brief, and the run record showed the placeholder. | proposed (lead to confirm) |
++
++## Files changed (WORK only; base is `ROOT/target/lanes/w1b-duet/base`)
++
++- `crates/kads-core/src/config/agents.rs`: `DuetPrompts`, `Agent.duet_prompts`, parse test.
++- `crates/kads-core/src/config/roles.rs`: `Role.prompt_by_adapter`, parse test.
++- `crates/kads-core/src/config/validate.rs`: existence check for both new key families; duet files rendered in strict mode with every `duet` key set; role `prompt_by_adapter` files rendered like role prompts.
++- `crates/kads-core/src/prompt.rs`: `PromptContext.duet` (`{}` by default; the documented-keys test lists it), `duet_sample`, `DUET_STRING_KEYS`, `append_adapter_parts`.
++- `crates/kads-adapters/src/types.rs`, `lib.rs`: `DuetInput`, `SessionRequest.duet` (`None` in every existing literal).
++- `crates/kads-adapters/src/sandbox.rs`: `wrap_read_only_worktree`; the `bwrap` builder takes a read-only flag; a duplicate chdir `--ro-bind` is no longer emitted when a read-only bind already covers the worktree (same mount).
++- `crates/kads-job/src/duet.rs`: `DuetTemplates`, `DuetRunner.templates`, `prompt_text` (template or built-in), `duet_object`, `lead_readonly`, lead sandbox prefix, `Work.stopped`, retry text (template, with `lead_stopped` when the lead was killed).
++- `crates/kads-job/src/agent_run.rs`, `agent_run/supervise.rs`: adapter parts appended to the composed prompt; lead read-only prefix; `Turn.duet` carries `DuetInput`.
++- `crates/kads-job/src/brief.rs`: `FixBrief.adapter` and `FixBrief.model`; `fix_composition`; `fix_template_record`; `unit.data.model` set for the brief.
++- `crates/kads-job/src/run.rs`: writes `fix_template_record`; passes the runner's name and model to the brief.
++- `crates/kads-cli/src/runners.rs`: `build_agent_runner` (agent duet prompts); `build_runner_for` unchanged in behaviour.
++- `crates/kads-cli/src/supervisor.rs`: generic start uses `build_agent_runner`.
++- `crates/kads-job/src/diagnose.rs`, `review_job.rs`, `subagent.rs`: `duet: None`.
++- Test literals only (new field): `crates/kads-adapters/tests/{adapters,no_push,runner,sandbox}.rs`, `crates/kads-job/tests/{duet,builtin_brief}.rs`.
++- `instances/zene/agents.toml`: `duet_prompts` on all 14 `duet-*` agents; comment rewritten (the "another packet wires them" line is gone).
++- `instances/zene/roles.toml`: fix role `prompt_by_adapter = { claude = [...] }`.
++- `instances/zene/prompts/duet-lead-plan.md`, `duet-lead-review.md`, `duet-lead-retry.md`, `duet-lead-final.md`: `unit.data.*` to `duet.*`, read-only include, `duet.history` for the packet history.
++- `instances/zene/agents/duet-worker.md`, `agents/duet-lead-readonly.md`: keys and comments updated.
++- `instances/zene/prompts/qwen-claude-trailer.md`: now appended, so it says it replaces the Zene trailer above; the model name comes from `unit.data.model` or the agent.
++- `instances/zene/prompts/fix-brief.md`, `qwen-fix-claude-run-note.md`: comments only.
++- `CONFIG.md`: rows for `[[agent]].duet_prompts` and `[[role]].prompt_by_adapter`; `duet` in the context table; D-61 notes.
++
++## Tests added (15)
++
++- `kads-core` `config::agents::tests::duet_prompts_are_optional_and_name_their_turns`
++- `kads-core` `config::roles::tests::prompt_by_adapter_names_the_files_for_each_adapter_kind`
++- `kads-adapters` `sandbox::tests::a_read_only_worktree_binds_it_and_its_git_paths_read_only_and_leaves_the_rest_alone` (checks the generated bwrap argv; bwrap is not run)
++- `kads-adapters` `sandbox::tests::a_read_only_worktree_is_refused_for_a_backend_that_binds_no_worktree`
++- `kads-job` `duet::tests::built_in_turn_texts_are_byte_identical_to_the_recorded_text` (SHA-256 of each built-in template, recorded from the base copy)
++- `kads-job` `duet::tests::fill_leaves_unknown_placeholders_and_inserted_text_alone`
++- `kads-job` `tests/duet.rs`: `instance_templates_get_the_brief_packet_queue_and_limits`, `a_retry_template_replaces_the_answer_text_in_both_session_modes`, `lead_turns_run_under_the_lead_prefix_and_worker_turns_under_the_request_prefix`, `an_opencode_lead_is_read_only_by_its_prompt_and_keeps_the_request_prefix`, `the_shipped_instance_prompts_render_for_every_turn` (renders the real `instances/zene` files)
++- `kads-job` `tests/builtin_brief.rs`: `a_claude_session_gets_its_adapter_prompts_after_the_role_prompt_and_others_do_not`, `the_run_record_lists_the_prompt_files_of_the_session_and_the_placeholder_without_one`, `a_prompt_by_adapter_file_that_is_missing_is_refused_at_load`
++- `kads-job` `tests/run_fix.rs`: `a_role_prompt_is_recorded_by_its_files_and_its_adapter_prompt_is_appended` (through `run_fix`: `brief.md` and `fix-template.md` in the run folder)
++
++`tests/run_fix.rs` `fixture_with` now writes non-TOML extras to the config directory (only TOML was passed before; no existing caller passes anything else).
++
++No count or summary line in `spec/` changed. `spec/TEST-PORT.md` and `spec/TRACEABILITY.md` are unchanged. `spec/parity/` is unchanged (`diff -rq` against base is empty).
++
++## Deviations and gaps the lead must decide
++
++1. **The live duet does not read agents.** The duet runner is built only from a `runner.pairing`. In the Zene instance the 14 `duet-*` agents use `runner = { model = ... }` with a partner subagent (`pairing_agent` in `kads-core` `config/mod.rs`), so their `duet_prompts` are inert. The live duet lanes (`lanes.toml` `runner.pairing`, built by `build_runner(lane)`) receive no prompts and still use the built-in templates. To make the ported prompts run live, the keys need to sit on `[pairing.<name>]` (pairings.toml) or on the lane, and the runner builder needs to read them there. I did not do that because the brief names agents.toml. A one-table change, but it changes live behaviour, so it needs an owner decision.
++2. "Four Zene duet agents": the instance has 14 `duet-*` agents, not four. I wired all 14 with the same table.
++3. **Trailer is appended, not rewritten.** PY rewrote the literal `Co-Authored-By: Zene fix-loop agent` line of the brief in place (`qwenfix.py:1764`). KADS appends the Claude trailer after the brief, and the appended text says it replaces the Zene line above. The Zene line stays in the brief body, so the model sees both, with the override last.
++4. **Read-only lead is not run.** The bwrap argv is checked in a unit test; bwrap is not executed. Whether the lead's `git` commands run inside the jail with the admin paths bound read-only is unverified.
++5. **Built-in duet text does not get the readonly include.** The built-in templates are unchanged; only instance templates include `duet-lead-readonly.md`. So an OpenCode lead on the built-in path has no read-only text, as before this packet.
++6. **`lead_stopped`** is set on any `Killed` outcome of the failed lead reply (PY `res.killed`), which includes context and cost caps.
++7. **Worker cap.** `vars.worker_max_requests` is the duet's `[limits].worker_max_requests`, which is also the cap KADS applies; a profile's `max_requests` is not read here (unchanged).
++8. **`kads prompt render` cannot render a duet turn.** The CLI has no duet context, so duet prompts are checked only by `kads config check` (strict render with every key set) and by the tests above. `builtin:fix` previews (`brief::preview_builtin`) pass an empty adapter, so `kads prompt render` does not show the Claude parts. Not changed.
++9. **Agent duet path not exercised end to end.** `build_agent_runner` and the supervisor's generic start have no test; the duet prompt wiring is covered by `tests/duet.rs` through `DuetRunner` directly. The generic-path `DuetInput` (`agent_run.rs`) is covered only by compilation.
++10. **Lead role text.** `agents/duet-lead.md` reaches a lead only through the composed prompt of a generic agent (`duet.brief`). On the lane path it does not reach the lead, as before this packet.
++11. `agents/duet-context.md` is not wired: no agent lists it, and nothing reads it. Its `unit.data.*` keys are unchanged.
++
++## Commands and results (WORK, lane rules)
++
++- `cargo check --workspace --all-targets`: EXIT=0 (`target/w-check1.out`).
++- `cargo test --workspace --no-fail-fast`: EXIT=101, one failure: `kads-mcp` `socket_round_trip_handshake_then_messages`, panic "path must be shorter than SUN_LEN" (the known lane-only failure; not touched). Totals across all test binaries: 1116 passed, 1 failed (1117 total; 1102 at lane start + 15 new). Log: `target/w-test-ws2.out`. `kads-cli --test parity` passes (`classic_parity_2026_11_16`, `frozen_parity_files_present`).
++- `cargo clippy --workspace --all-targets -- -D warnings`: EXIT=0 (`target/w-clippy.out`).
++- Shadow config check: `S=target/tmp/shadow-<epoch>`, `cp -r instances/zene $S`, `./target/debug/kads --home $S config check` prints `config ok (57d7d5280572)`, EXIT=0. It also prints seven warnings about lanes and tiers with no enabled lane and one about `train-sol` max_open; these are not from this packet, and I did not compare them with the base.
++- Negative shadows (throwaway copies): a `duet.nope` reference in `duet-lead-plan.md` is reported for each of the 14 agents (`undefined variable duet.nope`); a missing `duet-lead-final.md` is reported as "prompt file not found" for each agent.
++- `kads prompt render` for a duet unit: not possible (see deviation 8).

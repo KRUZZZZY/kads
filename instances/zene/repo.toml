@@ -1,0 +1,335 @@
+# Zene instance, translated from the live Python knobs on 2026-11-17; source: qwen/FIX-BASE and examples/zene/repo.toml (base)
+# repo.toml: the repository the queue works on, branch naming, the build and test commands, the
+# gates a train must pass, the train bar, resource floors and where reports go.
+# Keys not listed here keep their defaults (see CONFIG.md, repo.toml).
+
+[repo]
+# Short name used in logs, digests and report titles.
+name = "zene-studio"
+# Checkout the queue reads and merges into (the CachyOS clone, same as the classic translation).
+path = "/home/kruzzzzy/Documents/AI_KOS_PROJECT/projects/zene-studio-program/zene-cachyos"
+# Branch that trains merge back into.
+base_branch = "main"
+# Line that bug and feature fixes branch from. Live qwen/FIX-BASE says 050/m0-train-35.
+fix_base = "050/m0-train-35"
+# Directory where per-lane git worktrees are created (kads-<unit> under it).
+worktree_root = "/home/kruzzzzy/Documents/AI_KOS_PROJECT/projects/zene-studio-program"
+# Optional upstream rebase target. Unset: the Python never rebased.
+# upstream_base = "origin/main"
+
+[branches]
+# Templates. {id} is the unit id; train also takes {n}; integration takes {id} and {target}.
+bug = "bugs/qwen-{id}"
+feature = "feat/050-{id}-oc"
+port = "bugs/qwen-{id}-port"
+integration = "integration/{id}-{target}"
+train = "050/m0-train-{n}"
+
+[commands]
+# Run from the repo root. Used to build a change.
+build = "cmake --build build --target zene -j4"
+# Full test run (parsed only; the gates run the full tests).
+test = "ctest --timeout 900"
+# Focused run. {tests} is replaced by a regex of test names. --no-tests=error makes a focused run
+# that matches nothing fail instead of passing silently.
+test_focused = "ctest -R '{tests}' --no-tests=error --timeout 600"
+
+[[gate]]
+# Train gates run in order before a train promotes. The name is shown in the gate table.
+name = "all-gates"
+command = "bash tests/run-all-gates.sh"
+# Exit codes that count as a pass for the whole command (see tests/run-all-gates.sh).
+ok_exit = [0, 1, 3]
+# Gate row ids that do not count.
+exclude = ["1"]
+# Seconds before the gate is killed and counted as failed.
+timeout_s = 7200
+
+[rules]
+# Repo files every lane reads before it starts.
+files = ["AGENTS.md", "plans/CLAUDE-READ-FIRST.md"]
+
+[product]
+# One line given to every prompt so agents know what they are changing.
+description = "Zene Studio 0.5.0: an LMMS-derived DAW (C++20, Qt 6, GPLv2-or-later) with an agent control surface"
+# Language and toolchain shown to agents (parsed only).
+language = "C++20 / Qt 6"
+# Hard rule for audio-thread code; reviewers check changes against it.
+realtime_rule = "No allocation or locking on audio paths."
+
+[negctl]
+# Changed files that count as product code. A negative control must touch these.
+product_globs = ["src/**", "include/**", "plugins/**"]
+# Changed files that do not count as product code.
+not_product_globs = ["tests/**", "docs/**", "data/manual/**", "tools/mcp-zene-control/**"]
+# Files that count as tests. A test-only change cannot prove a product fix.
+test_globs = ["tests/**"]
+# Build for the negative control. {targets} is replaced with an empty string.
+build_command = "cmake --build build --target {targets} -j4"
+# Test for the negative control. {regex} selects tests; {junit} is the report file.
+test_command = "ctest -R '{regex}' --timeout 600 --output-junit {junit}"
+timeout_s = 3600
+
+# Submit-check pattern rules (PY qwen/submit_check.py, 2026-11-13; feature units only). Each added line of the
+# unit's diff is read with its hunk's function context. Regexes use Rust syntax; \x27 is a single quote and
+# \x22 a double quote. A WARN (not a FAIL) unless `fail = true`.
+[[negctl.submit_rules]]
+name = "realtime-audio-path"
+label = "no allocation, lock, signal or I/O added inside audio-path functions"
+kinds = ["feature"]
+files = ["src/**/*.cpp", "src/**/*.h", "src/**/*.hpp", "src/**/*.cc", "include/**/*.cpp", "include/**/*.h", "include/**/*.hpp", "include/**/*.cc", "plugins/**/*.cpp", "plugins/**/*.h", "plugins/**/*.hpp", "plugins/**/*.cc"]
+context = '(?i)processImpl|playImpl|::play\b|::process\b|::tick\b|renderPeriod|processAudioBuffer|RealtimeScope|AudioEngine::|NotePlayHandle|PlayHandle::|Effect::|::renderNextPeriod|::audioCallback|::fillBuffer'
+line = '\b(QMutex|QMutexLocker|QReadWriteLock|QReadLocker|QWriteLocker|std::mutex|lock_guard|unique_lock|make_unique|make_shared|malloc|fopen|qDebug|qWarning|std::cout)\b|\bnew\s+\w|\.resize\(|push_back\(|\.append\(|\bemit\s|\bQString\b|QStringLiteral|std::string\b|\.wait\(|\bQFile\b|\bQTimer::singleShot'
+hint = "the realtime rule: nothing on an audio path allocates, locks, signals or does I/O"
+
+[[negctl.submit_rules]]
+name = "posix-absolute-path"
+label = "no POSIX-only absolute-path test (Windows drive letters / UNC)"
+kinds = ["feature"]
+files = ["src/**/*.cpp", "src/**/*.h", "src/**/*.hpp", "src/**/*.cc", "include/**/*.cpp", "include/**/*.h", "include/**/*.hpp", "include/**/*.cc", "plugins/**/*.cpp", "plugins/**/*.h", "plugins/**/*.hpp", "plugins/**/*.cc"]
+line = 'startsWith\(\s*(QLatin1Char\()?[\x22\x27]/[\x22\x27]\)?\s*\)|\[0\]\s*==\s*\x27/\x27|(front|first)\(\)\s*==\s*\x27/\x27'
+hint = "use QFileInfo::isAbsolute; Windows drive letters and UNC paths are absolute too"
+
+[[negctl.submit_rules]]
+name = "gui-drive"
+label = "the GUI test clicks, triggers or types into the real widget"
+kinds = ["feature"]
+files = ["tests/src/gui/**"]
+mode = "require"
+include_comments = true
+line = 'QTest::(mouse|key|sendKeyEvent|touch)|->trigger\(|\.trigger\(|->click\(|\.click\(|animateClick|->setChecked\(|QTest::qWait.*click|sendEvent\('
+hint = "calling a handler or the registry directly does not prove the GUI is wired to it"
+
+[train]
+# Full bar run before a train promotes. {jobs} is replaced by bar_jobs.
+bar_command = "ctest -j{jobs} --timeout 900"
+# Parallel jobs for the bar. Lowered toward bar_jobs_floor after an out-of-memory train.
+bar_jobs = 8
+bar_jobs_floor = 2
+# Accepted candidates needed before a train is cut (CONFIG default).
+min_candidates = 25
+# Hours a train waits for candidates before it goes anyway.
+max_wait_h = 24.0
+# Most branches merged in one train.
+max_merges = 40
+# Reverts allowed in one train before it stops.
+max_reverts = 6
+# A fix branch a train already merged is not freshened again (D-70). PY qwen/qwenfix.py:1162 freshen()
+# skips such branches always (the merge-subject check at :1178); this key is independent of [train.freshness].
+freshen_skip_merged = true
+# Test names that already fail on the base line (known failures, not regressions).
+baseline_file = "merge/baseline-failures.txt"
+# Lanes held out of the next train (one name per line).
+exclude_file = "merge/MERGE-EXCLUDE.txt"
+# Lanes merged first, in file order (one name per line).
+first_file = "merge/MERGE-FIRST.txt"
+# Generated files the train does not hand-merge.
+generated_files = ["README.md", "docs/release-notes.md"]
+# Checkout the train merges into. Same as repo.path.
+worktree = "/home/kruzzzzy/Documents/AI_KOS_PROJECT/projects/zene-studio-program/zene-cachyos"
+# Per-process memory budget of a train command, in MiB (PY merge_train default 6144). A process over
+# it is killed and the train fails as a RESOURCE FAILURE. ZENE_TRAIN_PROCESS_RSS_MB overrides it.
+process_rss_mb = 6144
+
+# Failure hand-off (D-63; PY owner 2026-11-03 SOL-QUEUE): a failed or aborted train goes once to the
+# train-supervise role (Sol) as a train-watch unit, and the doctor ladder does not run while it is on.
+[train.handoff]
+enabled = true
+# The pipeline step the unit enters (pipeline.toml, role train-supervise).
+step = "train-watch"
+# Configure options of the train failure brief, inline (D-70). Copied 2026-11-17 from the PY file
+# qwen/FIX-CMAKE-ARGS (CachyOS fix-tree configure, 2026-10-14); the Python checkout is retired after
+# cutover, so the instance no longer reads it. Each entry is one -D option, as the file's -D lines are.
+configure_args = [
+  "-DCMAKE_BUILD_TYPE:STRING=RelWithDebInfo",
+  "-DCMAKE_EXE_LINKER_FLAGS:STRING=-Wl,--strip-debug",
+  "-DUSE_WERROR:BOOL=ON",
+  "-DWANT_ABLETON_LINK:BOOL=ON",
+  "-DWANT_ALSA:BOOL=ON",
+  "-DWANT_CALF:BOOL=ON",
+  "-DWANT_CAPS:BOOL=ON",
+  "-DWANT_CARLA:BOOL=ON",
+  "-DWANT_CLAP:STRING=ON",
+  "-DWANT_CMT:BOOL=ON",
+  "-DWANT_COLLAB:BOOL=ON",
+  "-DWANT_COVERAGE:BOOL=OFF",
+  "-DWANT_CPACK_TARBALL:BOOL=OFF",
+  "-DWANT_DEBUG_ASAN:BOOL=OFF",
+  "-DWANT_DEBUG_CPACK:BOOL=ON",
+  "-DWANT_DEBUG_FPE:BOOL=OFF",
+  "-DWANT_DEBUG_GPROF:BOOL=OFF",
+  "-DWANT_DEBUG_MSAN:BOOL=OFF",
+  "-DWANT_DEBUG_RTSAN:BOOL=OFF",
+  "-DWANT_DEBUG_TSAN:BOOL=OFF",
+  "-DWANT_DEBUG_UBSAN:BOOL=OFF",
+  "-DWANT_GIG:BOOL=ON",
+  "-DWANT_JACK:BOOL=ON",
+  "-DWANT_LV2:BOOL=ON",
+  "-DWANT_MP3LAME:BOOL=ON",
+  "-DWANT_OGGVORBIS:BOOL=ON",
+  "-DWANT_OSS:BOOL=ON",
+  "-DWANT_PORTAUDIO:BOOL=ON",
+  "-DWANT_PULSEAUDIO:BOOL=ON",
+  "-DWANT_QT6:BOOL=ON",
+  "-DWANT_RUBBERBAND:BOOL=ON",
+  "-DWANT_SDL:BOOL=ON",
+  "-DWANT_SF2:BOOL=ON",
+  "-DWANT_SID:BOOL=ON",
+  "-DWANT_SNDIO:BOOL=ON",
+  "-DWANT_SOUNDIO:BOOL=ON",
+  "-DWANT_STEM_SPLIT:BOOL=ON",
+  "-DWANT_STK:BOOL=ON",
+  "-DWANT_SUIL:BOOL=ON",
+  "-DWANT_SWH:BOOL=ON",
+  "-DWANT_TAP:BOOL=ON",
+  "-DWANT_VST:BOOL=ON",
+  "-DWANT_VST3:STRING=ON",
+  "-DWANT_VST3_TEST_INSTRUMENT:BOOL=ON",
+  "-DWANT_VST_32:BOOL=ON",
+  "-DWANT_VST_64:BOOL=ON",
+  "-DWANT_WASM:BOOL=OFF",
+  "-DWANT_WEAKJACK:BOOL=ON",
+  "-DWANT_WINMM:BOOL=OFF",
+  "-DZENE_TELEMETRY:BOOL=ON",
+  "-DZENE_WANT_FFMPEG:BOOL=ON",
+  "-DZENE_WANT_LIBAAF:BOOL=ON",
+  "-DLMMS_CLAP_FETCH=ON",
+  "-DONNXRUNTIME_ROOT=/home/kruzzzzy/.local/zene-deps/onnxruntime-linux-x64-1.28.0",
+  "-DCMAKE_CXX_COMPILER_LAUNCHER=ccache",
+  "-DCMAKE_C_COMPILER_LAUNCHER=ccache",
+  "-DCMAKE_CXX_FLAGS=-isystem /usr/include/cairo -Wno-error=deprecated-declarations -Wno-error=unused-result -Wno-error=sfinae-incomplete",
+  "-DCMAKE_C_FLAGS=-isystem /usr/include/cairo -Wno-error=deprecated-declarations -Wno-error=unused-result -Wno-error=sfinae-incomplete",
+]
+# Legacy alternative (refused together with configure_args):
+# configure_file = "/home/kruzzzzy/.local/share/zene-bunny-fix/qwen/FIX-CMAKE-ARGS"
+
+# Train watch alerts (PY train_watch.py): each is sent once per occurrence by the train-watch schedule
+# task. Absent means no alerts. Values are the Python constants (RUNNING_ALERT_H, REPEAT_BLOCKS,
+# POSTPONED_ALERT_H).
+[train.watch]
+running_alert_h = 4.0
+repeat_blocks = 3
+postponed_alert_h = 6.0
+
+# Display versions of promoted trains (0.4.x). The ledger is seeded from the Python history by
+# `kads import-legacy` (TRAIN-VERSIONS.json: the baseline, then every promoted train), so no
+# [train.versions.seed] is written here. Until that import has run, the first promotion is refused
+# (an empty ledger with no seed), which is the safe failure.
+[train.versions]
+milestone = [0, 4]
+stage = "alpha"
+feature_cluster_prefixes = ["Q050-"]
+feature_branch_prefixes = ["feat/050-"]
+
+[resources]
+# Free RAM, in GB, that must remain after a new session starts (AUTOSCALE.json ram_floor_gb).
+ram_floor_gb = 6.0
+# Floor while a game is running (AUTOSCALE.json: 12 GB while GameMode is active).
+ram_floor_gaming_gb = 12.0
+# Command whose success means a game is running. Empty list disables the gaming floor.
+gaming_command = ["gamemoded", "-s"]
+# Free disk, in GB, that must remain on disk_path.
+disk_floor_gb = 40.0
+disk_path = "/home/kruzzzzy/Documents/AI_KOS_PROJECT/projects/zene-studio-program"
+
+[paths]
+# The previous Python pipeline's directory, read by import-legacy.
+legacy_dir = "/home/kruzzzzy/.local/share/zene-bunny-fix/qwen"
+# state_dir, runs_dir and prompts_dir keep their defaults (state, runs, prompts).
+
+[report]
+# Directory in the repository that receives fix reports (relative to repo.path).
+dir = "docs/qwen-fixes-2026-10"
+
+[repair]
+# Verified train repairs (D-58): a repair commit is checked here before it is queued for the next
+# train on the same fix base. Values are the Python train_sol.py constants.
+# Sandbox (D-64): every check runs inside the worktree-rw profile (bubblewrap, the repair worktree
+# writable, network denied), as the fixer lanes build; Python ran them in its jail (tools/haiku/jail.py).
+sandbox = "worktree-rw"
+# Rule: enabled = true is allowed only with a sandbox (validate.rs refuses it otherwise). Checks run
+# model-written source, so they never run on the host unjailed.
+# OFF for now (lead 2026-11-17): the jail has not yet run under bwrap, worktree-rw does not expose
+# ~/.local/zene-deps (the [repair.env] library paths below), and the sol-train sandbox is read-only, so
+# Sol cannot yet edit a repair tree. Turn on after `kads sandbox test worktree-rw` and one real jailed
+# check pass (spec/REAL-TRIAL.md).
+enabled = false
+# Rebuild before a targeted ctest: cmake --build <build_dir> --target <named targets> -j12.
+build_dir = "build"
+build_jobs = 12
+# The targeted ctest runs in build/tests with -j1 and --no-tests=error (a regex matching nothing fails).
+tests_dir = "build/tests"
+ctest_jobs = 1
+ctest_timeout_s = 900
+check_timeout_s = 1800
+# Always run first, in this order.
+gate_checks = ["tests/no-upstream-regression-gate.sh", "tests/evidence-gate.sh"]
+# Gate scripts a model-supplied check may name.
+allowed_gates = ["tests/no-upstream-regression-gate.sh", "tests/evidence-gate.sh",
+                 "tests/fork-sources-gate.sh", "tests/no-tautology-gate.sh", "tests/unregistered-tests-gate.sh"]
+# Declarations a repair may change without a ctest.
+metadata_files = ["tests/upstream-modifications.txt", "tests/fork-sources.txt",
+                  "tests/evidence-gate-exempt.txt", "tests/all-sources.txt"]
+docs_prefix = "docs/"
+protected_prefix = "tests/"
+gate_name_markers = ["gate", "ratchet"]
+# Repair worktrees. Not the train worktree; created by `kads train repair-checkout`.
+trees_dir = "/home/kruzzzzy/Documents/AI_KOS_PROJECT/projects/zene-studio-program/zene-sol-repairs"
+
+# Environment for each jailed check (PY repair_env): offscreen Qt, and the local dependency prefix.
+# The worktree-rw profile does not expose ~/.local/zene-deps, so the dependency paths are inert until
+# a profile reads that directory (the lead decides; see LANE-NOTES.md D-64). TMPDIR is set per check.
+[repair.env]
+QT_QPA_PLATFORM = "offscreen"
+PKG_CONFIG_PATH = "/home/kruzzzzy/.local/zene-deps/root/usr/lib/pkgconfig"
+LD_LIBRARY_PATH = "/home/kruzzzzy/.local/zene-deps/root/usr/lib:/home/kruzzzzy/.local/zene-deps/onnxruntime-linux-x64-1.28.0/lib"
+
+[scope_guard]
+# Mirrors the Python knob qwen/SCOPE-GUARD.json (enabled, fail false), checked 2026-11-17.
+# WARN row on a bug-fix patch that wanders; fail = true would send it back once.
+enabled = true
+fail = false
+# Same number as [prompt_vars].scope_max_product_lines below (keep them equal).
+max_product_lines = 200
+
+[prompt_vars]
+# Machine and config values the prompts name as `vars.<key>` (D-55). Each value is the path or limit
+# the legacy Python prompt used; the source is named beside it. `vars.report_dir` is not set here:
+# it comes from [report] dir above.
+# The previous Python pipeline (zene-bunny-fix). Legacy: `{{pipeline_root}}/qwen/luna-task`,
+# `{{pipeline_root}}/duet/quiet-run`, `{{pipeline_root}}/qwen/merge_train.py` (the ported prompts).
+pipeline_root = "/home/kruzzzzy/.local/share/zene-bunny-fix"
+# The same checkout, named as the PIPELINE repo by the daily review (legacy daily_review.py prompt).
+pipeline_repo = "/home/kruzzzzy/.local/share/zene-bunny-fix"
+# The product tree the Python pipeline worked in (legacy PROG, qwenfix.py:649, feature_brief_v2 path).
+product_root = "/home/kruzzzzy/Documents/AI_KOS_PROJECT/projects/zene-studio-program"
+# Same tree as product_root (legacy PROG; the feature brief used it as the product tree).
+prog = "/home/kruzzzzy/Documents/AI_KOS_PROJECT/projects/zene-studio-program"
+# The fix-loop tools directory: feature_check.py, submit_check.py, workflow_capture.py (legacy qwen/).
+tools_root = "/home/kruzzzzy/.local/share/zene-bunny-fix/qwen"
+# The quiet runner (legacy duet.py:46 QUIET_RUN, luna-task:36; literal path in agents/luna-task.md).
+quiet_run = "/home/kruzzzzy/.local/share/zene-bunny-fix/duet/quiet-run"
+# The QA review folder (legacy qwen/qa/reviews, qwen-qa-rework-notes and qwen-qa-escalate-notes).
+reviews_dir = "/home/kruzzzzy/.local/share/zene-bunny-fix/qwen/qa/reviews"
+# Packets a duet lead plans at once: the Python default (duet.py:227, 234 `limits.max_packets_per_plan`).
+max_packets_per_plan = "6"
+# Requests a duet worker may make: the Python default (duet.py:246 `limits.worker_max_requests`).
+worker_max_requests = "60"
+# Changed product lines before the scope guard notes it: the Python default (scope_guard.py DEFAULTS).
+scope_max_product_lines = "200"
+
+# [build_pool] is OFF for this instance (lead 2026-11-17). In Python, max_builds = 2 limits root make
+# builds through the machine jobserver (zene-jobserver.service), not session starts: fix sessions start
+# and their builds wait for a token. As a KADS dispatch gate it would cap fix sessions at 2, below the
+# owner's max_concurrent = 5. The jobserver stays an external machine service; the values are kept here.
+# [build_pool]
+# # D-66: the build-slot pool, with the Python pool's values (bunny/jobserver.py DEFAULT). Under this
+# # table a fix-role session is a build, so at most max_builds fix sessions and merge trains run at once,
+# # below the global max_concurrent of 5 in policy.toml. Each build gets MAKEFLAGS=-j<n>. The make FIFO
+# # is not ported (F-041).
+# tokens = 4
+# max_builds = 2
+# max_jobs = 6
+# min_free_gb = 4.0
+# reserve_gb_per_token = 1.0
+# nice = 10

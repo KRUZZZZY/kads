@@ -1,0 +1,10 @@
+# agents.toml: the "who". One worker agent fills both roles, so one fake script drives the whole
+# example. A real instance would give review its own agent (a second model judges the work).
+
+[[agent]]
+name = "worker"
+runner = { model = "claude-sonnet-5-5", effort = "medium" }
+account = "work"
+prompt = "agents/worker.md"
+tools = ["kads.*"]
+sandbox = "worktree-rw"

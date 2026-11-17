@@ -1,0 +1,198 @@
+//! One read-only status snapshot for the GUI: config, store, world, plan and view model, built
+//! from a kads home directory without writing anything.
+//!
+//! The change probe (`event_id`) is read before the world, so an event appended while the
+//! snapshot is being built makes the next probe see a larger id and rebuild. The reverse order
+//! could hide an event that the snapshot already reflects.
+
+use std::env::VarError;
+use std::path::Path;
+use std::sync::Once;
+use std::time::Instant;
+
+use anyhow::{anyhow, Context, Result};
+use chrono::{DateTime, Utc};
+use kads_core::config::ConfigSet;
+use kads_dispatch::world::Resources;
+use kads_dispatch::evaluate;
+use kads_quota::resources::{available_ram_gb, free_disk_gb, gaming_active};
+use kads_store::Store;
+use serde_json::Value;
+
+use crate::viewmodel;
+
+/// Environment variable that pins host readings for [`live_resources`] (test and diagnostic aid).
+pub const RESOURCES_ENV: &str = "KADS_RESOURCES";
+
+/// Host readings pinned by `KADS_RESOURCES`. A field is `None` when the variable does not set it,
+/// and that reading is then probed live.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct ResourceOverride {
+    pub ram_avail_gb: Option<f64>,
+    pub disk_free_gb: Option<f64>,
+    pub gaming: Option<bool>,
+}
+
+/// Parse `ram=<GB>,disk=<GB>,gaming=<0|1>`. Any subset of the three keys is accepted; each key may
+/// appear at most once. Sizes must be finite and non-negative. Returns the reason on failure.
+pub fn parse_resource_override(raw: &str) -> Result<ResourceOverride, String> {
+    if raw.is_empty() {
+        return Err("empty value".to_string());
+    }
+    let mut out = ResourceOverride::default();
+    let mut seen: Vec<&str> = Vec::new();
+    for part in raw.split(',') {
+        let (key, value) =
+            part.split_once('=').ok_or_else(|| format!("'{part}' is not key=value"))?;
+        if seen.contains(&key) {
+            return Err(format!("duplicate key '{key}'"));
+        }
+        seen.push(key);
+        match key {
+            "ram" => out.ram_avail_gb = Some(parse_gb(key, value)?),
+            "disk" => out.disk_free_gb = Some(parse_gb(key, value)?),
+            "gaming" => {
+                out.gaming = Some(match value {
+                    "0" => false,
+                    "1" => true,
+                    _ => return Err(format!("gaming must be 0 or 1, got '{value}'")),
+                })
+            }
+            _ => return Err(format!("unknown key '{key}'")),
+        }
+    }
+    Ok(out)
+}
+
+fn parse_gb(key: &str, value: &str) -> Result<f64, String> {
+    match value.parse::<f64>() {
+        Ok(gb) if gb.is_finite() && gb >= 0.0 => Ok(gb),
+        _ => Err(format!("{key} must be a non-negative number of GB, got '{value}'")),
+    }
+}
+
+/// The override from the environment. An invalid value is ignored as a whole and logged to stderr
+/// once per process.
+fn resource_override() -> ResourceOverride {
+    static WARNED: Once = Once::new();
+    let parsed = match std::env::var(RESOURCES_ENV) {
+        Ok(raw) => parse_resource_override(&raw),
+        Err(VarError::NotPresent) => return ResourceOverride::default(),
+        Err(VarError::NotUnicode(_)) => Err("value is not valid UTF-8".to_string()),
+    };
+    match parsed {
+        Ok(over) => over,
+        Err(reason) => {
+            WARNED.call_once(|| eprintln!("{RESOURCES_ENV} ignored: {reason}"));
+            ResourceOverride::default()
+        }
+    }
+}
+
+/// The view model and the facts it was built from.
+#[derive(Debug, Clone)]
+pub struct Snapshot {
+    pub vm: Value,
+    /// Largest event id when the snapshot started; compare with `Store::max_event_id`.
+    pub event_id: i64,
+    /// The clock the view model judged at (`now`, or the wall clock when none was given).
+    pub built_at: DateTime<Utc>,
+    pub build_ms: u128,
+}
+
+/// Host resources as the live tick reads them. Free disk is read at `repo.resources.disk_path`,
+/// or the repository path when that is unset. `KADS_RESOURCES` pins any subset of the three
+/// readings; the rest are probed as usual.
+pub fn live_resources(cfg: &ConfigSet) -> Resources {
+    let pinned = resource_override();
+    let res = &cfg.repo.resources;
+    let disk_root =
+        if res.disk_path.is_empty() { cfg.repo.repo.path.as_str() } else { res.disk_path.as_str() };
+    Resources {
+        ram_avail_gb: pinned.ram_avail_gb.or_else(available_ram_gb),
+        disk_free_gb: pinned.disk_free_gb.or_else(|| free_disk_gb(Path::new(disk_root))),
+        gaming: pinned.gaming.unwrap_or_else(|| gaming_active(&res.gaming_command)),
+    }
+}
+
+/// Build a snapshot of the kads home `home`. `now` defaults to the wall clock. Config and store
+/// problems are returned as errors, never panics.
+pub fn snapshot(home: &Path, now: Option<DateTime<Utc>>) -> Result<Snapshot> {
+    let started = Instant::now();
+    let cfg = ConfigSet::load(home).map_err(|errs| {
+        anyhow!(errs.iter().map(ToString::to_string).collect::<Vec<_>>().join("\n"))
+    })?;
+    let db = home.join(&cfg.repo.paths.state_dir).join("kads.db");
+    let store = Store::open_read_only(&db)
+        .with_context(|| format!("cannot open store {}", db.display()))?;
+    let event_id = store.max_event_id().context("cannot read the event log position")?;
+    let now = now.unwrap_or_else(Utc::now);
+    let world = kads_train::sweep::dispatch_world(&cfg, &store, now, live_resources(&cfg))
+        .context("cannot load the world")?;
+    let plan = evaluate(&cfg, &world);
+    let vm = viewmodel::build(&cfg, &store, &world, &plan, now);
+    Ok(Snapshot { vm, event_id, built_at: now, build_ms: started.elapsed().as_millis() })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{parse_resource_override, ResourceOverride};
+
+    #[test]
+    fn full_override_sets_all_three_readings() {
+        let got = parse_resource_override("ram=64,disk=500,gaming=0").unwrap();
+        assert_eq!(
+            got,
+            ResourceOverride {
+                ram_avail_gb: Some(64.0),
+                disk_free_gb: Some(500.0),
+                gaming: Some(false),
+            }
+        );
+        let on = parse_resource_override("gaming=1,ram=6.5,disk=40").unwrap();
+        assert_eq!(on.gaming, Some(true));
+        assert_eq!(on.ram_avail_gb, Some(6.5));
+    }
+
+    #[test]
+    fn partial_override_leaves_other_fields_unset() {
+        let ram_only = parse_resource_override("ram=19.6").unwrap();
+        assert_eq!(ram_only, ResourceOverride { ram_avail_gb: Some(19.6), ..Default::default() });
+
+        let disk_gaming = parse_resource_override("disk=12.5,gaming=1").unwrap();
+        assert_eq!(disk_gaming.ram_avail_gb, None);
+        assert_eq!(disk_gaming.disk_free_gb, Some(12.5));
+        assert_eq!(disk_gaming.gaming, Some(true));
+
+        assert_eq!(parse_resource_override("gaming=0").unwrap().gaming, Some(false));
+    }
+
+    #[test]
+    fn invalid_values_are_rejected() {
+        let bad = [
+            "",
+            "ram",
+            "ram=",
+            "ram=abc",
+            "ram=-1",
+            "ram=NaN",
+            "disk=inf",
+            "gaming=yes",
+            "gaming=2",
+            "gaming=true",
+            "foo=1",
+            "ram=1,ram=2",
+            "ram=1,",
+        ];
+        for raw in bad {
+            assert!(parse_resource_override(raw).is_err(), "expected error for {raw:?}");
+        }
+    }
+
+    #[test]
+    fn errors_name_the_offending_part() {
+        assert!(parse_resource_override("ram=abc").unwrap_err().contains("ram"));
+        assert!(parse_resource_override("gaming=2").unwrap_err().contains("'2'"));
+        assert!(parse_resource_override("foo=1").unwrap_err().contains("foo"));
+    }
+}

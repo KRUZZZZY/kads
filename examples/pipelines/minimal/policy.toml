@@ -1,0 +1,9 @@
+# policy.toml: global limits. One worker at a time per lane is set in lanes.toml.
+
+[global]
+max_concurrent = 2
+max_reviews = 1
+tick = "15s"
+
+[budgets]
+implementation_attempts_per_checkpoint = 3

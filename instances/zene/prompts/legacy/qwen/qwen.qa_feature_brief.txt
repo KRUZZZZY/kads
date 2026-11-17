@@ -1,0 +1,34 @@
+# LEGACY PROMPT qwen.qa_feature_brief (verbatim copy)
+# source: qwen/qwenfix.py:2352-2377
+# builder: feature_qa_brief(rec, reviewer) qwen/qwenfix.py:2329-2377, called from qa_brief() qwen/qwenfix.py:2720 (kind feature)
+# dynamic inputs (python names, as they appear as {placeholders} in the body): stage, fixer_label(rec), wt, rec['branch'], rtext, REPORT_DIR, s, D['runs'], rec['round'], PROG, focus, base, rec['head_after'], ROOT, REVIEW_LIMITS, qa_commit_rule(rec, reviewer), unit (json of cluster/title/goal/acceptance/type/size/priority), batch_units, goalposts(rec), negctl_note(rec), integration_note(rec), rereview_note(rec), blocking_rule(rec), qa_fix_verdict(reviewer), BLOCKING_FIELDS, qa_fix_fields(reviewer)
+# output goes to: parse_verdict() (qwen/qwenfix.py:2854): the LAST fenced json block containing "verdict"; verdict upper-cased; blocking[] entries checked by founded_rejection() (qwen/qwenfix.py:2430; evidence must match EVIDENCE_RE qwen/qwenfix.py:2407), logged by log_rejection() to REJECTIONS.jsonl
+# receiver: Luna reviewer (codex exec -m gpt-6-luna via light_cmd) or Haiku 5.5 second reviewer (haiku-exec), qwen/qwenfix.py:2907-2914; the same text for both
+# composition: qa_brief() returns this f-string for kind feature (+ qwen.qa_prepared_tasks); {focus} is qwen.qa_feature_focus, {batch_units} is qwen.qa_feature_batch_units; fragments as in qwen.qa_brief; qa_one() then adds the evidence note, owner-context stamp and control-feedback text
+# ---- verbatim body follows ----
+    return f"""You are the independent {stage.upper()} verifier for ONE 0.5.0 feature unit built by another agent
+({fixer_label(rec)}). You did not write it. Review it on its own merits.
+Worktree: {wt}  branch {rec['branch']}; {rtext}
+Its report: {REPORT_DIR}/cluster-{s}.md and docs/050-features/{s}.md in that tree. The builder's brief:
+{D['runs']}/{s}.r{rec['round']}/brief.md. Binding rules: {PROG}/AGENTS.md.
+
+Your focus as the {focus}
+
+Verify, do not trust: read `git -C {wt} diff {base}..{rec['head_after']}`; build the touched targets
+(`cmake --build build --target zene <Tests> -- -j4`) and run the tests from build/tests (`ctest -R <Test>`),
+unpiped exit codes. Run `python3 {ROOT}/feature_check.py {wt}`: complexity and file-length are red on the train on
+purpose and block only when it lists an item NEW in a file of this unit; a red direct `--check` alone never blocks.
+{REVIEW_LIMITS}{qa_commit_rule(rec, reviewer)} Never push.
+Merge rule (owner): ACCEPT when the unit works at a fundamental level and breaks nothing core; minor issues are
+ACCEPT-NOTE; REWORK for an unmet criterion, a missing GUI or agent path, a realtime violation, a crash, a weakened test
+or gate, a compile error on any CI platform; REJECT only if the approach is wrong beyond rework.
+
+The unit:
+```json
+{json.dumps(unit, ensure_ascii=False, indent=1)}
+```
+{batch_units}{goalposts(rec)}{negctl_note(rec)}{integration_note(rec)}{rereview_note(rec)}{blocking_rule(rec)}Finish with a short review (what you checked, file:line, commands + EXIT codes), then a final fenced block:
+```json
+{{"verdict": "<ACCEPT | ACCEPT-NOTE | {qa_fix_verdict(reviewer)}REWORK | REJECT>", "summary": "<one paragraph>", {BLOCKING_FIELDS}"rework_instructions": "<concrete steps, if REWORK>"{qa_fix_fields(reviewer)}}}
+```
+"""

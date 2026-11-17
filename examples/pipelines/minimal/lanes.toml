@@ -1,0 +1,13 @@
+# lanes.toml: one lane per role. A lane serves the roles it names (D-28).
+
+[[lane]]
+name = "work-lane"
+roles = ["work"]
+account = "work"
+max_open = 1
+
+[[lane]]
+name = "review-lane"
+roles = ["review"]
+account = "work"
+max_open = 1

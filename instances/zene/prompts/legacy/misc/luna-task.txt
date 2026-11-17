@@ -1,0 +1,142 @@
+# LEGACY PROMPT misc.luna_task (verbatim copy of the whole file, as assigned)
+# source: qwen/luna-task:1-134 (a Python script; the model-facing text is PREAMBLE at lines 39-50 and the mode strings at lines 102-103; see misc/luna-task-preamble.txt for the extract)
+# builder: main() in qwen/luna-task:81-130 builds prompt = PREAMBLE.format(quiet=QUIET_RUN, mode=mode) + task (line 103); it is run by the Sol train/CI session as a CLI (qwen/train_sol.py:158,256,509 tell Sol to call it)
+# dynamic inputs (python names, as they appear as {placeholders} in the body): quiet (QUIET_RUN module constant, line 36), mode (line 102: 'You may edit files under {a.cwd} only.' with --write, else 'READ-ONLY: do not edit, create or delete files.'), task (the TASK argument or stdin, appended after the preamble)
+# output goes to: the worker's final message is written by luna-exec -o to report.md; luna-task prints its first 6000 characters to Sol (lines 125-129); no parser
+# receiver: a fresh GPT 6 Luna worker (LUNA_MODEL=gpt-6-luna) through tools/luna/luna-exec with the prompt on stdin ('-'), --read-only unless --write
+# composition: PREAMBLE + task, written to <cdir>/task.md (line 104) and sent on stdin (line 112)
+# ---- verbatim body follows ----
+#!/usr/bin/env python3
+"""luna-task: the Sol train/CI session spawns a fresh GPT 6 Luna worker for one self-contained task.
+
+  luna-task [--cwd DIR] [--write] [--effort high] [--minutes 40] [--label NAME] "TASK"   (or TASK on stdin with "-")
+
+Owner 2026-11-13: "set the two watcher sessions (the one that does CI and the one that does Trains) to be open ai based
+duet sessions, where the sol model spawns luna models for a bunch of stuff". Sol (the lead) keeps its persistent session
+for judgement; Luna workers do the mechanical work - read and summarise long logs, bisect, run sol-test or a build,
+search the tree, draft a repair in the checkout - and return a short report. Each worker starts with NO memory: the
+task must carry everything it needs. Read-only unless --write (then it may edit files under --cwd; it never commits,
+pushes or rewrites history). At most MAX_PARALLEL workers run at once (others wait for a slot). Refuses while the
+OpenAI allowance is paused (exit 75). Prints the worker's report (at most 6000 characters) and where its log is.
+Ledger: ~/.cache/zene-tmp/sol/luna/LUNA-TASKS.jsonl (inside Sol's jail).
+"""
+import argparse
+import datetime
+import fcntl
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent
+sys.path.insert(0, str(ROOT))
+import reset_reserve  # noqa: E402
+
+PROG = Path.home() / "Documents/AI_KOS_PROJECT/projects/zene-studio-program"
+LUNA_EXEC = PROG / "tools/luna/luna-exec"
+WORK = Path(os.environ.get("LUNA_TASK_DIR", Path.home() / ".cache/zene-tmp/sol/luna"))   # writable inside Sol's jail
+LEDGER = WORK / "LUNA-TASKS.jsonl"
+SLOTS = WORK / "slots"
+MAX_PARALLEL = int(os.environ.get("LUNA_TASK_PARALLEL", "2"))
+QUIET_RUN = Path.home() / ".local/share/zene-bunny-fix/duet/quiet-run"
+CODEX_TOTAL = re.compile(r"^tokens used\n([\d,]+)", re.M)
+
+PREAMBLE = """You are a WORKER for the merge-train unblocker (GPT 6.1 Sol). Do exactly the task below and stop. You have no
+other context; do not explore beyond what the task needs.
+- Keep output short. Run builds and tests through the quiet runner so only errors reach you:
+    {quiet} <label> -- <command...>
+- {mode}
+- Never push, commit, amend, rebase or reset; never change gates, tests' expectations or limits.
+- If something blocks you, stop and say so.
+Final message, at most 40 lines: STATUS (done | partial | blocked), FINDINGS (the facts, with file:line or log
+line evidence), CHANGED (files, or none), CHECKS (command -> exit code), NOTES (at most 5 lines).
+
+TASK:
+"""
+
+
+def paused():
+    if reset_reserve.paused("codex"):
+        return "the OpenAI banked-reset reserve is active"
+    try:
+        until = datetime.datetime.fromisoformat((ROOT / "LUNA-LIMIT-UNTIL").read_text().strip())
+        if until > datetime.datetime.now():
+            return f"Luna is at its usage limit until {until:%H:%M}"
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+def take_slot(wait_s):
+    SLOTS.mkdir(parents=True, exist_ok=True)
+    deadline = time.time() + wait_s
+    while True:
+        for i in range(MAX_PARALLEL):
+            f = open(SLOTS / f"{i}.lock", "w")
+            try:
+                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return f
+            except OSError:
+                f.close()
+        if time.time() > deadline:
+            return None
+        time.sleep(10)
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("task")
+    ap.add_argument("--cwd", default=os.getcwd())
+    ap.add_argument("--write", action="store_true")
+    ap.add_argument("--effort", default=os.environ.get("LUNA_TASK_EFFORT", "high"))
+    ap.add_argument("--minutes", type=float, default=40)
+    ap.add_argument("--label", default="task")
+    a = ap.parse_args()
+    task = sys.stdin.read() if a.task == "-" else a.task
+    why = paused()
+    if why:
+        print(f"luna-task: not started: {why}. Do this yourself or wait.")
+        return 75
+    slot = take_slot(30 * 60)
+    if slot is None:
+        print(f"luna-task: no free worker slot for 30 min ({MAX_PARALLEL} already running). Do this yourself.")
+        return 75
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    cdir = WORK / f"{stamp}-{re.sub(r'[^A-Za-z0-9_.-]+', '-', a.label)[:40]}"
+    cdir.mkdir(parents=True, exist_ok=True)
+    mode = (f"You may edit files under {a.cwd} only." if a.write else "READ-ONLY: do not edit, create or delete files.")
+    prompt = PREAMBLE.format(quiet=QUIET_RUN, mode=mode) + task
+    (cdir / "task.md").write_text(prompt)
+    cmd = [sys.executable, str(LUNA_EXEC), "-C", a.cwd, "-o", str(cdir / "report.md"), "--effort", a.effort]
+    cmd += ([] if a.write else ["--read-only"]) + ["-"]
+    env = dict(os.environ, DUET_LOG_DIR=str(cdir / "logs"), LUNA_MODEL="gpt-6-luna",
+               LUNA_TOOL_OUTPUT_TOKEN_LIMIT="2500", LUNA_AUTO_COMPACT_TOKEN_LIMIT="64000")
+    t0 = time.time()
+    with open(cdir / "session.log", "w") as log:
+        try:
+            rc = subprocess.run(cmd, input=prompt, text=True, stdout=log, stderr=subprocess.STDOUT, env=env,
+                                timeout=a.minutes * 60).returncode
+        except subprocess.TimeoutExpired:
+            rc = 124
+    text = (cdir / "report.md").read_text(errors="replace") if (cdir / "report.md").exists() else ""
+    tokens = sum(int(x.replace(",", "")) for x in CODEX_TOTAL.findall((cdir / "session.log").read_text(errors="replace")))
+    try:
+        with open(LEDGER, "a") as f:
+            f.write(json.dumps({"at": datetime.datetime.now().isoformat(timespec="seconds"), "label": a.label,
+                                "cwd": a.cwd, "write": a.write, "effort": a.effort, "rc": rc, "tokens": tokens,
+                                "minutes": round((time.time() - t0) / 60, 1), "dir": str(cdir)}) + "\n")
+    except OSError:
+        pass
+    print(f"luna-task {a.label}: exit {rc} after {round((time.time() - t0) / 60, 1)} min, {tokens} tokens; "
+          f"log {cdir / 'session.log'}; report {cdir / 'report.md'}")
+    print(text[:6000] if text else "(no report: see the log)")
+    if len(text) > 6000:
+        print(f"(report truncated: {len(text)} characters; full report remains on disk)")
+    return rc if rc else (0 if text else 1)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

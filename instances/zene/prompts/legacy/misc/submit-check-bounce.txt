@@ -1,0 +1,11 @@
+# LEGACY PROMPT misc.submit-check-bounce (verbatim copy)
+# source: qwenfix.py:1939-1941 (the notes string in the pre-submit bounce; code in qwenfix.py, text belongs to the submit_check flow)
+# builder: inline in qwenfix.py around line 1930-1945 (the submit_check.check/render bounce), ends with + submit_check.render(res, asks, item['cluster'])
+# dynamic inputs (python names, as they appear as {placeholders} in the body): submit_check.render(res, asks, item['cluster']) (see submit-check-render)
+# output goes to: becomes the 'notes' of a bounce job {item, round: rnd + 1, notes, precheck_bounced: True} sent back to the same session
+# receiver: the implementer session that just submitted (same engine/lane/account)
+# composition: string concatenation: this header + submit_check.render(...)
+# ---- verbatim body follows ----
+            notes = ("AUTOMATED PRE-REVIEW CHECK: your work is not complete yet, so it has NOT gone to the reviewers. "
+                     "Fix every FAIL below, answer every ? item in the report's `## Self-check` section, commit, then finish "
+                     "with the same final report.\n\n" + submit_check.render(res, asks, item["cluster"]))

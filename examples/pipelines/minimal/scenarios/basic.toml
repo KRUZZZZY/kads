@@ -1,0 +1,36 @@
+# basic.toml: the minimal pipeline on the fake adapter. The first work round is rejected with
+# evidence, the second is accepted, and the unit completes. Steps are consumed in order, one per
+# session, and the one worker agent serves both roles: work, review, work, review.
+
+[sim]
+submit = { kind = "minimal", target = "src/" }
+max_ticks = 30
+
+[[agents.worker.steps]]
+lines = ["work: round 1"]
+files = [["src/lib.txt", "pub fn lib() -> u32 { 1 }\n"]]
+commit_message = "work: give lib a body"
+report = '{"outcome": "pass", "summary": "Gave lib a body."}'
+
+[[agents.worker.steps]]
+lines = ["review: round 1"]
+report = '{"outcome": "reject", "summary": "lib does not say what it returns.", "blocking": [{"category": "not-fixed", "what": "The body does not state what lib returns.", "evidence": "src/lib.txt:1"}]}'
+
+[[agents.worker.steps]]
+lines = ["work: round 2"]
+files = [["src/lib.txt", "pub fn lib() -> u32 { 1 }\n// returns 1\n"]]
+commit_message = "work: state what lib returns"
+report = '{"outcome": "pass", "summary": "Stated what lib returns."}'
+
+[[agents.worker.steps]]
+lines = ["review: round 2"]
+report = '{"outcome": "accept", "summary": "lib states its return value.", "blocking": []}'
+
+[expect]
+parent_state = "done"
+children = 0
+max_ticks_used = 30
+
+[expect.min_runs]
+work = 2
+review = 2

@@ -1,0 +1,59 @@
+# Zene instance, translated from the live Python knobs on 2026-11-17; source: qwen/FEATURE-LADDER.json (feature rungs) and qwen/LANES.json (bug tiers)
+# tiers.toml: difficulty tiers and the escalation ladders per unit kind.
+#   [[tier]] feature rungs carry a score ceiling (`below`) and the model/effort a session at the
+#   tier runs with. Bug tiers have no score; a bug lane names the bug tier it works on.
+#   [ladder] is the escalation order: tier names, plus the terminal rungs human and defer.
+# Owner 2026-11-10: four-rung feature ladder (Fable removed); bug pool Haiku, DeepSeek and free.
+
+# Feature rungs, cheapest first. The live `below` cut points are the FEATURE-LADDER tiers[] values.
+[[tier]]
+name = "haiku-max"
+kind = "feature"
+below = 0.15
+model = "claude-haiku-5-5"
+effort = "max"
+
+[[tier]]
+name = "sonnet-high"
+kind = "feature"
+below = 0.35
+model = "claude-sonnet-5-5"
+effort = "high"
+
+[[tier]]
+name = "opus-medium"
+kind = "feature"
+below = 0.60
+model = "claude-opus-5-5"
+effort = "medium"
+
+[[tier]]
+# Top rung: 1.01 is above every score in 0..1, so it catches all remaining work.
+name = "opus-xhigh"
+kind = "feature"
+below = 1.01
+model = "claude-opus-5-5"
+effort = "xhigh"
+
+# Bug tiers: no difficulty score. Easy and hard are the lane split; urgent is the urgent-bug queue.
+[[tier]]
+name = "bug-easy"
+kind = "bug"
+
+[[tier]]
+name = "bug-urgent"
+kind = "bug"
+
+[[tier]]
+name = "bug"
+kind = "bug"
+
+[[tier]]
+name = "bug-hard"
+kind = "bug"
+
+[ladder]
+# Feature retry order: cheapest first, then up, then a human.
+feature = ["haiku-max", "sonnet-high", "opus-medium", "opus-xhigh", "human"]
+# Bug retry order: easy, normal, hard, then park the bug.
+bug = ["bug-easy", "bug", "bug-hard", "defer"]

@@ -1,0 +1,292 @@
+//! Autopilot (area 05 §4, F-034..F-038): the supervisor's own rules, run once per tick.
+//!
+//! It only moves units between statuses that the pipeline already uses, lowers the merge
+//! bar's job count after an out-of-memory train, and raises pipeline alerts. It never runs a
+//! model and never deletes anything. Every run leaves one `supervisor` event, and every alert
+//! leaves one `notify` event.
+//!
+//! The off switch is the kv key `autopilot.off` = `true`. Setting it replaces the old
+//! AUTOPILOT-OFF file.
+
+use anyhow::Result;
+use chrono::{DateTime, Duration, SecondsFormat, Utc};
+use kads_core::config::ConfigSet;
+use kads_core::model::{EventKind, UnitStatus};
+use kads_core::records::{EventRecord, Unit};
+use crate::train::last_oom_train_id;
+use kads_job::ledger::build_stamp;
+use kads_store::Store;
+use std::path::PathBuf;
+use serde::Serialize;
+use serde_json::{json, Value};
+
+const OFF_KEY: &str = "autopilot.off";
+const ACTOR: &str = "autopilot";
+/// kv key of the merge train's job count. Shared with `train.rs`.
+const BAR_JOBS_KEY: &str = "train.bar_jobs";
+const STALL_WINDOW_H: i64 = 2;
+const TRAIN_WINDOW_H: i64 = 72;
+const ALERT_COOLDOWN_H: i64 = 24;
+
+/// kv key: the id of the last OOM-killed train whose halving and alert are already done.
+const OOM_HANDLED_KEY: &str = "autopilot.bar_oom_train";
+const ALERT_STALLED: &str = "fix loop stalled: no session started in 2 h while units are queued";
+const ALERT_NO_TRAIN: &str = "no train promoted for 72 h";
+const ALERT_OOM_FLOOR: &str = "merge train OOM at the bar_jobs floor; a person is needed";
+
+/// What one autopilot run did. Lists hold unit ids, except `bar_jobs` (old, new) and `alerts`.
+#[derive(Debug, Clone, Default, Serialize, PartialEq)]
+pub struct AutopilotReport {
+    pub revived: Vec<String>,
+    pub diagnostics_requeued: Vec<String>,
+    pub bar_jobs: Option<(u32, u32)>,
+    pub alerts: Vec<String>,
+    pub skipped: Vec<String>,
+}
+
+/// One autopilot pass. `current_base_sha` returns the fix base's head (None when unknown);
+/// `last_train_oom` is true when the most recent merge train ran out of memory.
+pub fn run_autopilot(
+    store: &mut Store,
+    cfg: &ConfigSet,
+    now: DateTime<Utc>,
+    current_base_sha: &dyn Fn() -> Option<String>,
+    last_train_oom: bool,
+) -> Result<AutopilotReport> {
+    let mut report = AutopilotReport::default();
+    if store.kv_get(OFF_KEY)?.as_deref() == Some("true") {
+        report.skipped.push("autopilot is off".to_string());
+        return Ok(report);
+    }
+
+    revive_blocked_builds(store, cfg, now, current_base_sha, &mut report)?;
+    retry_blocked_diagnostics(store, cfg, now, &mut report)?;
+    if last_train_oom {
+        adapt_bar_jobs(store, cfg, now, &mut report)?;
+    }
+    stall_alerts(store, now, &mut report)?;
+
+    let summary = format!(
+        "autopilot: revived {}, diagnostics requeued {}, alerts {}, skipped {}",
+        report.revived.len(),
+        report.diagnostics_requeued.len(),
+        report.alerts.len(),
+        report.skipped.len()
+    );
+    store.append_event(
+        &EventRecord::new(EventKind::Supervisor, ACTOR, summary)
+            .at(now)
+            .data(serde_json::to_value(&report)?),
+    )?;
+    for alert in &report.alerts {
+        store.append_event(
+            &EventRecord::new(EventKind::Notify, ACTOR, alert.as_str())
+                .at(now)
+                .data(json!({"severity": "pipeline", "category": "pipeline"})),
+        )?;
+    }
+    Ok(report)
+}
+
+/// F-036: a build-blocked unit with no commits of its own goes back to the queue when its build
+/// inputs have changed since it was blocked, up to `max_auto_revives` times. The inputs are its
+/// recorded tree's HEAD and build cache (D-66, PY issue_ledger.build_stamp), so a new fix base
+/// alone does not release a unit whose tree is known. A unit with no tree is released on a base
+/// move, as before.
+fn revive_blocked_builds(
+    store: &mut Store,
+    cfg: &ConfigSet,
+    now: DateTime<Utc>,
+    current_base_sha: &dyn Fn() -> Option<String>,
+    report: &mut AutopilotReport,
+) -> Result<()> {
+    let units = store.units_with_status(&[UnitStatus::BlockedBuild])?;
+    if units.is_empty() {
+        return Ok(());
+    }
+    let max = cfg.policy.budgets.max_auto_revives;
+    let base = current_base_sha();
+    for unit in units {
+        let id = unit.id.clone();
+        if has_own_commits(&unit) {
+            report.skipped.push(format!("{id}: has its own commits"));
+            continue;
+        }
+        let key = format!("autopilot.revives.{id}");
+        let used = read_count(store, &key)?;
+        if used >= max {
+            report.skipped.push(format!("{id}: revive budget spent ({used}/{max})"));
+            continue;
+        }
+        let tree = unit.data.get("blocked_tree").and_then(Value::as_str).map(PathBuf::from);
+        let Some(current) = build_stamp(tree.as_deref(), base.as_deref()) else {
+            report.skipped.push(format!("{id}: fix base unknown"));
+            continue;
+        };
+        if blocked_stamp(&unit) == Some(current.as_str()) {
+            let why = if current.starts_with("tree:") { "build inputs unchanged" } else { "fix base unchanged" };
+            report.skipped.push(format!("{id}: {why}"));
+            continue;
+        }
+        let n = used + 1;
+        kads_job::status::set(
+            store,
+            cfg,
+            &id,
+            UnitStatus::Queued,
+            &format!("autopilot: fix base moved; revived ({n}/{max})"),
+            ACTOR,
+            now,
+        )?;
+        store.kv_set(&key, &n.to_string(), now)?;
+        report.revived.push(id);
+    }
+    Ok(())
+}
+
+/// F-037: a diagnostic block with no real verdict is retried once, after
+/// `diagnostic_retry_after_h`. A block whose reason carries a "blocked" or "split" verdict is
+/// kept as it is.
+fn retry_blocked_diagnostics(
+    store: &mut Store,
+    cfg: &ConfigSet,
+    now: DateTime<Utc>,
+    report: &mut AutopilotReport,
+) -> Result<()> {
+    let hours = cfg.policy.budgets.diagnostic_retry_after_h;
+    let window = Duration::milliseconds((hours * 3_600_000.0) as i64);
+    for mut unit in store.units_with_status(&[UnitStatus::BlockedDiagnostic])? {
+        let id = unit.id.clone();
+        if now - unit.status_since < window {
+            continue;
+        }
+        let key = format!("autopilot.diag_retry.{id}");
+        if store.kv_get(&key)?.is_some() {
+            continue;
+        }
+        let reason = unit.status_reason.to_lowercase();
+        if reason.contains("blocked") || reason.contains("split") {
+            report.skipped.push(format!("{id}: real verdict kept ({})", unit.status_reason));
+            continue;
+        }
+        if !unit.data.is_object() {
+            unit.data = json!({});
+        }
+        unit.data["needs_diagnostic"] = json!(true);
+        store.upsert_unit(&unit)?;
+        kads_job::status::set(
+            store,
+            cfg,
+            &id,
+            UnitStatus::Queued,
+            &format!("autopilot: diagnostic retry after {hours}h"),
+            ACTOR,
+            now,
+        )?;
+        store.kv_set(&key, &now.to_rfc3339_opts(SecondsFormat::Millis, true), now)?;
+        report.diagnostics_requeued.push(id);
+    }
+    Ok(())
+}
+
+/// F-038: after an out-of-memory train the bar runs with half as many jobs, never below the
+/// floor. Reaching the floor raises an alert.
+///
+/// One kill is one failed train row. The row's id is recorded once it has been handled, so
+/// repeated autopilot runs over the same kill neither halve again nor alert again (PY
+/// tune_train dedupes on the unit's exit stamp the same way).
+fn adapt_bar_jobs(
+    store: &mut Store,
+    cfg: &ConfigSet,
+    now: DateTime<Utc>,
+    report: &mut AutopilotReport,
+) -> Result<()> {
+    let Some(kill) = last_oom_train_id(store)? else {
+        return Ok(());
+    };
+    let kill = kill.to_string();
+    if store.kv_get(OOM_HANDLED_KEY)?.as_deref() == Some(kill.as_str()) {
+        return Ok(());
+    }
+    let floor = cfg.repo.train.bar_jobs_floor;
+    let old = match store.kv_get(BAR_JOBS_KEY)? {
+        Some(v) => v.trim().parse::<u32>().unwrap_or(cfg.repo.train.bar_jobs),
+        None => cfg.repo.train.bar_jobs,
+    };
+    let new = (old / 2).max(floor);
+    store.kv_set(BAR_JOBS_KEY, &new.to_string(), now)?;
+    store.kv_set(OOM_HANDLED_KEY, &kill, now)?;
+    report.bar_jobs = Some((old, new));
+    if new == floor {
+        report.alerts.push(ALERT_OOM_FLOOR.to_string());
+    }
+    Ok(())
+}
+
+/// F-034: alerts when the fix loop has stopped, or no train has promoted for 72 h. Each
+/// stall alert repeats at most once per 24 h.
+fn stall_alerts(store: &mut Store, now: DateTime<Utc>, report: &mut AutopilotReport) -> Result<()> {
+    let queued = !store.units_with_status(&[UnitStatus::Queued])?.is_empty();
+    let recent_session = !store.sessions_since(now - Duration::hours(STALL_WINDOW_H))?.is_empty();
+    if queued && !recent_session && alert_due(store, "fix_loop_stalled", now)? {
+        report.alerts.push(ALERT_STALLED.to_string());
+    }
+
+    let stale_train = match last_promoted(store)? {
+        Some(at) => now - at > Duration::hours(TRAIN_WINDOW_H),
+        // No train has ever promoted: the wait is measured from the oldest unit.
+        None => match oldest_unit_created(store)? {
+            Some(created) => now - created > Duration::hours(TRAIN_WINDOW_H),
+            None => false,
+        },
+    };
+    if stale_train && alert_due(store, "no_train_72h", now)? {
+        report.alerts.push(ALERT_NO_TRAIN.to_string());
+    }
+    Ok(())
+}
+
+/// True when `key` has not alerted in the last 24 h. Marks it as alerted when it returns true.
+fn alert_due(store: &mut Store, key: &str, now: DateTime<Utc>) -> Result<bool> {
+    let kv_key = format!("autopilot.alert.{key}");
+    if let Some(last) = store.kv_get(&kv_key)? {
+        if let Ok(at) = DateTime::parse_from_rfc3339(&last) {
+            if now - at.with_timezone(&Utc) < Duration::hours(ALERT_COOLDOWN_H) {
+                return Ok(false);
+            }
+        }
+    }
+    store.kv_set(&kv_key, &now.to_rfc3339_opts(SecondsFormat::Millis, true), now)?;
+    Ok(true)
+}
+
+fn last_promoted(store: &Store) -> Result<Option<DateTime<Utc>>> {
+    let raw: Option<String> = store.conn().query_row(
+        "SELECT MAX(finished) FROM trains WHERE verdict = 'promoted'",
+        [],
+        |r| r.get(0),
+    )?;
+    Ok(raw
+        .map(|s| DateTime::parse_from_rfc3339(&s).map(|d| d.with_timezone(&Utc)))
+        .transpose()?)
+}
+
+fn oldest_unit_created(store: &Store) -> Result<Option<DateTime<Utc>>> {
+    Ok(store.list_units()?.iter().map(|u| u.created_at).min())
+}
+
+/// A unit has its own commits when its data records a `head_after`.
+fn has_own_commits(unit: &Unit) -> bool {
+    matches!(unit.data.get("head_after"), Some(v) if !v.is_null())
+}
+
+fn blocked_stamp(unit: &Unit) -> Option<&str> {
+    unit.data.get("blocked_stamp").and_then(Value::as_str)
+}
+
+fn read_count(store: &Store, key: &str) -> Result<u32> {
+    Ok(store
+        .kv_get(key)?
+        .and_then(|v| v.trim().parse::<u32>().ok())
+        .unwrap_or(0))
+}

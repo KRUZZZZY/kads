@@ -1,0 +1,10 @@
+# LEGACY PROMPT qwen.claude_trailer (verbatim copy)
+# source: qwen/qwenfix.py:1763-1764 (the trailer mapping and the rewrite of the brief's commit trailer, inside the Claude-lane branch of the function that builds the brief; the placeholder it rewrites is qwen/qwenfix.py:1363)
+# builder: fix_one() Claude-lane branch, qwen/qwenfix.py:1763-1764 (not a prompt string; code that rewrites the rendered brief)
+# dynamic inputs (python names, as they appear as {placeholders} in the body): lane["model"] (the lane's model id, e.g. claude-opus-5-5), brief (the rendered brief text)
+# output goes to: the rendered brief text, the commit trailer line the Claude lane is told to use; no parser reads it
+# receiver: Claude lane sessions (Opus / Sonnet via haiku-exec or the feature loop) that receive the feature brief; bug briefs contain no trailer line
+# composition: feature_brief() puts the literal placeholder 'Co-Authored-By: {TRAILER}' (qwenfix.py:1363 replaces {TRAILER} with 'Zene fix-loop agent <noreply@zene.invalid>'); fix_one() then replaces that exact line for Claude lanes. Non-Claude lanes keep the Zene placeholder. The merge-commit trailer at qwenfix.py:1183 is a git commit message, not a prompt, and is not copied.
+# ---- verbatim body follows ----
+        trailer = {"claude-opus-5-5": "Claude Opus 5.5", "claude-sonnet-5-5": "Claude Sonnet 5.5"}.get(lane["model"], lane["model"])
+        brief = brief.replace("Co-Authored-By: Zene fix-loop agent <noreply@zene.invalid>", f"Co-Authored-By: {trailer} <noreply@anthropic.com>")

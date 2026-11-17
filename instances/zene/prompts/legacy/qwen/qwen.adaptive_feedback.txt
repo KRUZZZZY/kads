@@ -1,0 +1,26 @@
+# LEGACY PROMPT qwen.adaptive_feedback (verbatim copy)
+# source: qwen/adaptive.py:9-17 (LESSONS) and adaptive.py:49-56 (feedback()); two ranges concatenated below, separated by a line '# ---- feedback() ----'
+# builder: adaptive.feedback() and module constant LESSONS, called from qwenfix.py:1485 (inside fix_brief)
+# dynamic inputs (python names, as they appear as {placeholders} in the body): cfg = settings() read live from ~/.local/share/strata-monitor/tuning.json: cfg[lesson_categories] (list, at most 5 of the LESSONS keys), cfg[evidence_level] (int 0-2)
+# output goes to: the model reads it; no parser
+# receiver: fix-loop builder session (bug briefs only)
+# composition: feedback() returns '' when there are no lines, else '\n## Lessons from recent independent QA\n' + '- <line>' joined by newlines + '\n'. Lines are: [the evidence_level>=1 line first] + LESSONS in category order + [the evidence_level>=2 line last]. Spliced after {RULES} at the end of qwen.fix_brief
+# ---- verbatim body follows ----
+LESSONS = {
+    'regression': 'Before changing production code, run the regression on the original code and record the failing assertion. Then run the identical test after the fix. A test that passes both times is not regression proof.',
+    'registration': 'Check test source registration paths against the actual files. For a manifest-only fix, use the registration gate as RED/GREEN evidence; a passing ctest alone does not prove the registry defect.',
+    'rebuild': 'Build the affected test target before running ctest, and rebuild dependents of changed headers. Record the number of tests executed; zero tests is a failure.',
+    'scope': 'Follow the actual user-visible path and edge case in the finding. Change only that behavior. If the contract is unclear, report NEEDS-CONTEXT with evidence rather than inventing a behavior change.',
+    # 2026-10-20: was "fix the code if either [direct --check] fails" - both are red on the train on purpose, so fixers and
+    # reviewers chased gate failures outside the change (about 40 of 67 bug reworks 10-18..20)
+    'gates': 'After the final edit run `python3 ~/.local/share/zene-bunny-fix/qwen/feature_check.py <worktree>` and save its table and unpiped exit code. Complexity and file-length are red on the train on purpose: they fail only on items NEW in files you changed - fix the code for those, ignore the rest. Never change gate limits or baselines.',
+}
+# ---- feedback() ----
+def feedback():
+    cfg = settings()
+    lines = [LESSONS[k] for k in cfg['lesson_categories']]
+    if cfg['evidence_level']:
+        lines.insert(0, 'Work in concrete steps: inspect the smallest relevant function, run a regression, edit, rebuild, verify, report, commit. Do not spend a whole turn repeating a plan; use tools to resolve uncertainty.')
+    if cfg['evidence_level'] >= 2:
+        lines.append('The report must include an evidence table: exact RED command and exit code, exact GREEN command and exit code, affected-family test count, both gate exit codes, and the explicit files committed. If blocked, commit an honest BLOCKED report.')
+    return '\n## Lessons from recent independent QA\n' + '\n'.join('- ' + line for line in lines) + '\n' if lines else ''

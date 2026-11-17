@@ -1,0 +1,1514 @@
+# KADS configuration reference
+
+Every key the `kads` queue reads from its configuration directory: type, default, meaning, the
+validation rules that apply, and an example. The types and defaults come from the serde
+attributes in `crates/kads-core/src/config/*.rs`; the cross-file rules come from
+`crates/kads-core/src/config/validate.rs`. The commented example instance is
+`examples/zene/*.toml`, which `kads init` writes. Design decisions are cited as `D-xx`
+(`spec/DECISIONS.md`).
+
+Keys with no runtime reader are marked **parsed only**. They are read, validated and kept, but no
+code outside `kads-core/src/config` uses them (checked by search on 2026-11-16). The list is at the
+end of this file.
+
+---
+
+## Where the configuration lives
+
+- **Directory.** `~/.config/kads/<instance>`. `<instance>` defaults to `zene` and is set with
+  `--instance NAME`. Override the whole directory with `--home DIR`, or with the `KADS_HOME`
+  environment variable (`crates/kads-cli/src/cli.rs:14-18`).
+- **Files.** Ten TOML files, loaded in this order:
+  `repo.toml`, `lanes.toml`, `providers.toml`, `accounts.toml`, `quotas.toml`, `pairings.toml`,
+  `tiers.toml`, `policy.toml`, `stages.toml`, `schedule.toml`.
+  `repo.toml` is required. The other nine default to empty when absent (`config/mod.rs`, `FILES`).
+- **Unknown keys are errors.** Every struct uses `deny_unknown_fields`. A misspelt key fails the
+  load with its file, line and column.
+- **`kads init [--force]`** writes the example config into the directory, then validates it. It
+  never deletes. `--force` overwrites files that already exist (`cli.rs:29-33`).
+
+## Validation
+
+- Every problem in every file is collected in one pass, not just the first. Each error prints as
+  `file:line:col: message`, for example `lanes.toml:12:1: lane 'f-duet': pairing 'x' is not defined
+  in pairings.toml`. Positions come from the TOML parser or from a search for the offending key.
+- Warnings never fail a load. They are: a tier that no enabled lane uses; an enabled lane that
+  lists tiers while no `[[tier]]` is defined; a `[[policy]]` whose `expires` date has passed; a
+  `[[job]]` with `task = "ci"` while `[ci].enabled` is false.
+- `kads config check` loads and validates every file and prints the result.
+
+## Hot reload and control
+
+- `kads run` (the supervisor) polls the directory every 2 seconds for changes (D-10). A valid set
+  replaces the live configuration.
+- An invalid edit is rejected. Its errors are reported with file and line, and the previous
+  configuration stays live. The same rejected content is reported once, not on every poll
+  (`config/watch.rs`).
+- `kads reload` asks the running supervisor to reload at its next cycle. `kads stop` asks it to stop
+  and start nothing new. Both are rows in the store's `control` table, not files (D-12).
+
+## Editing from the command line
+
+- `kads lane list | show | enable | disable | set | add | remove | clone` edits `lanes.toml`.
+- `kads policy list | enable | disable | explain` edits `policy.toml`.
+- Both use `toml_edit`, so comments survive (D-11). There is no runtime override layer. The file is
+  the truth.
+- `kads lane set <name> key=value ...` takes TOML literals. Anything that is not a TOML literal is
+  stored as a string.
+- Other keys are edited by hand. The next poll picks the change up.
+
+## Conventions used below
+
+- **Durations** are a number and a unit: `s`, `m`, `h`, `d` or `w` (long forms such as `min` or
+  `hours` also parse). Examples: `15s`, `10m`, `3h`, `1d`. (`timeutil.rs:6-19`, D-05)
+- **Clock times** are `HH:MM`, 24-hour.
+- **Days** are `Mon-Fri`, `Sat,Sun`, `Mon-Wed,Fri`, or `daily`. `*`, the empty string and `daily`
+  all mean every day (`timeutil.rs:63`).
+- **Time zones** are `UTC` (the default), `local`, or a fixed offset `+HH:MM` / `-HH:MM`. `Europe/London`
+  is the one named zone: its UK summer-time rule (EU rule since 1996, hard-coded, not read from a tz
+  database) is in `kads-core/src/timeutil.rs`. Other named zones are not supported (D-07, D-66).
+- **Timestamps** are RFC 3339 with an offset. **Dates** are `YYYY-MM-DD`.
+- **Enumerations** are exact lowercase strings unless shown otherwise.
+- **Table notation.** `[name]` is a table. `[[name]]` is an array of tables, and its keys are written
+  `[[name]].key`. `[profile.<name>]` is a map keyed by the name in the header.
+- **Required** keys are marked **required** in the Default column. Every other key has the default
+  shown.
+
+---
+
+## Session accounts (D-56)
+
+A session runs under one account, and quota admission, the pace gate and the Start record all
+judge that account. It is resolved the same way for every session of a lane:
+
+1. the lane's own `account` (lanes.toml), if set;
+2. else the `account` of the agent the lane's role picks for the unit (agents.toml). A lane's
+   own runner counts as the implicit agent `lane:<name>`. For a pairing agent, the lead's model;
+3. else the `default_account` of the provider that serves that agent's model (providers.toml). For
+   a pairing, the lead's model.
+
+The lane's own account always wins. A lane with no account of its own is judged on the account of
+the unit it would start, so the agent is chosen first (the same rule the job uses at launch). When no
+unit is picked, every account the lane's agents may run under is judged. `kads doctor` reports
+rule `lane-account` (info) for each enabled lane whose sessions resolve to no account at all. A
+refusal on a lane without an account of its own names where the account came from, for example
+`(account codex from agent sol-train)`.
+
+## repo.toml
+
+The repository the queue works on: branch naming, the commands that build and test it, the gates a
+train must pass, the train's bar and settings, resource floors, and where reports go.
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `[repo].name` | string | **required** | Short name for logs, digests and report titles. Must not be empty. |
+| `[repo].path` | string | **required** | Absolute path of the git checkout the queue reads and merges into. Must not be empty. |
+| `[repo].base_branch` | string | `"main"` | Branch that trains merge back into. |
+| `[repo].fix_base` | string | `""` | Line that bug and feature fixes branch from. Read by the job runner (`kads-job/src/run.rs`). |
+| `[repo].worktree_root` | string | `""` | Directory where per-lane git worktrees are created, as `kads-<unit>` under it. Empty means the parent of `repo.path`. A relative path is taken from the instance directory (`kads-job/src/run.rs:724`). |
+| `[repo].upstream_base` | string | unset | Upstream branch to rebase onto. **parsed only.** |
+| `[branches].bug` | string | `"bugs/kads-{id}"` | Branch template for bug units. `{id}` is the unit id. |
+| `[branches].feature` | string | `"feat/{id}"` | Branch template for feature units. |
+| `[branches].port` | string | `"port/{id}"` | Branch template for port units. |
+| `[branches].integration` | string | `"integration/{id}-{target}"` | Branch template for integration branches. `{id}` and `{target}`. |
+| `[branches].train` | string | `"train-{n}"` | Name of a merge train's branch. `{n}` is the train number (`kads-train/src/train.rs:252`). |
+| `[commands].configure` | string | `""` | Configure step. **parsed only.** |
+| `[commands].build` | string | `""` | Build used by the train before it runs the bar. Empty skips the build step (`train.rs:316`). |
+| `[commands].test` | string | `""` | Full test run. **parsed only.** |
+| `[commands].test_focused` | string | `""` | Focused test run. `{tests}` is replaced by a test name (`train.rs:645`). Empty means a reversal check cannot confirm a branch (`train.rs:654`). |
+| `[commands].lint` | string | `""` | Lint step. **parsed only.** |
+| `[commands].submit_check` | string | `""` | Command run by the submit check of a fix (`kads-job/src/run.rs:492`). |
+| `[[gate]]`.name | string | **required** | Name shown in the gate table. Train gates run in file order before a train promotes. |
+| `[[gate]]`.command | string | **required** | Command run for the gate. |
+| `[[gate]]`.row_regex | string (regex) | `^\s*(\S+)\s+\S+\s+(PASS\|FAIL\|SKIP)\s*$` | Matches one result row per output line. Group 1 is the gate row id, group 2 the verdict. Must compile. |
+| `[[gate]]`.ok_exit | [i32] | `[0]` | Exit codes that count as a pass for the whole command. |
+| `[[gate]]`.timeout_s | u64 | `3600` | Seconds before the command is killed and counted as failed. |
+| `[[gate]]`.retry | u32 | `0` | Re-runs after a failure. |
+| `[[gate]]`.exclude | [string] | `[]` | Row ids that do not count. |
+| `[rules].files` | [string] | `[]` | Repository files every lane is asked to read before it starts. |
+| `[rules].checklist_section` | string | `""` | Heading in the first rules file that holds the review checklist. **parsed only.** |
+| `[product].description` | string | `""` | One line given to every prompt so agents know what they are changing (`kads-job/src/brief.rs`). |
+| `[product].language` | string | `""` | Language and toolchain shown to agents. **parsed only.** |
+| `[product].realtime_rule` | string | `""` | Rule for audio or other realtime paths, as the example describes it. **parsed only.** |
+| `[negctl].product_globs` | [string] | `["**/*"]` | Changed files that count as product code. A negative control must touch these (`kads-job/src/checks.rs:251`). |
+| `[negctl].not_product_globs` | [string] | `["tests/**", "docs/**"]` | Changed files that do not count as product code. |
+| `[negctl].test_globs` | [string] | `["tests/**"]` | Files that count as tests. A test-only change cannot prove a product fix (`kads-job/src/review_job.rs:682`). |
+| `[negctl].build_command` | string | `""` | Build for the negative control. `{targets}` is replaced with an empty string (`checks.rs:207`). Empty skips the build. |
+| `[negctl].test_command` | string | `""` | Test for the negative control. `{regex}` selects the tests and `{junit}` is the report file (`checks.rs:210-212`). Empty means the check is not judged. |
+| `[negctl].timeout_s` | u64 | `3600` | Seconds allowed for the whole negative-control run. |
+| `[[negctl.submit_rules]]` | [table] | `[]` | Submit-check pattern rules over the added lines of a unit's diff (`checks.rs`, `rule_hits`, `rule_items`). Each rule: `name`; `label` (row label, default `name`); `kinds` (unit kinds, empty = all); `files` (globs of the files it reads, empty = all); `line` (Rust regex on each added line, required); `context` (regex on the hunk's function context, empty = any); `mode`: `forbid` (any hit is a WARN) or `require` (applies when a changed file matches `files`; passes with one matching line); `include_comments` (default false: lines starting `//`, `*` or `/*` are skipped); `hint` (appended to the detail when the rule does not pass); `fail` (FAIL instead of WARN). A rule with no `line` or a bad pattern is a FAIL row. The Zene instance carries the three PY rules (realtime-audio-path, posix-absolute-path, gui-drive) in `instances/zene/repo.toml`. None configured: no rows are added. |
+| `[scope_guard].enabled` | bool | `false` | Scope guard (D-68, PY `scope_guard.py`): adds one pre-submit row, "patch stays inside the finding's scope", to a bug unit's submit check when the patch changes product files outside the finding's neighbourhood or is large. Product files are the `[negctl]` product globs; feature units are not checked (`kads-job/src/scope_guard.rs`). Off: no row. |
+| `[scope_guard].fail` | bool | `false` | `false`: the row is WARN and does not block the submit. `true`: FAIL, which sends the work back once with the other failed checks. |
+| `[scope_guard].max_product_lines` | u64 | `200` | Changed product lines (added plus deleted) before the row notes a large patch. The zene instance keeps it equal to `[prompt_vars].scope_max_product_lines`. |
+| `[train].min_candidates` | u32 | `25` | Accepted candidates needed before a train is cut (`train.rs:178`). |
+| `[train].max_wait_h` | f64 | `24.0` | Hours a train waits for candidates before it goes anyway (`train.rs:179`). |
+| `[train].max_merges` | u32 | `40` | Most branches merged in one train (`train.rs:200`). |
+| `[train].cohort_max_wait_h` | f64 | `24.0` | Hours a cohort waits before it is cut. **parsed only.** |
+| `[train].max_reverts` | u32 | `6` | Reverts allowed in one train before it stops (`train.rs:326`). |
+| `[train].bisect_per_run` | u32 | `2` | Bisect runs per train when the bar fails. **parsed only.** |
+| `[train].bar_command` | string | `""` | Full bar run. `{jobs}` is replaced by `bar_jobs` (`train.rs:369`). Empty skips the bar. |
+| `[train].bar_jobs` | u32 | `8` | Parallel jobs for the bar. Lowered toward `bar_jobs_floor` after an out-of-memory train (`kads-train/src/autopilot.rs:186`). |
+| `[train].bar_jobs_floor` | u32 | `2` | Lowest value the bar job count may fall to (`autopilot.rs:186`). |
+| `[train].baseline_file` | string | `""` | File of test names that already fail on the base line. These are known failures, not regressions (`train.rs:387`). |
+| `[train].exclude_file` | string | `""` | File of lane names held out of the next train, one per line (`train.rs:483`). |
+| `[train].first_file` | string | `""` | File of lane names merged first, in file order (`train.rs:484`). |
+| `[train].generated_files` | [string] | `[]` | Generated files a train does not hand-merge (`train.rs:209`). |
+| `[train].worktree` | string | `""` | Checkout the train merges into (`train.rs:588`). |
+| `[train].doctor_streak` | u32 | `2` | Consecutive identical failures before the train doctor runs (`kads-train/src/doctor.rs:89`). |
+| `[train].doctor_max_exclusions` | u32 | `3` | Most branches the train doctor may name in one diagnosis (`doctor.rs:99`). |
+| `[train].process_rss_mb` | u64 | `0` | Resident-memory budget per process of a train command (bar, build, focused test, gate), in MiB. A process over it is killed and the train fails with `RESOURCE FAILURE`. `0` is no budget. `ZENE_TRAIN_PROCESS_RSS_MB` overrides it (`kads-train/src/train.rs`, `rss_limit_mb`). |
+| `[train.versions].milestone` | [u32; 2] | (none) | Milestone `[major, minor]` of the display versions, for example `[0, 4]` for 0.4.x (`kads-train/src/versions.rs`). Present enables the version ledger. The instance seeds it with `kads import-legacy` (TRAIN-VERSIONS.json), so it needs no `seed` (D-64). |
+| `[train.versions].stage` | string | (none) | Pre-release word of the display versions, for example `"alpha"`. Legacy rows carry their own words; `import-legacy` checks each row's words against its numbers. |
+| `[train.versions].feature_cluster_prefixes` | [string] | `[]` | Cluster-id prefixes that make a promoted train a feature delivery, for example `"Q050-"`. A feature train advances the feature number and resets the revision. |
+| `[train.versions].feature_branch_prefixes` | [string] | `[]` | Branch prefixes that make a merged lane a feature delivery, for example `"feat/050-"`. |
+| `[train.versions.seed].train` | string | (none) | Already promoted train the ledger starts from, used only while the ledger is empty. Without a seed the first promotion is refused. |
+| `[train.versions.seed].sha` | string | (none) | Promoted commit of the seed train. |
+| `[train.versions.seed].feature_train` | u32 | (none) | Feature number of the seed version. |
+| `[train.versions.seed].revision` | u32 | (none) | Revision of the seed version. |
+| `[train.handoff].enabled` | bool | `false` | A failed or aborted train (and a postponement past `[train.watch].postponed_alert_h`) is handed once to the supervise step as a `train-watch` unit with `data.job` `failure` or `postponed`, and the doctor ladder does not run while it is on (the Python SOL-QUEUE). Dedupe: one hand-off per train failure (its `trains` row) and per postponed next train (`kads-train/src/handoff.rs`). |
+| `[train.handoff].step` | string | `"train-watch"` | Pipeline step the handed-off unit enters. Its role must be a supervise role (`kads-train/src/handoff.rs`). |
+| `[train.handoff].configure_file` | string | `""` | Legacy options file whose `-D` lines form the configure command in the brief (`cmake -S . -B build -G Ninja <lines> -DWANT_WASM=<ON\|OFF>`; WASM from the train build's CMakeCache). Empty: no options. Refused together with `configure_args` (`validate.rs`, `handoff_configure`). |
+| `[train.handoff].configure_args` | [string] | `[]` | The same `-D` options inline, one `-D...` argument per entry (a non-`-D` entry is refused at config check). Used when set, in place of `configure_file`; the same configure line results from the same lines (`kads-train/src/handoff.rs`, `configure_command`). The zene instance sets it, copied 2026-11-17 from PY `qwen/FIX-CMAKE-ARGS`. |
+| `[train.watch]` | table | (absent) | Alerts of the `train-watch` schedule task (`kads-train/src/watch.rs`). Absent: no alerts and no postponed hand-off. Each alert is sent once per occurrence. |
+| `[train.watch].running_alert_h` | f64 | `4.0` | Hours a train may run before a notice says it may be stuck. |
+| `[train.watch].repeat_blocks` | u32 | `3` | Consecutive refusals of the same reason (train numbers and hashes ignored) before a notice. |
+| `[train.watch].postponed_alert_h` | f64 | `6.0` | Hours a train may be postponed before a notice, and before the next train is handed off as a `postponed` unit. |
+| `[train.freshness]` | table | (absent) | Conflict forecast of the train (`kads-train/src/forecast.rs`, ported from `qwen/conflict_forecast.py`). Absent, or `enabled` false: no forecast, no reordering, no early train, and a previously merged branch is freshened as before. Read-only git only. |
+| `[train.freshness].enabled` | bool | `false` | Turns the forecast on (the Python `FRESHNESS-GATE.json` `enabled`). A table without it is off. The live Python knob file is absent, so the zene instance does not set this. |
+| `[train.freshness].order` | bool | `true` | Merge the most exposed candidates first (after the cut to `max_merges`; stable for equal exposure). |
+| `[train.freshness].early_train` | bool | `true` | Start a train before `min_candidates`/`max_wait_h` say so, when enough waiting branches are stale. Shown by `kads why --train` as `due: yes, freshness: ...`. |
+| `[train.freshness].min_stale` | u32 | `5` | Stale waiting branches needed for an early train. |
+| `[train.freshness].min_behind` | u32 | `30` | Commits the fix base must have moved past a branch for it to count as behind. |
+| `[train.freshness].min_overlap_files` | u32 | `1` | Files a branch shares with the base's movement needed for it to count as stale. |
+| `[train.freshness].min_wait_h` | f64 | `3.0` | Hours the oldest stale branch must have waited (its commit age) before an early train. |
+| `[train].freshen_skip_merged` | bool | `false` | A fix branch a train already merged (one of its accepted heads is in the fix base) is not freshened again, so the base is not merged into it (`kads-job/src/run.rs`, `merged_by_train`). Independent of `[train.freshness]`: that table does not turn it on. Absent or false: the base is merged in as before. Python `freshen()` (`qwen/qwenfix.py:1162`) skips always; the zene instance sets it `true` (D-70). |
+| `[resources].ram_floor_gb` | f64 | `6.0` | Free RAM, in GB, that must remain after a new session starts. Used by the `ram_floor` gate. |
+| `[resources].ram_floor_gaming_gb` | f64 | `12.0` | RAM floor used while a game is running. |
+| `[resources].gaming_command` | [string] | `[]` | Command whose result says whether a game is running (`kads-ui/src/snapshot.rs:42`). Empty disables the gaming floor. |
+| `[resources].disk_floor_gb` | f64 | `40.0` | Free disk, in GB, that must remain on `disk_path`. Used by the `disk_floor` gate. |
+| `[resources].disk_path` | string | `""` | Path checked against `disk_floor_gb`. Empty uses the repository path (`kads-cli/src/ops_cmds.rs:515`). |
+| `[paths].state_dir` | string | `"state"` | Queue state, relative to the instance directory. |
+| `[paths].runs_dir` | string | `"runs"` | Run logs, relative to `state_dir`. |
+| `[paths].prompts_dir` | string | `"prompts"` | Prompt templates, relative to the instance directory (`brief.rs:57`). |
+| `[paths].legacy_dir` | string | `""` | Directory of the previous pipeline's files. **parsed only**; `import-legacy` takes its path as an argument. |
+| `[report].dir` | string | `"docs/kads-reports"` | Directory in the repository that receives fix reports, relative to `repo.path`. |
+| `[repair].enabled` | bool | `false` | Master switch for verified train repairs (D-58, `kads-train/src/repair.rs`). False refuses `kads train repair-queue`, the `repair-queue` train action and `repair-checkout`. True requires `sandbox` (`validate.rs`): repair checks run model-written source and never run unjailed (D-64). |
+| `[repair].sandbox` | string | `""` | Sandbox profile (`sandboxes.toml`) every repair check runs under (D-64). The profile must be `bwrap` and write `{worktree}`; the repair worktree is its writable tree, and its network follows the profile. Empty runs the checks unjailed, as before D-64. The checks are wrapped as `env -i <bwrap prefix> sh -c 'cd <dir> && <argv>'`. |
+| `[repair].env` | table of strings | `{}` | Environment for each jailed check, after the profile's `env.allow` names (D-64). Values are literal, so a path must be readable inside the profile. `TMPDIR` is set per check. Ignored when `sandbox` is empty. |
+| `[repair].prep` | [[string]] | `[]` | Argv lists run in the repair worktree before each build (submodule prep and the like). |
+| `[repair].build_dir` | string | `"build"` | Build directory under the repair worktree; `cmake --build <dir> --target <targets> -j<build_jobs>`. |
+| `[repair].tests_dir` | string | `"build/tests"` | Directory the targeted ctest runs in, under the repair worktree. |
+| `[repair].build_jobs` | u32 | `12` | `-j` for the rebuild before a ctest check. |
+| `[repair].ctest_jobs` | u32 | `1` | `-j` for the targeted ctest. |
+| `[repair].ctest_timeout_s` | u32 | `900` | `--timeout` for the targeted ctest, seconds. |
+| `[repair].check_timeout_s` | u64 | `1800` | Timeout for each verification command, seconds. |
+| `[repair].gate_checks` | [string] | `[]` | Gate scripts that always run first, in order (relative to the worktree). |
+| `[repair].allowed_gates` | [string] | `[]` | Gate scripts a model-supplied `{"kind":"gate","script":...}` check may name. Any other script is refused. |
+| `[repair].metadata_files` | [string] | `[]` | Declaration files a repair may change without a ctest (upstream-modification lists and the like). |
+| `[repair].docs_prefix` | string | `"docs/"` | Files under this prefix are docs: no ctest needed. |
+| `[repair].protected_prefix` | string | `"tests/"` | Files under this prefix whose basename contains a marker are gate enforcement: a repair touching one is refused. |
+| `[repair].gate_name_markers` | [string] | `["gate", "ratchet"]` | Basename markers that make a protected file gate enforcement. |
+| `[repair].trees_dir` | string | `""` | Directory that holds repair worktrees (`kads train repair-checkout`). Empty refuses checkout. |
+
+A repair's checks are structured: `{"kind":"gate","script":"<allowed>"}` or `{"kind":"ctest","regex":"<non-empty>","targets":["<binary>", ...]}`. Any other kind, an unknown field or an empty regex is refused. Repairs are stored in the `repairs` table (migration 3) and never deleted.
+
+| `[prompt_vars]` | table of strings | `{}` | Values the prompts read as `vars.<key>`: machine and config paths, commands and limits that are not part of a unit (D-55). `vars.report_dir` is filled from `[report].dir` unless this table sets it. Example: `pipeline_root = "/srv/pipeline"`, read in a template as `{{ vars.pipeline_root }}`. Keys are free; every value is a string. Parsed by `kads-core/src/config/repo.rs` and exposed by `kads-core/src/prompt.rs` `prompt_vars`. |
+
+**Validation**
+
+- `repo.name` and `repo.path` must not be empty.
+- Every `[[gate]].row_regex` must compile.
+
+**Example**
+
+```toml
+[repo]
+name = "zene-studio"
+path = "/home/me/src/zene-studio"
+base_branch = "main"
+fix_base = "050/m0-train-35"
+
+[branches]
+bug = "bugs/qwen-{id}"
+train = "050/m0-train-{n}"
+
+[[gate]]
+name = "all-gates"
+command = "bash tests/run-all-gates.sh"
+ok_exit = [0, 1, 3]
+timeout_s = 7200
+
+[train]
+bar_command = "ctest -j{jobs} --timeout 900"
+bar_jobs = 8
+```
+
+### `[build_pool]` (D-66)
+
+The build-slot pool: the parallelism each build session gets, and how many builds run at once. Values
+are the Python pool's (`bunny/jobserver.py`). Absent table: no build gate, no pool, no build environment.
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `[build_pool].tokens` | u32 | `4` | Extra make jobs the builds share. Under memory pressure the target is `tokens` minus one per `reserve_gb_per_token` of shortfall below `min_free_gb`. |
+| `[build_pool].max_builds` | u32 | `2` | Builds that may run at once. A build is a fix-role session, a review session on a lane whose `flags` include `build`, or the merge train. The `build_pool` dispatch gate refuses a build that would exceed it. |
+| `[build_pool].max_jobs` | u32 | `6` | Total jobs across the pool (`max_builds` plus `tokens`). The fixed per-build parallelism is `max_jobs / max_builds`. |
+| `[build_pool].min_free_gb` | f64 | `4.0` | Free memory the pool keeps. |
+| `[build_pool].reserve_gb_per_token` | f64 | `1.0` | Memory one token is worth under pressure. Must be above zero. |
+| `[build_pool].nice` | u32 | `10` | Parsed only (see the appendix). |
+
+Each build session is started with `MAKEFLAGS=-j<n>` and `CMAKE_BUILD_PARALLEL_LEVEL=<n>`, where `n` is one
+job plus the tokens it borrows from the pool. A value the session already has wins. The pool is updated each
+supervisor cycle and lends nothing until it is ready, which is the first cycle with no build running.
+
+Validation: `max_builds >= 1`; `max_jobs >= max_builds`; `tokens <= max_jobs - max_builds`; `min_free_gb` is
+finite and not negative; `reserve_gb_per_token > 0`; `nice` is 0 to 19. Python clamped out-of-range values
+silently; KADS refuses them.
+
+Not ported: the make FIFO jobserver and the command shims (TRACEABILITY F-041). The merge train's bar still
+takes its parallelism from `[train].bar_jobs`, not from the pool.
+
+**Example**
+
+```toml
+[build_pool]
+tokens = 4
+max_builds = 2
+max_jobs = 6
+min_free_gb = 4.0
+reserve_gb_per_token = 1.0
+nice = 10
+```
+
+---
+
+## lanes.toml
+
+The worker lanes. Each `[[lane]]` is one slot that takes units (fix work or review work) and runs
+a session for each one. A lane's `when` expression, its gates and its account decide whether it
+starts. See the **Gates** section.
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `[[lane]]`.name | string | **required** | Lane name. Unique across the file. Used in every reference to the lane. |
+| `[[lane]]`.enabled | bool | `true` | `false` removes the lane from dispatch (gate `enabled`). |
+| `[[lane]]`.kind | enum | `any` | Which unit kinds the lane takes: `feature`, `bug`, `ci`, `integration`, `any`. `feature` takes feature units. `bug` takes bug, claim and test-fix units. `ci` takes units marked `ci`. `integration` takes port, integration and doctor units. `any` takes all (`kads-core/src/model.rs`, `LaneKind::accepts`). |
+| `[[lane]]`.role | enum | `fix` | `fix` lanes run implementation sessions. `review` lanes run independent reviews of units waiting in review (D-08). |
+| `[[lane]]`.roles | array of strings | unset | Roles this lane serves (D-28). Each name must be a `[[role]]` in roles.toml. Unset: every work role for `role = "fix"`, every review role for `role = "review"` (`ConfigSet::lane_roles`). |
+| `[[lane]]`.runner | table | unset | Which model or pairing runs the lane. Exactly one of `pairing` or `model` must be set when it is given. Required when the lane serves a classic role (a `builtin:*` engine). A lane without a runner serves generic roles and runs their agents (DESIGN-ROLES D-39). |
+| `[[lane]]`.runner.pairing | string | unset | Name of a `[pairing.<name>]` in pairings.toml. The lane runs a lead and a worker. |
+| `[[lane]]`.runner.model | string | unset | Id of a `[[model]]` in providers.toml. The lane runs one model. |
+| `[[lane]]`.runner.effort | enum | unset | `low`, `medium`, `high`, `xhigh`, `max`. Used with `model` only. |
+| `[[lane]]`.account | string | unset | Account the lane runs under (accounts.toml). Required when any of the lane's models is served by a `claude` adapter. Must be on the provider that serves the lane's models. Unset: the session account is resolved from the agent and provider (D-56, see **Session accounts**). |
+| `[[lane]]`.tiers | [string] | `[]` | Tier names (tiers.toml) this lane takes. Empty means any tier. A unit with no tier is taken only by a lane that sets `max_pct` or `urgent_only` (D-17). |
+| `[[lane]]`.slot_group | string | `""` | Lanes that share a non-empty value share one slot budget (gate `slot_group`). |
+| `[[lane]]`.max_open | u32 | `1` | Most units this lane may hold open at once (gate `max_open`). `0` means unlimited: the lane has no per-lane cap and only the global caps apply (D-50). `kads doctor` reports the lanes that still have a per-lane cap (rule `per-lane-caps`). |
+| `[[lane]]`.holds_slot_in_review | bool | `false` | When true, a unit waiting in review counts toward this lane's `max_open` and `slot_group` occupancy (D-01). |
+| `[[lane]]`.priority | i64 | `50` | Lanes are evaluated in ascending priority; ties go to the lane dispatched longest ago, then to config order (`kads-dispatch/src/engine.rs:167`). A lane evaluated earlier claims units first (gate `claim_conflict`). Lanes with a `cost_rank` are evaluated before this order (D-49). |
+| `[[lane]]`.cost_rank | i32 | unset | Cheapness of the lane (D-49). Lanes are evaluated in ascending `cost_rank`; a lane without one is evaluated after every ranked lane, then `priority` and last dispatch decide as before. When no lane sets it, the order is unchanged. The cheapest capable lane therefore takes the unit first. `kads why <lane>` shows it. |
+| `[[lane]]`.any_tier | bool | `false` | The tier filter (D-17) is skipped for units whose tier is in the `[any_tier]` set of policy.toml, when the lane also accepts the unit's kind (D-49). Kind, `urgent_only`, `max_pct`, deps and policies still apply. A unit outside that set is still filtered by `tiers`. `kads plan` and `kads why --unit` say when a start used it. |
+| `[[lane]]`.needs.ram_gb | f64 | `3.0` | RAM, in GB, a session on this lane needs (gate `ram_floor`). |
+| `[[lane]]`.needs.disk_gb | f64 | `0.0` | Disk, in GB, a session on this lane needs (gate `disk_floor`). |
+| `[[lane]]`.when | expression | `""` | Condition that must be true for the lane to run. Empty is always true. Grammar in **Condition expressions**. |
+| `[[lane]]`.flags | [string] | `[]` | Free labels. Read in expressions as `lane.<flag>` and matched by policy scopes (D-13). The example uses `difficulty_ladder` and `terra_downtime`. A review lane flagged `build` counts against `[build_pool].max_builds` (D-66). |
+| `[[lane]]`.max_pct | f64 | unset | Takes only units whose difficulty `pct` is at or below this value. Unit `pct` defaults to 0.5. Must be within 0..=1. Also admits untiered units (D-17). |
+| `[[lane]]`.urgent_only | bool | `false` | Takes only units marked urgent. |
+| `[[lane]]`.max_new_units | u32 | unset | Most new units this lane may start. Once reached, the lane takes no new unit, but rework it already holds is still allowed (gate `max_open`, D-13). |
+| `[[lane]]`.note | string | `""` | Free text for people. Documentation only: no gate reads it. `kads lane show` prints it, and `kads why <lane>` prints it as a `note:` line under the header. |
+
+**Validation**
+
+- Lane names are unique. A repeat is reported at its own line.
+- `runner`, when given, sets exactly one of `pairing` or `model`. A lane serving a `builtin:*` role needs one.
+- A named `pairing` must exist in pairings.toml. A named `model` must exist as a `[[model]]`.
+- A `claude` provider needs `account`. The account must exist and be on a provider that serves the
+  lane's models.
+- Every name in `tiers` must be a `[[tier]]`, when any tier is defined.
+- `max_open` is any `u32`; `0` is unlimited. `max_pct` must be within 0..=1.
+- `when` must parse, and every name it reads must start with a known root (see **Condition
+  expressions**).
+
+**Example**
+
+```toml
+[[lane]]
+name = "duet-features"
+kind = "feature"
+enabled = true
+runner = { pairing = "opus-haiku" }
+account = "work"
+tiers = ["opus-medium", "opus-xhigh"]
+flags = ["terra_downtime"]
+holds_slot_in_review = false
+
+[[lane]]
+name = "haiku-bugs"
+kind = "bug"
+enabled = false
+runner = { model = "claude-haiku-5-5", effort = "max" }
+account = "work"
+tiers = ["bug-easy"]
+max_pct = 0.35
+needs = { ram_gb = 3.0 }
+```
+
+---
+
+## providers.toml
+
+How to reach each provider (`[[provider]]`) and which models it serves (`[[model]]`). Lanes,
+profiles and tiers refer to models by their `id`.
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `[[provider]]`.name | string | **required** | Provider name, referenced by accounts, models and policy scopes. Unique. |
+| `[[provider]]`.adapter | enum | **required** | Driver code. One of `claude`, `opencode`, `codex`, `fake`, `command`. |
+| `[[provider]]`.command | [string] | `[]` | argv that starts one session. Placeholders are listed in **Command templates**. The prompt always goes on stdin. Required and non-empty when `adapter = "command"`. When the command contains no `{`, the adapter's default tail is used (`adapters/claude.rs:26`, `opencode.rs:30`, `codex.rs:23`). |
+| `[[provider]]`.env | map<string,string> | `{}` | Environment variables set for each session (`adapters/adapter.rs`). |
+| `[[provider]]`.default_account | string | unset | Account that a model of this provider is checked against when the lane's own account is not on this provider (`kads-dispatch/src/engine.rs`, `side_accounts`). Must exist in accounts.toml. |
+| `[[provider]]`.rest_s | u64 | `900` | Seconds a model rests after provider trouble, before it is tried again (`kads-job/src/run.rs:585-662`). |
+| `[[provider]]`.limited_rest_s | u64 | `1800` | Seconds a model rests after the provider reports a usage limit. |
+| `[[provider]]`.first_event_s | u64 | `240` | Watchdog: seconds with no first output before a session is treated as stuck. `0` disables it. |
+| `[[provider]]`.quiet_s | u64 | `2700` | Watchdog: seconds with no output after the first event before a session is treated as stuck. `0` disables it. |
+| `[[provider]]`.long_notice_h | f64 | `6.0` | Hours after which a running session gets a notice. Each session gets one pipeline-severity Notify event (`supervisor.rs`, `long_session_notices`), sent by the notify hook like any pipeline notice. Nothing is killed. |
+| `[[provider]]`.resumable | bool | `true` | Whether a session can be resumed after a restart. `false` starts each run fresh (`adapters/adapter.rs`). |
+| `[[provider]]`.unverified | string | `""` | Note saying why this provider's command is not verified yet (for example, a command contract nobody has run). Empty means verified. A non-empty note makes `kads doctor` report an info finding `provider '<name>' is unverified: <note>` for each enabled agent that uses the provider (`kads-cli/src/doctor.rs`). The finding never blocks anything. |
+| `[[model]]`.id | string | **required** | Model id, as lanes and profiles refer to it. Unique. |
+| `[[model]]`.provider | string | **required** | Name of a `[[provider]]`. Must exist. |
+| `[[model]]`.context_cap | u64 | unset | Largest prompt, in tokens, sent to this model. Passed to the adapter as a session cap (`adapters/types.rs`). |
+| `[[model]]`.max_requests | u32 | unset | Most model requests one session may make. Passed to the adapter as a session cap. |
+| `[[model]]`.slots | u32 | `0` | Concurrent sessions allowed on this model; `0` is unlimited. Running sessions that record this model count, plus starts planned this tick on a lane that runs it. A lane that would go over is refused at gate `model_slots`. |
+| `[[model]]`.slots_by_kind | map<string,u32> | `{}` | Per-unit-kind slot limits, for example `{ feature = 0 }` for bug-only models. Keys must be unit kinds: `bug`, `claim`, `feature`, `port`, `integration`, `test-fix`, `doctor`. Checked once a unit is picked: running and planned sessions of that unit's kind on the model count against the limit, and a limit of `0` refuses that kind outright. Refused at gate `model_slots`. |
+| `[[model]]`.shared_channel | string | unset | Label for a quota pool that several models share. **parsed only.** |
+| `[[model]]`.paid | bool | `false` | Whether the model is paid per token. **parsed only.** |
+| `[[model]]`.cost_cap_usd | f64 | unset | Most USD one session may spend. Passed to the adapter as a session cap (`adapters/claude.rs:169`, `opencode.rs:166`). |
+| `[[model]]`.price | table | unset | Price in USD per million tokens. Used to cost a session (`adapters/lib.rs:54`). Has the keys below. |
+| `[[model]]`.price.input | f64 | **required** when `price` is set | USD per million input tokens. |
+| `[[model]]`.price.output | f64 | **required** when `price` is set | USD per million output tokens. |
+| `[[model]]`.price.cache_read | f64 | `0.0` | USD per million cache-read tokens. |
+| `[[model]]`.price.cache_write | f64 | `0.0` | USD per million cache-write tokens. |
+| `[[model]]`.block | [[array]] | `[]` | Windows in which no new session starts on this model. See `[[model.block]]` below. |
+| `[[model]]`.lead_min | u32 | `0` | Minutes before a block window at which new starts stop (gate `schedule_block`). |
+| `[[model]]`.retired | bool | `false` | `true` refuses every lane that runs this model (gate `provider_resting`). |
+| `[[model]]`.family | string | `""` | Model family, for example `anthropic` or `openai`. Used by review diversity to keep a reviewer from the same family as the fixer (`engine.rs`, `same_family_excluded`). |
+| `[[model.block]]`.days | string | `"*"` | Days of the block, for example `Mon-Fri`. |
+| `[[model.block]]`.from | string | **required** | Start of the block, `HH:MM`. |
+| `[[model.block]]`.to | string | **required** | End of the block, `HH:MM`. |
+| `[[model.block]]`.tz | string | `"UTC"` | Zone of the block: `UTC`, `local` or `+HH:MM`. |
+| `[[model.block]]`.why | string | `""` | Reason, shown in `kads why`. |
+
+**Validation**
+
+- Provider names and model ids are each unique.
+- `adapter` must be one of `claude`, `opencode`, `codex`, `fake`, `command`.
+- `adapter = "command"` needs a non-empty `command`.
+- `default_account`, when set, must exist.
+- A model's `provider` must exist.
+- Every `[[model.block]]` must parse (days, from, to, tz).
+- Keys of `slots_by_kind` must be unit kinds.
+
+**Example**
+
+```toml
+[[provider]]
+name = "anthropic"
+adapter = "claude"
+command = ["python3", "/opt/tools/haiku-exec"]
+
+[[provider]]
+name = "opencode-go"
+adapter = "opencode"
+command = ["opencode", "run", "--model", "{model}", "--session", "{resume}"]
+quiet_s = 1500
+
+[[model]]
+id = "claude-haiku-5-5"
+provider = "anthropic"
+context_cap = 100000
+family = "anthropic"
+
+[[model]]
+id = "opencode-go/deepseek-v4.1-flash"
+provider = "opencode-go"
+paid = true
+cost_cap_usd = 3.0
+family = "deepseek"
+lead_min = 45
+
+[[model.block]]
+days = "Mon-Fri"
+from = "01:00"
+to = "04:00"
+tz = "UTC"
+why = "DeepSeek peak hours"
+```
+
+---
+
+## accounts.toml
+
+Provider logins (`[[account]]`), their brake periods, and the one-way failover edges between them.
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `[[account]]`.name | string | **required** | Account name. 1 to 32 characters: `a-z`, `0-9`, `_` or `-`, starting with `a-z` or `0-9`. Unique. |
+| `[[account]]`.provider | string | **required** | Provider this login belongs to. Must exist in providers.toml. |
+| `[[account]]`.config_dir | string | `""` | Directory the CLI reads its login from. `~` is expanded. |
+| `[[account]]`.enabled | bool | `true` | `false` refuses every lane on this account (gate `account_available`). |
+| `[[account]]`.brake_five_hour_pct | f64 | `100.0` | Stop starting non-urgent sessions when the five-hour window reaches this percentage. `100` never brakes. Must be within 0..=100 (gate `account_brake`). |
+| `[[account]]`.check_config_dir | bool | `true` | Whether the config directory is checked with the identity (`kads account verify`). Set `false` when the provider has no CLI config directory. |
+| `[[account]]`.allow_default_dir | bool | `false` | Allows `config_dir` to be the CLI's default directory, which has no separate profile. |
+| `[[account]]`.identity_command | [string] | `[]` | argv that prints the logged-in identity. Run by `kads account verify` and before a session starts (`kads-adapters/src/adapter.rs:326`). |
+| `[[account]]`.expect_identity | string | `""` | Identity the account must report. When set, a mismatch fails the session start, and the account gets an identity block (verdict `Identity`) that only `kads account unblock --kind identity` clears (`kads-job/src/run.rs:333`). Empty records the identity without comparing it. |
+| `[[account]]`.period | [[array]] | `[]` | Dated brake overrides. See `[[account.period]]` below. |
+| `[[account]]`.note | string | `""` | Free text. |
+| `[[account.period]]`.start | RFC 3339 | **required** | Start of the period. |
+| `[[account.period]]`.end | RFC 3339 | **required** | End of the period. Must be after `start`. |
+| `[[account.period]]`.brake_five_hour_pct | f64 | **required** | Five-hour brake inside the period. Takes precedence over the window's `brake_pct` and the account's `brake_five_hour_pct` (`kads-quota/src/admit.rs`, `window_brake`). |
+| `[[account.period]]`.allow_full_window_ending_at_end | bool | `false` | When true, a five-hour window that ends at or before `end` may run to 100%. |
+| `[[failover]]`.from | string | **required** | Account that is quota-blocked. Must exist. |
+| `[[failover]]`.to | string | **required** | Account lanes move to. Must exist. The move is one-way. |
+| `[[failover]]`.note | string | `""` | Free text. |
+
+**Validation**
+
+- Account names are unique and match the pattern above.
+- `provider` must exist.
+- `brake_five_hour_pct` and every period's bounds must be valid: RFC 3339, `start` before `end`.
+- A failover edge needs both accounts to exist, `from` and `to` must differ, and both must be on the
+  same provider. Edges may not form a cycle.
+
+**Failover rule.** A lane moves to a failover target only when its account is blocked by a quota
+verdict: limit, brake, stale sample, infrastructure or reserve. Identity, disabled and manual blocks
+do not fail over (`admit.rs`, `is_quota_block`). Failover is never reversed automatically (D-02).
+
+**Example**
+
+```toml
+[[account]]
+name = "work"
+provider = "anthropic"
+config_dir = "~/.local/share/ccam/profiles/work"
+brake_five_hour_pct = 40.0
+
+[[account.period]]
+start = "2026-11-10T09:00:00+00:00"
+end = "2026-11-10T17:00:00+00:00"
+brake_five_hour_pct = 40.0
+allow_full_window_ending_at_end = true
+
+[[account]]
+name = "opencode-go"
+provider = "opencode-go"
+check_config_dir = false
+
+[[failover]]
+from = "personal"
+to = "work"
+note = "one-way; never rotates back"
+```
+
+---
+
+## quotas.toml
+
+How the queue learns each account's usage: probes read it, windows say which numbers gate which
+account, and what a stale number means. Also the autoscaler for fix slots.
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `[defaults].stale_after_s` | u64 | `900` | A usage sample older than this is stale. |
+| `[defaults].on_stale` | enum | `assume_limited` | What a stale sample means when the window does not set its own. `assume_ok` admits the account. `assume_limited` blocks it (verdict `Stale`). |
+| `[defaults].limit_pct` | f64 | `100.0` | Usage percentage at which a window counts as limited. A window's own `limit_pct` overrides it. |
+| `[defaults].poll_s` | u64 | `300` | Minimum seconds between two polls of a probe. **parsed only.** |
+| `[defaults].max_age_s` | u64 | `600` | Samples older than this are dropped. **parsed only.** |
+| `[[probe]]`.name | string | **required** | Probe name. Unique. Referenced by `[[window]].probe`. |
+| `[[probe]]`.kind | enum | **required** | `command` runs a program that prints usage JSON. `file` reads a JSON status file. `session_log` parses rate-limit events from session logs. `json-file` reads one window's usage from a JSON status file by pointers (D-56, below). There is no built-in OAuth or HTTP probe (D-04). |
+| `[[probe]]`.command | [string] | `[]` | argv for kind `command`. Required when kind is `command`. |
+| `[[probe]]`.path | string | `""` | File for kind `file`. Required when kind is `file`. |
+| `[[probe]]`.account | string | unset | Account this probe describes. Must exist. |
+| `[[probe]]`.every | duration | `"10m"` | How often the probe is read. |
+| `[[probe]]`.window | enum | unset | kind `json-file` only. The window the sample is for: `five_hour`, `seven_day`, `rolling`, `weekly` or `monthly`. Required for `json-file`. Pacing reads `seven_day`. |
+| `[[probe]]`.used_pointer | string | `""` | kind `json-file` only. JSON pointer (RFC 6901, starts with `/`) to the percent used, 0 to 100. Set this or `remaining_pointer`, not both. |
+| `[[probe]]`.remaining_pointer | string | `""` | kind `json-file` only. JSON pointer to the percent remaining, 0 to 100. The sample's used percent is 100 minus this. |
+| `[[probe]]`.resets_at_pointer | string | `""` | kind `json-file` only, optional. JSON pointer to the window's reset: epoch seconds (a number) or an RFC 3339 string with a zone offset (for example `2026-11-20T10:00:00Z`). A zone-less timestamp is refused. |
+| `[[window]]`.account | string | **required** | Account the window belongs to. Must exist. |
+| `[[window]]`.window | enum | **required** | `five_hour`, `seven_day`, `rolling`, `weekly` or `monthly`. |
+| `[[window]]`.probe | string | `""` | Probe that feeds this window. Must exist when set. |
+| `[[window]]`.brake_pct | f64 | unset | Brake for this window. Must be within 0..=100. For `five_hour` it takes precedence over the account's `brake_five_hour_pct`. Other windows use only this value. |
+| `[[window]]`.limit_pct | f64 | unset | Limit for this window. Must be within 0..=100. Overrides `[defaults].limit_pct`. |
+| `[[window]]`.stale_after_s | u64 | unset | Overrides `[defaults].stale_after_s` for this window. |
+| `[[window]]`.on_stale | enum | unset | Overrides `[defaults].on_stale` for this window. |
+| `[reserve].enabled` | bool | `false` | **parsed only.** The reserve gate is not run. Reserve blocks can still be set by an operator (`kads account block --kind reserve`). |
+| `[reserve].cutoff_pct` | f64 | `96.0` | **parsed only.** |
+| `[reserve].horizon_h` | f64 | `24.0` | **parsed only.** |
+| `[autoscale].enabled` | bool | `true` | When false, the fix factor is always 1.0 (gate `review_backlog`). |
+| `[autoscale].backlog_slow` | u32 | `12` | Units awaiting review at which fix starts are halved. |
+| `[autoscale].backlog_hold` | u32 | `24` | Units awaiting review at which no new fix starts (factor 0). |
+
+**Validation**
+
+- Probe names are unique. `kind` must be `command`, `file`, `session_log` or `json-file`.
+- A `json-file` probe needs a non-empty `path`, an `account`, a `window` that is a window kind, and exactly one of `used_pointer` or `remaining_pointer`. Each pointer is empty or starts with `/`. The `window` and `*_pointer` keys are refused on other kinds.
+- A `command` probe needs a non-empty `command`. A `file` probe needs a non-empty `path`.
+- `every` must parse as a duration. A probe's `account` must exist.
+- A window's `account` must exist. Its `probe` must exist when set.
+- `brake_pct` and `limit_pct` must be within 0..=100.
+
+**`json-file` probe (D-56)**
+
+Reads one usage sample for one account and window from a JSON status file, for example the file a
+watcher keeps current. `~/` at the start of `path` is `$HOME`. The used percent is `used_pointer`, or
+100 minus `remaining_pointer`. The reset is `resets_at_pointer` when set. A missing file, a pointer
+that resolves to nothing, a value that is not a number in 0 to 100, or a reset that is neither epoch
+seconds nor an RFC 3339 string is a probe error, and no sample is stored: the probe never guesses a
+value. The sample's `observed_at` is the file's modification time, so a file its writer stops
+rewriting goes stale (`[defaults].stale_after_s`). A sample alone blocks nothing: admission reads only
+the samples of a `[[window]]` that names the probe. A weekly (`seven_day`) sample also feeds the
+account's pace (`[[pace]]`, D-54), which reads the sample whether or not a window names the probe.
+
+**Example**
+
+```toml
+[defaults]
+stale_after_s = 900
+on_stale = "assume_limited"
+limit_pct = 100.0
+
+[[probe]]
+name = "work-usage"
+kind = "file"
+path = "/var/lib/kads/usage.work.json"
+account = "work"
+every = "10m"
+
+[[window]]
+account = "work"
+window = "five_hour"
+probe = "work-usage"
+brake_pct = 40.0
+
+[autoscale]
+enabled = true
+backlog_slow = 12
+backlog_hold = 24
+```
+
+---
+
+## pairings.toml
+
+Duet limits, the lean tool sets, model profiles (`[profile.<name>]`) and lead/worker pairings
+(`[pairing.<name>]`). A lane whose `runner` names a pairing runs a lead and a worker.
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `[limits].max_cycles` | u32 | `12` | Lead and worker rounds allowed on one unit before it is escalated. A pairing may override it with its own `max_cycles` (`kads-job/src/duet.rs:150`). |
+| `[limits].max_packets_per_plan` | u32 | `6` | Work packets the lead may hand out in one plan. |
+| `[limits].worker_max_requests` | u32 | `60` | Model requests a worker may make in one packet. |
+| `[limits].lead_max_requests` | u32 | `60` | Model requests the lead may make in one plan. |
+| `[limits].review_diff_chars` | u32 | `30000` | Characters of diff the lead sees when it reviews. The rest is summarised. |
+| `[limits].handoff_chars` | u32 | `4000` | Characters of a handoff note carried from one packet to the next. |
+| `[limits].json_retries` | u32 | `1` | Retries when a model returns malformed JSON before the packet fails. |
+| `[lean_tools].worker` | [string] | `["Read","Edit","Write","Bash","Grep","Glob"]` | Tools a worker session may use. |
+| `[lean_tools].lead` | [string] | `["Read","Grep","Glob"]` | Tools the lead may use. The lead plans and does not edit. |
+| `[profile.<name>].model` | string | **required** | Model id (a `[[model]]`). Must exist. |
+| `[profile.<name>].effort` | enum | unset | `low`, `medium`, `high`, `xhigh`, `max`. |
+| `[profile.<name>].context_cap` | u64 | unset | Prompt cap, in tokens, for a session on this profile. |
+| `[profile.<name>].autocompact` | u64 | unset | Autocompact threshold, in tokens. The example sets it equal to `context_cap`. |
+| `[profile.<name>].max_requests` | u32 | unset | Cap on model requests per session. |
+| `[profile.<name>].provider_route` | string | unset | Route used to reach the model. **parsed only.** |
+| `[profile.<name>].lean` | bool | `true` | Whether sessions on this profile use the lean setup. **parsed only.** |
+| `[pairing.<name>].lead` | string | **required** | Name of a `[profile.*]` for the lead (plans and reviews). Must exist. |
+| `[pairing.<name>].worker` | string | **required** | Name of a `[profile.*]` for the worker (edits, builds, tests). Must exist. |
+| `[pairing.<name>].why` | string | `""` | Free text. |
+| `[pairing.<name>].max_cycles` | u32 | unset | Overrides `[limits].max_cycles` for this pairing. |
+| `[pairing.<name>].duet_prompts` | table | `{}` | Prompt files a duet of this pairing renders for its turns instead of the built-in text (D-65). Keys `plan`, `review`, `retry`, `final` (the lead) and `worker`, as for `[[agent]].duet_prompts`; each a path relative to the config directory, all optional. Used by every lane whose `runner.pairing` names this pairing. An agent whose runner names the pairing and sets its own `duet_prompts` uses that table instead, whole (not key by key). Set on the pairing only, not on `[profile.*]`: a profile is a model, used as lead in one pairing and as worker in others, so its turns would not be the same. |
+
+**Validation**
+
+- Every profile's `model` must be a `[[model]]`.
+- Every pairing's `lead` and `worker` must be defined profiles.
+- Every file in a pairing's `duet_prompts` must exist, and must render with every `duet` key set (checked by `kads config check`, as for agents, D-61).
+
+**Example**
+
+```toml
+[limits]
+max_cycles = 12
+
+[profile.opus-medium]
+model = "claude-opus-5-5"
+effort = "medium"
+
+[profile.haiku-max]
+model = "claude-haiku-5-5"
+effort = "max"
+context_cap = 100000
+autocompact = 100000
+
+[pairing.opus-haiku]
+lead = "opus-medium"
+worker = "haiku-max"
+```
+
+---
+
+## tiers.toml
+
+Difficulty tiers (`[[tier]]`) and the escalation ladders per unit kind. A ladder may name `human`
+and `defer` as terminal rungs without defining them.
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `[[tier]]`.name | string | **required** | Tier name. Unique. Referenced by lanes and ladders. |
+| `[[tier]]`.kind | enum | `feature` | Unit kind the tier applies to: `feature` or `bug` (or any other unit kind). |
+| `[[tier]]`.below | f64 | unset | Difficulty ceiling for a feature rung, on a 0..1 scale. Must be above 0. Rungs are ordered by this value, ascending. The runtime that picks a tier from a score is not in this workspace yet, so this key is **parsed only**. |
+| `[[tier]]`.model | string | unset | Model for a session at this tier. |
+| `[[tier]]`.effort | enum | unset | Effort for a session at this tier. |
+| `[[tier]]`.lanes | [string] | `[]` | Lanes this tier names. Each must be a `[[lane]]`. |
+| `[ladder].feature` | [string] | `[]` | Escalation order for feature units: tier names, `human`, `defer`. Used by escalation (`kads-job/src/escalate.rs:33`). |
+| `[ladder].bug` | [string] | `[]` | Escalation order for bug units (`escalate.rs:35`). |
+| `[ladder].doctor` | [string] | `[]` | Escalation order for doctor units. **parsed only.** |
+
+**Validation**
+
+- Tier names are unique.
+- Every ladder entry must be a defined tier, `human` or `defer`.
+- Every tier's `lanes` entry must be a defined lane.
+- `below` must be greater than 0.
+
+**Example**
+
+```toml
+[[tier]]
+name = "haiku-max"
+kind = "feature"
+below = 0.15
+model = "claude-haiku-5-5"
+effort = "max"
+
+[[tier]]
+name = "bug-easy"
+kind = "bug"
+
+[ladder]
+feature = ["haiku-max", "sonnet-high", "opus-medium", "opus-xhigh", "human"]
+bug = ["bug-easy", "bug", "bug-hard", "defer"]
+```
+
+---
+
+## policy.toml
+
+Global dispatch limits, budgets, review settings, named `[[policy]]` rules, CI and notifications.
+
+Levels (the Python `luna_pace.py` levels): 0 everything as the ceiling says; 1 scan starts paused; 2 fix ceiling halved; 3 no fix starts; 4 review ceiling capped at 1 (unless the review kind is unpaced). Level steps are written to kv `pace.<account>` by the `quota-probe` job, and the dispatch gate `pace` refuses a start that the level caps. A table whose account has no weekly sample stores nothing, so nothing is capped. The ceilings are the global `[global].max_concurrent` (fix, less the fix sessions on other accounts) and `[global].max_reviews` (review); there are no per-account ceilings. Only a lane whose own `account` is the paced account is paced (`kads why` shows `pace ...` when a gate refuses a start). Accounts reached only through an agent or a provider default are not paced.
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `[global].max_concurrent` | u32 | `5` | Fix sessions running at once across all lanes (gate `global_cap`). |
+| `[global].max_reviews` | u32 | `3` | Review sessions running at once (gate `global_cap`). |
+| `[global].reserved` | map<LaneKind,u32> | `{}` | Fix slots held back for a lane kind, for example `{ feature = 1 }`. Keys: `feature`, `bug`, `ci`, `integration`, `any`. A lane of the reserved kind may use them (gate `global_cap`). |
+| `[global].max_rounds_bug` | u32 | `2` | Bug rework rounds before a bug is escalated (`kads-job/src/run.rs`). |
+| `[global].feature_max_rounds` | u32 | `2` | Feature rework rounds before a feature is escalated. |
+| `[global].features_on` | bool | `true` | `false` stops all feature dispatch (gate `policy_hold`). |
+| `[global].tick` | duration | `"15s"` | How often dispatch runs. Must parse as a duration. |
+| `[ranking].terms` | array of `{ term, order }` | absent: the D-15 order | Lexicographic order over ready fix units, applied within each selection class (own, unowned, queued); the class order itself is unchanged (D-48). Each entry: `term` is one of `ci`, `urgent`, `terra`, `pinned`, `priority`, `pct`, `tier_rank`, `escalation`, `rework`, `age`, `kind`, `round`; `order` is `asc` or `desc` (default `asc`). Absent `[ranking]` gives `urgent desc, priority asc, pct asc, age asc`, the D-15 order, through the same code. Meaning: `ci`, `urgent`, `terra`, `pinned`, `rework` are booleans (`unit.ci`, `unit.urgent`, `unit.data.terra`, `unit.data.pinned`, status `rework` or `retry`); `priority` is `unit.priority`; `pct` is `unit.pct` with unset read as 0.5; `tier_rank` is the index of `unit.tier` in the `[ladder]` of tiers.toml for the unit's kind (`feature`; `bug`, `claim`, `test-fix`; `doctor`), unknown or unset last; `escalation` is `unit.escalation_level`; `age` is `unit.created_at`; `kind` is the index of `unit.kind` in `kind_order`; `round` is `unit.round`. Explanations show the deciding terms only when `[ranking]` is written or `--explain-rank` is passed. `kads rank` prints the full list. |
+| `[ranking].kind_order` | [string] | `[]` | Unit kinds in preference order for the `kind` term. Each must be a unit kind. A kind not listed ranks after every listed one. |
+| `[any_tier].tiers` | [string] | feature tiers + `bug`, `bug-hard`, `bug-easy`, `bug-urgent` | The tiers a lane with `any_tier = true` may take past its own `tiers` list (D-49). Each must be a `[[tier]]` when tiers.toml defines tiers. The table is top-level, not `[policy.any_tier]`, because `[[policy]]` is an array of tables. |
+| `[sweep_gate].enabled` | bool | `false` | Turns the Terra sweep gate on (D-57, a port of `qwen/terra_priority.py`). Off, nothing is gated and no unit is refused. |
+| `[sweep_gate].activate_after_train` | integer | `26` | The gate applies to a fix base whose name ends `train-<N>` with N at or above this. A negative value is refused. |
+| `[sweep_gate].kinds` | [string] | `["buttons", "session"]` | Sweep kinds that must each complete for the current base before the next train. Letters, digits, `-` and `_`; listed once. |
+| `[sweep_gate].item_filter` | expression | `"unit.terra"` | Selects the Terra findings: a unit matching it is a Terra finding. Required when enabled; each name must have a known root. The instance uses `unit.cluster starts_with "gui-" or unit.angle == "gui-sweep"`, the Python `is_terra` rule (see `starts_with` under **Condition expressions**). |
+| `[sweep_gate].exclusive_exempt` | expression | `""` | Units allowed to start while the gate is exclusive. Evaluated with `lane.*` and `unit.*`. Empty: none. A lane takes an exempt unit only when no Terra unit is available to it. |
+| `[sweep_gate].summary` | path template | `""` | SUMMARY file each sweep writes, with `{train}` (the base's last segment) and `{kind}`. When set, a `complete` sweep needs its summary, and a `failed` sweep counts as done only with a summary written after it started. With no record for a kind, a SUMMARY on disk satisfies it and a missing one makes it wait (the Python marker-less case). A `running` or `error` record waits. Empty: summaries are not checked, and a kind with no record waits. |
+| `[sweep_gate].note` | string | `""` | Why the gate is in force. Shown with the gate's reasons in `kads why`. |
+| `[[pace]].account` | account name | required | The account to pace (D-54). Must be defined in accounts.toml, once per table. Its weekly (`seven_day`) usage sets the level. |
+| `[[pace]].enabled` | bool | `true` | Off switch for this table. A disabled table paces nothing. |
+| `[[pace]].reserve_pct` | f64 | `5.0` | Percent held back as a reserve. Weekly used at or above `100 - reserve_pct` forces level 4. Must be in 0..100. |
+| `[[pace]].burn_window` | duration | `"2h"` | Look-back for the burn rate: the rise of weekly used over this window, measured after the last weekly reset, and only when an hour of samples lies after that reset. |
+| `[[pace]].up` | f64 | `1.2` | The level goes up one step when burn exceeds budget times this. Must be above 0. |
+| `[[pace]].down` | f64 | `0.7` | The level goes down one step when burn is below budget times this. Must be at least 0. |
+| `[[pace]].up_every` | duration | `"30m"` | Minimum time between two up steps. |
+| `[[pace]].down_every` | duration | `"60m"` | Minimum time between two down steps. |
+| `[[pace]].stale` | duration | `"1h"` | A pace or weekly sample older than this is ignored, so the ceilings apply again. |
+| `[[pace]].unpaced` | [string] | `[]` | Kinds that are never paced: `fix`, `review`, `scan`. An unpaced review keeps its ceiling with no qa cap (the Python LUNA-QA-UNPACED). |
+| `[[pace]].fix_only_when_others_out` | bool | `false` | Fix ceiling is 0 while any account in `others` is available (admitted and not rested). Warns when `others` is empty. |
+| `[[pace]].others` | [string] | `[]` | Accounts whose availability counts for `fix_only_when_others_out`. Each must be defined and not the paced account. |
+| `[budgets].enabled` | bool | `true` | Enforce the limits below. |
+| `[budgets].max_new_sessions` | u32 | `8` | New sessions started per dispatch cycle (`kads-job/src/ledger.rs:203`). |
+| `[budgets].implementation_attempts_per_checkpoint` | u32 | `2` | Implementation attempts before a checkpoint goes to a person (`ledger.rs:221`). |
+| `[budgets].max_diagnostics` | u32 | `2` | Diagnostic sessions per run (`ledger.rs:222`). |
+| `[budgets].max_integration_sessions` | u32 | `2` | Integration sessions per run (`ledger.rs:212`). |
+| `[budgets].max_auto_revives` | u32 | `2` | Automatic revives of a stuck unit before it is parked (`kads-train/src/autopilot.rs:99`). |
+| `[budgets].diagnostic_retry_after_h` | f64 | `6.0` | Hours before a diagnostic can be retried (`autopilot.rs:144`). |
+| `[review].two_stage_features` | bool | `true` | Feature units get a second review stage (`feature-verify`) after the code review. When `false`, a feature's code-stage accept is final (`kads-job/src/review.rs`, `decide`). |
+| `[review].evidence_regex` | string (regex) | `(?i)([\w./+-]+\.[A-Za-z0-9]+:\d+\|\b(exit\|rc\|ctest)\b\D{0,12}\d+)` | A review must cite evidence that matches this: `file:line`, or `exit`, `rc` or `ctest` followed by a number. Must compile. |
+| `[review].platform_note` | string | `""` | Platform note added to reviews. **parsed only.** |
+| `[review.small_fix].enabled` | bool | `true` | Allow a reviewer to commit a small fix itself, verified afterwards, and accept it as ACCEPT-FIXED (`kads-job/src/review_job.rs:186`). |
+| `[review.small_fix].product_lines` | u32 | `40` | Most product code lines a small fix may change. |
+| `[review.small_fix].product_files` | u32 | `3` | Most product files a small fix may change. |
+| `[review.small_fix].test_lines` | u32 | `120` | Most test lines a small fix may change. |
+| `[review.small_fix].test_files` | u32 | `4` | Most test files a small fix may change. |
+| `[review.small_fix].commits` | u32 | `2` | Most commits a small fix may contain. |
+| `[review.diversity].enabled` | bool | `false` | Require a reviewer from a different model family than the fixer (`engine.rs`, `same_family_excluded`). |
+| `[review.diversity].mode` | enum | `"require"` | `require` always excludes a same-family reviewer. `prefer` excludes it only until the unit has waited `max_wait_h` in its current status. |
+| `[review.diversity].max_wait_h` | f64 | `6.0` | Hours a `prefer` mode waits for a diverse reviewer. |
+| `[[policy]]`.name | string | **required** | Policy name. Unique. Used in `kads policy`, in `kads why`, and in `policy.<name>` expressions. |
+| `[[policy]]`.enabled | bool | `true` | `false` takes the policy out of force. |
+| `[[policy]]`.effect | enum | `"block"` | `block`: matching lanes take no work while the policy is in force. `prefer`: non-exempt lanes take only units that match `unit_filter` while it is in force (D-14). |
+| `[[policy]]`.when | expression | `"true"` | When the policy is in force. Evaluated with no lane and no unit. |
+| `[[policy]]`.blocks | scope | empty | Lanes the policy applies to. See **Scope** below. Empty matches every lane. |
+| `[[policy]]`.exempt | scope | empty | Lanes the policy does not apply to. See **Scope** below. Empty exempts none. |
+| `[[policy]]`.unit_filter | expression | `""` | For `prefer` policies: the units that stay eligible. Evaluated with the lane and the unit. Empty matches every unit. |
+| `[[policy]]`.note | string | `""` | Free text. Shown in `kads why` and `kads policy explain`. |
+| `[[policy]]`.owner | string | `""` | Who owns the policy. Returned as evidence when the policy refuses a lane (gate `policy_hold`, `engine.rs`). |
+| `[[policy]]`.expires | date `YYYY-MM-DD` | unset | The policy is out of force after this date. A date that has passed produces a warning. |
+| `[ci].enabled` | bool | `false` | Master switch for hosted CI (D-62, `kads-train/src/ci.rs`). False runs no CI command of any kind: no submit, no watch, no repair record. Zene's instance is off (owner stop 2026-10-29). |
+| `[ci].push_policy` | string | `""` | Named `[[policy]]` that must be active for the submit step, the only step that pushes. Empty, or a name no active policy matches, blocks submit. Required when `enabled` is true (`kads-cli/src/doctor.rs`). |
+| `[ci].watch_policy` | string | `""` | Named `[[policy]]` that must be active for the watch step, which only reads (`runs_command`, `failed_log_command`, `run_log_command`). Watching works without pushing (`watch_allowed`, `kads-train/src/ci.rs`). |
+| `[ci].command` | [string] | `[]` | Submit argv, the push. Placeholders `{train}`, `{train_short}`, `{sha}`, `{sha12}`, `{remote_ref}`. It runs in the CI checkout at the train's sha, with `KADS_CI_BRANCH` and `KADS_CI_SHA` set and no shell. It is not run under `no_push_env`, because pushing is its purpose. Example: `["git", "push", "product", "HEAD:refs/heads/{remote_ref}"]`. Never runs when the secret scan does not pass. |
+| `[ci].secret_scan` | [string] | `[]` | Argv run in the CI checkout before any push, with `{base}` (the merge-base of sha and `public_ref`) and the other placeholders. Exit 0 is clean. Non-zero, a spawn error or an empty argv is `scan-failed`, and nothing is pushed (fail closed). |
+| `[ci].runs_command` | [string] | `[]` | argv that prints the workflow runs of the candidate as JSON on stdout. Placeholders `{sha}`, `{sha12}`, `{train}`, `{train_short}`, `{remote_ref}`. The shape is in **Hosted CI command contracts** below. |
+| `[ci].failed_log_command` | [string] | `[]` | argv that prints the failed-job log of one run. Placeholder `{run_id}`. Each failed run is classified once from its log: infrastructure notifies and queues nothing; needs-reproduction queues one urgent CI bug per signature. |
+| `[ci].run_log_command` | [string] | `[]` | argv that prints the whole log of one run (`{run_id}`). The green verdict is read from it (ctest totals). Empty means green is always `unverified-green`. |
+| `[ci].infra_markers` | [string] | `[]` | Substrings, matched case-insensitively against a failed log. A match is infrastructure. Empty means every failure needs a reproduction. Zene's instance uses the list from `qwen/train_ci.py` `failure_kind`. |
+| `[ci].ref_template` | string | `"ci/{train_short}-{sha12}"` | Branch name a submission pushes to, rendered into `{remote_ref}`. Placeholders `{train_short}`, `{sha12}`, `{train}`, `{sha}`. |
+| `[ci].worktree` | string | `""` | Checkout the candidate is pushed from. Created with `git worktree add --detach` when missing. An existing one must be clean and is moved to the sha. Empty refuses submit. |
+| `[ci].public_ref` | string | `"refs/remotes/product/main"` | Public base. The scan covers `merge-base(sha, public_ref)..HEAD`. KADS does not fetch it. Whoever keeps that ref current does so outside KADS. |
+| `[ci].branch_prefix` | string | `"ci/"` | Only runs whose `head_branch` starts with this prefix count as the candidate's runs. |
+| `[ci].required_runs` | [string] | `[]` | Workflow names that must exist and succeed for a green verdict. A missing one is `waiting-for-actions`. Empty means every run must succeed. |
+| `[ci].trigger_pattern` | string | `""` | Pattern that starts CI. **parsed only.** |
+
+## Hosted CI command contracts
+
+Hosted CI (D-62, `kads-train/src/ci.rs`, `ci_watch.rs`, `ci_repair.rs`) has three steps, each with
+its own gate. None of them pushes except the submit step's `command`, and KADS never runs
+`git push` itself.
+
+- **Submit** (`push_policy` active): once per (train, sha). The train is the fix base (kv
+  `fix_base`), so only the latest promoted train is submitted, and only while no train holds the
+  lock. The scan runs first, then `command`. The attempt is recorded before any command runs, so
+  a failed attempt is not retried for that sha. Clear kv `ci.status` to try again.
+- **Watch** (`watch_policy` active, `[ci] enabled`): reads the runs of the last submitted candidate
+  and classifies each failed run once (kv `ci.handled.<run>:<attempt>`). A failure that is not
+  infrastructure queues one urgent Bug unit per signature. Its id is `ci-` plus 16 hex digits of
+  SHA-256 over the run name and the failure lines, so the same failure queues once, whatever the
+  number of polls.
+- **Accepted repairs** (`[ci] enabled`, no policy): an accepted CI unit whose `head_after` differs
+  from its pinned `ci_source_sha` gets a commit on that source and a local ref
+  `fix/ci-repair-<unit>-<head12>`. Nothing is pushed or queued for the train. A repair that changes
+  gate enforcement (the `[repair]` rule: under `protected_prefix`, named with a gate marker, not a
+  metadata file) is refused. Each unit is decided once (kv `ci.repair.<unit>`).
+
+**`runs_command` output.** The JSON that `gh api repos/<repo>/actions/runs?head_sha=<sha>` prints:
+
+```json
+{ "total_count": 2, "workflow_runs": [
+  { "id": 123, "name": "build", "status": "completed", "conclusion": "success",
+    "head_branch": "ci/m0-train-15-0123456789ab", "run_attempt": 1, "html_url": "https://..." },
+  { "id": 124, "name": "quality-gates", "status": "in_progress", "conclusion": null,
+    "head_branch": "ci/m0-train-15-0123456789ab", "run_attempt": 1, "html_url": "https://..." } ] }
+```
+
+Only `workflow_runs[].id`, `name`, `status`, `conclusion`, `head_branch`, `run_attempt` and
+`html_url` are read. A missing `run_attempt` is 1, and a missing `conclusion` is none. A run is a
+failure when its conclusion is `failure`, `timed_out`, `action_required` or `startup_failure`.
+
+**Verdict and statuses** (kv `ci.status`, a record with `train`, `sha`, `status`, `at`, `ref`,
+`detail`, `runs`). A run failure outranks everything else.
+
+| status | meaning |
+| --- | --- |
+| `submitting` | The attempt is recorded and its commands are running. A crash leaves this status; it is not retried. |
+| `submitted` | The push command exited 0. The runs are not read yet. |
+| `scan-failed` | The secret scan did not pass, or could not run. Nothing was pushed. Notifies. |
+| `push-failed` | The push command exited non-zero. Notifies. |
+| `blocked` | The checkout, the argv or the config prevented the push. Nothing was pushed. Notifies. |
+| `obsolete` | The fix base moved during the scan. Nothing was pushed. |
+| `running` | Some required run has not completed and none failed. |
+| `waiting-for-actions` | A required run has not started, or there are no runs. |
+| `failed` | At least one run failed. Its failures are classified and handled. |
+| `incomplete` | Every run finished, and the verdict is not green. |
+| `passed` | Green, and the green runs' logs carry nonzero ctest totals. |
+| `unverified-green` | Green without verified ctest evidence: no `run_log_command`, a log without ctest output, no nonzero total, or `No tests were found`. Notifies once. |
+
+A green verdict is `passed` only when the logs of the green runs that print ctest output show at
+least one nonzero total and no `No tests were found`. A log with no ctest output is ignored. If no
+green run has ctest output, the verdict is `unverified-green`.
+
+**Placeholders.** `{train}` (the fix base, `050/m0-train-15`), `{train_short}` (its last segment),
+`{sha}`, `{sha12}`, `{remote_ref}` (the rendered `ref_template`, no `refs/heads/` prefix), `{base}`
+(only `secret_scan`), and `{run_id}` (only the run commands). Any other `{name}` is a config
+error. A placeholder used where it has no value is a refusal at run time.
+
+**Environment.** Read and scan commands run without a shell and under `no_push_env`. A read
+command that exits non-zero is an error and changes no status. The poll returns that error, and
+the next poll tries again.
+
+**Notices.** A notice is a Notify event with category `pipeline`. The `[notify]` hook delivers it.
+It is sent for scan, push and checkout refusals, for each new urgent CI bug, for each infrastructure
+failure, and once when a green verdict becomes `unverified-green`.
+| `[notify].command` | [string] | `[]` | argv run for each notification. The text is the last argument. No shell is used (`supervisor.rs:869`). Empty disables sending. |
+| `[notify].min_severity` | enum | `"pipeline"` | `info`, `digest` or `pipeline`. The hook sends each Notify event whose `severity` is at least this value (`supervisor.rs`, `notify`). The hook never sends `digest` events: the digest job sends those. Events with no known severity are not sent. |
+| `[[notify.targets]]`.name | string | **required** | Target name. Unique. Names the target's queue of quiet-hours notices (kv `notify.queue.<name>`). |
+| `[[notify.targets]]`.command | [string] | **required** | argv run for the notices this target takes. The text is the last argument. Empty is an error. |
+| `[[notify.targets]]`.events | [string] | all six | Categories this target takes: `stall`, `recovered`, `human`, `train`, `ceiling`, `pipeline`. A notice goes to every target whose list holds its category (`supervisor.rs`, `route_notice`). An unknown name is an error. |
+| `[[notify.targets]]`.min_severity | enum | unset | Severity floor for this target only. Unset uses `[notify].min_severity`. |
+| `[notify].targets` | array of tables | `[]` | Per-category targets (DESIGN-ROLES §10.5). Empty keeps the single behaviour: `[notify].command` takes every category, as one implicit target named `default`. Each notice's category is its Notify event's `data.category`; an event with none is `pipeline`. |
+| `[actions].train` | [string] | `[]` | Train actions a supervisor session may request over MCP (`kads_train_action`): `rerun-gate`, `drop-member`, `promote-request`, `bisect`, `repair-queue` (D-64: the same spec as `kads train repair-queue`, refused while `[repair].enabled` is false; `worktree` must be a checkout under `[repair].trees_dir`). Empty means none, and every action is refused and audited (D-47). `bisect` is named but always refused until it exists. Any other name is an error (`mcp_cmds.rs`, `run_train_action`). |
+| `[actions].owner_note` | string | `""` | Why these actions are allowed. Required when `train` is not empty. |
+| `[actions].expires` | date | unset | `YYYY-MM-DD`. After this day every train action is refused. Required when `train` is not empty; a past date is a warning. |
+| `[reliability].stall_after` | duration | `"20m"` | Stall: ready work (a unit waiting at a step an enabled lane serves), a free enabled lane (occupancy below `max_open`), and no session start for this long. The clock starts when that state first holds, and each session start resets it. Recorded as a `stall` event (D-45, `crates/kads-cli/src/reliability.rs`). Must parse. |
+| `[reliability].notify_stalls` | bool | `true` | `false` still writes the `stall` and `recovered` events but sends no notice for them. |
+| `[reliability.heartbeat].tick` | duration | `"5m"` | Age past which the supervisor cycle (`kv supervisor.tick`) is stale. `kads doctor` reports a bad finding when a supervisor pid file exists and the tick is stale or missing. Must parse. |
+| `[reliability.heartbeat].session` | duration | `"2h"` | Age past which the newest session start is stale (warn in doctor, bad attention in the view model). Must parse. |
+| `[reliability.heartbeat].accept` | duration | `"24h"` | Age past which the newest accepted unit is stale. Must parse. |
+| `[reliability.heartbeat].train` | duration | `"72h"` | Age past which the newest finished merge train is stale. Must parse. |
+| `[reliability.heartbeat].quota` | duration | `"30m"` | Age past which the newest quota sample is stale. Must parse. |
+| `[reliability].lane_idle_days` | u32 | `3` | `kads doctor` gives an info finding for each enabled lane with no session start in this many days (or none on record). |
+| `[reliability].external_usage_pct` | f64 | `5.0` | Outside usage (D-46): a sample rise above this, with no KADS session on the account in between, is recorded as `external_usage`. |
+| `[reliability].session_lost_after` | duration | `"30m"` | Lost sessions (D-46): a running session with no pid is lost after this; a pipeline unit Running with no session row returns to Waiting after it. |
+| `[reliability.loop_guard].enabled` | bool | `false` | Log-content loop detector (D-68, PY `stuck_detector.py`): a running session whose recent log lines repeat (one line again and again, a block of two or more lines repeated back to back, or one error line many times among other work) gets one `[kads] looks stuck` line in session.log, once per session. Off: nothing is read (`kads-adapters/src/loop_guard.rs`). |
+| `[reliability.loop_guard].action` | string | `"log"` | `"log"` writes the line only. `"stop"` also ends the session (SIGTERM, then the usual kill) with `StopReason::LoopDetected`: it counts as an attempt and restarts the session, as a context cap does. Any other value is a validation error. |
+| `[reliability.loop_guard].window_lines` | usize | `600` | Log lines read from the end of the session, before normalising. Must be at least 1. |
+| `[reliability.loop_guard].min_line_len` | usize | `14` | Lines shorter than this after normalising are ignored. |
+| `[reliability.loop_guard].repeat_single` | usize | `12` | Identical lines in a row that make a repeat. Must be at least 1. |
+| `[reliability.loop_guard].repeat_cycle` | usize | `6` | Back-to-back repeats of a block of 2 or more lines that make a cycle; also the fewest lines the check needs. Must be at least 1. |
+| `[reliability.loop_guard].max_period` | usize | `6` | The longest block a cycle may have. Must be at least 1. |
+| `[reliability.loop_guard].repeat_error` | usize | `8` | The same error-looking line this many times in the window makes an error loop. Must be at least 1. |
+| `[reliability.loop_guard].check_every_s` | u64 | `120` | Seconds between two reads of the log. `0` checks on every poll (200 ms). |
+| `[reliability.loop_guard].tail_bytes` | usize | `262144` | Bytes read from the end of the log per check. Must be at least 1. |
+
+**Scope.** A `blocks` or `exempt` scope has seven dimensions. Each is a list. An empty list does not
+constrain.
+
+| Dimension | Matches a lane when |
+|---|---|
+| `kinds` | its kind is in the list (`feature`, `bug`, `ci`, `integration`, `any`) |
+| `roles` | its role is in the list (`fix`, `review`) |
+| `tiers` | it lists any of the tiers |
+| `providers` | any of its models is served by one of the providers |
+| `lanes` | its name is in the list |
+| `flags` | it has any of the flags |
+| `accounts` | its account is in the list |
+
+- For `blocks`, **every** non-empty dimension must match (AND). An empty scope matches every lane, so
+  a block policy with no `blocks` stops every lane unless it is exempted.
+- For `exempt`, **any** non-empty dimension that matches exempts the lane (OR). An empty `exempt`
+  exempts nothing.
+
+**Validation**
+
+- Policy names are unique.
+- `global.tick` must parse as a duration. `review.evidence_regex` must compile.
+- Keys of `global.reserved` must be lane kinds.
+- `effect` must be `block` or `prefer`.
+- `when` and `unit_filter` must parse, and every name they read must start with a known root.
+- `expires` must be a valid date. A passed date is a warning.
+- Lanes and providers named in `blocks` and `exempt` must exist. Tiers named there must exist when
+  any `[[tier]]` is defined.
+
+**Example**
+
+```toml
+[global]
+max_concurrent = 5
+features_on = true
+tick = "15s"
+
+[[policy]]
+name = "bugs-hold"
+enabled = false
+effect = "block"
+blocks = { kinds = ["bug"] }
+note = "BUGS-HOLD"
+
+[[policy]]
+name = "luna-fix-off"
+effect = "block"
+blocks = { providers = ["openai-codex"], roles = ["fix"] }
+note = "LUNA-CAP fix=0: Luna reviews only"
+
+[[policy]]
+name = "terra-priority"
+effect = "prefer"
+when = "signal.terra_exclusive"
+unit_filter = "unit.terra or unit.ci"
+exempt = { flags = ["terra_downtime"] }
+```
+
+---
+
+## stages.toml
+
+Pipeline stages (`[[stage]]`): steps that are not worker lanes. Finders look for work, triage files
+it, checks gate it, metrics record numbers, and notifiers report.
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `[[stage]]`.name | string | **required** | Stage name. Unique. Referenced by schedule jobs as `stage:<name>`. |
+| `[[stage]]`.kind | enum | **required** | `finder`, `triage`, `classifier`, `check`, `metric`, `notifier` or `other`. |
+| `[[stage]]`.enabled | bool | `false` | A stage runs only when enabled. Note the default is off. |
+| `[[stage]]`.run | string | `""` | `internal:<name>` runs built-in code. Otherwise `command` runs. |
+| `[[stage]]`.command | [string] | `[]` | argv run when `run` is not `internal:`. |
+| `[[stage]]`.inputs | [string] | `[]` | Named artifacts the stage reads. A triage stage reads what a finder wrote. |
+| `[[stage]]`.outputs | [string] | `[]` | Named artifacts the stage writes. `signal:<name>` declares a signal: the stage's `true` or `false` output is stored as `signal.<name>` for policy expressions. Undeclared signals are ignored (`kads-stages/src/runner.rs:275`). |
+| `[[stage]]`.schedule | spec | `"manual"` | `manual`, `on:<event>`, `every <duration>` or `at HH:MM`. |
+| `[[stage]]`.needs.gpu | bool | `false` | The stage needs a GPU. **parsed only.** |
+| `[[stage]]`.needs.account | string | unset | Account the stage runs under. Its readiness is checked before it runs (`runner.rs:103`). |
+| `[[stage]]`.needs.ram_gb | f64 | `0.0` | RAM, in GB, the stage needs. |
+| `[[stage]]`.on_fail | enum | `"log"` | `log`, `hold` or `notify` when the stage fails. |
+| `[[stage]]`.timeout_s | u64 | `3600` | Seconds before the stage is killed. |
+
+**Validation**
+
+- Stage names are unique.
+- `kind` and `on_fail` must be from the lists above.
+- An enabled stage needs `run` starting with `internal:`, or a non-empty `command`.
+- `schedule` must be one of the forms above, with a valid duration or time.
+
+**Graph check.** A policy whose `when` or `unit_filter` reads `signal.<n>` is flagged by `kads doctor`
+when no enabled stage declares `signal:<n>` (`kads-stages/src/graph.rs:21`).
+
+**Example**
+
+```toml
+[[stage]]
+name = "terra-snapshot"
+kind = "check"
+enabled = true
+command = ["python3", "/opt/tools/terra_priority.py", "--json"]
+outputs = ["signal:terra_exclusive"]
+schedule = "every 5m"
+
+[[stage]]
+name = "benchmark"
+kind = "metric"
+enabled = true
+run = "internal:benchmark"
+schedule = "at 06:00"
+```
+
+---
+
+## schedule.toml
+
+Recurring and one-off jobs (`[[job]]`), each running a named task.
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `[[job]]`.name | string | **required** | Job name. Unique. |
+| `[[job]]`.task | string | **required** | `dispatch`, `review`, `quota-probe`, `train`, `autopilot`, `digest`, `ci`, `backup` or `doctor`, or `stage:<name>` to run a stage from stages.toml. |
+| `[[job]]`.enabled | bool | `true` | `false` keeps the job defined but not run. |
+| `[[job]]`.every | duration | unset | Repeat interval. Set exactly one of `every` or `at`. |
+| `[[job]]`.at | `HH:MM` | unset | Time of day, 24-hour, in the local clock of the host. Set exactly one of `every` or `at`. |
+| `[[job]]`.days | string | `""` | Days the job runs, for example `Mon-Fri`. Empty means every day. |
+| `[[job]]`.jitter_s | u64 | `0` | Delay, in seconds, added to each run. **parsed only.** |
+| `[quiet_hours].from` | `HH:MM` | **required** (when the table is set) | Start of the quiet window. |
+| `[quiet_hours].to` | `HH:MM` | **required** (when the table is set) | End of the quiet window. At or before `from` the window crosses midnight. |
+| `[quiet_hours].tz` | string | `"local"` | `local`, `UTC` or `+HH:MM`, as for the job times. |
+| `[quiet_hours].urgent` | [string] | `["stall"]` | Notice categories sent at once during the window. The others are queued per target and sent together, one message per target, when the window ends (`supervisor.rs`, `route_notice` and `flush_quiet`). Each must be a category name (see `[notify.targets].events`). |
+| `[[pause_window]]`.name | string | **required** | Window name, unique. It names the window in the refusal and in the skipped line. |
+| `[[pause_window]]`.start | `HH:MM` | **required** | Local start of the window. |
+| `[[pause_window]]`.end | `HH:MM` | **required** | Local end, exclusive. At or before `start` the window crosses midnight. Equal to `start` is refused. |
+| `[[pause_window]]`.tz | string | `"local"` | `local`, `UTC`, `+HH:MM` or `Europe/London` (see Conventions). |
+| `[[pause_window]]`.date | `YYYY-MM-DD` | unset | One-off: the window starts on this local date and nowhere else. Do not set it with `days`. |
+| `[[pause_window]]`.days | string | `""` | Recurring days, as for `[[job]]`.days. Used when `date` is unset. |
+| `[[pause_window]]`.stops | [string] | **required** | What the window stops while it is active: `dispatch` (every lane is refused with gate `pause_window`), `train` (the `train` jobs report skipped), `ci` (the `ci` jobs report skipped), or `schedule:<job name>` (that job reports skipped). Nothing already running is stopped. |
+| `[[pause_window]]`.enabled | bool | `true` | `false` keeps the window in the file but inert. |
+| `[[pause_window]]`.note | string | `""` | Owner note, shown in the explanation of a refused lane. |
+
+A skipped job uses up its due time and reports `skipped: pause window '<name>' until <time>` in the
+supervisor log, so it does not run late when the window ends. The dispatch refusal is explained by
+`kads why` and clears at the window's end. An enabled window whose `date` has passed is a warning.
+
+**Validation**
+
+- Job names are unique.
+- `[quiet_hours]`: `from` and `to` are `HH:MM`, `tz` parses, and every `urgent` entry is a notice category.
+- `[[pause_window]]`: names unique; `start`, `end` and `tz` parse and `start` differs from `end`; at most one of
+  `date` or `days`; `stops` is not empty and each stop is `dispatch`, `train`, `ci`, or `schedule:<name>` of a
+  defined `[[job]]`.
+- Exactly one of `every` or `at` must be set.
+- `every` must parse as a duration. `at` must be `HH:MM`. `days` must parse.
+- `task` must be one of the names above, or `stage:<name>` naming a stage that exists.
+
+**Example**
+
+```toml
+[[job]]
+name = "dispatch"
+task = "dispatch"
+every = "15s"
+
+[[job]]
+name = "digest"
+task = "digest"
+at = "09:00"
+days = "Mon-Fri"
+
+[[job]]
+name = "benchmark"
+task = "stage:benchmark"
+at = "06:00"
+```
+
+---
+
+## Condition expressions
+
+Used by `[[lane]].when`, `[[policy]].when` and `[[policy]].unit_filter`. The grammar is in
+`crates/kads-core/src/expr.rs`. A `when` that does not parse is a validation error.
+
+### Grammar
+
+```text
+expr    := or
+or      := and ( "or" and )*
+and     := not ( "and" not )*
+not     := "not" not | cmp
+cmp     := atom ( ( "==" | "!=" | "<" | "<=" | ">" | ">=" | "in" | "starts_with" ) atom )?
+atom    := name | "string" | 'string' | number | "true" | "false"
+         | "(" expr ")" | "[" atom ( "," atom )* "]"
+```
+
+- **Names** are dotted: `unit.pct`, `policy.bugs-hold`, `account.work.limited`. A name starts with a
+  letter or `_` and continues with letters, digits, `_`, `.` or `-`. A hyphen inside a name is part
+  of the name, so `policy.bugs-hold` is one name.
+- **Numbers** may be negative and may contain a decimal point.
+- **Lists** are `[a, b]`. `[]` is empty.
+- An **empty** expression is true.
+- `not` applies to the comparison that follows it: `not a == b` is `not (a == b)`.
+- `in` with a list tests membership. `in` with a string tests whether the string contains the value.
+- `starts_with` is a string prefix test: `unit.cluster starts_with "gui-"` is true when the left string
+  begins with the right one. It is case-sensitive (as Python `startswith`), so `"GUI-menu"` does not
+  start with `"gui-"`. The empty prefix matches every string. It is a keyword, so a name cannot be
+  `starts_with`. When either side is not a string, the test is false: a number, a boolean, a list or
+  a missing name (`unit.cluster` on a unit with no `cluster` key) never has a prefix. Its negation is
+  true, as for any false comparison.
+- `==` and `!=` compare strings without regard to ASCII case, numbers by value, and booleans
+  directly. A missing name equals only another missing name.
+- `<`, `<=`, `>` and `>=` apply to numbers. A string or boolean is read as a number when it can be.
+  Otherwise the comparison is false.
+- **Truth.** `true` is true. A number is true when non-zero. A string or list is true when non-empty.
+  A missing name is false.
+
+### Roots
+
+`KNOWN_ROOTS` is `policy`, `lane`, `unit`, `signal`, `account`, `time` and `queue`.
+Validation rejects any other root, so `when = "train.running"` is an error. Lane flags are read as `lane.<flag>`, not as a `flag` root.
+
+Which roots are populated depends on where the expression is evaluated:
+
+| Where | `lane.*` | `unit.*` |
+|---|---|---|
+| `[[lane]].when` (gate `policy_hold`) | yes | missing |
+| `[[policy]].when` | missing | missing |
+| `[[policy]].unit_filter` | yes (the lane being judged) | yes (the candidate unit) |
+
+| Root | Reads | Notes |
+|---|---|---|
+| `policy.<name>` | true when the named policy is in force: enabled, not past `expires`, and its `when` is true | A chain of policy references stops after 4 levels, and a reference beyond that is false. A referenced policy is evaluated with no lane and no unit. |
+| `lane.name` | the lane's name | string |
+| `lane.kind`, `lane.role` | the lane's kind or role | string |
+| `lane.account` | the lane's account | string, empty when none |
+| `lane.slot_group` | the lane's slot group | string |
+| `lane.urgent_only` | the lane's `urgent_only` | bool |
+| `lane.<other>` | true when the lane has the flag `<other>` | Any other name is treated as a flag, so `lane.terra_downtime` is the flag test. Names are not validated. |
+| `unit.id` | the unit id | string |
+| `unit.kind` | unit kind (`feature`, `bug`, `claim`, `port`, `integration`, `test-fix`, `doctor`) | string |
+| `unit.tier` | the unit's tier, empty when none | string |
+| `unit.status` | the unit's status, for example `queued`, `in-qa`, `rework` | string |
+| `unit.urgent`, `unit.ci` | the unit's urgent or CI flag | bool |
+| `unit.pct` | the unit's difficulty percentile | number, `0.5` when unset |
+| `unit.priority` | the unit's priority | number |
+| `unit.<key>` | the unit's stored data under `<key>` | Booleans, numbers and strings only. Arrays, objects and null are missing. For example `unit.terra`. |
+| `signal.<name>` | the stored signal `<name>`, true when its value is `true` or `1` | Missing when no stage has set it. Set by stage outputs named `signal:<name>`. |
+| `account.<name>.limited` | true when the account is not admitted, judged without urgency | Uses the same admission as the gates. |
+| `account.<name>.ok` | true when the account is admitted, judged without urgency | Opposite of `.limited`. |
+| `time.hour` | hour of the day, 0 to 23, on the host's local clock | number. Not the zone in any config. |
+| `time.weekday` | `Mon` to `Sun`, on the host's local clock | string |
+| `queue.ready` | count of units in a fix-dispatchable state (`queued`, `rework`, `retry`, `precheck`) | number |
+| `queue.review` | count of units awaiting review (`in-qa`, `feature-verify`) | number |
+| `queue.running` | count of running sessions | number |
+
+**Examples**
+
+```text
+not policy.terra_active or lane.terra_downtime
+unit.kind == "feature" and unit.pct < 0.5
+account.personal.limited and lane.account in ["work", "spare"]
+time.hour >= 22
+queue.review > 20
+```
+
+---
+
+## Gates
+
+The dispatcher evaluates the lanes in ascending `priority`. For each lane it runs the gates below in
+this order. The first gate that refuses is recorded for the lane, with its reason, its numbers and
+the key that would change the outcome. `kads why` prints that record. If every gate passes, the lane
+gets a `start` result naming the unit it would take. The order is `GATES` in
+`crates/kads-dispatch/src/engine.rs:25`.
+
+| # | Gate | Refuses when | Keys that change the outcome |
+|---|---|---|---|
+| 1 | `enabled` | the lane is disabled | `[[lane]].enabled` |
+| 2 | `policy_hold` | (a) the lane is a feature lane and `features_on` is false; (b) the lane's `when` is false or does not parse; (c) an in-force `block` policy's `blocks` scope matches the lane and its `exempt` scope does not | `[global].features_on`; `[[lane]].kind`, `[[lane]].when`; `[[policy]]` `enabled`, `effect`, `when`, `blocks`, `exempt`, `expires` |
+| 3 | `sweep_gate` | while the Terra gate is exclusive (its snapshot says Terra findings or sweeps are open), the lane has no Terra unit or exempt unit to take. Terra units, and exempt units when no Terra unit is available, pass. Off, or not exclusive, it always passes | `[sweep_gate].enabled`, `item_filter`, `exclusive_exempt`, `kinds`, `activate_after_train`; `kads train sweep` and `kads train sweep-run` record the sweeps |
+| 4 | `slot_group` | another lane in the same `slot_group` holds a slot: it has a running session, or it holds a unit in review and sets `holds_slot_in_review` | `[[lane]].slot_group`, `[[lane]].holds_slot_in_review` (D-01) |
+| 5 | `max_open` | the lane already holds `max_open` units (running sessions, starts planned this tick, and review holds when `holds_slot_in_review` is true), or it has reached `max_new_units` and holds no rework | `[[lane]].max_open`, `[[lane]].holds_slot_in_review`, `[[lane]].max_new_units` |
+| 6 | `global_cap` | for a fix lane: running fix sessions reach `max_concurrent`, or the slots left after reserves for other kinds are used up. For a review lane: running reviews reach `max_reviews` | `[global].max_concurrent`, `[global].max_reviews`, `[global].reserved` |
+| 7 | `review_backlog` | for a fix lane: running fix sessions reach the cap set by the backlog of units awaiting review | `[autoscale].enabled`, `backlog_slow`, `backlog_hold`; `[global].max_concurrent` (D-09) |
+| 8 | `account_available` | the lane's account, or another account its models run on, is unknown, disabled, under an identity block, or under a manual block | `[[account]].enabled`; `expect_identity` (a mismatch at session start sets the identity block); `kads account block` / `unblock` |
+| 9 | `account_brake` | the account's five-hour window is at or above its brake, and the lane is not urgent | `[[account]].brake_five_hour_pct`; `[[account.period]]`; `[[quotas.window]].brake_pct` |
+| 10 | `quota_window` | the account is limited (usage at `limit_pct` or a limit block), stale with `on_stale = assume_limited`, under an infrastructure block, or under a reserve block. Also refused when a unit pinned to a failover account is not admitted on it | `[defaults].stale_after_s`, `on_stale`, `limit_pct`; `[[window]]` `limit_pct`, `stale_after_s`, `on_stale`, `probe`; `[[probe]]` |
+| 11 | `provider_resting` | a model of the lane is `retired`, or the model or its provider is resting | `[[model]].retired`; `[[provider]].rest_s`, `limited_rest_s` set the rest after trouble or a limit |
+| 12 | `model_slots` | a model of the lane has `slots` sessions in use (running sessions that record the model, plus starts planned this tick on a lane that runs it). Or the unit picked for the lane has a `slots_by_kind` limit for its kind on a model of the lane, and that limit is 0 or is reached | `[[model]].slots`, `[[model]].slots_by_kind` |
+| 13 | `schedule_block` | a model of the lane is inside a `[[model.block]]` window, counting `lead_min` minutes before it | `[[model]].lead_min`; `[[model.block]]` `days`, `from`, `to`, `tz` |
+| 14 | `ram_floor` | available RAM minus the floor minus RAM planned this tick is less than the lane's need. Unreadable RAM fails closed | `[resources].ram_floor_gb`, `ram_floor_gaming_gb`, `gaming_command`; `[[lane]].needs.ram_gb` |
+| 15 | `disk_floor` | the lane needs disk, or the floor is set, and free disk minus the floor is less than the need. Unreadable disk fails closed. With the floor at its default of 40 GB, a lane is refused whenever free disk is below 40 GB | `[resources].disk_floor_gb`, `disk_path`; `[[lane]].needs.disk_gb` |
+| 16 | `queue_has_work_for_tiers` | no unit is selected. A fix unit must be in a fix-dispatchable state, not held by another existing lane, accepted by the lane's `kind`, in one of the lane's `tiers` (a unit with no tier needs `max_pct` or `urgent_only` on the lane), urgent if `urgent_only`, at or below `max_pct`, with dependencies integrated, a ready packet, and not removed by a `prefer` policy. A review unit must be awaiting review, accepted by `kind`, not excluded by review diversity, and not removed by a `prefer` policy | `[[lane]].kind`, `tiers`, `urgent_only`, `max_pct`; the unit's status; `[review.diversity]`; `[[policy]]` with `effect = "prefer"` |
+| 17 | `claim_conflict` | every candidate for this lane was already claimed by an earlier lane this tick | `[[lane]].priority`, `kind`, `tiers`. Units go to the first lane in evaluation order |
+
+If all 17 pass, the lane gets a `start` result. It records the unit, the account, whether failover
+was used, and the models.
+
+**Notes.** The `repo.toml` `[[gate]]` entries are a different mechanism: they are the train's bar
+gates, run before a train promotes. They are not the dispatch gates above.
+
+---
+
+## Command templates
+
+Two kinds of template exist. They use different rules.
+
+### Provider command templates
+
+`[[provider]].command` is expanded for each session (`crates/kads-adapters/src/template.rs`).
+
+| Placeholder | Value |
+|---|---|
+| `{model}` | the model id |
+| `{effort}` | the effort, empty when none is set |
+| `{cwd}` | the working directory |
+| `{out}` | the path where the session writes its final report |
+| `{session_out}` | path of the session's record file, inside the run directory (`kads-adapters/src/opencode.rs:45`, `codex.rs:60`) |
+| `{mode}` | `write` or `read-only` |
+| `{mode_sandbox}` | `danger-full-access` in write mode, `read-only` otherwise |
+| `{readonly_flag}` | empty in write mode, `--read-only` otherwise |
+| `{resume}` | the resume id, empty when there is none |
+
+- Substitution is a single left-to-right pass. A substituted value is never rescanned for
+  placeholders. Unknown placeholders such as `{nope}` are left as written.
+- **Dropping.** The following elements are removed after substitution:
+  1. an element containing `{resume}` when there is no resume id;
+  2. an element that expands to nothing, when the raw element was not empty. For example `{effort}`
+     when no effort is set, or `{readonly_flag}` in write mode;
+  3. a dropped element takes the element directly before it when that element starts with `--` and
+     contains no `{`. So `["--session", "{resume}"]` disappears as a pair.
+- A literal empty element is kept.
+- The prompt always goes on stdin.
+
+**Default tails.** When the command is empty or has no `{`, the adapter appends its default tail:
+
+| Adapter | Default tail |
+|---|---|
+| `claude` | `-C {cwd} -o {out} -s {mode_sandbox} -` |
+| `opencode` | `--model {model} --session {resume}` |
+| `codex` | `-C {cwd} -o {out} --effort {effort} {readonly_flag} -` |
+
+### Repository and train templates
+
+These are plain text replacements. They do not use the rules above.
+
+| Key | Placeholders | Replaced with |
+|---|---|---|
+| `[branches].bug`, `feature`, `port`, `integration`, `train` | `{id}`, `{target}`, `{n}` | the unit id, the target branch, the train number (`{n}` in `train.rs:252`) |
+| `[commands].test_focused` | `{tests}` | a test name (`train.rs:645`) |
+| `[train].bar_command` | `{jobs}` | the bar job count (`train.rs:369`) |
+| `[negctl].build_command` | `{targets}` | an empty string (`checks.rs:207`), so no targets are passed |
+| `[negctl].test_command` | `{regex}`, `{junit}` | the test selector and the JUnit report path (`checks.rs:210-212`) |
+
+---
+
+## Legacy file to key
+
+The Python pipeline kept its settings in JSON files and presence flags under `qwen/`. Mapping:
+
+- `kads import-legacy` imports **state** into the store: units, accepted results, account blocks
+  from the `CLAUDE-*-UNTIL` files, usage samples and `FIX-BASE`. It also seeds the train ledgers
+  (D-64): the version ledger from `TRAIN-VERSIONS.json` and the verified-repair queue from
+  `merge/SOL-REPAIRS.json`, so `[train.versions]` needs no `seed`. It does not write configuration.
+- Presence flags become `kv` entries `legacy.flag.<NAME>` = `present` (`kads-cli/src/import.rs:56`,
+  `:1335`). No code outside `import.rs` reads them. **A legacy flag therefore has no effect on
+  dispatch.** The table gives the config key or command that does the job now.
+- Each knob file maps by hand.
+
+| Legacy file or flag | kads equivalent | Notes |
+|---|---|---|
+| `LANES.json` | `lanes.toml`: `name`, `enabled`, `runner.model`, `runner.effort`, `tiers`, `account`, `flags` (for example `difficulty_ladder`, `terra_downtime`), `max_pct` and `urgent_only` (for bug queue lanes) | Bug queue lanes become `kind = "bug"` with `max_pct` or `urgent_only` (D-13, D-17). `max_concurrent` becomes `[global].max_concurrent`. `work_after_personal_limit` becomes a `[[policy]]` with a `when` on `account.personal.limited` (the example's `work-after-personal`). |
+| `MULTI-SESSION.json` | `[[model]].slots` (`"<model id>": n`) and `[[model]].slots_by_kind.feature` (`kind_sessions.<model>.feature`) | Both are enforced by gate `model_slots`. `spec/areas/03-accounts-quotas-models.md` section 6 lists the legacy keys. |
+| `MODEL-SCHEDULE.json` | `[[model]].lead_min` (`lead_minutes`); `[[model.block]]` (`days`, `from`, `to`, `tz`) (`models.<id>.tz`, `blocked[]`) | Block windows are enforced by gate `schedule_block`. |
+| `CLAUDE-ACCOUNT-LIMITS.json` | `[[account]].brake_five_hour_pct` (`accounts.<acct>.five_hour_brake_percent`); `[[account.period]]` (`protected_work_periods[]`) | Period fields keep their names. |
+| `AUTOSCALE.json` | `[autoscale]`: `enabled`, `backlog_slow`, `backlog_hold`. `ram_floor_gb` and `ram_floor_gaming_gb` go to `[resources]`. `ram_*_gb` per session goes to `[[lane]].needs.ram_gb` | The `haiku_review_*` and `luna_review_*` counts have no key. Review lanes are declared explicitly as `role = "review"` lanes (D-08). |
+| `WORKFLOW.json` | `[budgets]`: `enabled`; `implementation_attempts_per_checkpoint`; `max_new_model_sessions` becomes `max_new_sessions`; `max_diagnostics`; `max_integration_sessions`; `max_auto_revives`, `diagnostic_retry_after_h` (its `autopilot` keys) | `priority_recovery.*` has no key. |
+| `QA-FIX.json` | `[review.small_fix]`: `enabled`; `max_lines` becomes `product_lines`; `max_files` becomes `product_files`; `max_test_lines` becomes `test_lines`; `max_test_files` becomes `test_files`; `max_commits` becomes `commits` | The legacy key names come from `spec/areas/02-run-job-and-qa.md:256`, a source outside the list this file was built from. They were not checked against the Python. |
+| `FEATURE-LADDER.json` | `[[tier]]` with `kind = "feature"`: `name`, `model`, `effort`, `below` (from `tiers[]`); `[ladder].feature` | The file's `enabled` has no key. The tiers replace it. `minimum_rank_cohort`, `preparer_*` and `require_prepared_rank` have no key. The percentile cut points are used by import only (D-18). |
+| `duet.json` | `[limits]`, `[lean_tools]`, `[profile.<name>]`, `[pairing.<name>]` | The example `pairings.toml` is the mapping. A lane reaches a pairing through `runner.pairing`. |
+| `TERRA-PRIORITY.json` | `[sweep_gate]` (D-57): `enabled`, `activate_after_train` (26), the two sweep kinds, `item_filter`, `exclusive_exempt` (the two 2026-11-10 allowances as feature units on the work account or the Claude ladder lanes), `summary` (the Python SUMMARY path). The instance policy.toml uses it. `examples/zene` still has the older `[[policy]]` `terra-priority` (`effect = "prefer"`, `when = "signal.terra_exclusive"`) with a `[[stage]]` for `signal:terra_exclusive`, and its test home depends on that. | The unported `unit.ci` term is not in `item_filter`. The `work_account_feature_downtime` and `claude_feature_ladder_during_terra` flags are not read: the allowances live in `exclusive_exempt`. |
+| `LUNA-CAP` (`fix=N qa=M`) | `fix=0`: a `[[policy]]` that blocks `roles = ["fix"]` on `providers = ["openai-codex"]` (the example's `luna-fix-off`). `qa=M`: `max_open = M` on the Codex review lane (the example's `luna-qa` uses 3) | A non-zero `fix` ceiling has no example. The nearest key is `max_open` on the fix lanes that run on that provider. Not checked against the Python. |
+| `BUGS-HOLD` (file) | `[[policy]]` `bugs-hold`: `effect = "block"`, `blocks = { kinds = ["bug"] }`, `enabled = true` | The example ships it disabled. The legacy "past hold" model list has no key. |
+| `FEATURES-ON` (file) | `[global].features_on` | Presence means `true`. Absence means `false` in the old pipeline. `features_on` defaults to `true`, so set it explicitly. |
+| `PATROL-HOLD` (file) | `[[stage]]` `patrol-finder` with `enabled = false` (the example's way to hold the patrol) | No file key. |
+| `AUTOPILOT-OFF` (file) | `kads autopilot off` (sets the store key `autopilot.off`). `kads autopilot on` clears it | Not a config key. `autopilot.rs:9`. |
+| `STOP`, `STOP-FIX`, `STOP-QA` (files) | `kads stop` (D-12) | Not config keys. There is one supervisor, so there is no per-loop stop (D-08, D-12). |
+| `REVIEW-DIVERSITY.json` | `[review.diversity]`: `enabled`, `mode`, `max_wait_h` | `families` has no key. Family comes from `[[model]].family`. |
+
+---
+
+## Roles model: agents.toml, roles.toml, pipeline.toml, sandboxes.toml
+
+Design: `spec/DESIGN-ROLES.md`. Decisions D-26 to D-28 in `spec/DECISIONS.md`. The four files are
+optional and load with the others. They are listed in `ROLE_FILES` (`crates/kads-core/src/config/mod.rs`),
+not in `FILES`, so `kads init` still writes exactly the ten files.
+
+- **Classic default.** With neither `roles.toml` nor `pipeline.toml`, the embedded
+  `crates/kads-core/src/config/classic.toml` supplies the roles `fix`, `review` and `integrate` and
+  the pipeline `classic`. `ConfigSet.classic_default` is then true. `roles.toml` and `pipeline.toml`
+  must be given together; one alone is an error.
+- **Agent names in roles.** A role's `agents` entries are a declared `[[agent]]`, `pairing:<p>` (the
+  pairing as a lead agent with a `partner` subagent) or `lane:<l>` (the lane's own runner).
+- **Status map.** `[status_map]` maps each `UnitStatus` string to `"step:state"`. The state is one of
+  `pending`, `waiting`, `running`, `held`, `done`, `dropped`, `failed`. The step is a declared step or
+  one of the pseudo-steps `complete`, `hold`, `fail`, `drop`. The classic mapping is in `classic.toml`.
+- **Checks when roles.toml and pipeline.toml are given.** The classic default is not checked on load;
+  a test checks it. Otherwise validation reports:
+  - Targets: every `next` and `else` value is a step, `complete`, `drop`, `fail`, `hold` or
+    `hold:<reason>`. `join` is empty or `all-children`.
+  - Outcomes: every outcome of a step's role has a `next` key, unless `next` has `"*"`. A `next` key
+    the role does not declare is an error, unless it is a reserved key (below). A role's outcomes are
+    its `outcomes`, else the `outcome` enum of its output schema, else the kind's defaults.
+  - Reserved `next` keys: `exhausted`, `diagnose`, `children-done` and `*`. The router reads them itself,
+    so any step may declare them whether or not its role declares them. Their targets are checked like
+    every other target.
+    - `exhausted` is taken when the step's `max_rounds` is exceeded. Without it the unit holds.
+    - `diagnose` is taken at the implementation checkpoint, when the issue ledger says a diagnostic is
+      needed (D-44). Without it a generic step holds, and the hold names the fix.
+    - `children-done` is taken by a parent with `join = "all-children"` once every child has settled.
+      Without it the parent completes.
+    - `*` routes every outcome that has no key of its own. With it, a missing outcome key is not an error.
+  - Gates: `when` needs `else`. `when`, `input`, `select_expr` and a subagent's `when` must parse and
+    start with a known root (`channel`, `run`, `prev`, `now` and `step` are included).
+  - Graph: every step is reachable from `entry`. Every cycle holds a step with `max_rounds` or
+    `budget.sessions`.
+  - Files: each `prompt` file of a role, agent or subagent exists. A role's `output` schema exists,
+    parses as JSON and uses only the supported JSON Schema keywords.
+  - Engines: `engine` is `generic`, `builtin:fix`, `builtin:review`, `builtin:diagnose`, `command` or
+    `internal:<name>`. `command` needs a `command`. A `human` role has no agents and no engine (`engine = ""`).
+    A `check` role names an `internal:<name>` or `command` engine, not `generic`. A `generic` role with
+    no agent needs a lane that serves it; the lane's runner then supplies the agent.
+  - Checks: each name in a role's `checks` is `internal:submit_check` or `internal:negctl`.
+  - Warnings (the load still succeeds): a work, review, scan, decide or integrate role that no enabled
+    lane serves; an agent with no sandbox and without `unsandboxed = true`; a sandbox with backend `none`.
+
+### agents.toml
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `[[agent]]`.name | string | **required** | Agent name. Unique. |
+| `[[agent]]`.runner | table | `{}` | `pairing` or `model` (and `effort`), as for lanes. Exactly one of `pairing` or `model` is required. |
+| `[[agent]]`.account | string | unset | An account in accounts.toml. Required when the runner is a claude model. |
+| `[[agent]]`.prompt | string or array | `[]` | Prompt files, prepended to the role prompt. A single string is accepted. |
+| `[[agent]]`.tools | array | `[]` | Tool allowlist handed to the session. |
+| `[[agent]]`.sandbox | string | unset | A `[[sandbox]]` name in sandboxes.toml. |
+| `[[agent]]`.unsandboxed | bool | `false` | Allows `backend = "none"` for this agent, with a note. |
+| `[[agent]]`.context_cap | u64 | unset | Context ceiling, in tokens. |
+| `[[agent]]`.max_requests | u32 | unset | Request cap for one session. |
+| `[[agent]]`.cost_cap_usd | f64 | unset | Cost cap for one session, in USD. |
+| `[[agent]]`.note | string | `""` | Free text for people. |
+| `[[agent]]`.duet_prompts | table | `{}` | Prompt files a duet renders for its turns instead of the built-in text (D-61). Keys `plan`, `review`, `retry`, `final` (the lead) and `worker`, each a path relative to the config directory, all optional. Read only when the agent's runner names a `pairing`; an agent running a model ignores it. Each file is a minijinja template rendered with the unit's context and the `duet` object of the turn (`duet.brief`, `duet.packet`, `duet.lead_resumed`, ...); `vars.max_packets_per_plan` and `vars.worker_max_requests` are the duet's limits. Checked by `kads config check`: the file must exist and render with every `duet` key set. |
+| `[[agent.subagent]]`.name | string | **required** | Name the parent calls. Unique within its agent. |
+| `[[agent.subagent]]`.runner | table | **required** | As `[[agent]]`.runner. |
+| `[[agent.subagent]]`.prompt | string or array | `[]` | Prompt files for the subagent. |
+| `[[agent.subagent]]`.mode | enum | `delegate` | `delegate`, `verify`, `scout` or `parallel`. |
+| `[[agent.subagent]]`.max_calls | u32 | `5` | Calls allowed per parent session. At least 1. |
+| `[[agent.subagent]]`.budget | table | `{}` | `tokens` (u64) and `usd` (f64) caps for the subagent. |
+| `[[agent.subagent]]`.when | expression | `""` | Offer the subagent only when the expression is true. Evaluated when the parent calls the subagent (`subagent.rs`): a false expression refuses the call for that unit. An empty `when` always offers it. |
+| `[[agent.subagent]]`.tools | array | `[]` | Tool allowlist for the subagent. |
+
+### roles.toml
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `[[role]]`.name | string | **required** | Role name. Unique. |
+| `[[role]]`.kind | enum | **required** | `scan`, `decide`, `work`, `review`, `check`, `integrate`, `supervise` or `human`. Any other value is an error. |
+| `[[role]]`.agents | array of strings | `[]` | Agents that may fill the role: declared agent names, `pairing:<p>` or `lane:<l>`. |
+| `[[role]]`.select | enum | `ladder` | How an agent is chosen: `ladder`, `round-robin`, `cheapest-available` or `expr`. |
+| `[[role]]`.select_expr | expression | `""` | Required when `select = "expr"`. |
+| `[[role]]`.prompt | string or array | `[]` | Prompt template files. |
+| `[[role]]`.prompt_by_adapter | table of string or array | `{}` | Prompt files added after the role's prompt when the session's adapter kind is the key, for example `claude = ["prompts/qwen-claude-trailer.md"]` (D-61). Rendered the same way. A session whose adapter is not listed gets nothing added, so a role without the key is unchanged. Applies to a `builtin:fix` brief (the adapter is its runner's) and to a generic role's session. Checked by `kads config check`. |
+| `[[role]]`.variant | string | `""` | Expression that picks one prompt variant per unit. |
+| `[[role]]`.input | expression | `""` | Which units or artefacts the role consumes. |
+| `[[role]]`.output | path | `""` | JSON Schema for the role's result, relative to the config directory. |
+| `[[role]]`.output_to | string | `unit` | `unit`, or the name of a channel that receives child units. |
+| `[[role]]`.outcomes | array of strings | kind default | Outcome strings the role may report. Empty means the kind's defaults: `work` and `integrate` give `pass`, `fail`, `escalate`, `hold`; `review` gives `accept`, `rework`, `reject`, `escalate`; `scan` gives `done`, `empty`; `decide` and `supervise` give `done`; `check` gives `pass`, `fail`; `human` gives `resolved`. |
+| `[[role]]`.timeout | duration | `45m` | Time limit for one run. |
+| `[[role]]`.on_invalid | enum | `retry-once` | When output fails its schema: `retry-once`, `fail` or `hold`. |
+| `[[role]]`.fallback | string | `""` | Deterministic result when output stays invalid, for example `keep` or `route:<x>`. |
+| `[[role]]`.engine | string | `generic` | Executor: `generic`, `builtin:<name>`, `internal:<name>` or `command`. A `human` role takes `""`; a `check` role takes `internal:<name>` or `command`. |
+| `[[role]]`.checks | array of strings | `[]` | Checks the engine runs on a `work` or `integrate` result after its session. Names: `internal:submit_check`, `internal:negctl`. Any other name is a validation error. |
+| `[[role]]`.evidence | bool | `true` | A `review` rejection or rework must cite founded evidence (`file:line` or an exit code, per `policy.review.evidence_regex`). `false` accepts blocking entries without it. |
+| `[[role]]`.command | array of strings | `[]` | argv, for `engine = "command"`. |
+| `[[role]]`.needs.account | string | unset | Account the role's runs use. |
+| `[[role]]`.needs.ram_gb | f64 | unset | RAM the role's runs need, in GB. |
+| `[[role]]`.two_stage | string | `""` | Two-stage selector for the built-in review. |
+| `[[role]]`.export | string | `""` | Export file name for the classic exporter. Empty means none. |
+| `[[role]]`.max_rounds | u32 | unset | Rounds allowed before the step gives up. At least 1. |
+| `[[role]]`.note | string | `""` | Free text for people. |
+| `[[role]]`.supervise | table | unset | Long-lived session policy. Valid only on a role of kind `supervise` (`[role.supervise]`, DESIGN-ROLES §3, D-47). When set, the role's outcomes default to `done` and `continue`. |
+| `[role.supervise]`.heartbeat | duration | `"10m"` | Silence allowed before the adapter watchdog stops a session (its `quiet_s`). A stopped session is replaced. Must parse. Note: the watchdog counts the session's output, not `kads_progress` notes. |
+| `[role.supervise]`.max_session_tokens | u64 | `254000` | Compaction budget. A session whose peak context exceeds it, with no answer, is replaced; a session answering `continue` is replaced whatever its tokens. Must be at least 1. |
+| `[role.supervise]`.max_restarts_per_day | u32 | `5` | Restarts (new sessions after a `continue`, a compaction or a missed heartbeat) allowed per role per UTC day. The next one holds the unit with `supervisor ceiling reached: restarts ...` and sends one `ceiling` notice. |
+| `[role.supervise]`.cost_ceiling_usd_per_day | f64 | `20.0` | Spend allowed per role per UTC day: the cost of its child sessions. Beyond it, the next session holds the unit with `supervisor ceiling reached: spend ...`. Must not be negative. |
+| `[role.supervise]`.max_sessions | u32 | `1` | Concurrent sessions of the role. Enforced by the serving lane's `max_open`; a lane whose `max_open` is larger draws a warning. Must be at least 1. |
+
+### pipeline.toml
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `[pipeline]`.name | string | **required** | Pipeline name. Recorded with each run. |
+| `[pipeline]`.version | u32 | `1` | Pipeline version, recorded with each run. |
+| `[pipeline]`.entry | array of strings | `[]` | Steps a new unit may start at. Each must be a declared step. |
+| `[[trigger]]`.on | string | **required** | `manual`, `schedule:<spec>`, `event:<name>` or `git:<pattern>`. |
+| `[[trigger]]`.submit | table | `{}` | Fields for the unit the trigger creates. Copied as TOML values. |
+| `[[trigger]]`.step | string | unset | The step a unit created by this trigger enters. Must be a declared `[[step]]` and listed in `[pipeline].entry` (validation names the trigger and the step). Unset means `entry[0]`. Read by `kads submit` (`kads-job/src/pipeline.rs`, `submit`). |
+| `[[step]]`.name | string | **required** | Step name. Unique. |
+| `[[step]]`.role | string | **required** | A `[[role]]` name. |
+| `[[step]]`.lane | string | unset | Pins the step to one lane. Empty means any lane that serves the role. |
+| `[[step]]`.when | expression | `""` | Gate, evaluated when a unit enters the step. Empty means always run. A false gate takes `else`. |
+| `[[step]]`.else | string | `""` | Target taken when `when` is false. |
+| `[[step]]`.next | table | `{}` | Outcome to target. A target is a step, `complete`, `drop`, `fail` or `hold:<reason>`. Reserved keys `exhausted`, `diagnose`, `children-done` and `*` are described in the Checks list above. |
+| `[[step]]`.max_rounds | u32 | unset | Rounds allowed for a loop through this step. At least 1. |
+| `[[step]]`.prompt_extra | string | `""` | Text appended to the prompt for this step. |
+| `[[step]]`.join | string | `""` | `all-children` for fan-in. Empty means none. |
+| `[[step]]`.budget | table | `{}` | `usd` (f64) and `sessions` (u32) caps for the step. |
+| `[status_map]` | table | `{}` | `UnitStatus` string to `"step:state"`. See the section introduction. |
+
+### sandboxes.toml
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `[[sandbox]]`.name | string | **required** | Sandbox name. Unique. |
+| `[[sandbox]]`.backend | enum | `none` | `bwrap`, `landlock`, `haiku-exec` or `none`. |
+| `[[sandbox]]`.worktree | table | `{mode = "fresh", from = "unit-base"}` | Worktree for each run. |
+| `[[sandbox]]`.worktree.mode | enum | `fresh` | `fresh`, `reuse`, `detached` or `none`. |
+| `[[sandbox]]`.worktree.from | enum | `unit-base` | `unit-base`, `integration-tip` or `fix-base`. |
+| `[[sandbox]]`.worktree.branch | string | `""` | Branch name pattern. |
+| `[[sandbox]]`.worktree.readonly | bool | `false` | Read-only worktree. |
+| `[[sandbox]]`.fs.read | array of strings | `[]` | Paths readable inside the sandbox. |
+| `[[sandbox]]`.fs.write | array of strings | `[]` | Paths writable inside the sandbox. |
+| `[[sandbox]]`.net | string | `deny` | `deny`, `loopback`, `allow` or `allowlist:[...]`. |
+| `[[sandbox]]`.env.allow | array of strings | `[]` | Environment variables passed through. |
+| `[[sandbox]]`.env.from_account | bool | `true` | Mount the account's credential directory read-only. |
+| `[[sandbox]]`.limits.cpu_s | u64 | unset | CPU seconds. |
+| `[[sandbox]]`.limits.mem_gb | f64 | unset | Memory, in GB. |
+| `[[sandbox]]`.limits.procs | u32 | unset | Process count. |
+| `[[sandbox]]`.limits.disk_gb | f64 | unset | Disk, in GB. |
+| `[[sandbox]]`.limits.wall | duration | unset | Wall-clock limit, for example `90m`. |
+| `[[sandbox]]`.note | string | `""` | Free text for people. |
+
+---
+
+## Prompt templates
+
+Design: `spec/DESIGN-ROLES.md` §6, decision D-31. Prompt paths (`prompt = ...` in agents.toml,
+roles.toml and subagents) are relative to the config directory. Each file is a minijinja template.
+
+- **Composition.** A session prompt is the agent's `prompt` files (agents.toml), then one of the
+  role's `prompt` files, then the step's `prompt_extra` (pipeline.toml). Each part is rendered and
+  the parts are joined with a blank line. This is the text a session receives.
+- **Variants.** A role may list several prompt files. `variant = ""` (the default) picks the first.
+  `variant = "hash(unit.id)"` picks the file at `fnv1a(unit.id) % count`, so a unit always gets the
+  same prompt. The chosen file is recorded in the rendered prompt as `variant`.
+- **Hot reload.** Files are read on every render. An edit applies to the next session with no
+  restart, and the rendered text's sha256 changes with it.
+- **Context.** Every key is always present:
+
+  | Variable | Meaning |
+  |---|---|
+  | `unit` | The unit: `id`, `kind`, `title`, `status`, `round`, `priority`, `data`, ... |
+  | `repo` | The `[repo]` section of repo.toml. |
+  | `role` | The role. |
+  | `agent` | The agent that runs the session, with `pairing:`/`lane:` expanded. |
+  | `step` | The pipeline step the session runs for. |
+  | `lane` | The lane the unit runs on. |
+  | `round` | The unit's rework round. |
+  | `prior.<role>` | The latest output of that role (`outcome`, plus its fields). |
+  | `channel.<name>` | The list of records written to channel `<name>`. |
+  | `rules` | The text of the rule files listed in repo.toml `[rules] files`. |
+  | `schema` | The role's output schema, pretty-printed JSON, or empty. |
+  | `tools` | The tool documentation, one tool per line. |
+  | `vars` | The `[prompt_vars]` table of repo.toml (strings), with `report_dir` from `[report].dir` (D-55). Always present. |
+  | `brief` | The values a `builtin:fix` or `builtin:review` brief is built from (empty `{}` for other roles). The keys are the placeholders of the built-in template: `unit_id`, `title`, `kind`, `text`, `acceptance`, `notes`, `rules`, `report_path`, `verdict_words`, `branch`, `base`, `product` for fix; `focus`, `range`, `diffstat`, `verdicts`, `categories`, `evidence_rule`, `small_fix`, `negctl`, `previous_reviews`, `unfounded`, `output_format` and the shared ones for review (D-55). |
+  | `duet` | The values of one duet turn (D-61), set by the duet runner for the prompts of `duet_prompts` only: `brief`, `max` (the plan's packet limit), `packet`, `packet_id`, `worktree`, `handoff`, `worker_status`, `worker_stopped`, `commits`, `diff_stat`, `dirty`, `diff`, `queue`, `reason`, `plan`, `notes`, `git_log`, `git_status`, `history` (a list), and the flags `lead_resumed`, `lead_stopped`, `lead_readonly`, each present only when it holds. Empty `{}` everywhere else. |
+
+- **Includes (D-55).** `{% include "prompts/x.md" %}` renders another file with the same context. The
+  path is relative to the config directory. An absolute path, or any path containing `..`, is refused
+  and the error names the path. A missing file is the usual template-not-found error.
+- **Built-in engines (D-55).** A role with `engine = "builtin:fix"` or `"builtin:review"` that declares
+  `prompt` gets its brief from those files, rendered with this context and `brief`. The unit's `data`
+  also carries `worktree`, `logs`, `branch`, `base` (fix) and `worktree`, `branch`, `base`, `head_after`,
+  `diff_stat`, `small_fix` (review). Without `prompt` the built-in placeholder template is used, unchanged.
+  A review prompt that does not render `brief.output_format` gets the answer format appended.
+- **Adapter prompts (D-61).** A `builtin:fix` role's `prompt_by_adapter` files for the session's adapter are
+  appended to its brief, after its own prompt; the brief's `unit.data` also carries `model`. A generic role's
+  session gets the same files, in the same way.
+- **Duet prompts (D-61).** A duet runner renders the files of its agent's `duet_prompts` with `duet` set to
+  the turn's values and `vars.max_packets_per_plan` and `vars.worker_max_requests` set to the duet's limits.
+  `fix-template.md` in a run folder lists the prompt files a role prompt was composed from (D-61).
+  A duet of a pairing with `duet_prompts` (D-65) renders the pairing's files, so every lane whose
+  `runner.pairing` names it runs them. The agent's own table, when it names one, is used instead.
+- **Strict undefined.** Any name outside the context is an error, not a blank. Under minijinja 2.24
+  strict mode this includes `{{ nonexistent }}`, a missing key of an existing map such as
+  `{{ unit.nope }}`, a truth test of a missing key (`{% if unit.nope %}`) and iterating an undefined
+  value. Guard an optional field with `{% if unit.nope is defined %}`. Free-form data (`unit.data`,
+  channel records) is not in the schema, so guard those fields too. The error names the variable and
+  the file.
+- **Config check.** `kads config check` renders every prompt a role, agent or subagent names, and
+  each step's `prompt_extra`, against a synthetic context for each role that uses it. Syntax errors
+  and unknown variables are reported in the file that names the prompt, for example
+  ``roles.toml: template error in prompts/fix.md: line 3: undefined variable `unit.nope` ``.
+  Synthetic channel records carry the keys of the producing role's output schema.
+
+---
+
+## Appendix: keys with no runtime reader
+
+These keys are parsed and validated but no code outside `crates/kads-core/src/config` reads them.
+They were found by searching `crates/` for each field name on 2026-11-16. A search can miss a read
+made through an unusual path, so confirm before relying on one.
+
+- `[repo]`: `upstream_base`; `[commands]`: `configure`, `lint`, `test`; `[rules]`:
+  `checklist_section`; `[product]`: `language`, `realtime_rule`; `[paths]`: `legacy_dir`
+- Roles model (R1): every key of `agents.toml`, `roles.toml`, `pipeline.toml` and `sandboxes.toml`, and
+  `[[lane]]`.roles, is parsed and validated. Dispatch does not read them yet (R2 onward).
+- `[train]`: `cohort_max_wait_h`, `bisect_per_run`
+- `[[model]]`: `shared_channel`, `paid`
+- `[defaults]` (quotas): `poll_s`, `max_age_s`; `[reserve]`: `enabled`, `cutoff_pct`, `horizon_h`
+- `[profile.<name>]`: `provider_route`, `lean`
+- `[[tier]]`: `below` (the score-to-tier step is not in this workspace); `[ladder]`: `doctor`
+- `[review]`: `platform_note`; `[ci]`: `trigger_pattern`
+- `[[stage]]`: `needs.gpu`
+- `[[job]]`: `jitter_s`
+- `[build_pool]`: `nice` (parsed and bounded to 0 to 19; KADS does not wrap sessions in `nice`)
+- `[reliability]`: `external_usage_pct`, `session_lost_after` (both read by the self-recovery sweep and usage check, D-46)
+
+`kads doctor` lists the keys above that the live config sets away from their default, in one
+`info` finding (rule `unread-keys`). Keys that code reads are not in this appendix. Keys that were
+here and are now read: `[[provider]].long_notice_h`, `[[model]].slots`, `[[model]].slots_by_kind`,
+`[review].two_stage_features`, `[notify].min_severity`. `[[lane]].note` is documentation only, so
+it is not listed here either (see its row in the lanes table).

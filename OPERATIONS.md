@@ -1,0 +1,466 @@
+# KADS operations runbook
+
+Day-to-day use of `kads` for the owner. The command list comes from the built binary's `--help` output
+(2026-11-16). Where a behaviour is taken from code rather than run here, the text says so. Cutover from
+the Python pipeline is in `spec/CUTOVER.md`; nothing in that runbook has been executed.
+
+Conventions used below: `kads` means `target/debug/kads` in this project (or the installed copy). `$H` is
+the home directory, `~/.config/kads/zene` for the real Zene instance. Every command accepts the global
+`--home <DIR>` (default `$KADS_HOME`, else `~/.config/kads/<instance>`) and `--instance <NAME>` (default
+`zene`). The global `--now <RFC3339>` flag is hidden; it fixes the clock for `why`, `slots` and `plan`
+(used by the shadow packet and by tests).
+
+---
+
+## 1. Where things are
+
+```
+~/.config/kads/zene/                 home (config; hand-edited)
+  repo.toml  lanes.toml  providers.toml  accounts.toml  quotas.toml
+  pairings.toml  tiers.toml  policy.toml  stages.toml  schedule.toml
+  state/                             state_dir (repo.toml [paths], default "state")
+    kads.db  (+ -wal, -shm)          SQLite: the only source of truth
+    kads.pid                         pid file of the running `kads run`
+    config-last-good.json            last config that validated (startup fallback)
+    exports/                         TSV copies appended on accept (see section 7)
+    runs/                            per-attempt run folders (runs_dir, default "runs")
+    backups/kads-backup-<stamp>/     `kads backup` and the backup job
+    logs/stages/                     stage command logs
+```
+
+Worktrees are created under `repo.worktree_root`. The repository checkout is `repo.path`. The train merges
+into `repo.train.worktree` (default: the repo path).
+
+---
+
+## 2. Command reference
+
+### Config and init
+
+| Command | What it does |
+| --- | --- |
+| `kads init [--force] [--template classic\|code-review\|minimal]` | Write an example config into the home, then validate. Never deletes. `--force` overwrites existing files. `classic` (default) is `examples/zene`; `code-review` and `minimal` are whole pipeline instances under `examples/pipelines/`. The templates are copies embedded at build time. |
+| `kads config check` | Load and validate every config file. Errors give file:line:col. |
+
+### Lanes and policies (hand edits are the truth; these commands edit the TOML with comments kept)
+
+| Command | What it does |
+| --- | --- |
+| `kads lane list [--json]` | All lanes with enabled state. |
+| `kads lane show <NAME>` | One lane in full, with the models it resolves to. |
+| `kads lane enable <NAME>` / `kads lane disable <NAME>` | Set `enabled`. |
+| `kads lane set <NAME> KEY=VALUE ...` | Set fields. Values are TOML literals; anything that is not one is a string. A value that fails validation exits 1 and leaves the file unchanged. |
+| `kads lane add <NAME> (--pairing P \| --model M [--effort E]) [--account A]` | Add a new disabled lane. |
+| `kads lane remove <NAME>` | Remove a lane. |
+| `kads lane clone <SRC> <NEW>` | Copy a lane under a new name; the copy is disabled. |
+| `kads policy list [--json]` | Named policies and their state. |
+| `kads policy enable <NAME>` / `kads policy disable <NAME>` | Set `enabled` on a policy. |
+| `kads policy explain <NAME>` | A policy and the lanes it blocks right now. |
+
+### Units (queue items)
+
+| Command | What it does |
+| --- | --- |
+| `kads unit add <ID> --kind bug\|claim\|feature\|port\|integration\|test-fix\|doctor --title T [--tier T] [--pct P] [--priority 50] [--urgent]` | Add an operator unit (queued). |
+| `kads unit list [--status S] [--lane L] [--json]` | List units, optionally filtered. |
+| `kads unit show <ID>` | Same as `kads why --unit <ID>`. |
+| `kads unit set-status <ID> <STATUS> --reason R` | Set a unit's status. Recorded as an operator action. The reason is required. |
+
+### Explain (read-only except `plan --record`)
+
+| Command | What it does |
+| --- | --- |
+| `kads why [LANE] [--all] [--json]` | Per lane: would start, running, or blocked, with the first failing gate, the numbers, when it clears and the config key to change. `--all` includes disabled lanes. |
+| `kads why --unit <ID> [--json]` | One unit: its state, tier, pct, holding lane, advisory account pin, failover account, dependencies, and which lanes could take it, with the reason for each. |
+| `kads why --train [--json]` | The merge train: last train, lock, what is due, and what clears it. |
+| `kads slots [--json]` | Global counts, slot groups with their members and holders, and per-lane occupancy. |
+| `kads plan [--json] [--record]` | The starts one dispatch tick would make. Without `--record` it writes nothing. With `--record` it stores the tick's gate results and appends one `dispatch` event. It starts no session. |
+| `kads log [--since D\|T] [--until D\|T] [--lane L] [--unit U] [--kind K] [--limit 100] [--json]` | Audit events, newest last. `--limit 0` means all. |
+| `kads status [--json] [--view-model]` | Queue counts, running sessions, lane and account state, recent events. `--view-model` prints the view model pretty. The field-by-field match with the old Zene Status JSON is not finished (milestone M8). |
+| `kads tui [--refresh 15s]` | Terminal view with tabs Overview, Work, Resources, Activity and Why. Keys: Tab, Left, Right or 1-5 switch tabs; `r` refreshes; `q` quits. |
+
+`KADS_RESOURCES=ram=<GB>,disk=<GB>,gaming=<0|1>` pins the host readings that the floor gates use
+(available RAM, free disk on `disk_path`, gaming session). Any subset works; readings left out are
+probed live. This is a test and diagnostic aid, so `plan`, `why` and `slots` can be reproduced on any
+host, for example `KADS_RESOURCES=ram=64,disk=500,gaming=0 kads why`. An invalid value is ignored as a
+whole, with `KADS_RESOURCES ignored: <reason>` logged to stderr once, and the live probes are used.
+Do not set it for a live queue: `plan --record` stores gate results computed from the pinned values.
+
+### Quota and accounts
+
+| Command | What it does |
+| --- | --- |
+| `kads quota show [--json]` | Per account: admission verdict, latest samples per window, active blocks. |
+| `kads quota sample <ACCOUNT> <WINDOW> <PCT> [--resets RFC3339]` | Record one operator-entered sample (source `operator`). Window: `five_hour`, `seven_day`, `rolling`, `weekly`, `monthly`. |
+| `kads quota probe` | Run every configured probe once and apply each sample it returns. |
+| `kads account list` | Accounts from `accounts.toml`. |
+| `kads account block <ACCOUNT> --until <RFC3339\|DUR> --reason R` | Manual block until a time (`6h`, `2d`, or RFC 3339). The time must be in the future. |
+| `kads account unblock <ACCOUNT> [--kind limit\|infra\|reserve\|identity\|manual]` | Clear blocks. Without `--kind`: limit, infra, reserve and manual. Identity blocks clear only with `--kind identity`, after the profile is fixed. Exits 1 when nothing matches. |
+| `kads account verify <ACCOUNT>` | Check the account's config dir and identity, as a session start would. Starts nothing. |
+
+### Supervisor
+
+| Command | What it does |
+| --- | --- |
+| `kads run [--once]` | Run the supervisor: apply config edits, handle control requests, run due schedule jobs, dispatch sessions, send pipeline notices. `--once` runs one cycle, waits for the sessions it started, then exits. |
+| `kads stop [--queue]` | Ask the running supervisor to stop. It starts nothing new and exits when its sessions finish. With no running supervisor it prints why, queues nothing and exits 1. `--queue` queues the stop for the next `kads run`. |
+| `kads reload` | Ask the running supervisor to reload config at its next cycle. |
+
+The supervisor also stops on SIGINT or SIGTERM, with the same "finish running sessions, then exit"
+behaviour. There is no command that kills sessions immediately.
+
+### Train, autopilot, doctor, backup, CI
+
+| Command | What it does |
+| --- | --- |
+| `kads train run [--dry-run] [--force]` | Run the merge train once. `--dry-run` takes no lock and writes nothing. `--force` runs even when the train is not due. |
+| `kads autopilot on` / `kads autopilot off` | Clear or set the autopilot off switch. While set, an autopilot pass does nothing. |
+| `kads autopilot run` | One autopilot pass now; prints what it did. |
+| `kads doctor [--json]` | Health rules over config and store. Exit 1 when any finding is bad. Rules are listed in section 8. |
+| `kads backup <OUT_DIR>` | Snapshot trains, members, accepted ledger and events into `OUT_DIR`. Secret-scanned: a finding deletes the snapshot and fails. |
+
+CI has no command. The `ci` schedule job prints "skipped" in every case: CI is disabled in `policy.toml`,
+and even when enabled, the supervisor does not submit CI.
+
+### Stages, benchmark, digest, notify
+
+| Command | What it does |
+| --- | --- |
+| `kads stage list` | Stages with schedule and last run. |
+| `kads stage run <NAME>` | Run one stage now, through the same gates a schedule uses. |
+| `kads bench [--since D\|T] [--markdown]` | Model benchmark over the classic fix attempts. Read-only. For every pipeline's runs (roles, agents, prompt variants, tiers) use `kads stats`. |
+| `kads stats [--since D\|T] [--by role\|agent\|variant\|lane] [--json]` | Outcome analytics over the runs, decisions and units: attempts, outcomes, review acceptance, rounds to accept, cost per accepted unit, decision accuracy, and `tiers.toml` suggestions. Read-only; suggestions are printed, never written. |
+| `kads digest [--since D\|T] [--weekly]` | Print the digest (default window 1 day; `--weekly` 7 days). Sends nothing. |
+| `kads notify [--check] [TEXT]` | With `--check`, send one test line through the configured notify command. Default text: `kads notify test`. |
+
+### Import
+
+| Command | What it does |
+| --- | --- |
+| `kads import-legacy <QWEN_DIR> [--dry-run] [--json]` | Import the Python `qwen/` state into the store. Read-only on the source. Idempotent: an unchanged source is a no-op. `--dry-run` prints the report and writes nothing. It also seeds the two train ledgers (D-64): the version ledger from `TRAIN-VERSIONS.json` (only while the store holds no version history) and the repair queue from `merge/SOL-REPAIRS.json` (a row is inserted only when its id is new). Both run whether or not the main fingerprint changed. |
+
+Requires that `kads init` has been run for the home (the import loads the config first).
+
+---
+
+## 3. Answering "why is nothing running?"
+
+Work through these in order. Each step narrows the question. Lane and gate names are the real ones
+(`kads-dispatch` engine, gate list in `crates/kads-dispatch/src/engine.rs:26-40`).
+
+1. **Is the supervisor up?**
+   `kads status` shows the running sessions and the recent events. The pid file is
+   `$H/state/kads.pid`. The supervisor status line reads it and reports `supervisor: running as pid N`,
+   or a stale pid file when that pid is not a live `kads run` (the check reads `/proc/<pid>/cmdline`).
+
+2. **Is anything wrong with the config or the store?**
+   `kads doctor`. A bad finding gives exit 1. Each finding has a `fix` line. Start with `config`,
+   `limit-clearing` and `quota-stale`, which explain most idle states.
+
+3. **Which lane is blocked, and by what?**
+   `kads why`. Each enabled lane prints one of:
+   - `WOULD START <unit> on <account>`: it starts at the next tick;
+   - a running line for an active session;
+   - `BLOCKED at <gate>`, followed by `why:` (the numbers), `clears:` (a time or condition) and
+     `change:` (the file and key to edit).
+   Disabled lanes are summarised in one `disabled:` line at the end. `kads why <LANE>` shows one lane.
+   The first gate that fails is the one reported, in this order: `enabled`, `policy_hold`, `slot_group`,
+   `max_open`, `global_cap`, `review_backlog`, `account_available`, `account_brake`, `quota_window`,
+   `provider_resting`, `model_slots`, `schedule_block`, `ram_floor`, `disk_floor`,
+   `queue_has_work_for_tiers`, `claim_conflict` (16 gates; `model_slots` added by D-24).
+
+4. **Is it a slot?**
+   `kads slots`. Each slot group lists its members and whether it is free or held. The per-lane table
+   shows `max_open`, `running`, `planned`, `held_in_review` and `occupancy`. A lane's occupancy counts
+   running and planned sessions, and counts units held in review only when that lane sets
+   `holds_slot_in_review = true`.
+
+5. **Is it a unit?**
+   `kads why --unit <ID>` shows the unit's state (`dispatchable`, `waiting`, `held`, ...), tier, pct,
+   holding lane, account pin, failover account, dependencies, and then each lane that could take it with
+   the reason. A line `no enabled lane accepts kind bug` means the kind filter is the cause, not the
+   queue.
+
+6. **Is it the queue?**
+   A lane can show `BLOCKED at queue_has_work_for_tiers` with a `why:` like
+   `queue has 3198 ready units, 0 match tiers [sonnet-high] (kind ok 188, tier 0, ...)`. Read the
+   parenthesis: it counts units by kind, tier, urgency, pct, dependencies and holds. A count of 0 in the
+   tier column means no ready unit carries a tier the lane accepts.
+
+7. **Is it the merge train?**
+   `kads why --train` shows the last train, the lock, what is due and what clears it.
+
+8. **What happened, and when?**
+   `kads log --since 20h --kind dispatch` lists dispatch decisions. Other useful kinds: `supervisor`
+   (start, stop, cycle failures, notices), `config_rejected`, `config_change`, `limit`, `quota_sample`,
+   `failover`, `doctor`, `train`, `verdict`, `unit_status`. Add `--lane L` or `--unit U` to narrow it.
+
+### Worked examples: the two 2026-11-16 incidents
+
+These are the failures the design was built to make visible (DESIGN section 13). The Python system
+showed them only as a silent idle lane. Each example gives what the KADS output looks like, the fix,
+and the test that pins the behaviour. The text of the `why` lines is taken from the code
+(`crates/kads-dispatch/src/engine.rs:371-420`); the sample lines are not copied from a live run.
+
+**A. A one-slot group held through review.**
+The incident: a slot group shared by two lanes stayed occupied while a unit waited in review, so no
+other lane in the group could start even though no session was running.
+
+*What shows up.* A lane in the group shows:
+
+```
+hard-lane   BLOCKED at slot_group
+  why:    slot_group 'hard' held by duet-features unit Q050-494 in review since <time>
+  change: lanes.toml: lane 'duet-features' holds_slot_in_review = false (or remove slot_group from 'hard-lane')
+```
+
+The word `in review` means the holder is a unit awaiting review. The `running` form of the same message
+means a session is active.
+
+*Why it is now rare.* `holds_slot_in_review` defaults to `false` (decision D-01), and every lane in the
+example config sets it explicitly. With `false`, a unit in review does not count toward the group. So
+this gate fires only for a running session, or for a holder that has set the flag to `true`.
+
+*Fix.*
+- If the holder's flag is `true` and it should not be: `kads lane set <HOLDER> holds_slot_in_review=false`.
+- If the two lanes should run in parallel: `kads lane set <LANE> slot_group=""`.
+- If the holder is running: wait for it to finish, or `kads stop` the supervisor (it finishes sessions
+  first). Do not kill it by name.
+
+*Tests.* `crates/kads-dispatch/tests/engine.rs` `incident_group_slot_not_held_through_review` and
+`incident_group_slot_held_when_configured`; `tests/explain.rs` `incident_why_names_the_holder_and_the_fix`.
+
+**B. A stale personal pin and a limit on the personal account.**
+The incident: a sticky pin sent work-lane jobs to the personal account, which was out of usage, and the
+limit had no clearing path.
+
+*What shows up.* A pinned unit prints the pin as advisory:
+
+```
+account_pin      personal (advisory only, not used for routing)
+failover_account -
+```
+
+The pin never routes work. A lane is always tried on its own configured account. A lane that is
+blocked by the personal account names it in its gate:
+
+```
+<lane on personal>   BLOCKED at quota_window
+  why: account personal ... limit ...
+```
+
+A lane on `work` is not blocked by a personal limit (test `personal_limit_never_blocks_work_lane`).
+The only time a unit's pin matters for dispatch is after an explicit failover: a unit on a failover
+account is held to that account's verdict, and the gate says so
+(`unit <ID> is on failover account <ACCOUNT>: ...`).
+
+*The 2026-11-16 shadow data.* The personal account carries a `limit` block imported from the legacy
+`CLAUDE-LIMIT-UNTIL` flag (seven_day at 100%, until 2026-11-19 03:00Z). With the example config, no
+enabled lane runs on personal, so the block affects only disabled lanes and `why` output. Work
+lanes were admitted at 5-hour 27% against the 40% brake (`spec/SHADOW-2026-11-16.md`, observation 2).
+
+*Fix and clearing.*
+- A `limit` that names a window clears when a newer sample of the same account and window is below the
+  limit threshold (`limit_pct`, default 100). For the personal seven-day window, that means a new
+  `CLAUDE-USAGE.personal.json` reading, or `kads quota probe`.
+- A `limit` clears on its `until` time.
+- To clear it now: `kads account unblock personal --kind limit`. It exits 1 if there is no limit block.
+- `kads doctor` reports `limit-clearing` as bad when a limit is more than 7 days out and no probe covers
+  that account. Add a `[[window]]` with a probe in `quotas.toml`, or unblock.
+
+*Tests.* `crates/kads-quota/tests/quota.rs` `newer_sample_clears_limit_older_does_not`,
+`expired_limit_is_cleared`, `older_sample_does_not_clear_limit`; `crates/kads-dispatch/tests/gates.rs`
+`stale_pin_incident`, `failover_pin_blocks_when_pinned_account_is_limited`, `personal_limit_never_blocks_work_lane`.
+
+---
+
+## 4. Quota and limit handling
+
+**Where samples come from.**
+- Probes in `quotas.toml` (`[[probe]]`). Three kinds (decision D-04): `file` reads a JSON status file
+  written by another program; `command` runs a program that prints JSON windows; `session_log` parses
+  rate-limit events from session logs. There is no built-in OAuth or HTTP probe, because KADS does not
+  read credential stores.
+- The `quota-probe` schedule job (example: every 10 minutes) runs them. `kads quota probe` runs them
+  once now.
+- `kads quota sample <ACCOUNT> <WINDOW> <PCT>` records a reading by hand (source `operator`).
+
+**The dependency to keep in mind.** The example probes read `qwen/CLAUDE-USAGE.personal.json` and
+`qwen/CLAUDE-USAGE.work.json`. Those files are written by the Python usage monitor. While they are the
+probe source, the usage monitor must keep writing them, or the work account goes stale (see stale data
+below). `spec/CUTOVER.md` treats this as a precondition.
+
+**Staleness.** Each window has `stale_after_s` (example default 900) and `on_stale`:
+- `assume_limited`: a stale or missing sample blocks the window's lanes. This is the default.
+- `assume_ok`: lanes start on the old number. The example sets this for the personal windows, to match
+  the Python pipeline, which never checked personal freshness.
+- `kads doctor` reports `quota-stale` as a warning, with the effect: for example
+  `quota work five_hour: latest sample is 16m old (stale after 900s); on_stale = assume_limited, so lanes on work are blocked`.
+
+**Brakes.** A window's `brake_pct`, or the account's `brake_five_hour_pct` in `accounts.toml`, stops
+starting non-urgent work once the window reaches that percentage. Urgent lanes still pass. A time-boxed
+`[[account.period]]` overrides the brake inside its interval. The work account is braked at 40% in the
+example.
+
+**Limits.** A sample at or above the limit (`limit_pct`, default 100) creates a `limit` block for that
+window. Clearing:
+1. A newer sample of the same account and window below the limit clears it (logged).
+2. Its `until` time passes.
+3. `kads account unblock <ACCOUNT> --kind limit` (operator).
+A `limit` with no window clears only at `until` or by the operator. A `limit` more than 7 days out with no
+probe for that account is a bad doctor finding (rule `limit-clearing`).
+
+**Manual and other blocks.** `kads account block <ACCOUNT> --until 6h --reason "..."` sets a `manual`
+block. `infra` and `reserve` blocks exist as kinds; the reserve gate is off in the example
+(`[reserve] enabled = false`). An `identity` block (`kads doctor` rule `identity`, bad) means the profile
+is wrong. Run `kads account verify <ACCOUNT>`, fix the profile, then `kads account unblock <ACCOUNT> --kind identity`.
+
+**Failover.** `accounts.toml` `[[failover]] from = "personal" to = "work"` is a one-way edge.
+- It applies only when `from` is not admitted. Each unit that moves records `failover_account`, and
+  the dispatch event for the start records `via failover`, and a `failover` event is logged.
+- Rework of that unit stays on the target only while the lane's configured account is still `from`.
+- Nothing rotates back automatically. Work never returns to personal on its own.
+- An advisory account pin on a unit is never used for routing (decision D-02).
+
+**Refusals.** A session refused by a usage limit is not an attempt: the unit returns unchanged and
+no budget or round is spent (principle P-05; tests `limit_is_not_an_attempt_and_leaves_the_unit_unchanged`
+and `a_limited_diagnostic_is_not_an_attempt_and_leaves_the_unit_unchanged`, in `crates/kads-job/tests/`).
+The design (DESIGN section 4.3) prefers the structured API error where the CLI provides it, with text
+matching as a fallback and `0 tokens, rc != 0, refused within seconds` classified as `Refused`.
+Text such as a build log that mentions a rate limit is not a limit (tests `codex_build_log_mentioning_rate_limit_is_not_a_limit`,
+`opencode_run_limit_text_with_rc_zero_is_not_a_limit`, in `crates/kads-adapters/tests/adapters.rs`).
+
+**Stale-data failure modes to watch for.**
+- A probe file that stops updating: the window goes stale and `assume_limited` blocks its lanes after
+  `stale_after_s`. `kads doctor` shows it as `quota-stale`. The fix is the probe source, not KADS.
+- A probe that returns a malformed reading: `parse_probe_json_both_shapes` covers the two shapes in the
+  code. A 401 from an upstream usage endpoint leaves the file old, which is the stale case above.
+
+---
+
+## 5. Notifications
+
+Configured in `policy.toml`:
+
+```toml
+[notify]
+command = ["notify-me"]        # the text is the last argument; no shell
+min_severity = "pipeline"      # info | digest | pipeline
+```
+
+`kads notify --check "text"` sends one test line through the command. Use it after any change to the
+notify command.
+
+**Pipeline notices.** Sent at once. Generated by:
+- escalations (`kads-job` escalate),
+- stage failures (`kads-stages` runner),
+- autopilot alerts (`kads-train` autopilot).
+
+The supervisor sends at most five per cycle; the rest wait for the next cycle. The notify command gets
+30 seconds. On the first start of a home, the supervisor sets its cursor to the newest notice and sends
+nothing, so an old log is not replayed. A failed send is recorded as a `notify failed` event.
+
+**Digest.** Severity `digest`. The `digest` schedule job (example: daily at 09:00) builds the digest for
+the period since the last one (default one day) and sends it through the same command. The pipeline
+hook never sends digest-severity events. `kads digest` prints one without sending.
+
+**Doctor findings are not sent.** A `doctor` run that finds bad items records a `doctor` event
+(`kads log --kind doctor`). It does not send a notice, and the digest does not list doctor findings
+(`crates/kads-cli/src/supervisor.rs:783-790`, `crates/kads-stages/src/digest.rs`). If a bad doctor
+finding must reach the owner, that is a gap to close before cutover (see `spec/CUTOVER.md`, risks).
+
+---
+
+## 6. Logs, events and state
+
+- **Events** live in the `events` table of `kads.db`. The table is append-only: update and delete are
+  blocked by triggers (`crates/kads-store/src/migrations.rs:34-36`). Every dispatch decision, session start
+  and end, verdict, config change (with diff), quota sample, limit, failover, operator action and notice
+  is an event. `kads log` reads them.
+- **Config changes** are events too: `config_change` carries the diff; `config_rejected` carries the
+  errors while the previous config stays live.
+- **Session run folders** are under `state/runs/`: `brief.md` and `fix-template.md` are written for every
+  attempt; `pre-leftover.patch` is written when a worktree had uncommitted edits, which are saved and then
+  reverted (`crates/kads-job/src/run.rs`).
+- **Train logs** are written under `runs/train/<timestamp>` (`crates/kads-train/src/train.rs:622-626`).
+  The base directory those paths are joined to was not checked in this packet.
+- **Stage logs** are under `state/logs/stages/`.
+- **Backups** are under `state/backups/kads-backup-<stamp>/`. Each one is secret-scanned; a finding deletes
+  that snapshot and fails the job.
+- **The pid file** `state/kads.pid` is created by `kads run` and removed on exit. A pid file that names a
+  process that is not a `kads run` is stale and is replaced.
+- **Last good config** `state/config-last-good.json` is written each time a config validates. If the live
+  files are rejected at startup, the supervisor starts on this copy and records the rejection.
+
+---
+
+## 7. Accepted-work exports
+
+Every accepted unit appends one line to a TSV export, after the database commit (`crates/kads-job/src/review_job.rs:552-553`):
+
+| File | Holds |
+| --- | --- |
+| `state/exports/ACCEPTED.tsv` | fix-lane accepts |
+| `state/exports/FEATURES-ACCEPTED.tsv` | feature accepts |
+| `state/exports/CI-ACCEPTED.tsv` | CI-sourced accepts (CI off today) |
+| `state/exports/REJECTIONS.jsonl` | rejections, with the evidence |
+
+The database is the truth; these files are for reading and for manual merges. They are also the
+reconciliation source if the Python train has to run again after a KADS period (`spec/CUTOVER.md`, rollback).
+
+---
+
+## 8. Health rules (`kads doctor`)
+
+Findings are sorted bad first. Exit 1 means at least one bad finding. Rules and what they flag:
+
+| Rule | Severity | Meaning |
+| --- | --- | --- |
+| `config` | warn | A validation warning from the config loader. |
+| `stage-graph` | warn or bad | Two enabled producers for one output (warn). A policy that waits on a signal with no enabled producer (bad). Any other graph problem (bad). |
+| `limit-clearing` | bad | A limit more than 7 days out, with no probe for that account. |
+| `quota-stale` | warn | A window with no sample, or a sample older than `stale_after_s`, with its effect. |
+| `policy-expiry` | warn | A policy past its `expires` date, or an unreadable `expires`. |
+| `ci` | bad | CI enabled without a `push_policy`. |
+| `identity` | bad | An account with an identity block. |
+| `doctor-pending` | warn | A train doctor request is pending. |
+| `dependencies` | warn | Units waiting on dependencies that do not exist. |
+| `lane-ready` | info | Per enabled fix lane: why it is or is not ready (same engine as `why`). |
+| `slot-group` | info | Slot group membership. |
+
+---
+
+## 9. Disk and resources
+
+- **`target/`** budget is about 8 GB (DESIGN section 11). At the time of writing it measured 8.3 GB:
+  `debug/` 6.4 GB and `gui/` 1.9 GB (growing during the GUI build). Prune with `cargo clean -p <crate>`
+  when it grows past the budget.
+- **Run folders and backups have no retention in code.** Nothing deletes `state/runs/` or `state/backups/`.
+  Retention is manual for now. Measure first, then remove the old folders yourself.
+- **On this machine `rm` moves files to the trash** (`mavis-trash`). A trashed directory does not free
+  space until the trash is purged on purpose. Check `df` after any removal.
+- **Session starts are gated by floors** in `repo.toml [resources]`: `ram_floor_gb` (example 6), a higher
+  `ram_floor_gaming_gb` (12) while `gaming_command` (`gamemoded -s`) reports a game, and `disk_floor_gb`
+  (40) on `disk_path`. The `disk_floor` gate in `why` shows the number. The merge train also postpones
+  when free disk on the train worktree is below `disk_floor_gb` (`crates/kads-train/src/train.rs:189-194`).
+
+---
+
+## 10. Safety notes
+
+- **Never kill an unverified PID.** Print what the PID is first (`ps -o pid,pgid,stat,cmd -p <PID>`) and
+  confirm it is the process you mean. Signalling the wrong PID, a parent in particular, can take down far
+  more than the intended session.
+- **KADS kills only the process groups it spawned.** Every adapter and check child starts in its own
+  group (`process_group(0)`), and the group is signalled with `kill(-pgid)`: SIGTERM, then SIGKILL after a
+  grace period (`crates/kads-adapters/src/adapter.rs:115-181`, `:425-430`). Stage commands follow the same
+  rule (`crates/kads-stages/src/runner.rs:167`, `:235-239`). Nothing is killed by name.
+- **There is no kill-now command.** `kads stop`, SIGINT and SIGTERM all mean "start nothing new and finish
+  what is running". A hung session needs an owner decision: find its process group from the run folder,
+  confirm it, then signal the group yourself.
+- **Never push from here.** KADS does not push. If a branch appears on a remote, the cause is outside KADS.
+- **Do not run `kads run` alongside the Python loops** on the same repo. There are two train locks: KADS
+  uses the `train.lock` key in its database, and the Python uses `merge/train.lock` (flock). They do not
+  see each other. `spec/CUTOVER.md` sets the order that prevents overlap.
+- **Do not edit `$H/state/kads.db` by hand.** Use the commands. Migrations are versioned, and the append-only
+  triggers are part of the audit story.

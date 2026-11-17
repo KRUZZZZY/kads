@@ -1,0 +1,10 @@
+# LEGACY PROMPT duet.plan_resumed_prefix (verbatim copy)
+# source: duet/duet.py:229-230
+# builder: inline literal in Duet.run() (duet.py:226-231), used only when self.resumed (the lead session is continued from an earlier run, HAIKU_RESUME)
+# dynamic inputs (python names, as they appear as {placeholders} in the body): none (the body below is Python source: a parenthesised string literal; adjacent literals concatenate, then + plan_prompt)
+# output goes to: same as lead-plan: extract_json() on the lead's JSON reply
+# receiver: the LEAD model, prepended to the rendered lead-plan text
+# composition: plan_prompt = this literal + render('lead-plan', ...); the literal ends with two newlines (\n\n)
+# ---- verbatim body follows ----
+            plan_prompt = ("A new round: the brief below supersedes your earlier instructions where they differ "
+                           "(it usually carries the review of your team's last round).\n\n") + plan_prompt

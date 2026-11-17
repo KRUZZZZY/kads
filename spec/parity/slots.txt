@@ -1,0 +1,31 @@
+global: running 0 (fix 0/5), planned 0, reviews 0/3, review backlog 0 (factor 1.00, cap 5)
+
+group 'easy': members [duet-deepseek-haiku]
+  free
+
+group 'medium': members [duet-sonnet-deepseek, duet-sonnet-haiku]
+  free
+
+lanes:
+  lane                     max_open  running  planned  held_in_review  counts_review  occupancy
+  sonnet-1                 1         0        0        0               no             0
+  opus-1                   1         0        0        0               no             0
+  haiku-bugs               1         0        0        0               no             0
+  sonnet-2                 1         0        0        0               no             0
+  haiku-bugs-2             1         0        0        0               no             0
+  urgent-1                 1         0        0        0               no             0
+  urgent-2                 1         0        0        0               no             0
+  haiku-urgent             1         0        0        0               no             0
+  sonnet-urgent            1         0        0        0               no             0
+  opus-2                   1         0        0        0               no             0
+  sonnet-escalated         1         0        0        0               no             0
+  duet-features            1         0        0        0               no             0
+  duet-bugs                1         0        0        0               no             0
+  duet-opus-deepseek       1         0        0        0               no             0
+  duet-deepseek-haiku      1         0        0        0               no             0
+  duet-sonnet-deepseek     1         0        0        0               no             0
+  duet-sonnet-haiku        1         0        0        0               no             0
+  duet-hard                1         0        0        0               no             0
+  duet-opus-terra          1         0        0        0               no             0
+  duet-work-deepseek-free  1         0        0        0               no             0
+  luna-qa                  3         0        0        0               no             0

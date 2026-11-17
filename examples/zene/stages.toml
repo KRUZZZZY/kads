@@ -1,0 +1,69 @@
+# stages.toml: pipeline stages. Each [[stage]] is one step that is not a worker lane: finders
+# that look for work, triage that files it, checks that gate it, metrics, and notifiers.
+#
+# kind: finder | triage | classifier | check | metric | notifier | other
+# run: "internal:<name>" runs built-in code; otherwise `command` (argv list) is run.
+# An enabled stage needs run starting with "internal:" or a non-empty command.
+# schedule: "manual" | "every <duration>" | "at HH:MM" | "on:<event>".
+# on_fail: log (default) | hold | notify.
+
+[[stage]]
+name = "patrol-finder"
+kind = "finder"
+# Off: patrol is held (PATROL-DISABLED).
+enabled = false
+command = ["bash", "/home/kruzzzzy/.local/share/zene-bunny-fix/qwen/patrol-run.sh"]
+# Named channels this stage writes to. A triage stage reads them.
+outputs = ["findings"]
+schedule = "every 10m"
+# Account this stage runs under; codex because the finder is a Luna run.
+needs = { account = "codex" }
+
+[[stage]]
+name = "triage"
+kind = "triage"
+enabled = false
+command = ["python3", "/home/kruzzzzy/.local/share/zene-bunny-fix/patrol/triage_new.py", "--once"]
+# Reads findings from patrol-finder and writes the queue of units.
+inputs = ["findings"]
+outputs = ["queue"]
+schedule = "every 10m"
+# Needs the GPU (local vision or embedding model).
+needs = { gpu = true }
+
+[[stage]]
+name = "terra-snapshot"
+kind = "check"
+# Off. While this stage is disabled, `kads doctor` reports the terra-priority policy as blocked
+# by a condition that has no producer (the signal below is never set).
+enabled = false
+command = ["python3", "/home/kruzzzzy/.local/share/zene-bunny-fix/qwen/terra_priority.py", "--json"]
+# Produces the signal the terra-priority policy reads.
+outputs = ["signal:terra_exclusive"]
+schedule = "every 5m"
+
+[[stage]]
+name = "submit-check"
+kind = "check"
+enabled = true
+# Built-in check: the submit check run by the queue.
+run = "internal:submit_check"
+# Runs only when asked (not on a timer).
+schedule = "manual"
+
+[[stage]]
+name = "negctl"
+kind = "check"
+enabled = true
+# Built-in negative control: checks that a fix really changes product code and fails without it.
+run = "internal:negctl"
+schedule = "manual"
+
+[[stage]]
+name = "benchmark"
+kind = "metric"
+enabled = true
+# Built-in benchmark run; its result is recorded as a metric.
+run = "internal:benchmark"
+# Runs every day at 06:00 (a job in schedule.toml runs it too).
+schedule = "at 06:00"

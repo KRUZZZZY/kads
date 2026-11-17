@@ -1,0 +1,12 @@
+# LEGACY PROMPT qwen.qa_blocking_fields (verbatim copy)
+# source: qwen/qwenfix.py:2408-2411
+# builder: BLOCKING_FIELDS (module constant) qwen/qwenfix.py:2408-2411
+# dynamic inputs (python names, as they appear as {placeholders} in the body): none
+# output goes to: the shape of the verdict json's blocking and notes fields; parsed as in qwen.qa_blocking_rule
+# receiver: Luna reviewer (codex exec -m gpt-6-luna via light_cmd) or Haiku 5.5 second reviewer (haiku-exec), qwen/qwenfix.py:2907-2914; the same text for both; also Qwen reviewer
+# composition: string constant interpolated as {BLOCKING_FIELDS} into the final json shape of qwen.qa_brief, qwen.qa_feature_brief and qwen.qa_brief_qwen
+# ---- verbatim body follows ----
+BLOCKING_FIELDS = ('"blocking": [{"category": "<category>", "what": "<the failure>", "evidence": "<command + exit code, or file:line>"}], '
+                   '"notes": ["<non-blocking observation>"], ')
+
+

@@ -1,0 +1,46 @@
+# repo.toml: the repository the pipeline works on. Keys are commented; `kads sim` (next packet)
+# replaces `path` with a temporary git repository, so the placeholder is never used there.
+
+[repo]
+# Short name used in logs and report titles.
+name = "code-review-example"
+# Checkout the sessions work in. "." is a placeholder: point it at a real git checkout before
+# using this pipeline for real work.
+path = "."
+# Branch that integration merges back into.
+base_branch = "main"
+# Line that unit branches start from. Empty means base_branch.
+fix_base = "main"
+# Directory for per-unit worktrees. Relative paths are read from this instance directory.
+worktree_root = "worktrees"
+
+[branches]
+# Branch name templates. {id} is the unit id, {target} and {n} are filled by the engine.
+bug = "bugs/code-review-{id}"
+feature = "feat/code-review-{id}"
+port = "bugs/code-review-{id}-port"
+integration = "integration/{id}-{target}"
+train = "code-review/train-{n}"
+
+[commands]
+# Shell commands run from the repo root. Adjust them to the repository.
+# Build the changed code.
+build = "make -j2"
+# Full test run.
+test = "make test"
+# Focused test run; {tests} is replaced by a test name filter.
+test_focused = "make test TESTS={tests}"
+
+[rules]
+# Repo files every session is asked to read first. None for this generic example.
+files = []
+
+[product]
+# One line given to every prompt so agents know what the repository is.
+description = "A generic code base reviewed by the code-review pipeline"
+# Language and toolchain shown to agents.
+language = "any"
+
+[report]
+# Directory for report files, relative to this instance directory.
+dir = "reports"

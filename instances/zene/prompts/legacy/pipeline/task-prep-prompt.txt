@@ -1,0 +1,28 @@
+# LEGACY PROMPT pipeline.task-prep-prompt (verbatim copy)
+# source: task_pipeline.py:32-51 (module constant PROMPT)
+# builder: PROMPT (task_pipeline.py:32), assembled in prepare() at task_pipeline.py:158, prepare(target) called from cycle() at task_pipeline.py:293
+# dynamic inputs (python names, as they appear as {placeholders} in the body): none (the constant has no placeholders; see task-prep-policy, task-prep-schema, task-prep-mandatory-qa for the pieces appended after it)
+# output goes to: JSON only; written to task-preparation/<id>/luna-result.json, fence-stripped, validate_packet() (task_pipeline.py:92-120) then task-packets/<id>.json
+# receiver: gpt-6-luna at effort max via tools/luna/luna-exec --read-only in the zene-task-prep checkout (preparation_command at task_pipeline.py:135-138, run at 165-166), 900 s timeout
+# composition: prepare() joins: PROMPT + policy + '\nRequired JSON schema:\n' + json.dumps(SCHEMA) + '\nTask:\n' + json.dumps(task) + '\nMandatory QA:\n' + json.dumps(QA) + '\nRunner-verified source excerpts:\n' + json.dumps(seed_context(unit,base)); prompt_context.stamp() (prompt_context.py:6-11) prepends the OWNER_CONTEXT line plus '.' and a blank line unless already present
+# ---- verbatim body follows ----
+PROMPT = """Prepare ONE Zene Studio task. Read-only: do not edit, run builds or tests, commit, or implement.
+Read the task, relevant project rules/contracts, the named code and nearby tests in this checkout.
+Return ONLY JSON with: synopsis (concise user-visible problem/outcome), evidence (observed facts),
+likely_cause (hypothesis, or null for a feature; distinguish uncertainty from verified evidence),
+code_areas ([{path, line_start, line_end, reason}]), qa_requirements ([strings]),
+constraints ([strings]), verdict (READY, ALREADY_DONE, NOT_A_BUG, NEEDS_CLARIFICATION or SPLIT),
+and questions ([strings]). Code areas must be verified existing tracked paths with real line numbers.
+For a feature describe required behavior and likely relevant code, not a likely bug.
+Include all acceptance criteria and the supplied QA requirements. Identify likely defects but do NOT
+prescribe a fix, patch, algorithm, design or implementation approach. The implementer owns the solution.
+Use an independently testable scope. If evidence is insufficient, say so; never invent file pointers.
+Implementation design, algorithms, naming and test-framework choices belong to the implementer and are NOT
+reasons to block preparation. Use NEEDS_CLARIFICATION only for an actual contradictory/missing user-visible
+requirement; otherwise use READY and state non-blocking uncertainty. For a split stage scope only that stage.
+This is bounded task preparation, not exhaustive research. Use at most EIGHT tool calls and at most FOUR
+code areas. Prefer the runner-verified source excerpts below; inspect only the missing relevant functions/tests.
+Stop searching and emit the JSON before the tool budget runs out. If uncertainty remains, state it in evidence
+and questions. Do not attempt to solve the feature. All acceptance/mandatory QA is preserved by the runner.
+Use read-only file inspection commands only. Keep the JSON under 10,000 characters.
+"""

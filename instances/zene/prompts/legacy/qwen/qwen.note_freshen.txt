@@ -1,0 +1,11 @@
+# LEGACY PROMPT qwen.note_freshen (verbatim copy)
+# source: qwenfix.py:1191-1193
+# builder: freshen() (qwenfix.py:1164-1193): written to run_dir/freshen.txt; fix_one prepends it to job[notes] at qwenfix.py:1684-1685
+# dynamic inputs (python names, as they appear as {placeholders} in the body): base (FIX-BASE train branch name), files (conflicting paths, ', '.join)
+# output goes to: inlined into {notes} of the fix/feature brief rework block
+# receiver: fix-loop builder session
+# composition: a note, not a standalone prompt: becomes the first part of job[notes] (then the rework block of fix_brief/feature_brief wraps it)
+# ---- verbatim body follows ----
+        f"FIRST: your branch is behind the newest train `{base}` and merging it conflicts in: {', '.join(files) or 'see git'}.\n"
+        f"Before anything else run `git merge {base}` in your worktree, resolve the conflicts keeping both your fix and the "
+        f"train's changes, rebuild, and commit the merge. Then continue with the rest of this brief.\n")

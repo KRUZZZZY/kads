@@ -1,0 +1,7 @@
+# accounts.toml: the logins lanes and agents run under. One login here.
+
+[[account]]
+name = "work"
+provider = "anthropic"
+config_dir = "~/.config/minimal-example/work"
+brake_five_hour_pct = 100.0

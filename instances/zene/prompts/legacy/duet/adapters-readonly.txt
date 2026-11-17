@@ -1,0 +1,11 @@
+# LEGACY PROMPT duet.adapters_readonly (verbatim copy)
+# source: duet/adapters.py:281-283
+# builder: run_opencode() in duet/adapters.py:276-327, when write is False (every lead call on an opencode profile, e.g. deepseek-flash)
+# dynamic inputs (python names, as they appear as {placeholders} in the body): none (Python source lines: an if block that prepends a literal)
+# output goes to: the whole prompt goes to qwen/opencode_free.run_model via stdin (adapters.py:327)
+# receiver: the LEAD model when its adapter is opencode (DeepSeek via OpenCode)
+# composition: prepended to the (stamped) prompt; run_claude and run_codex add nothing of this kind (the claude lead is held read-only by tools Read,Grep,Glob)
+# ---- verbatim body follows ----
+    if not write:
+        prompt = ("READ-ONLY ROLE: do not edit, create or delete files and do not commit; read files and run read-only "
+                  "commands only.\n\n") + prompt

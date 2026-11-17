@@ -1,0 +1,62 @@
+# tiers.toml: difficulty tiers and escalation ladders.
+#   [[tier]]: a rung of difficulty. Feature tiers carry a score ceiling (`below`); bug tiers
+#             carry none, and a bug lane names the bug tier it works on.
+#   [ladder]: the escalation order per unit kind. "human" and "defer" are allowed as terminal
+#             rungs and need no [[tier]] entry.
+# Note: validate.rs checks names, `below > 0` and lane references; the runtime that picks a tier
+# from a score is not in this workspace yet.
+
+[[tier]]
+name = "haiku-max"
+# Feature kind: tier, not bug.
+kind = "feature"
+# Difficulty-score ceiling for this rung. Rungs are ordered by this value, ascending.
+below = 0.15
+# Model and effort a session at this tier runs with.
+model = "claude-haiku-5-5"
+effort = "max"
+
+[[tier]]
+name = "sonnet-high"
+kind = "feature"
+below = 0.35
+model = "claude-sonnet-5-5"
+effort = "high"
+
+[[tier]]
+name = "opus-medium"
+kind = "feature"
+below = 0.60
+model = "claude-opus-5-5"
+effort = "medium"
+
+[[tier]]
+name = "opus-xhigh"
+kind = "feature"
+# Top rung: 1.01 is above every score in 0..1, so it catches all remaining work.
+below = 1.01
+model = "claude-opus-5-5"
+effort = "xhigh"
+
+# Bug tiers: no difficulty score. A bug lane names the tier it works on.
+[[tier]]
+name = "bug-easy"
+kind = "bug"
+
+[[tier]]
+name = "bug-urgent"
+kind = "bug"
+
+[[tier]]
+name = "bug"
+kind = "bug"
+
+[[tier]]
+name = "bug-hard"
+kind = "bug"
+
+[ladder]
+# Feature retry order: cheapest first, then up, then a human.
+feature = ["haiku-max", "sonnet-high", "opus-medium", "opus-xhigh", "human"]
+# Bug retry order: easy, normal, hard, then park the bug.
+bug = ["bug-easy", "bug", "bug-hard", "defer"]

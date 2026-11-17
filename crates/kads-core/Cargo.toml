@@ -1,0 +1,20 @@
+[package]
+name = "kads-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "KADS core: types, config load/validate/watch, policy expressions"
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+toml_edit.workspace = true
+chrono.workspace = true
+thiserror.workspace = true
+regex.workspace = true
+sha2.workspace = true
+minijinja = { version = "2.24", default-features = false, features = ["builtins", "serde", "std_collections", "multi_template"] }
+
+[dev-dependencies]
+tempfile.workspace = true

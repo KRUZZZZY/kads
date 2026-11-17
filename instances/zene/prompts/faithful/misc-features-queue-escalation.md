@@ -1,0 +1,9 @@
+{# PORT misc.features-queue-escalation from prompts/legacy/misc/features-queue-escalation.txt #}
+{# PORT-GAP: notes handed to the next-tier implementer when a parked feature unit moves one tier up (features_queue.escalate()). The previous attempt's data comes from the unit's state record: the earlier model (rec model), the number of rounds (rec round) and the last review (qa verdict, summary, rework_instructions, review path). The closed context offers prior.<role> for "the latest output of that role"; the reviewing role is assumed to be named review, so prior.review.* is used, with unit.data.* fallbacks. unit.data.previous_model and unit.data.previous_rounds have no role mapping (the context has round, which is this unit's rework round, used as the nearest honest value for the number of rounds). Python's defaults: verdict falls back to the previous outcome, summary and rework_instructions to "", the review path to "-". #}
+This unit was attempted by another model ({% if unit.data.previous_model is defined %}{{ unit.data.previous_model }}{% endif %}) for {{ round }} round(s) and did not pass review. Its commits are already on this branch; keep what is right, fix what the review asks.
+Last review verdict: {% if prior.review is defined %}{{ prior.review.outcome }}{% elif unit.data.review_verdict is defined %}{{ unit.data.review_verdict }}{% endif %}
+{% if prior.review is defined and prior.review.summary is defined %}{{ prior.review.summary }}{% elif unit.data.review_summary is defined %}{{ unit.data.review_summary }}{% endif %}
+
+What to do:
+{% if prior.review is defined and prior.review.rework_instructions is defined %}{{ prior.review.rework_instructions }}{% elif unit.data.rework_instructions is defined %}{{ unit.data.rework_instructions }}{% endif %}
+Full review: {% if unit.data.review_path is defined %}{{ unit.data.review_path }}{% else %}-{% endif %}

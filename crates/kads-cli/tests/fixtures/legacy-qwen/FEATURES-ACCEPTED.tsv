@@ -1,0 +1,5 @@
+Q050-003	feat/050-Q050-003-oc	76d4dc73b645	ACCEPT	VST3 host claims and output-bus documentation	reviewed-by:luna
+Q050-014	feat/050-Q050-014-oc	296266a01bed	ACCEPT-NOTE	Document supported plug-in formats and caveats	reviewed-by:luna
+Q050-047	feat/050-Q050-047-oc	9f7c2803ad9f	ACCEPT-NOTE	Correct rack UI limitations documentation	reviewed-by:luna
+Q050-039	feat/050-Q050-039-oc	be8a9c01fb4e	ACCEPT-NOTE	MPE release-velocity capture fix	reviewed-by:luna
+Q050-035	feat/050-Q050-035-oc	d9812eba4829	ACCEPT-NOTE	Correct stem separation availability docs	reviewed-by:luna

@@ -1,0 +1,20 @@
+# LEGACY PROMPT duet.lead_final (verbatim copy)
+# source: duet/prompts/lead-final.md:1-12
+# builder: render('lead-final') in duet/duet.py:91-95 (plain file read; each {{NAME}} is replaced with str.replace), called from duet/duet.py:274
+# dynamic inputs (python names, as they appear as {{PLACEHOLDERS}} in the body): CONTEXT (Duet.context()), REASON (why the loop stopped), GITLOG (git log --oneline start_head..HEAD, or '(none)'), STATUS (git status --short, or '(clean)'), HISTORY (one json.dumps line per history record, or '(none)')
+# output goes to: free-text final report: res.text is returned by Duet.run() and written to the -o file (duet.py:333-334); no parser
+# receiver: the LEAD model, last call of a run (write=False)
+# composition: complete prompt for the final lead call
+# ---- verbatim body follows ----
+{{CONTEXT}}The work has stopped: {{REASON}}.
+
+Commits since the start:
+{{GITLOG}}
+
+Working tree status (uncommitted changes, if any):
+{{STATUS}}
+
+Packet history:
+{{HISTORY}}
+
+Write the final report the brief asks for, in its format, from the evidence (worker reports, commits, logs; read logs or files if you need to confirm a claim). Be honest about anything not done or not verified. Reply with the report only.

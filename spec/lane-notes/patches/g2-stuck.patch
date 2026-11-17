@@ -1,0 +1,1368 @@
+diff -ruN -x target -x .git base/CONFIG.md work/CONFIG.md
+--- base/CONFIG.md	2026-11-17 02:29:18.841561378 +0000
++++ work/CONFIG.md	2026-11-17 02:40:45.758353038 +0000
+@@ -135,6 +135,9 @@
+ | `[negctl].build_command` | string | `""` | Build for the negative control. `{targets}` is replaced with an empty string (`checks.rs:207`). Empty skips the build. |
+ | `[negctl].test_command` | string | `""` | Test for the negative control. `{regex}` selects the tests and `{junit}` is the report file (`checks.rs:210-212`). Empty means the check is not judged. |
+ | `[negctl].timeout_s` | u64 | `3600` | Seconds allowed for the whole negative-control run. |
++| `[scope_guard].enabled` | bool | `false` | Scope guard (D-68, PY `scope_guard.py`): adds one pre-submit row, "patch stays inside the finding's scope", to a bug unit's submit check when the patch changes product files outside the finding's neighbourhood or is large. Product files are the `[negctl]` product globs; feature units are not checked (`kads-job/src/scope_guard.rs`). Off: no row. |
++| `[scope_guard].fail` | bool | `false` | `false`: the row is WARN and does not block the submit. `true`: FAIL, which sends the work back once with the other failed checks. |
++| `[scope_guard].max_product_lines` | u64 | `200` | Changed product lines (added plus deleted) before the row notes a large patch. The zene instance keeps it equal to `[prompt_vars].scope_max_product_lines`. |
+ | `[train].min_candidates` | u32 | `25` | Accepted candidates needed before a train is cut (`train.rs:178`). |
+ | `[train].max_wait_h` | f64 | `24.0` | Hours a train waits for candidates before it goes anyway (`train.rs:179`). |
+ | `[train].max_merges` | u32 | `40` | Most branches merged in one train (`train.rs:200`). |
+@@ -816,6 +819,16 @@
+ | `[reliability].lane_idle_days` | u32 | `3` | `kads doctor` gives an info finding for each enabled lane with no session start in this many days (or none on record). |
+ | `[reliability].external_usage_pct` | f64 | `5.0` | Outside usage (D-46): a sample rise above this, with no KADS session on the account in between, is recorded as `external_usage`. |
+ | `[reliability].session_lost_after` | duration | `"30m"` | Lost sessions (D-46): a running session with no pid is lost after this; a pipeline unit Running with no session row returns to Waiting after it. |
++| `[reliability.loop_guard].enabled` | bool | `false` | Log-content loop detector (D-68, PY `stuck_detector.py`): a running session whose recent log lines repeat (one line again and again, a block of two or more lines repeated back to back, or one error line many times among other work) gets one `[kads] looks stuck` line in session.log, once per session. Off: nothing is read (`kads-adapters/src/loop_guard.rs`). |
++| `[reliability.loop_guard].action` | string | `"log"` | `"log"` writes the line only. `"stop"` also ends the session (SIGTERM, then the usual kill) with `StopReason::LoopDetected`: it counts as an attempt and restarts the session, as a context cap does. Any other value is a validation error. |
++| `[reliability.loop_guard].window_lines` | usize | `600` | Log lines read from the end of the session, before normalising. Must be at least 1. |
++| `[reliability.loop_guard].min_line_len` | usize | `14` | Lines shorter than this after normalising are ignored. |
++| `[reliability.loop_guard].repeat_single` | usize | `12` | Identical lines in a row that make a repeat. Must be at least 1. |
++| `[reliability.loop_guard].repeat_cycle` | usize | `6` | Back-to-back repeats of a block of 2 or more lines that make a cycle; also the fewest lines the check needs. Must be at least 1. |
++| `[reliability.loop_guard].max_period` | usize | `6` | The longest block a cycle may have. Must be at least 1. |
++| `[reliability.loop_guard].repeat_error` | usize | `8` | The same error-looking line this many times in the window makes an error loop. Must be at least 1. |
++| `[reliability.loop_guard].check_every_s` | u64 | `120` | Seconds between two reads of the log. `0` checks on every poll (200 ms). |
++| `[reliability.loop_guard].tail_bytes` | usize | `262144` | Bytes read from the end of the log per check. Must be at least 1. |
+ 
+ **Scope.** A `blocks` or `exempt` scope has seven dimensions. Each is a list. An empty list does not
+ constrain.
+diff -ruN -x target -x .git base/crates/kads-adapters/src/adapter.rs work/crates/kads-adapters/src/adapter.rs
+--- base/crates/kads-adapters/src/adapter.rs	2026-11-16 21:35:54.637656041 +0000
++++ work/crates/kads-adapters/src/adapter.rs	2026-11-17 02:35:15.930052529 +0000
+@@ -161,6 +161,7 @@
+         last_line: None,
+     };
+     let mut logged_stop = false;
++    let mut loop_watch = crate::loop_guard::Watch::default();
+     let mut term_at: Option<Instant> = None;
+     let mut kill_sent = false;
+ 
+@@ -179,6 +180,17 @@
+             break status;
+         }
+         w.watchdog(t0, cancel);
++        // The log-content loop detector (D-68): one `[kads]` line per session, and a stop only when
++        // its action is `stop`. Off unless `[reliability.loop_guard]` is enabled.
++        if let Some(v) = loop_watch.poll(&log_path, &req.caps.loop_guard, Instant::now()) {
++            append_log(
++                &log,
++                &format!("[kads] looks stuck: {} ({}; {}) - action {}", v.kind, v.detail, v.sample.join(" / "), loop_watch.action),
++            );
++            if loop_watch.stops() && w.stop.is_none() {
++                w.stop = Some(StopReason::LoopDetected { kind: v.kind, detail: v.detail });
++            }
++        }
+         if let Some(reason) = w.stop.clone() {
+             if !logged_stop {
+                 append_log(&log, &format!("[kads] stop: {reason:?}"));
+diff -ruN -x target -x .git base/crates/kads-adapters/src/lib.rs work/crates/kads-adapters/src/lib.rs
+--- base/crates/kads-adapters/src/lib.rs	2026-11-17 02:19:27.864187188 +0000
++++ work/crates/kads-adapters/src/lib.rs	2026-11-17 02:35:15.929084347 +0000
+@@ -16,6 +16,7 @@
+ pub mod claude;
+ pub mod codex;
+ pub mod fake;
++pub mod loop_guard;
+ pub mod mcp_config;
+ pub mod opencode;
+ pub mod sandbox;
+diff -ruN -x target -x .git base/crates/kads-adapters/src/loop_guard.rs work/crates/kads-adapters/src/loop_guard.rs
+--- base/crates/kads-adapters/src/loop_guard.rs	1970-01-01 01:00:00.000000000 +0100
++++ work/crates/kads-adapters/src/loop_guard.rs	2026-11-17 02:35:10.214995353 +0000
+@@ -0,0 +1,202 @@
++//! Log-content loop detector for a running session (PY `qwen/stuck_detector.py`, D-68).
++//!
++//! The output-silence watchdog (`quiet_s`) stops a session that goes quiet. A session that loops
++//! loudly (the same failing command again and again) keeps its log moving, so the silence rule never
++//! fires. This module reads the tail of the session log, normalises each line (ANSI codes, timestamps
++//! and hex hashes are dropped; whitespace is collapsed), and reports a repeat (one line again and
++//! again), a cycle (a block of two or more lines repeated back to back) or an error loop (one error
++//! line many times among other work).
++//!
++//! Pure except [`check_log`] and [`Watch::poll`], which read the log file. `adapter::run` polls a
++//! [`Watch`] from its wait loop. The rules and defaults are in `kads_core::config::policy::LoopGuardCfg`.
++//!
++//! Two small differences from the Python: a `\r` on its own does not end a line (the Rust split is on
++//! `\n` only), and the Python `max_period` loop reads a shorter block when fewer lines exist, while
++//! this one stops there.
++
++use std::path::Path;
++use std::sync::OnceLock;
++use std::time::Instant;
++
++use kads_core::config::policy::LoopGuardCfg;
++use regex::Regex;
++
++/// A detected loop. `kind` is `repeat`, `cycle` or `error-loop`.
++#[derive(Clone, Debug, PartialEq)]
++pub struct Verdict {
++    pub kind: String,
++    pub detail: String,
++    pub sample: Vec<String>,
++}
++
++struct Patterns {
++    ansi: Regex,
++    stamp: Regex,
++    hex: Regex,
++    spaces: Regex,
++    error: Regex,
++    not_tool_output: Regex,
++}
++
++fn patterns() -> &'static Patterns {
++    static P: OnceLock<Patterns> = OnceLock::new();
++    P.get_or_init(|| Patterns {
++        ansi: Regex::new(r"\x1b\[[0-9;?]*[A-Za-z]").expect("ansi"),
++        stamp: Regex::new(
++            r"\b\d{4}-\d\d-\d\d[T ]\d\d:\d\d:\d\d(\.\d+)?Z?\b|\b\d\d:\d\d:\d\d(\.\d+)?\b|\[\s*\d+(\.\d+)?s\]",
++        )
++        .expect("stamp"),
++        hex: Regex::new(r"\b[0-9a-f]{7,40}\b").expect("hex"),
++        spaces: Regex::new(r"\s+").expect("spaces"),
++        // Tool output that reports a failure. Prose, markdown tables, diff lines and quoted commands
++        // also say "error", so only tool-style lines count.
++        error: Regex::new(
++            r"(?i)\b(?:fatal error|fatal|error|failed):|traceback \(most recent|segmentation fault|command not found|no such file or directory|permission denied|exit(?:ed)? (?:code|status) [1-9]|\brc[=:] ?[1-9]",
++        )
++        .expect("error"),
++        not_tool_output: Regex::new(r"^[+\-|>#*]|`").expect("not tool output"),
++    })
++}
++
++/// One log line with ANSI codes, timestamps and hex hashes removed, whitespace collapsed, and cut to
++/// 240 characters (the Python `normalise`).
++pub fn normalise(line: &str) -> String {
++    let p = patterns();
++    let no_ansi = p.ansi.replace_all(line, "");
++    let no_hex = p.hex.replace_all(&no_ansi, "#");
++    let no_stamp = p.stamp.replace_all(&no_hex, "");
++    let collapsed = p.spaces.replace_all(&no_stamp, " ");
++    collapsed.trim().chars().take(240).collect()
++}
++
++fn meaningful(lines: &[String], min_len: usize) -> Vec<String> {
++    lines
++        .iter()
++        .map(|l| normalise(l))
++        .filter(|n| n.chars().count() >= min_len)
++        .collect()
++}
++
++/// `None`, or the first loop found in the last `window_lines` lines (raw log lines, oldest first).
++pub fn detect(lines: &[String], cfg: &LoopGuardCfg) -> Option<Verdict> {
++    let start = lines.len().saturating_sub(cfg.window_lines);
++    let seq = meaningful(&lines[start..], cfg.min_line_len);
++    if seq.len() < cfg.repeat_cycle {
++        return None;
++    }
++    // A block of 1..=max_period lines that ends the window and repeats back to back.
++    for period in 1..=cfg.max_period {
++        if period > seq.len() {
++            break;
++        }
++        let need = if period == 1 { cfg.repeat_single } else { cfg.repeat_cycle };
++        let block = &seq[seq.len() - period..];
++        if period > 1 && block.iter().collect::<std::collections::BTreeSet<_>>().len() < 2 {
++            continue; // a one-line loop is the period-1 case
++        }
++        let mut reps = 1usize;
++        let mut end = seq.len() - period;
++        while end >= period && seq[end - period..end] == *block {
++            reps += 1;
++            end -= period;
++        }
++        if reps >= need {
++            let kind = if period == 1 { "repeat" } else { "cycle" };
++            return Some(Verdict {
++                kind: kind.into(),
++                detail: format!("{reps} identical repeats of a {period}-line block"),
++                sample: block.iter().take(3).cloned().collect(),
++            });
++        }
++    }
++    // The same error text again and again, with other lines in between (a retry loop).
++    let p = patterns();
++    let mut counts: Vec<(&String, usize)> = Vec::new();
++    for n in &seq {
++        if p.error.is_match(n) && !p.not_tool_output.is_match(n) {
++            match counts.iter_mut().find(|(k, _)| *k == n) {
++                Some(slot) => slot.1 += 1,
++                None => counts.push((n, 1)),
++            }
++        }
++    }
++    // The first line with the highest count wins, as Python's max() over a dict does.
++    let mut worst: Option<(&String, usize)> = None;
++    for (k, c) in counts {
++        let better = match worst {
++            None => true,
++            Some((_, w)) => c > w,
++        };
++        if better {
++            worst = Some((k, c));
++        }
++    }
++    if let Some((line, count)) = worst {
++        if count >= cfg.repeat_error {
++            return Some(Verdict {
++                kind: "error-loop".into(),
++                detail: format!("the same error line {count} times in the last {} lines", seq.len()),
++                sample: vec![line.clone()],
++            });
++        }
++    }
++    None
++}
++
++/// The last `nbytes` of a file as lines. The first line is dropped when the file was longer, since it
++/// may be cut in half.
++fn tail_lines(path: &Path, nbytes: usize) -> std::io::Result<Vec<String>> {
++    use std::io::{Read, Seek, SeekFrom};
++    let mut f = std::fs::File::open(path)?;
++    let size = f.seek(SeekFrom::End(0))?;
++    let from = size.saturating_sub(nbytes as u64);
++    f.seek(SeekFrom::Start(from))?;
++    let mut buf = Vec::new();
++    f.read_to_end(&mut buf)?;
++    let text = String::from_utf8_lossy(&buf);
++    let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
++    if size > nbytes as u64 && !lines.is_empty() {
++        lines.remove(0);
++    }
++    Ok(lines)
++}
++
++/// The verdict for the tail of a log, or `None` when the log is missing or has no loop.
++pub fn check_log(path: &Path, cfg: &LoopGuardCfg) -> Option<Verdict> {
++    let lines = tail_lines(path, cfg.tail_bytes).ok()?;
++    detect(&lines, cfg)
++}
++
++/// Polled from a session's wait loop. Does nothing while the config is disabled, reads the log at
++/// most once per `check_every_s`, and reports once per session.
++#[derive(Debug, Default)]
++pub struct Watch {
++    last: Option<Instant>,
++    reported: bool,
++    /// The configured action once a verdict was reported: `"log"` or `"stop"`.
++    pub action: String,
++}
++
++impl Watch {
++    /// `None`, or the verdict (once per session) when the log looks stuck.
++    pub fn poll(&mut self, log: &Path, cfg: &LoopGuardCfg, now: Instant) -> Option<Verdict> {
++        if !cfg.enabled || self.reported {
++            return None;
++        }
++        if let Some(last) = self.last {
++            if now.duration_since(last).as_secs() < cfg.check_every_s {
++                return None;
++            }
++        }
++        self.last = Some(now);
++        let verdict = check_log(log, cfg)?;
++        self.reported = true;
++        self.action = cfg.action.clone();
++        Some(verdict)
++    }
++
++    /// True when the reported verdict ends the session.
++    pub fn stops(&self) -> bool {
++        self.reported && self.action == "stop"
++    }
++}
+diff -ruN -x target -x .git base/crates/kads-adapters/src/types.rs work/crates/kads-adapters/src/types.rs
+--- base/crates/kads-adapters/src/types.rs	2026-11-17 02:19:27.864958389 +0000
++++ work/crates/kads-adapters/src/types.rs	2026-11-17 02:35:15.929668745 +0000
+@@ -31,6 +31,8 @@
+     pub quiet_s: u64,
+     /// A non-zero exit with no tokens within this many seconds is a refusal.
+     pub refuse_window_s: u64,
++    /// The log-content loop detector (D-68). Disabled by default.
++    pub loop_guard: kads_core::config::policy::LoopGuardCfg,
+ }
+ 
+ impl Default for Caps {
+@@ -42,6 +44,7 @@
+             first_event_s: 0,
+             quiet_s: 0,
+             refuse_window_s: 30,
++            loop_guard: kads_core::config::policy::LoopGuardCfg::default(),
+         }
+     }
+ }
+@@ -118,6 +121,8 @@
+     CostCap { usd: f64, cap: f64 },
+     FirstEventTimeout { secs: u64 },
+     Quiet { secs: u64 },
++    /// The log-content loop detector (`[reliability.loop_guard]`, action `stop`) saw a loop (D-68).
++    LoopDetected { kind: String, detail: String },
+     Cancelled,
+ }
+ 
+@@ -142,7 +147,8 @@
+                 | Outcome::Killed {
+                     reason: StopReason::ContextCap { .. }
+                         | StopReason::RequestCap { .. }
+-                        | StopReason::CostCap { .. },
++                        | StopReason::CostCap { .. }
++                        | StopReason::LoopDetected { .. },
+                 }
+         )
+     }
+diff -ruN -x target -x .git base/crates/kads-adapters/tests/loop_guard.rs work/crates/kads-adapters/tests/loop_guard.rs
+--- base/crates/kads-adapters/tests/loop_guard.rs	1970-01-01 01:00:00.000000000 +0100
++++ work/crates/kads-adapters/tests/loop_guard.rs	2026-11-17 02:38:43.926351625 +0000
+@@ -0,0 +1,172 @@
++//! Log-content loop detector (D-68). Test names and inputs follow PY `qwen/test_stuck_detector.py`.
++//! Pure cases use fake log lines; the last case runs a real session through `adapter::run`.
++
++use std::collections::BTreeMap;
++use std::fs;
++use std::path::PathBuf;
++use std::sync::Once;
++use std::time::{Duration, Instant};
++
++use kads_adapters::loop_guard::{check_log, detect, Watch};
++use kads_adapters::{run, Caps, CancelToken, Outcome, ScriptAdapter, SessionRequest, StopReason};
++use kads_core::config::policy::LoopGuardCfg;
++use kads_core::model::LaneRole;
++use tempfile::TempDir;
++
++fn lines(v: &[&str]) -> Vec<String> {
++    v.iter().map(|s| s.to_string()).collect()
++}
++
++fn on(action: &str, check_every_s: u64) -> LoopGuardCfg {
++    LoopGuardCfg { enabled: true, action: action.into(), check_every_s, ..LoopGuardCfg::default() }
++}
++
++#[test]
++fn test_progress_is_not_stuck() {
++    let v: Vec<String> = (0..100).map(|i| format!("[{i:3}%] Building CXX object src/core/File{i}.cpp.o")).collect();
++    assert!(detect(&v, &LoopGuardCfg::default()).is_none());
++}
++
++#[test]
++fn test_same_line_repeated_is_flagged() {
++    let mut v = vec!["thinking about the crossfader undo step".to_string()];
++    v.extend(vec!["exec: cmake --build build --target zene -j2 (rc=2)".to_string(); 15]);
++    let verdict = detect(&v, &LoopGuardCfg::default()).expect("a loop");
++    assert_eq!(verdict.kind, "repeat");
++}
++
++#[test]
++fn test_timestamps_and_hashes_do_not_hide_a_loop() {
++    let v: Vec<String> = (0..14)
++        .map(|i| format!("2026-10-25T10:{i:02}:07Z fetching deadbeef{i:02}1234 failed to connect to host"))
++        .collect();
++    assert_eq!(detect(&v, &LoopGuardCfg::default()).expect("a loop").kind, "repeat");
++}
++
++#[test]
++fn test_two_step_ping_pong() {
++    let v = lines(&["exec: sed -n 1,80p src/core/Mixer.cpp", "output: the file is unchanged since the last read"].repeat(7));
++    let verdict = detect(&v, &LoopGuardCfg::default()).expect("a loop");
++    assert_eq!(verdict.kind, "cycle");
++    assert!(verdict.detail.contains("2-line"), "{}", verdict.detail);
++}
++
++#[test]
++fn test_repeated_error_between_other_work() {
++    let mut v = Vec::new();
++    for i in 0..10 {
++        v.push(format!("editing file number {i} with a new approach"));
++        v.push("error: No Q_OBJECT in the class passed to findChild".to_string());
++    }
++    assert_eq!(detect(&v, &LoopGuardCfg::default()).expect("a loop").kind, "error-loop");
++}
++
++#[test]
++fn test_short_lines_are_ignored() {
++    let mut v = vec!["}"; 100];
++    v.extend(vec!["ok"; 100]);
++    assert!(detect(&lines(&v), &LoopGuardCfg::default()).is_none());
++}
++
++#[test]
++fn test_short_loop_below_threshold_is_fine() {
++    let v = lines(&["ctest -R MixerTest passed with the new test"; 5]);
++    assert!(detect(&v, &LoopGuardCfg::default()).is_none());
++}
++
++#[test]
++fn test_check_log_reads_only_the_tail() {
++    let dir = TempDir::new().unwrap();
++    let p = dir.path().join("session.log");
++    fs::write(&p, format!("{}\n{}", "x".repeat(5000), "retrying the same failing command line now\n".repeat(30))).unwrap();
++    let cfg = LoopGuardCfg { tail_bytes: 2000, ..LoopGuardCfg::default() };
++    assert_eq!(check_log(&p, &cfg).expect("a loop").kind, "repeat");
++    assert!(check_log(&dir.path().join("missing.log"), &cfg).is_none());
++}
++
++fn looping_log(dir: &TempDir) -> PathBuf {
++    let p = dir.path().join("session.log");
++    fs::write(&p, "the same failing command line again\n".repeat(40)).unwrap();
++    p
++}
++
++#[test]
++fn test_off_without_knob() {
++    let dir = TempDir::new().unwrap();
++    let log = looping_log(&dir);
++    let mut w = Watch::default();
++    assert!(w.poll(&log, &LoopGuardCfg::default(), Instant::now()).is_none());
++}
++
++#[test]
++fn test_watch_reports_once_and_respects_interval() {
++    let dir = TempDir::new().unwrap();
++    let log = looping_log(&dir);
++    let cfg = on("stop", 60);
++    let base = Instant::now();
++    let mut w = Watch::default();
++    assert_eq!(w.poll(&log, &cfg, base).expect("a verdict").kind, "repeat");
++    assert_eq!(w.action, "stop");
++    assert!(w.stops());
++    assert!(w.poll(&log, &cfg, base + Duration::from_secs(120)).is_none(), "already reported for this session");
++}
++
++fn fast_kill() {
++    static ONCE: Once = Once::new();
++    ONCE.call_once(|| std::env::set_var("KADS_TEST_FAST_KILL", "1"));
++}
++
++/// A session that prints the same line 40 times and then sleeps for `linger` seconds.
++fn looping_session(dir: &TempDir, action: &str, linger: u64) -> Outcome {
++    fast_kill();
++    let body = format!(
++        "i=0\nwhile [ $i -lt 40 ]; do echo 'retrying the same failing command line now'; i=$((i+1)); done\nsleep {linger}\n"
++    );
++    let path = dir.path().join("loop.sh");
++    fs::write(&path, body).unwrap();
++    let caps = Caps {
++        loop_guard: on(action, 0),
++        ..Caps::default()
++    };
++    let req = SessionRequest {
++        unit: "unit-1".into(),
++        lane: "lane-1".into(),
++        role: LaneRole::Fix,
++        purpose: "test".into(),
++        model: "test-model".into(),
++        effort: None,
++        prompt: "hello".into(),
++        cwd: dir.path().to_path_buf(),
++        run_dir: dir.path().join("run"),
++        write: false,
++        resume: None,
++        account: None,
++        caps,
++        env: BTreeMap::new(),
++        command: vec!["/bin/sh".into(), path.display().to_string()],
++        tools: None,
++        extra_args: Vec::new(),
++        sandbox_prefix: Vec::new(),
++        env_allow: None,
++        duet: None,
++    };
++    let res = run(&ScriptAdapter, &req, &CancelToken::default()).unwrap();
++    let log = fs::read_to_string(&res.log_path).unwrap();
++    assert!(log.contains("[kads] looks stuck: repeat"), "log: {log}");
++    res.outcome
++}
++
++#[test]
++fn test_run_session_stops_a_looping_session_only_when_action_is_stop() {
++    let dir = TempDir::new().unwrap();
++    let stopped = looping_session(&dir, "stop", 60);
++    assert!(
++        matches!(&stopped, Outcome::Killed { reason: StopReason::LoopDetected { kind, .. } } if kind == "repeat"),
++        "{stopped:?}"
++    );
++    assert!(stopped.counts_as_attempt());
++
++    let dir2 = TempDir::new().unwrap();
++    let observed = looping_session(&dir2, "log", 2);
++    assert_eq!(observed, Outcome::Completed { rc: 0 });
++}
+diff -ruN -x target -x .git base/crates/kads-cli/src/runners.rs work/crates/kads-cli/src/runners.rs
+--- base/crates/kads-cli/src/runners.rs	2026-11-17 02:29:18.843520628 +0000
++++ work/crates/kads-cli/src/runners.rs	2026-11-17 02:35:19.413136920 +0000
+@@ -120,6 +120,7 @@
+         cost_cap_usd: model.cost_cap_usd,
+         first_event_s: provider.first_event_s,
+         quiet_s: provider.quiet_s,
++        loop_guard: cfg.policy.reliability.loop_guard.clone(),
+         ..Caps::default()
+     };
+     Ok(ModelParts {
+diff -ruN -x target -x .git base/crates/kads-core/src/config/policy.rs work/crates/kads-core/src/config/policy.rs
+--- base/crates/kads-core/src/config/policy.rs	2026-11-17 02:28:05.327213920 +0000
++++ work/crates/kads-core/src/config/policy.rs	2026-11-17 02:34:42.092618455 +0000
+@@ -554,6 +554,53 @@
+     /// A session whose owner process is gone is lost once it is older than this when it has no
+     /// pid, and a pipeline unit Running with no session row is released after it (D-46).
+     pub session_lost_after: String,
++    /// `[reliability.loop_guard]`: the log-content loop detector (PY stuck_detector.py, D-68).
++    pub loop_guard: LoopGuardCfg,
++}
++
++/// `[reliability.loop_guard]`: a running session whose recent log lines repeat (one line again and
++/// again, a short block repeated, or one error line again and again among other work) gets one
++/// `[kads]` line in session.log. `action = "stop"` also ends the session, as a cap does. Off unless
++/// `enabled`; the other keys have the Python defaults.
++#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
++#[serde(deny_unknown_fields, default)]
++pub struct LoopGuardCfg {
++    pub enabled: bool,
++    /// `"log"` writes the line only; `"stop"` also ends the session.
++    pub action: String,
++    /// Log lines read from the end of the session.
++    pub window_lines: usize,
++    /// Lines shorter than this after normalising are ignored.
++    pub min_line_len: usize,
++    /// Identical lines in a row that make a repeat.
++    pub repeat_single: usize,
++    /// Back-to-back repeats of a block of two or more lines that make a cycle.
++    pub repeat_cycle: usize,
++    /// The longest block a cycle may have.
++    pub max_period: usize,
++    /// The same error line this many times in the window makes an error loop.
++    pub repeat_error: usize,
++    /// Seconds between two checks of the log.
++    pub check_every_s: u64,
++    /// Bytes read from the end of the log per check.
++    pub tail_bytes: usize,
++}
++
++impl Default for LoopGuardCfg {
++    fn default() -> Self {
++        LoopGuardCfg {
++            enabled: false,
++            action: "log".into(),
++            window_lines: 600,
++            min_line_len: 14,
++            repeat_single: 12,
++            repeat_cycle: 6,
++            max_period: 6,
++            repeat_error: 8,
++            check_every_s: 120,
++            tail_bytes: 262_144,
++        }
++    }
+ }
+ 
+ /// `[reliability.heartbeat]`: how old each heartbeat may be before it is stale.
+@@ -581,6 +628,7 @@
+             lane_idle_days: 3,
+             external_usage_pct: 5.0,
+             session_lost_after: "30m".into(),
++            loop_guard: LoopGuardCfg::default(),
+         }
+     }
+ }
+diff -ruN -x target -x .git base/crates/kads-core/src/config/repo.rs work/crates/kads-core/src/config/repo.rs
+--- base/crates/kads-core/src/config/repo.rs	2026-11-17 02:24:08.102274295 +0000
++++ work/crates/kads-core/src/config/repo.rs	2026-11-17 02:34:42.091982678 +0000
+@@ -38,6 +38,30 @@
+     /// commands, limits). `report_dir` is filled from `[report]` unless this table sets it.
+     #[serde(default)]
+     pub prompt_vars: BTreeMap<String, String>,
++    /// `[scope_guard]`: the scope check on a bug-fix patch (PY scope_guard.py, D-68). Absent or
++    /// `enabled = false` adds no check row.
++    #[serde(default)]
++    pub scope_guard: ScopeGuardCfg,
++}
++
++/// `[scope_guard]`: a bug-fix patch that changes product files outside the finding's neighbourhood
++/// (same directory, header or implementation sibling, matching test, CMakeLists, or named in the
++/// report), or more product lines than `max_product_lines`, gets one pre-submit row. `fail = false`
++/// shows it as WARN; `fail = true` makes it FAIL, which sends the work back once.
++#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
++#[serde(deny_unknown_fields, default)]
++pub struct ScopeGuardCfg {
++    pub enabled: bool,
++    pub fail: bool,
++    /// Changed product lines (added plus deleted) before the row notes a large patch. The instance
++    /// keeps it equal to `[prompt_vars].scope_max_product_lines`.
++    pub max_product_lines: u64,
++}
++
++impl Default for ScopeGuardCfg {
++    fn default() -> Self {
++        ScopeGuardCfg { enabled: false, fail: false, max_product_lines: 200 }
++    }
+ }
+ 
+ #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+diff -ruN -x target -x .git base/crates/kads-core/src/config/validate.rs work/crates/kads-core/src/config/validate.rs
+--- base/crates/kads-core/src/config/validate.rs	2026-11-17 02:29:18.845520633 +0000
++++ work/crates/kads-core/src/config/validate.rs	2026-11-17 02:34:45.546798572 +0000
+@@ -724,6 +724,30 @@
+                 self.err(POLICY, &kv(key, text), format!("reliability.{key}: {e}"));
+             }
+         }
++        let lg = &rel.loop_guard;
++        if lg.action != "log" && lg.action != "stop" {
++            self.err(
++                POLICY,
++                &kv("action", &lg.action),
++                "reliability.loop_guard.action must be \"log\" or \"stop\"".to_string(),
++            );
++        }
++        for (key, value) in [
++            ("window_lines", lg.window_lines),
++            ("repeat_single", lg.repeat_single),
++            ("repeat_cycle", lg.repeat_cycle),
++            ("max_period", lg.max_period),
++            ("repeat_error", lg.repeat_error),
++            ("tail_bytes", lg.tail_bytes),
++        ] {
++            if value == 0 {
++                self.err(
++                    POLICY,
++                    &kv(key, "0"),
++                    format!("reliability.loop_guard.{key} must be at least 1"),
++                );
++            }
++        }
+         if let Err(e) = Regex::new(&f.review.evidence_regex) {
+             self.err(
+                 POLICY,
+@@ -1878,6 +1902,14 @@
+     }
+ 
+     #[test]
++    fn loop_guard_action_and_counts_must_be_sane() {
++        let policy = "[reliability.loop_guard]\naction = \"kill\"\nrepeat_cycle = 0\n".to_string();
++        let errs = errors(&[("policy.toml", &policy)]);
++        assert_error(&errs, "policy.toml", "reliability.loop_guard.action");
++        assert_error(&errs, "policy.toml", "reliability.loop_guard.repeat_cycle");
++    }
++
++    #[test]
+     fn policy_with_unknown_root_is_an_error() {
+         let policy = POLICY.replace("'time.hour >= 22'", "'foo.bar'");
+         let errs = errors(&[("policy.toml", &policy)]);
+diff -ruN -x target -x .git base/crates/kads-job/src/agent_run/supervise.rs work/crates/kads-job/src/agent_run/supervise.rs
+--- base/crates/kads-job/src/agent_run/supervise.rs	2026-11-17 02:24:08.105279284 +0000
++++ work/crates/kads-job/src/agent_run/supervise.rs	2026-11-17 02:35:24.368165673 +0000
+@@ -258,6 +258,7 @@
+                     Some("missed heartbeat")
+                 }
+                 Outcome::Killed { reason: StopReason::ContextCap { .. } } => Some("compaction"),
++                Outcome::Killed { reason: StopReason::LoopDetected { .. } } => Some("loop detected"),
+                 _ => None,
+             };
+             if stopped.is_none() && !result.outcome.counts_as_attempt() {
+diff -ruN -x target -x .git base/crates/kads-job/src/agent_run.rs work/crates/kads-job/src/agent_run.rs
+--- base/crates/kads-job/src/agent_run.rs	2026-11-17 02:19:27.874498226 +0000
++++ work/crates/kads-job/src/agent_run.rs	2026-11-17 02:36:30.310717076 +0000
+@@ -42,6 +42,7 @@
+ use crate::dossier::{self, track_prompt_changes, RunWriter};
+ use crate::ledger::{self, Gate, LedgerKind};
+ use crate::pipeline::{self, Target};
++use crate::scope_guard;
+ use crate::review::{self, BlockingEntry};
+ use crate::run::{
+     branch_for, detail_of, ensure_worktree, fix_base, git_as, head, minutes_between, notes_of, porcelain, reload,
+@@ -683,6 +684,7 @@
+                 external_command: &cfg.repo.commands.submit_check,
+                 run_dir: &writer.dir,
+                 timeout: std::time::Duration::from_secs(cfg.repo.negctl.timeout_s),
++                scope: scope_guard::scope_for(&cfg.repo.scope_guard, unit.kind, &unit.data),
+             });
+             lines.extend(failures(&items).iter().map(|i| format!("- {}: {}", i.label, i.detail)));
+         }
+diff -ruN -x target -x .git base/crates/kads-job/src/check_run.rs work/crates/kads-job/src/check_run.rs
+--- base/crates/kads-job/src/check_run.rs	2026-11-16 22:49:27.135699063 +0000
++++ work/crates/kads-job/src/check_run.rs	2026-11-17 02:36:28.207661751 +0000
+@@ -28,6 +28,7 @@
+ use crate::decide;
+ use crate::dossier::{self, RunWriter};
+ use crate::pipeline;
++use crate::scope_guard;
+ use crate::run::{fix_base, reload, set_data, worktree_path};
+ 
+ /// Checks one supervisor cycle runs at most.
+@@ -219,6 +220,7 @@
+         external_command: &cfg.repo.commands.submit_check,
+         run_dir,
+         timeout: Duration::from_secs(cfg.repo.negctl.timeout_s),
++        scope: scope_guard::scope_for(&cfg.repo.scope_guard, unit.kind, &unit.data),
+     });
+     let bad: Vec<String> = failures(&items).iter().map(|i| format!("- {}: {}", i.label, i.detail)).collect();
+     Verdict {
+diff -ruN -x target -x .git base/crates/kads-job/src/checks.rs work/crates/kads-job/src/checks.rs
+--- base/crates/kads-job/src/checks.rs	2026-11-17 02:05:29.370307999 +0000
++++ work/crates/kads-job/src/checks.rs	2026-11-17 02:36:25.889658515 +0000
+@@ -4,6 +4,7 @@
+ //! kills the whole group. Timeouts are never treated as red (area 08 P11).
+ 
+ use crate::glob::any_match;
++use crate::scope_guard::{self, ScopeInput};
+ use anyhow::{bail, Context, Result};
+ use kads_core::config::repo::NegctlCfg;
+ use kads_core::model::UnitKind;
+@@ -563,6 +564,8 @@
+     pub external_command: &'a str,
+     pub run_dir: &'a Path,
+     pub timeout: Duration,
++    /// The scope guard (D-68): `None` when `[scope_guard]` is off or the unit is a feature.
++    pub scope: Option<ScopeInput<'a>>,
+ }
+ 
+ fn verdict_words(kind: UnitKind) -> &'static [&'static str] {
+@@ -621,10 +624,12 @@
+     let report: PathBuf = wt.join(inp.report_dir).join(format!("cluster-{}.md", inp.unit_id));
+     let allowed = verdict_words(inp.kind);
+     let mut verdict: Option<&'static str> = None;
++    let mut report_text = String::new();
+     match fs::read_to_string(&report) {
+         Err(_) => items.push(item(Level::Fail, "report", format!("missing {}", report.display()))),
+         Ok(text) => {
+             items.push(item(Level::Pass, "report", report.display().to_string()));
++            report_text.clone_from(&text);
+             let head: Vec<&str> = text.lines().take(6).collect();
+             verdict = find_verdict(&head.join("\n"), allowed);
+             match verdict {
+@@ -665,6 +670,30 @@
+         Err(e) => items.push(item(Level::Fail, "tests", format!("git diff failed: {e}"))),
+     }
+ 
++    // Scope guard (PY scope_guard.py, D-68): one row, only when it has something to say.
++    if let Some(scope) = &inp.scope {
++        let range = format!("{}..HEAD", inp.base);
++        let numstat = git(wt, &["diff", "--numstat", range.as_str()]);
++        match (changed_files(wt, inp.base), numstat) {
++            (Ok(changed), Ok(numstat)) => {
++                if let Some((level, detail)) = scope_guard::evaluate(
++                    scope.cfg,
++                    &scope.finding,
++                    &changed,
++                    &numstat,
++                    &report_text,
++                    inp.product_globs,
++                    inp.not_product_globs,
++                ) {
++                    items.push(item(level, "patch stays inside the finding's scope", detail));
++                }
++            }
++            (Err(e), _) | (_, Err(e)) => {
++                items.push(item(Level::Warn, "scope guard", e.to_string().chars().take(120).collect::<String>()));
++            }
++        }
++    }
++
+     // External command.
+     if !inp.external_command.trim().is_empty() {
+         let log = inp.run_dir.join("submit").join("external.log");
+diff -ruN -x target -x .git base/crates/kads-job/src/duet.rs work/crates/kads-job/src/duet.rs
+--- base/crates/kads-job/src/duet.rs	2026-11-17 02:19:27.876221520 +0000
++++ work/crates/kads-job/src/duet.rs	2026-11-17 02:35:24.367315003 +0000
+@@ -1060,7 +1060,8 @@
+             reason:
+                 StopReason::ContextCap { .. }
+                 | StopReason::RequestCap { .. }
+-                | StopReason::CostCap { .. },
++                | StopReason::CostCap { .. }
++                | StopReason::LoopDetected { .. },
+         } => Ok(()),
+         other => Err(Halt::Stop(other.clone())),
+     }
+diff -ruN -x target -x .git base/crates/kads-job/src/lib.rs work/crates/kads-job/src/lib.rs
+--- base/crates/kads-job/src/lib.rs	2026-11-17 00:40:09.201491445 +0000
++++ work/crates/kads-job/src/lib.rs	2026-11-17 02:36:18.021375725 +0000
+@@ -16,6 +16,7 @@
+ pub mod review;
+ pub mod review_job;
+ pub mod run;
++pub mod scope_guard;
+ pub mod status;
+ pub mod subagent;
+ pub mod task_card;
+diff -ruN -x target -x .git base/crates/kads-job/src/run.rs work/crates/kads-job/src/run.rs
+--- base/crates/kads-job/src/run.rs	2026-11-17 02:19:27.877255020 +0000
++++ work/crates/kads-job/src/run.rs	2026-11-17 02:36:28.207269042 +0000
+@@ -26,6 +26,7 @@
+ use crate::brief;
+ use crate::checks::{self, failures, git, Negctl, SubmitInput};
+ use crate::escalate;
++use crate::scope_guard;
+ use crate::ledger::{self, Gate, LedgerKind};
+ use crate::status;
+ 
+@@ -524,6 +525,7 @@
+             external_command: &cfg.repo.commands.submit_check,
+             run_dir: &run_dir,
+             timeout: Duration::from_secs(cfg.repo.negctl.timeout_s),
++            scope: scope_guard::scope_for(&cfg.repo.scope_guard, unit.kind, &unit.data),
+         });
+         let fails = failures(&items);
+         if !fails.is_empty() {
+@@ -706,6 +708,7 @@
+                     | StopReason::ContextCap { .. }
+                     | StopReason::RequestCap { .. }
+                     | StopReason::CostCap { .. }
++                    | StopReason::LoopDetected { .. }
+             ) =>
+         {
+             rest_model(store, u.model, provider_rest, &format!("{reason:?}"), now)?;
+diff -ruN -x target -x .git base/crates/kads-job/src/scope_guard.rs work/crates/kads-job/src/scope_guard.rs
+--- base/crates/kads-job/src/scope_guard.rs	1970-01-01 01:00:00.000000000 +0100
++++ work/crates/kads-job/src/scope_guard.rs	2026-11-17 02:36:18.005682221 +0000
+@@ -0,0 +1,196 @@
++//! Scope guard for a bug-fix patch (PY `qwen/scope_guard.py`, D-68).
++//!
++//! Reviewers send work back as out-of-scope when a fix changes behaviour outside its finding, and each
++//! bounce costs a rework round. This check reads the file list and the diff stat of the unit's branch
++//! and adds one pre-submit row when product files are outside the finding's neighbourhood or the patch
++//! is large.
++//!
++//! A changed product file (`[negctl].product_globs`, minus `not_product_globs`) is in scope when it is
++//! - a file named by the finding (`resolved_path` or `file`, or a batch companion's), or sits in the
++//!   same directory as one,
++//! - the header or implementation sibling of one (same stem, `Test`/`Tests` suffix ignored),
++//! - named in the fixer's report (a path ending in a source or build extension),
++//! - a `CMakeLists.txt`.
++//!
++//! Feature units are never checked. Off unless `[scope_guard].enabled`.
++
++use std::collections::HashSet;
++use std::path::{Component, Path};
++use std::sync::OnceLock;
++
++use crate::checks::Level;
++use crate::glob::any_match;
++use kads_core::config::repo::ScopeGuardCfg;
++use kads_core::model::UnitKind;
++use regex::Regex;
++use serde_json::Value;
++
++/// What `checks::submit_check` needs to run the guard: the config and the finding's files.
++#[derive(Debug, Clone)]
++pub struct ScopeInput<'a> {
++    pub cfg: &'a ScopeGuardCfg,
++    pub finding: Vec<String>,
++}
++
++/// The scope input for a unit, or `None` when the guard is off, the unit is a feature, or the unit
++/// names no file.
++pub fn scope_for<'a>(cfg: &'a ScopeGuardCfg, kind: UnitKind, data: &Value) -> Option<ScopeInput<'a>> {
++    if !cfg.enabled || kind == UnitKind::Feature {
++        return None;
++    }
++    let finding = finding_files(data);
++    (!finding.is_empty()).then_some(ScopeInput { cfg, finding })
++}
++
++/// The files a unit's finding names: `resolved_path` (else `file`) of the unit and of each `batch`
++/// companion, in that order.
++pub fn finding_files(data: &Value) -> Vec<String> {
++    let mut out = Vec::new();
++    let own = std::iter::once(data);
++    let batch = data.get("batch").and_then(Value::as_array).into_iter().flatten();
++    for item in own.chain(batch) {
++        let path = ["resolved_path", "file"]
++            .iter()
++            .filter_map(|k| item.get(*k).and_then(Value::as_str))
++            .map(str::trim)
++            .find(|s| !s.is_empty());
++        if let Some(p) = path {
++            out.push(normal_path(p));
++        }
++    }
++    out
++}
++
++struct Patterns {
++    path_in_text: Regex,
++}
++
++fn patterns() -> &'static Patterns {
++    static P: OnceLock<Patterns> = OnceLock::new();
++    P.get_or_init(|| Patterns {
++        path_in_text: Regex::new(r"[\w./+-]+\.(?:cpp|h|hpp|cc|c|txt|cmake|py|lua)\b").expect("path"),
++    })
++}
++
++/// A repo-relative path with `.` components dropped (`./src/x.cpp` becomes `src/x.cpp`).
++fn normal_path(p: &str) -> String {
++    Path::new(p)
++        .components()
++        .filter_map(|c| match c {
++            Component::Normal(s) => Some(s.to_string_lossy().into_owned()),
++            _ => None,
++        })
++        .collect::<Vec<_>>()
++        .join("/")
++}
++
++fn dir_of(p: &str) -> String {
++    Path::new(p).parent().map(|d| d.to_string_lossy().into_owned()).unwrap_or_default()
++}
++
++fn name_of(p: &str) -> String {
++    Path::new(p).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
++}
++
++/// The file stem with a trailing `Test` or `Tests` removed (`MixerTests` becomes `Mixer`).
++fn stem(p: &str) -> String {
++    let s = Path::new(p).file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
++    if let Some(x) = s.strip_suffix("Tests") {
++        x.to_string()
++    } else if let Some(x) = s.strip_suffix("Test") {
++        x.to_string()
++    } else {
++        s
++    }
++}
++
++fn is_product(path: &str, product: &[String], not_product: &[String]) -> bool {
++    any_match(product, path) && !any_match(not_product, path)
++}
++
++/// The changed product files outside the finding's neighbourhood and not named in the report.
++pub fn out_of_scope(
++    changed: &[String],
++    finding: &[String],
++    report: &str,
++    product: &[String],
++    not_product: &[String],
++) -> Vec<String> {
++    let named: Vec<String> = patterns()
++        .path_in_text
++        .find_iter(report)
++        .map(|m| normal_path(m.as_str()))
++        .collect();
++    let dirs: HashSet<String> = finding.iter().map(|f| dir_of(f)).collect();
++    let stems: HashSet<String> = finding.iter().map(|f| stem(f)).collect();
++    let mut out = Vec::new();
++    for f in changed {
++        if !is_product(f, product, not_product) {
++            continue;
++        }
++        if finding.contains(f) || dirs.contains(&dir_of(f)) || stems.contains(&stem(f)) || name_of(f) == "CMakeLists.txt" {
++            continue;
++        }
++        let is_named = named.contains(f)
++            || named
++                .iter()
++                .any(|n| n.contains('/') && (f.ends_with(&format!("/{n}")) || n.ends_with(&format!("/{f}"))));
++        if is_named {
++            continue;
++        }
++        out.push(f.clone());
++    }
++    out
++}
++
++/// Added plus deleted lines of the product files in a `git diff --numstat` output. Binary rows
++/// (`-`) count nothing.
++pub fn product_lines(numstat: &str, product: &[String], not_product: &[String]) -> u64 {
++    let mut total = 0u64;
++    for line in numstat.lines() {
++        let parts: Vec<&str> = line.split('\t').collect();
++        if parts.len() != 3 || !is_product(parts[2], product, not_product) {
++            continue;
++        }
++        if let (Ok(added), Ok(deleted)) = (parts[0].parse::<u64>(), parts[1].parse::<u64>()) {
++            total += added + deleted;
++        }
++    }
++    total
++}
++
++/// `None` when there is nothing to say, else the row's level (WARN, or FAIL in fail mode) and detail.
++pub fn evaluate(
++    cfg: &ScopeGuardCfg,
++    finding: &[String],
++    changed: &[String],
++    numstat: &str,
++    report: &str,
++    product: &[String],
++    not_product: &[String],
++) -> Option<(Level, String)> {
++    if !cfg.enabled || finding.is_empty() {
++        return None;
++    }
++    let bad = out_of_scope(changed, finding, report, product, not_product);
++    let lines = product_lines(numstat, product, not_product);
++    let mut notes = Vec::new();
++    if !bad.is_empty() {
++        let shown = bad.iter().take(5).cloned().collect::<Vec<_>>().join(", ");
++        let more = if bad.len() > 5 { " ..." } else { "" };
++        notes.push(format!(
++            "product files outside the finding's neighbourhood and not named in the report: {shown}{more} - say in the report why each must change, or revert it (reviewers reject unexplained scope growth)"
++        ));
++    }
++    if lines > cfg.max_product_lines {
++        notes.push(format!(
++            "{lines} product lines changed (limit {}): is this one fix, or should part of it be a separate issue?",
++            cfg.max_product_lines
++        ));
++    }
++    if notes.is_empty() {
++        return None;
++    }
++    let level = if cfg.fail { Level::Fail } else { Level::Warn };
++    Some((level, notes.join("; ")))
++}
+diff -ruN -x target -x .git base/crates/kads-job/tests/checks.rs work/crates/kads-job/tests/checks.rs
+--- base/crates/kads-job/tests/checks.rs	2026-11-16 17:58:42.084353427 +0000
++++ work/crates/kads-job/tests/checks.rs	2026-11-17 02:36:25.895340281 +0000
+@@ -315,6 +315,7 @@
+         external_command: external,
+         run_dir,
+         timeout: Duration::from_secs(30),
++        scope: None,
+     }
+ }
+ 
+diff -ruN -x target -x .git base/crates/kads-job/tests/scope_guard.rs work/crates/kads-job/tests/scope_guard.rs
+--- base/crates/kads-job/tests/scope_guard.rs	1970-01-01 01:00:00.000000000 +0100
++++ work/crates/kads-job/tests/scope_guard.rs	2026-11-17 02:38:25.497647310 +0000
+@@ -0,0 +1,156 @@
++//! Scope guard (D-68). Test names and inputs follow PY `qwen/test_scope_guard.py`. The pure cases call
++//! the functions; the last case runs `checks::submit_check` on a temporary git repository.
++
++use std::fs;
++use std::path::Path;
++use std::process::Command;
++
++use kads_core::config::repo::{NegctlCfg, ScopeGuardCfg};
++use kads_core::model::UnitKind;
++use kads_job::checks::{self, Level, SubmitInput};
++use kads_job::scope_guard::{self as G, ScopeInput};
++use serde_json::json;
++use tempfile::TempDir;
++
++const LABEL: &str = "patch stays inside the finding's scope";
++
++fn on() -> ScopeGuardCfg {
++    ScopeGuardCfg { enabled: true, fail: false, max_product_lines: 200 }
++}
++
++fn product() -> Vec<String> {
++    vec!["src/**".into(), "include/**".into(), "plugins/**".into()]
++}
++
++fn not_product() -> Vec<String> {
++    NegctlCfg::default().not_product_globs.into_iter().chain(["tests/**".to_string()]).collect()
++}
++
++fn item() -> serde_json::Value {
++    json!({"cluster": "9", "file": "src/core/Mixer.cpp", "batch": [{"cluster": "10", "file": "src/core/Track.cpp"}]})
++}
++
++fn strings(v: &[&str]) -> Vec<String> {
++    v.iter().map(|s| s.to_string()).collect()
++}
++
++#[test]
++fn test_off_or_no_finding_file_says_nothing() {
++    let finding = G::finding_files(&item());
++    let changed = strings(&["src/gui/X.cpp"]);
++    let off = ScopeGuardCfg { enabled: false, ..on() };
++    assert!(G::evaluate(&off, &finding, &changed, "", "", &product(), &not_product()).is_none());
++    let no_file = G::finding_files(&json!({"cluster": "1"}));
++    assert!(G::evaluate(&on(), &no_file, &changed, "", "", &product(), &not_product()).is_none());
++    assert!(G::scope_for(&off, UnitKind::Bug, &item()).is_none());
++}
++
++#[test]
++fn test_neighbourhood_is_in_scope() {
++    let changed = strings(&[
++        "src/core/Mixer.cpp",
++        "src/core/Other.cpp",
++        "include/Mixer.h",
++        "tests/src/core/MixerTest.cpp",
++        "src/core/CMakeLists.txt",
++        "docs/qwen-fixes-2026-10/cluster-9.md",
++        "include/Track.h",
++    ]);
++    let finding = G::finding_files(&item());
++    assert!(G::out_of_scope(&changed, &finding, "", &product(), &not_product()).is_empty());
++}
++
++#[test]
++fn test_wandering_patch_is_listed() {
++    let changed = strings(&["src/core/Mixer.cpp", "src/gui/MixerView.cpp", "plugins/Wasm/Host.cpp", "tests/src/core/MixerTest.cpp"]);
++    let finding = G::finding_files(&item());
++    assert_eq!(
++        G::out_of_scope(&changed, &finding, "", &product(), &not_product()),
++        strings(&["src/gui/MixerView.cpp", "plugins/Wasm/Host.cpp"])
++    );
++}
++
++#[test]
++fn test_files_named_in_the_report_are_allowed() {
++    let report = "Also changed `src/gui/MixerView.cpp` because the label caches the old value.";
++    let finding = G::finding_files(&item());
++    let changed = strings(&["src/gui/MixerView.cpp"]);
++    assert!(G::out_of_scope(&changed, &finding, report, &product(), &not_product()).is_empty());
++}
++
++#[test]
++fn test_large_patch() {
++    let numstat = "150\t60\tsrc/core/Mixer.cpp\n300\t0\ttests/src/core/MixerTest.cpp\n-\t-\tdata/x.png\n";
++    assert_eq!(G::product_lines(numstat, &product(), &not_product()), 210);
++    let finding = G::finding_files(&item());
++    let (level, detail) = G::evaluate(&on(), &finding, &strings(&["src/core/Mixer.cpp"]), numstat, "", &product(), &not_product())
++        .expect("a verdict");
++    assert_eq!(level, Level::Warn);
++    assert!(detail.contains("210 product lines"), "{detail}");
++}
++
++#[test]
++fn test_fail_mode() {
++    let finding = G::finding_files(&item());
++    let fail = ScopeGuardCfg { fail: true, ..on() };
++    let (level, _) = G::evaluate(&fail, &finding, &strings(&["src/gui/MixerView.cpp"]), "", "", &product(), &not_product())
++        .expect("a verdict");
++    assert_eq!(level, Level::Fail);
++}
++
++fn git(wt: &Path, args: &[&str]) {
++    let out = Command::new("git").args(args).current_dir(wt).output().expect("git");
++    assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
++}
++
++#[test]
++fn test_row_appears_in_the_pre_submit_check_only_when_enabled() {
++    let dir = TempDir::new().unwrap();
++    let wt = dir.path().join("wt");
++    fs::create_dir_all(&wt).unwrap();
++    git(&wt, &["init", "-q", "-b", "base"]);
++    git(&wt, &["config", "user.email", "t@example.invalid"]);
++    git(&wt, &["config", "user.name", "T"]);
++    git(&wt, &["config", "commit.gpgsign", "false"]);
++    fs::write(wt.join("README.md"), "x\n").unwrap();
++    git(&wt, &["add", "-A"]);
++    git(&wt, &["commit", "-qm", "init"]);
++    git(&wt, &["switch", "-q", "-c", "fix"]);
++    for f in ["src/core/Mixer.cpp", "src/gui/Wandering.cpp"] {
++        fs::create_dir_all(wt.join(f).parent().unwrap()).unwrap();
++        fs::write(wt.join(f), "int x;\n").unwrap();
++    }
++    git(&wt, &["add", "-A"]);
++    git(&wt, &["commit", "-qm", "fix"]);
++
++    let run_dir = dir.path().join("run");
++    let product = product();
++    let not_product = not_product();
++    let test_globs = vec!["tests/**".to_string()];
++    let finding = G::finding_files(&item());
++    let off = ScopeGuardCfg { enabled: false, ..on() };
++    let cfg = on();
++    let input = |scope| SubmitInput {
++        wt: &wt,
++        base: "base",
++        unit_id: "9",
++        kind: UnitKind::Bug,
++        report_dir: "docs/qwen-fixes-2026-10",
++        test_globs: &test_globs,
++        product_globs: &product,
++        not_product_globs: &not_product,
++        external_command: "",
++        run_dir: &run_dir,
++        timeout: std::time::Duration::from_secs(30),
++        scope,
++    };
++
++    let items = checks::submit_check(&input(G::scope_for(&off, UnitKind::Bug, &item())));
++    assert!(items.iter().all(|i| i.label != LABEL), "no row when the guard is off");
++
++    let items = checks::submit_check(&input(Some(ScopeInput { cfg: &cfg, finding: finding.clone() })));
++    let row = items.iter().find(|i| i.label == LABEL).expect("scope row");
++    assert_eq!(row.level, Level::Warn);
++    assert!(row.detail.contains("src/gui/Wandering.cpp"), "{}", row.detail);
++    assert!(checks::failures(&items).iter().all(|i| i.label != LABEL), "WARN must not block the submit");
++}
+diff -ruN -x target -x .git base/instances/zene/policy.toml work/instances/zene/policy.toml
+--- base/instances/zene/policy.toml	2026-11-17 02:28:05.330548813 +0000
++++ work/instances/zene/policy.toml	2026-11-17 02:37:18.094010654 +0000
+@@ -241,3 +241,12 @@
+ accept = "24h"
+ train = "72h"
+ quota = "30m"
++
++[reliability.loop_guard]
++# Mirrors the Python knob qwen/STUCK-DETECTOR.json (enabled, action "log"), checked 2026-11-17.
++# A running session whose log repeats gets one [kads] line in session.log; "stop" would also end it.
++enabled = true
++action = "log"
++# The other keys keep their Python defaults: window_lines 600, min_line_len 14, repeat_single 12,
++# repeat_cycle 6, max_period 6, repeat_error 8, check_every_s 120, tail_bytes 262144.
++
+diff -ruN -x target -x .git base/instances/zene/repo.toml work/instances/zene/repo.toml
+--- base/instances/zene/repo.toml	2026-11-17 02:24:08.111090063 +0000
++++ work/instances/zene/repo.toml	2026-11-17 02:37:15.232678531 +0000
+@@ -178,6 +178,14 @@
+ # Repair worktrees. Not the train worktree; created by `kads train repair-checkout`.
+ trees_dir = "/home/kruzzzzy/Documents/AI_KOS_PROJECT/projects/zene-studio-program/zene-sol-repairs"
+ 
++[scope_guard]
++# Mirrors the Python knob qwen/SCOPE-GUARD.json (enabled, fail false), checked 2026-11-17.
++# WARN row on a bug-fix patch that wanders; fail = true would send it back once.
++enabled = true
++fail = false
++# Same number as [prompt_vars].scope_max_product_lines below (keep them equal).
++max_product_lines = 200
++
+ [prompt_vars]
+ # Machine and config values the prompts name as `vars.<key>` (D-55). Each value is the path or limit
+ # the legacy Python prompt used; the source is named beside it. `vars.report_dir` is not set here:
+diff -ruN -x target -x .git base/LANE-NOTES.md work/LANE-NOTES.md
+--- base/LANE-NOTES.md	1970-01-01 01:00:00.000000000 +0100
++++ work/LANE-NOTES.md	2026-11-17 02:41:36.422102474 +0000
+@@ -0,0 +1,74 @@
++# Lane g2-stuck: notes for the lead
++
++Packet: port the log-content loop detector (PY `qwen/stuck_detector.py`) and the scope guard (PY
++`qwen/scope_guard.py`), with their tests. Decision D-68 below. No commits, no pushes, no model calls.
++
++## D-68 entry (for WORK/spec/DECISIONS.md; not edited here)
++
++| Decision | Why | Status |
++|---|---|---|
++| D-68 | Log-content loop detector and the scope guard, ported from `qwen/stuck_detector.py` and `qwen/scope_guard.py` (research/code-factories, 2026-10-25). (a) `[reliability.loop_guard]` (kads-core `LoopGuardCfg`; `enabled` false by default; the other keys have the PY defaults). `kads-adapters/src/loop_guard.rs` is the pure detector: normalisation (ANSI, hex, timestamps, whitespace), repeat, cycle and error-loop verdicts, a tail-only read, and `Watch`, which is off when disabled, reads the log at most once per `check_every_s`, and reports once per session. `adapter::run` polls it in its wait loop beside the output-silence watchdog. A verdict appends one `[kads] looks stuck` line to session.log. With `action = "stop"` it also sets `StopReason::LoopDetected`, which counts as an attempt, does not rest the model, and restarts the session in supervise, as a context cap does. (b) `[scope_guard]` (kads-core `ScopeGuardCfg`; off by default) adds one submit-check row, "patch stays inside the finding's scope", only when it has something to say: WARN, or FAIL with `fail = true`. Product files are the `[negctl]` product globs. Feature units are not checked. The helper is `kads-job/src/scope_guard.rs`. (c) The zene instance mirrors both Python knob files, which exist: STUCK-DETECTOR.json (enabled, action "log") and SCOPE-GUARD.json (enabled, fail false). `[scope_guard].max_product_lines` is 200, the same value as `[prompt_vars].scope_max_product_lines`. | Ports Python knobs as KADS config. The PY docstring records a looping session that the silence watchdog never stops, which burned usage for hours. Both features are off unless configured, so behaviour is unchanged when the keys are absent. | proposed (lead to confirm) |
++
++## Files changed (against base/)
++
++- Code: `crates/kads-core/src/config/policy.rs` (LoopGuardCfg, Reliability.loop_guard),
++  `crates/kads-core/src/config/repo.rs` (ScopeGuardCfg, RepoFile.scope_guard),
++  `crates/kads-core/src/config/validate.rs` (action must be log or stop; counts must be at least 1; one test),
++  `crates/kads-adapters/src/loop_guard.rs` (new), `crates/kads-adapters/src/lib.rs`, `crates/kads-adapters/src/types.rs`
++  (StopReason::LoopDetected, counts_as_attempt, Caps.loop_guard), `crates/kads-adapters/src/adapter.rs` (watch hook),
++  `crates/kads-cli/src/runners.rs` (caps take the policy loop_guard),
++  `crates/kads-job/src/scope_guard.rs` (new), `crates/kads-job/src/lib.rs`, `crates/kads-job/src/checks.rs`
++  (SubmitInput.scope, the scope row), `crates/kads-job/src/run.rs`, `crates/kads-job/src/agent_run.rs`,
++  `crates/kads-job/src/check_run.rs` (scope callers), `crates/kads-job/src/duet.rs` (accept list),
++  `crates/kads-job/src/agent_run/supervise.rs` (restart on loop).
++- Tests: `crates/kads-adapters/tests/loop_guard.rs` (new, 11), `crates/kads-job/tests/scope_guard.rs` (new, 7),
++  `crates/kads-job/tests/checks.rs` (one literal gained `scope: None`; no assertion touched).
++- Instance: `instances/zene/policy.toml` (`[reliability.loop_guard]` enabled, action log), `instances/zene/repo.toml` (`[scope_guard]` enabled, fail false, max_product_lines 200).
++- Docs: `CONFIG.md` (rows for `[scope_guard]` and `[reliability.loop_guard]`), `spec/TEST-PORT.md` (18 rows), `spec/TRACEABILITY.md` (F-141, F-146 rows).
++- Not touched: `spec/DECISIONS.md`, `spec/parity/`, all `base/`, other lanes.
++
++## Tests added (names match the PY test names)
++
++kads-adapters/tests/loop_guard.rs: test_progress_is_not_stuck, test_same_line_repeated_is_flagged,
++test_timestamps_and_hashes_do_not_hide_a_loop, test_two_step_ping_pong, test_repeated_error_between_other_work,
++test_short_lines_are_ignored, test_short_loop_below_threshold_is_fine, test_check_log_reads_only_the_tail,
++test_off_without_knob, test_watch_reports_once_and_respects_interval,
++test_run_session_stops_a_looping_session_only_when_action_is_stop (runs a real session through adapter::run with a shell script).
++
++kads-job/tests/scope_guard.rs: test_off_or_no_finding_file_says_nothing, test_neighbourhood_is_in_scope,
++test_wandering_patch_is_listed, test_files_named_in_the_report_are_allowed, test_large_patch, test_fail_mode,
++test_row_appears_in_the_pre_submit_check_only_when_enabled (runs checks::submit_check on a temp git repo).
++
++kads-core config/validate.rs: loop_guard_action_and_counts_must_be_sane (new, not a PY port).
++
++## TEST-PORT count deltas (rows only; no count or summary line changed)
++
++- qwen/test_stuck_detector.py: 11 rows GAP -> COVERED.
++- qwen/test_scope_guard.py: 7 rows GAP -> COVERED.
++- Stale summary text the lead should update (not changed, per LANE-RULES): TEST-PORT line 110 `stuck_detector.py (11: 0/0/0/0/11)`
++  and line 149 `scope_guard.py (7: 0/0/0/0/7)`; the "Covers" paragraphs of both sections (they still say content detection
++  and the scope row are not built); the bottom GAP index lines 730-731 (`[GAP] test_scope_guard.py::all 7 tests`,
++  `[GAP] test_stuck_detector.py::all 11 tests`).
++- TRACEABILITY summary line 289 (MUST rows DEFERRED, 28) still lists F-141; it is now 27.
++
++## Commands and exit codes (from WORK)
++
++- `cargo build --workspace --all-targets` (after the edits): EXIT=0 (target/w-build2.out), no warnings.
++- `cargo test -p kads-adapters --test loop_guard`: EXIT=0, 11 passed (target/w-lg.out).
++- `cargo test -p kads-job --test scope_guard`: EXIT=0, 7 passed (target/w-sg.out).
++- An earlier `cargo test --workspace` (without --no-fail-fast, log since overwritten) stopped at kads-mcp with the known lane-only failure, so the rest of the workspace did not run in that pass.
++- `cargo test --workspace --no-fail-fast`: EXIT=101, target/w-test-all.out. Summed "test result:" lines: **1231 passed, 1 failed**. The one failure is `kads-mcp` `socket_round_trip_handshake_then_messages`: "path must be shorter than SUN_LEN" (the known lane-only failure; not fixed). 1231 + 1 = 1232 total: the lane-start 1213 plus 19 new tests. The lane-start 1213 is consistent with 1212 passing plus the same known failure.
++- `cargo test -p kads-cli --test parity`: EXIT=0, 2 passed (target/w-parity.out). `spec/parity/` unchanged.
++- `cargo clippy --workspace --all-targets -- -D warnings`: EXIT=0 (target/w-clippy.out). One earlier lint in the new test was fixed before this run.
++- Shadow config check: `S=target/tmp/shadow-<ts>; cp -r instances/zene $S; ./target/debug/kads --home $S config check` -> `config ok (d241858619b7)`, EXIT=0. It also prints lane/tier coverage warnings. I did not compare those with base.
++
++## Open points for the lead
++
++1. Stop routing: a stop is `Killed { LoopDetected }`, counted as an attempt and restarted in supervise. This mirrors ContextCap. PY says a stop "counts as a normal attempt" but does not say what replaces the session. Check the restart choice in supervise.rs. No test covers the supervise branch.
++2. WARN rows do not reach the implementer. `run.rs` and `agent_run.rs` build the bounce text from `failures()` only, so with `fail = false` the scope row is in the stored result JSON but not in the bounce. PY's render text showed WARN rows too. This is the same as the other WARN rows. Changing it is a behaviour decision for the lead.
++3. The scope product test uses the `[negctl]` product globs, not PY's hard-coded `src/ include/ plugins/` prefixes. The zene globs are equivalent (`src/**`, `include/**`, `plugins/**`).
++4. Rule, as specified: "reports once per interval" was implemented as PY does. The verdict is reported once per session, and the log is read at most once per `check_every_s`.
++5. The instance prompt `instances/zene/prompts/misc-scope-guard-notes.md` is a PORT-GAP file that KADS does not render. The detail text comes from Rust (`scope_guard::evaluate`). That file is unchanged.
++6. Not verified: a real session on a live zene run; the loop guard only ran against shell scripts in tests. The scope guard only ran on temp repos, not on a real zene branch. The stop-path restart in supervise is untested.
++7. The loop guard's default `enabled = true` is in the instance only (mirrors PY). The `kads init` example config (`examples/zene`) was not changed, so it stays off.
++8. F-146 is marked DONE with the content rule added. F-141 is marked DONE. The lead should confirm both, since F-141 was a MUST that had been DEFERRED pending an owner decision.
+diff -ruN -x target -x .git base/spec/TEST-PORT.md work/spec/TEST-PORT.md
+--- base/spec/TEST-PORT.md	2026-11-17 02:24:08.112951947 +0000
++++ work/spec/TEST-PORT.md	2026-11-17 02:40:52.219045429 +0000
+@@ -604,13 +604,13 @@
+ 
+ | Python test | Behaviour | Class | Rust test / reason |
+ |---|---|---|---|
+-| test_off_or_no_finding_file_says_nothing | Disabled guard, or an item with no file, yields no verdict | GAP | F-141 DEFERRED; no scope guard |
+-| test_neighbourhood_is_in_scope | Same-dir files, headers, matching tests, CMake and docs are in scope | GAP | F-141 DEFERRED |
+-| test_wandering_patch_is_listed | Files outside the neighbourhood are listed as out of scope | GAP | F-141 DEFERRED |
+-| test_files_named_in_the_report_are_allowed | A file named in the report is allowed | GAP | F-141 DEFERRED |
+-| test_large_patch | More than `max_product_lines` product lines gives WARN with "210 product lines" | GAP | F-141 DEFERRED (the small-fix `product_lines` limit at `review.rs:442` is a different rule) |
+-| test_fail_mode | `fail: true` turns an out-of-scope patch into FAIL | GAP | F-141 DEFERRED |
+-| test_row_appears_in_the_pre_submit_check_only_when_enabled | `submit_check.check` adds a "patch stays inside the finding's scope" WARN row only when the knob is on | GAP | `kads-job/src/checks.rs:437-530` (`submit_check`) has no scope row |
++| test_off_or_no_finding_file_says_nothing | Disabled guard, or an item with no file, yields no verdict | COVERED | kads-job/tests/scope_guard.rs::test_off_or_no_finding_file_says_nothing |
++| test_neighbourhood_is_in_scope | Same-dir files, headers, matching tests, CMake and docs are in scope | COVERED | kads-job/tests/scope_guard.rs::test_neighbourhood_is_in_scope |
++| test_wandering_patch_is_listed | Files outside the neighbourhood are listed as out of scope | COVERED | kads-job/tests/scope_guard.rs::test_wandering_patch_is_listed |
++| test_files_named_in_the_report_are_allowed | A file named in the report is allowed | COVERED | kads-job/tests/scope_guard.rs::test_files_named_in_the_report_are_allowed |
++| test_large_patch | More than `max_product_lines` product lines gives WARN with "210 product lines" | COVERED | kads-job/tests/scope_guard.rs::test_large_patch |
++| test_fail_mode | `fail: true` turns an out-of-scope patch into FAIL | COVERED | kads-job/tests/scope_guard.rs::test_fail_mode |
++| test_row_appears_in_the_pre_submit_check_only_when_enabled | `submit_check.check` adds a "patch stays inside the finding's scope" WARN row only when the knob is on | COVERED | kads-job/tests/scope_guard.rs::test_row_appears_in_the_pre_submit_check_only_when_enabled |
+ 
+ ## qwen/test_sol_efficiency.py
+ Priority area: other:sol-luna-delegation-efficiency
+@@ -631,17 +631,17 @@
+ 
+ | Python test | Behaviour | Class | Rust test / reason |
+ |---|---|---|---|
+-| test_progress_is_not_stuck | 100 distinct build-progress lines are not stuck | GAP | No log-content detector (F-146 note) |
+-| test_same_line_repeated_is_flagged | A line repeated 15 times is a `repeat` verdict | GAP | Same |
+-| test_timestamps_and_hashes_do_not_hide_a_loop | Lines differing only by timestamp/hash are normalised and flagged as repeat | GAP | Same |
+-| test_two_step_ping_pong | A two-line pattern repeated 7 times is a `cycle` ("2-line") | GAP | Same |
+-| test_repeated_error_between_other_work | The same error line recurring between varied lines is an `error-loop` | GAP | Same |
+-| test_short_lines_are_ignored | Very short lines (`}`, `ok`) never trigger | GAP | Same |
+-| test_short_loop_below_threshold_is_fine | Five repeats is below the threshold | GAP | Same |
+-| test_check_log_reads_only_the_tail | `check_log` examines only `tail_bytes` of the log; a missing log gives None | GAP | Same (the silence watchdog reads log mtime, not content: `cli/tests/reliability.rs::a_live_session_that_has_gone_silent_is_warned_once_and_left_to_the_watchdog`) |
+-| test_off_without_knob | Without the knob file `Watch.poll()` is None | GAP | No Watch object |
+-| test_watch_reports_once_and_respects_interval | With the knob on, the first poll reports, a later poll within the same session does not | GAP | No Watch object; the nearest behaviour is the once-per-session silence warning in `reliability.rs` (different trigger) |
+-| test_run_session_stops_a_looping_session_only_when_action_is_stop | `action: stop` kills a looping session (rc 124); `action: log` observes only | GAP | Kill-on-quiet exists (`kads-adapters/tests/runner.rs::quiet_timeout_stalls_and_leaves_no_process_group_behind`) but nothing detects a loop or has a stop/log action switch |
++| test_progress_is_not_stuck | 100 distinct build-progress lines are not stuck | COVERED | kads-adapters/tests/loop_guard.rs::test_progress_is_not_stuck |
++| test_same_line_repeated_is_flagged | A line repeated 15 times is a `repeat` verdict | COVERED | kads-adapters/tests/loop_guard.rs::test_same_line_repeated_is_flagged |
++| test_timestamps_and_hashes_do_not_hide_a_loop | Lines differing only by timestamp/hash are normalised and flagged as repeat | COVERED | kads-adapters/tests/loop_guard.rs::test_timestamps_and_hashes_do_not_hide_a_loop |
++| test_two_step_ping_pong | A two-line pattern repeated 7 times is a `cycle` ("2-line") | COVERED | kads-adapters/tests/loop_guard.rs::test_two_step_ping_pong |
++| test_repeated_error_between_other_work | The same error line recurring between varied lines is an `error-loop` | COVERED | kads-adapters/tests/loop_guard.rs::test_repeated_error_between_other_work |
++| test_short_lines_are_ignored | Very short lines (`}`, `ok`) never trigger | COVERED | kads-adapters/tests/loop_guard.rs::test_short_lines_are_ignored |
++| test_short_loop_below_threshold_is_fine | Five repeats is below the threshold | COVERED | kads-adapters/tests/loop_guard.rs::test_short_loop_below_threshold_is_fine |
++| test_check_log_reads_only_the_tail | `check_log` examines only `tail_bytes` of the log; a missing log gives None | COVERED | kads-adapters/tests/loop_guard.rs::test_check_log_reads_only_the_tail |
++| test_off_without_knob | Without the knob file `Watch.poll()` is None | COVERED | kads-adapters/tests/loop_guard.rs::test_off_without_knob |
++| test_watch_reports_once_and_respects_interval | With the knob on, the first poll reports, a later poll within the same session does not | COVERED | kads-adapters/tests/loop_guard.rs::test_watch_reports_once_and_respects_interval |
++| test_run_session_stops_a_looping_session_only_when_action_is_stop | `action: stop` kills a looping session (rc 124); `action: log` observes only | COVERED | kads-adapters/tests/loop_guard.rs::test_run_session_stops_a_looping_session_only_when_action_is_stop (session runner adapter::run, not qwenfix.run_session) |
+ 
+ ## qwen/test_submit_check.py
+ Priority area: submit-check
+diff -ruN -x target -x .git base/spec/TRACEABILITY.md work/spec/TRACEABILITY.md
+--- base/spec/TRACEABILITY.md	2026-11-17 01:28:16.082260727 +0000
++++ work/spec/TRACEABILITY.md	2026-11-17 02:41:00.020677242 +0000
+@@ -168,12 +168,12 @@
+ | F-138 | Build failure counts as RED | MUST | job/checks.rs | job/tests/checks.rs::build_failure_without_the_change_is_not_red | DROPPED | D-06 fixes negctl: a build failure with the product reverted is BuildFailed, not red (DESIGN section 1). The test asserts the opposite. |
+ | F-139 | Not-judged passes on | MUST | job/checks.rs (not_judged paths); job/run.rs (negctl result routed to QA) | job/tests/checks.rs::not_judged_without_product_change; job/tests/checks.rs::not_judged_when_tests_also_fail_with_the_change_restored | DONE | |
+ | F-140 | Proof reuse | SHOULD | none | none | DEFERRED | Not built. Waits for an owner decision on proof reuse (no DESIGN milestone). |
+-| F-141 | Scope guard | MUST | none | none | DEFERRED | Not built: submit_check does not compare touched files with the finding. Not in DESIGN section 12; needs an owner decision. |
++| F-141 | Scope guard | MUST | kads-job/src/scope_guard.rs (`evaluate`, `out_of_scope`, `product_lines`, `scope_for`); kads-job/src/checks.rs (`submit_check`, scope row); `[scope_guard]` in repo.toml | kads-job/tests/scope_guard.rs::test_neighbourhood_is_in_scope; kads-job/tests/scope_guard.rs::test_wandering_patch_is_listed; kads-job/tests/scope_guard.rs::test_large_patch; kads-job/tests/scope_guard.rs::test_fail_mode; kads-job/tests/scope_guard.rs::test_row_appears_in_the_pre_submit_check_only_when_enabled | DONE | Ported from PY scope_guard.py (D-68). Off unless `[scope_guard].enabled`; one row only when it has something to say (WARN, or FAIL with `fail = true`). Feature units are not checked. The zene instance mirrors the Python knob (enabled, fail false). WARN rows do not block the submit, as with the other WARN rows. |
+ | F-142 | Gates script with new-items rule | MUST | train/gate.rs (compare, row_regex) | train/tests/train.rs::compare_rules; train/tests/train.rs::gate_regression_fails_and_keeps_base | PARTIAL | Regression against the last good run is tested. Scoping to items in touched files is not built. |
+ | F-143 | Gates on previous train | MUST | train/gate.rs; train/train.rs | train/tests/train.rs::gate_regression_fails_and_keeps_base | DONE | |
+ | F-144 | Manifest and registry rules | SHOULD | none (external command only) | none | DEFERRED | Not built. An external check command can run a manifest check, but nothing regenerates registries. |
+ | F-145 | Derived artefact regeneration | SHOULD | none | none | DEFERRED | Not built (see F-212). |
+-| F-146 | Stuck detector | SHOULD | adapt/adapter.rs (watchdogs); cli/reliability.rs (stall rule, D-45) | adapt/tests/runner.rs::quiet_timeout_stalls_and_leaves_no_process_group_behind; cli/tests/reliability.rs::a_live_session_that_has_gone_silent_is_warned_once_and_left_to_the_watchdog; cli/tests/reliability.rs::a_brake_stall_is_recorded_once_notified_once_and_recovers | DONE | Two rules. Output silence: a live session silent for twice its provider's quiet_s is warned once and left to the adapter watchdog, which kills it. Stall: ready work plus a free lane with no session start for stall_after records one event and one notice (D-45). Detection uses scheduler state and output silence, not log content; the stall rule kills nothing. |
++| F-146 | Stuck detector | SHOULD | adapt/adapter.rs (watchdogs, and the log-content hook in the wait loop); adapt/loop_guard.rs (detector, `Watch`); cli/reliability.rs (stall rule, D-45) | adapt/tests/runner.rs::quiet_timeout_stalls_and_leaves_no_process_group_behind; adapt/tests/loop_guard.rs::test_same_line_repeated_is_flagged; adapt/tests/loop_guard.rs::test_two_step_ping_pong; adapt/tests/loop_guard.rs::test_watch_reports_once_and_respects_interval; adapt/tests/loop_guard.rs::test_run_session_stops_a_looping_session_only_when_action_is_stop; cli/tests/reliability.rs::a_live_session_that_has_gone_silent_is_warned_once_and_left_to_the_watchdog; cli/tests/reliability.rs::a_brake_stall_is_recorded_once_notified_once_and_recovers | DONE | Three rules. Output silence: a live session silent for twice its provider's quiet_s is warned once and left to the adapter watchdog, which kills it. Stall: ready work plus a free lane with no session start for stall_after records one event and one notice (D-45); the stall rule kills nothing. Log content (D-68, `[reliability.loop_guard]`, off unless enabled): a repeat, cycle or error loop in the log tail gets one `[kads]` line; `action = "stop"` ends the session as a counted attempt. Differences from PY: the stop is a `Killed` outcome with `LoopDetected` (counts as an attempt, does not rest the model, restarts the session in supervise); a bare `\r` does not end a log line. |
+ | F-147 | Conflict forecast | MAY | train/train.rs (dry run, merge-tree forecast) | train/tests/train.rs::dry_run_forecasts_without_touching_git_or_state; train/tests/train.rs::merge_conflict_puts_second_unit_port_pending | DONE | |
+ | F-148 | Reviewer-diversity check | SHOULD | disp/engine.rs:1109-1117 (review diversity, policy.toml `[review.diversity]`) | disp/tests/gates.rs::review_diversity_excludes_same_family_fixer | DONE | Same family excluded (mode `require`). |
+ | F-149 | Independent reviewer | MUST | job/review_job.rs (fresh session on the worktree, per module header) | job/tests/review_job.rs::accept_commits_the_row_and_exports_the_tsv | PARTIAL | Fresh session by construction. No test asserts the reviewer session id differs from the fixer's. |

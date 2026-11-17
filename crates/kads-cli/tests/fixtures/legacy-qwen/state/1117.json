@@ -1,0 +1,130 @@
+{
+ "cluster": 1117,
+ "round": 1,
+ "title": "Setting crossfader position and side creates two undo steps",
+ "tier": "needs_context",
+ "lane_tree": "/home/kruzzzzy/Documents/AI_KOS_PROJECT/projects/zene-studio-program/zene-bunny-cmds1",
+ "started": "2026-10-24T20:16:01",
+ "worktree": "/home/kruzzzzy/Documents/AI_KOS_PROJECT/projects/zene-studio-program/zene-qwen-1117",
+ "branch": "bugs/qwen-1117",
+ "engine": "luna",
+ "model": "gpt-6-luna",
+ "harness": "codex gpt-6-luna max",
+ "housekeeping": [],
+ "rc": 0,
+ "minutes": 23.0,
+ "head_before": "aac861e62bba78448c3ff14e7077cc7c9712e4f9",
+ "head_after": "1d3261b7aa3a447423945cac561c339265023121",
+ "commits": [
+  "1d3261b7a docs: log cluster 1117 completion checks",
+  "a31c0d2cd docs: align cluster 1117 verdict report",
+  "49159ae31 docs: record new-p21-27 false positive",
+  "572b1c5c7 test: verify cluster 1117 crossfader undo behavior",
+  "ad999259b tests: rederive source manifest for cluster 1117"
+ ],
+ "files": [
+  "docs/qwen-fixes-2026-10/cluster-1117.md",
+  "tests/all-sources.txt",
+  "tests/src/core/MixerToolsTest.cpp"
+ ],
+ "leftovers": false,
+ "qwen_verdict": "ALREADY-FIXED",
+ "finished": "2026-10-24T20:39:05",
+ "batch_verdicts": {
+  "1117": "ALREADY-FIXED",
+  "new-p21-27": "FALSE-POSITIVE"
+ },
+ "batch_size": 2,
+ "negctl": {
+  "ok": null,
+  "detail": "no product change, no changed test, or a dirty tree",
+  "proof_key": "b14d1c76e93a07a3d4194f8b3ea6c97a95c49de8e6697597f6bbd29f4f3dd8fd",
+  "proof_dir": "/home/kruzzzzy/.local/share/zene-bunny-fix/qwen/runs/1117.r1/negctl",
+  "proof_base": "aac861e62bba78448c3ff14e7077cc7c9712e4f9",
+  "artifact_hashes": {}
+ },
+ "kind": "fix",
+ "item": {
+  "cluster": 1117,
+  "members": [
+   1117
+  ],
+  "finding_id": 1117,
+  "lane": "cmds1",
+  "worktree": "/home/kruzzzzy/Documents/AI_KOS_PROJECT/projects/zene-studio-program/zene-bunny-cmds1",
+  "revision": "9e77a018864cf8e2ab85aef56a47efe71a1d3356",
+  "title": "Setting crossfader position and side creates two undo steps",
+  "file": "src/core/ControlCommandsMixerMeters.cpp",
+  "line": 141,
+  "text": "BUG 5: Setting crossfader position and side creates two undo steps\n  where: `src/core/ControlCommandsMixerMeters.cpp:141-150`\n  what: When both arguments are supplied, the handler calls `addUndoStep` separately for the position and channel side, splitting one command across two undo steps.\n  when: Set `position` and a channel's `side`; the first undo reverses only the side and the second reverses only the position.\n  fix: Record both changes in one combined undo step.\n  confidence: high",
+  "original_revision": "e5a603132",
+  "assignments": [
+   {
+    "lane": "cmds1",
+    "batch": "batch-16",
+    "brief": "/home/kruzzzzy/.local/share/zene-bunny-fix/bunny/lanes/cmds1/batches/batch-16.md",
+    "sha256": "6cc56ddfdd6ee6e2a3657f7fb7dfc93fb72dc28578bdcd29e4605d8b70a14cee"
+   }
+  ],
+  "report_evidence": [],
+  "prior_disposition": "likely_open_bug",
+  "difficulty": "needs_context",
+  "context_required": false,
+  "question_version": 2,
+  "conditional_on_realness": true,
+  "resolved_path": "src/core/ControlCommandsMixerMeters.cpp",
+  "answers": {
+   "easy": {
+    "type": "noul",
+    "noul": 0.7297383871057208
+   },
+   "hard": {
+    "type": "noul",
+    "noul": 0.03688583319210333
+   },
+   "context": {
+    "type": "noul",
+    "noul": 0.9000730593022933
+   }
+  },
+  "context_sha256": "afa37ee7887910aadd70668a98ff1128e3a85e03e40008aa2956111482f7024d",
+  "model": "clef-flash:latest",
+  "model_digest": "2aa4d39fd93b09c84236c5721a4a482c9c376ec32028f7a800b192d33adaad45",
+  "clef_tier": "needs_context",
+  "bug_pct": 0.4211,
+  "batch": [
+   {
+    "cluster": "new-p21-27",
+    "title": "mixer.crossfader keeps a raw pointer to a channel model across undo",
+    "file": "src/core/ControlCommandsMixerMeters.cpp",
+    "line": 149,
+    "text": "BUG 2: mixer.crossfader keeps a raw pointer to a channel model across undo\n  where: src/core/ControlCommandsMixerMeters.cpp:149\n  what: addUndoStep stores &channel->m_crossfadeSideModel; if that channel is deleted before undo runs, the step dereferences freed memory\n  when: rename/remove/reorder paths that invalidate the channel before undo\n  fix: journal by persistent channel id and resolve the model at undo/redo time\n  difficulty: hard\n  confidence: medium",
+    "clef_tier": "new:needs_context",
+    "difficulty": "needs_context"
+   }
+  ],
+  "issue_id": "1117"
+ },
+ "qa": {
+  "rc": 0,
+  "minutes": 3.3,
+  "review": "/home/kruzzzzy/.local/share/zene-bunny-fix/qwen/qa/reviews/1117.r1.md",
+  "reviewer": "luna",
+  "reviewer_model": "gpt-6-luna",
+  "left_tree_dirty": false,
+  "moved_head": false,
+  "verdict": "ACCEPT-NOTE",
+  "summary": "Accepted: the 1117 behavior is already provided by per-command checkpoint merging, and its regression test passes; the new-p21-27 raw-pointer claim is false because the pointer is consumed during synchronous snapshot capture and is not retained in journal checkpoints.",
+  "blocking": [],
+  "notes": [
+   "No product code changed, so there were no implementation hunks to reverse for a RED run. The 1117 test passes against the unchanged implementation, consistent with ALREADY-FIXED. The p21 finding was verified by tracing snapshot capture and restore rather than by adding a regression test for a behavior that is absent."
+  ],
+  "rework_instructions": "",
+  "fix_commit": "",
+  "focused_tests": [
+   "MixerToolsTest"
+  ],
+  "fix_summary": ""
+ },
+ "outcome": "accepted"
+}

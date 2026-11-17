@@ -1,0 +1,13 @@
+# LEGACY PROMPT qwen.feature_brief_rework (verbatim copy)
+# source: qwenfix.py:1320-1324
+# builder: feature_brief() local f-string rework (qwenfix.py:1319-1324), called from fix_one qwenfix.py:1692
+# dynamic inputs (python names, as they appear as {placeholders} in the body): rnd, notes
+# output goes to: inlined as {rework} of qwen.feature_brief
+# receiver: fix-loop builder session (Qwen via mcode, OpenCode free models, Claude lane via haiku-exec, or Luna), one fresh session per fix round (feature units, rework rounds)
+# composition: built only when notes is truthy; {notes} is the QA/merge-train/loop text (see report: sources of notes)
+# ---- verbatim body follows ----
+        rework = f"""
+## FIRST: the review of your previous attempt (round {rnd - 1}) asked for changes
+Your earlier commits are already on this branch. Address every point below, on top of them.
+{notes}
+"""

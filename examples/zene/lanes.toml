@@ -1,0 +1,266 @@
+# lanes.toml: the worker lanes. Each [[lane]] is one slot that picks up units (fix or review
+# work) and runs a session for them.
+#
+# Runner: either a single model run, `runner = { model = "claude-opus-5-5", effort = "medium" }`,
+# or a duet, `runner = { pairing = "opus-haiku" }` (lead and worker from pairings.toml).
+# Claude runners need an `account`. `needs` defaults to ram_gb = 3.0 when omitted.
+# Lanes with `role = "fix"` (the default) take fix units; `role = "review"` lanes only review.
+#
+# Legacy tier "sonnet" is written here as "sonnet-high" (the tier name used in tiers.toml).
+
+# 1. sonnet-1: Claude Opus runner for a sonnet-high tier; disabled.
+[[lane]]
+name = "sonnet-1"
+kind = "feature"
+enabled = false
+runner = { model = "claude-opus-5-5", effort = "medium" }
+account = "personal"
+tiers = ["sonnet-high"]
+# holds_slot_in_review: whether a unit that is waiting for review keeps this lane's slot.
+# Set to false on every lane. This was changed after the 2026-11-16 incident, so set it explicitly
+# on each lane rather than relying on the default (false) when reading the file.
+holds_slot_in_review = false
+needs = { ram_gb = 3.0 }
+
+# 2. opus-1: Haiku runner that climbs the difficulty ladder; disabled, work account.
+[[lane]]
+name = "opus-1"
+kind = "feature"
+enabled = false
+runner = { model = "claude-haiku-5-5", effort = "max" }
+account = "work"
+tiers = ["haiku-max", "sonnet-high", "opus-medium", "opus-xhigh"]
+# difficulty_ladder: this lane moves a unit up the tier ladder as attempts fail.
+flags = ["difficulty_ladder"]
+holds_slot_in_review = false
+needs = { ram_gb = 3.0 }
+
+# 3. haiku-bugs: easy bugs on Haiku, capped at 35% of the bug budget; disabled, work account.
+[[lane]]
+name = "haiku-bugs"
+kind = "bug"
+enabled = false
+runner = { model = "claude-haiku-5-5", effort = "max" }
+account = "work"
+tiers = ["bug-easy"]
+# Share of bug work this lane may take (0.0 to 1.0).
+max_pct = 0.35
+note = "bug_role easy"
+holds_slot_in_review = false
+needs = { ram_gb = 3.0 }
+
+# 4. sonnet-2: Haiku runner across all four feature tiers; disabled, personal account.
+[[lane]]
+name = "sonnet-2"
+kind = "feature"
+enabled = false
+runner = { model = "claude-haiku-5-5", effort = "max" }
+account = "personal"
+tiers = ["haiku-max", "sonnet-high", "opus-medium", "opus-xhigh"]
+flags = ["difficulty_ladder"]
+holds_slot_in_review = false
+needs = { ram_gb = 3.0 }
+
+# 5. haiku-bugs-2: easy bugs on Haiku at high effort, up to half the bug budget; disabled.
+[[lane]]
+name = "haiku-bugs-2"
+kind = "bug"
+enabled = false
+runner = { model = "claude-haiku-5-5", effort = "high" }
+account = "personal"
+tiers = ["bug-easy"]
+max_pct = 0.5
+holds_slot_in_review = false
+needs = { ram_gb = 3.0 }
+
+# 6. urgent-1: urgent bugs on Sonnet; disabled.
+[[lane]]
+name = "urgent-1"
+kind = "bug"
+enabled = false
+runner = { model = "claude-sonnet-5-5", effort = "high" }
+account = "personal"
+tiers = ["bug-urgent"]
+holds_slot_in_review = false
+needs = { ram_gb = 3.0 }
+
+# 7. urgent-2: second urgent-bug lane on Sonnet; disabled.
+[[lane]]
+name = "urgent-2"
+kind = "bug"
+enabled = false
+runner = { model = "claude-sonnet-5-5", effort = "high" }
+account = "personal"
+tiers = ["bug-urgent"]
+holds_slot_in_review = false
+needs = { ram_gb = 3.0 }
+
+# 8. haiku-urgent: Haiku takes urgent bugs only (urgent_only); disabled.
+[[lane]]
+name = "haiku-urgent"
+kind = "bug"
+enabled = false
+runner = { model = "claude-haiku-5-5", effort = "high" }
+account = "personal"
+tiers = ["bug-urgent"]
+# urgent_only: only bugs marked urgent go to this lane.
+urgent_only = true
+holds_slot_in_review = false
+needs = { ram_gb = 3.0 }
+
+# 9. sonnet-urgent: Sonnet takes urgent bugs only; disabled.
+[[lane]]
+name = "sonnet-urgent"
+kind = "bug"
+enabled = false
+runner = { model = "claude-sonnet-5-5", effort = "high" }
+account = "personal"
+tiers = ["bug-urgent"]
+urgent_only = true
+holds_slot_in_review = false
+needs = { ram_gb = 3.0 }
+
+# 10. opus-2: Haiku runner across all four feature tiers, work account; disabled.
+[[lane]]
+name = "opus-2"
+kind = "feature"
+enabled = false
+runner = { model = "claude-haiku-5-5", effort = "max" }
+account = "work"
+tiers = ["haiku-max", "sonnet-high", "opus-medium", "opus-xhigh"]
+flags = ["difficulty_ladder"]
+holds_slot_in_review = false
+needs = { ram_gb = 3.0 }
+
+# 11. sonnet-escalated: Sonnet takes normal and hard bugs as the escalation step; disabled.
+[[lane]]
+name = "sonnet-escalated"
+kind = "bug"
+enabled = false
+runner = { model = "claude-sonnet-5-5", effort = "high" }
+account = "personal"
+tiers = ["bug", "bug-hard"]
+note = "bug_role escalation"
+holds_slot_in_review = false
+needs = { ram_gb = 3.0 }
+
+# 12. duet-features: Opus lead with Haiku worker on opus tiers; ENABLED. Terra downtime may fill it with features.
+[[lane]]
+name = "duet-features"
+kind = "feature"
+enabled = true
+runner = { pairing = "opus-haiku" }
+account = "work"
+tiers = ["opus-medium", "opus-xhigh"]
+# terra_downtime: this lane may take feature work when Terra (the Codex model) is down.
+flags = ["terra_downtime"]
+holds_slot_in_review = false
+
+# 13. duet-bugs: easy bugs on the Opus/Haiku duet, up to half the bug budget; disabled.
+[[lane]]
+name = "duet-bugs"
+kind = "bug"
+enabled = false
+runner = { pairing = "opus-haiku" }
+account = "personal"
+tiers = ["bug-easy"]
+max_pct = 0.5
+note = "bug_role easy"
+holds_slot_in_review = false
+
+# 14. duet-opus-deepseek: Opus lead, DeepSeek worker on opus tiers; ENABLED.
+[[lane]]
+name = "duet-opus-deepseek"
+kind = "feature"
+enabled = true
+runner = { pairing = "opus-deepseek" }
+account = "work"
+tiers = ["opus-medium", "opus-xhigh"]
+flags = ["terra_downtime"]
+holds_slot_in_review = false
+
+# 15. duet-deepseek-haiku: DeepSeek lead, Haiku worker on the easy haiku-max tier; ENABLED.
+[[lane]]
+name = "duet-deepseek-haiku"
+kind = "feature"
+enabled = true
+runner = { pairing = "deepseek-haiku" }
+account = "work"
+tiers = ["haiku-max"]
+flags = ["terra_downtime"]
+# slot_group: lanes with the same group share one concurrency budget.
+slot_group = "easy"
+holds_slot_in_review = false
+
+# 16. duet-sonnet-deepseek: Sonnet lead, DeepSeek worker on sonnet-high; ENABLED.
+[[lane]]
+name = "duet-sonnet-deepseek"
+kind = "feature"
+enabled = true
+runner = { pairing = "sonnet-deepseek" }
+account = "work"
+tiers = ["sonnet-high"]
+flags = ["terra_downtime"]
+# Same group as duet-sonnet-haiku: the two share one concurrency budget.
+slot_group = "medium"
+holds_slot_in_review = false
+
+# 17. duet-sonnet-haiku: Sonnet lead, Haiku worker on sonnet-high; ENABLED.
+[[lane]]
+name = "duet-sonnet-haiku"
+kind = "feature"
+enabled = true
+runner = { pairing = "sonnet-haiku" }
+account = "work"
+tiers = ["sonnet-high"]
+flags = ["terra_downtime"]
+slot_group = "medium"
+holds_slot_in_review = false
+
+# 18. duet-hard: Opus lead, DeepSeek worker for the hardest feature tier; disabled.
+[[lane]]
+name = "duet-hard"
+kind = "feature"
+enabled = false
+runner = { pairing = "opus-high-deepseek" }
+account = "personal"
+tiers = ["opus-xhigh"]
+flags = ["terra_downtime"]
+holds_slot_in_review = false
+
+# 19. duet-opus-terra: Opus lead, Terra worker (GPT 6.1 Terra) for the hardest tier; disabled.
+[[lane]]
+name = "duet-opus-terra"
+kind = "feature"
+enabled = false
+runner = { pairing = "opus-terra" }
+account = "personal"
+tiers = ["opus-xhigh"]
+flags = ["terra_downtime"]
+holds_slot_in_review = false
+
+# 20. duet-work-deepseek-free: Opus lead, free DeepSeek worker on opus tiers; disabled.
+[[lane]]
+name = "duet-work-deepseek-free"
+kind = "feature"
+enabled = false
+runner = { pairing = "opus-high-deepseek-free" }
+account = "work"
+tiers = ["opus-medium", "opus-xhigh"]
+flags = ["terra_downtime"]
+holds_slot_in_review = false
+
+# 21. luna-qa: Luna (GPT 6 Luna, Codex) as a REVIEW lane only. Replaces the Python QA loop.
+[[lane]]
+name = "luna-qa"
+# role = "review": this lane reviews work, it does not take fix units.
+role = "review"
+# kind = "any": reviews any unit kind.
+kind = "any"
+enabled = true
+runner = { model = "gpt-6-luna", effort = "max" }
+account = "codex"
+# Up to three reviews open at once.
+max_open = 3
+holds_slot_in_review = false
+needs = { ram_gb = 3.0 }

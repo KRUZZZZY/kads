@@ -1,0 +1,10 @@
+{# PORT patrol.angles from prompts/legacy/patrol/angles.txt #}
+{# PORT-GAP: this is not a standalone model prompt. It is the table of six review angles; the chosen angle text is substituted into the {ANGLE} slot of patrol-finder-slice.md (legacy: patrol.py:124-126 prompt_for + :258 angle = ANGLES[pass_no % len(ANGLES)]). minijinja templates cannot include one another by name here, so the finder port reads unit.data.angle; whatever builds that value can render this template with unit.data.angle_name set (one of: general, threads, undo, lifetime, edges, ui). If unit.data.angle_name is undefined the rotation is by round: the legacy index is pass_no % 6, mapped here to {{ round }} % 6 (pass_no has no context key; round is the closest). #}
+{% if unit.data.angle_name is defined %}{% set angle_name = unit.data.angle_name %}{% else %}{% set angle_name = ['general', 'threads', 'undo', 'lifetime', 'edges', 'ui'][round % 6] %}{% endif %}
+{% if angle_name == "general" %}Any kind of bug.
+{% elif angle_name == "threads" %}Concurrency and the realtime rule: data races between the audio thread and the interface, locks, allocation, logging or Qt calls on audio paths, unsafe statics, signal/slot thread affinity.
+{% elif angle_name == "undo" %}Undo, redo and the command layer: steps that are not one undo step, inverses that cannot be replayed, journal checkpoints that miss state, transaction records that lie, the reversibility class.
+{% elif angle_name == "lifetime" %}Object lifetimes and memory: dangling pointers, use after free, deleteLater timing, widgets parented to menus or dialogs that die first, raw pointers kept across an undo, leaks.
+{% elif angle_name == "edges" %}Edge cases and input validation: empty, zero, negative, huge and NaN values, off-by-one, integer overflow, sentinels, refusal paths that change state, malformed project files.
+{% elif angle_name == "ui" %}User-visible state: stale widgets, wrong labels or counts, actions that report success but do nothing, errors the user never sees, settings that do not persist or do not apply.
+{% endif %}

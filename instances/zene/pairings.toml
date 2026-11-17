@@ -1,0 +1,170 @@
+# Zene instance, translated from the live Python knobs on 2026-11-17; source: duet/duet.json (models, pairings, limits, lean_tools)
+# pairings.toml: duet limits, the lean tool sets, model profiles ([profile.<name>]) and lead/worker
+# pairings ([pairing.<name>]). A lane whose runner names a pairing runs a lead and a worker.
+# Every profile and pairing of duet/duet.json is here, unchanged. Lanes that use them are in lanes.toml.
+
+[limits]
+# Lead and worker rounds allowed on one unit before it is escalated.
+max_cycles = 12
+# Work packets the lead may hand out in one plan.
+max_packets_per_plan = 6
+# Model requests a worker may make in one packet.
+worker_max_requests = 60
+# Model requests the lead may make in one plan.
+lead_max_requests = 60
+# Characters of diff the lead sees when it reviews (the rest is summarised).
+review_diff_chars = 30000
+# Characters of a handoff note carried from one packet to the next.
+handoff_chars = 4000
+# Retries when a model returns malformed JSON before the packet fails.
+json_retries = 1
+
+[lean_tools]
+# Tools a worker session may use. Lean sets keep the prompts short and the sessions cheap.
+worker = ["Read", "Edit", "Write", "Bash", "Grep", "Glob"]
+# Tools the lead may use. The lead reads and plans; it does not edit.
+lead = ["Read", "Grep", "Glob"]
+
+# ---- profiles: one model with its effort and per-session caps ----------------
+
+[profile.opus-medium]
+model = "claude-opus-5-5"
+effort = "medium"
+
+[profile.opus-high]
+model = "claude-opus-5-5"
+effort = "high"
+
+[profile.sonnet-high]
+model = "claude-sonnet-5-5"
+effort = "high"
+
+[profile.haiku-high]
+model = "claude-haiku-5-5"
+effort = "high"
+# Prompt cap in tokens. Haiku stays under 100K (above it, about 5x the cost).
+context_cap = 100000
+# Autocompact threshold, set equal to the cap.
+autocompact = 100000
+
+[profile.haiku-max]
+model = "claude-haiku-5-5"
+effort = "max"
+context_cap = 100000
+autocompact = 100000
+
+[profile.deepseek-flash]
+model = "opencode-go/deepseek-v4.1-flash"
+# Cap on model requests per session.
+max_requests = 90
+# Route used to reach the model. Must name a provider that serves it.
+provider_route = "opencode-go"
+
+[profile.deepseek-free]
+model = "opencode/deepseek-v4.1-flash-free"
+context_cap = 190000
+
+[profile.luna-max]
+model = "gpt-6-luna"
+effort = "max"
+
+[profile.luna-high]
+model = "gpt-6-luna"
+effort = "high"
+
+[profile.sol-medium]
+model = "gpt-6.1-sol"
+effort = "medium"
+
+[profile.fable-low]
+model = "claude-fable-5-2"
+effort = "low"
+
+[profile.terra-high]
+model = "gpt-6.1-terra"
+effort = "high"
+
+# ---- pairings: lead plans and reviews, worker edits, builds and tests --------
+# duet_prompts (D-65) on each pairing: the turn templates its duet renders (the same files as the duet-*
+# agents in agents.toml). A pairing's duet_prompts apply to every lane that names the pairing.
+
+[pairing.opus-haiku]
+lead = "opus-medium"
+worker = "haiku-high"
+duet_prompts = { plan = "prompts/duet-lead-plan.md", review = "prompts/duet-lead-review.md", retry = "prompts/duet-lead-retry.md", final = "prompts/duet-lead-final.md", worker = "agents/duet-worker.md" }
+why = "Fusion default: Opus plans and reviews, Haiku edits, builds and tests in short fresh packets"
+
+[pairing.opus-haikumax]
+lead = "opus-medium"
+worker = "haiku-max"
+duet_prompts = { plan = "prompts/duet-lead-plan.md", review = "prompts/duet-lead-review.md", retry = "prompts/duet-lead-retry.md", final = "prompts/duet-lead-final.md", worker = "agents/duet-worker.md" }
+
+[pairing.opus-sonnet]
+lead = "opus-medium"
+worker = "sonnet-high"
+duet_prompts = { plan = "prompts/duet-lead-plan.md", review = "prompts/duet-lead-review.md", retry = "prompts/duet-lead-retry.md", final = "prompts/duet-lead-final.md", worker = "agents/duet-worker.md" }
+
+[pairing.opus-deepseek]
+lead = "opus-medium"
+worker = "deepseek-flash"
+duet_prompts = { plan = "prompts/duet-lead-plan.md", review = "prompts/duet-lead-review.md", retry = "prompts/duet-lead-retry.md", final = "prompts/duet-lead-final.md", worker = "agents/duet-worker.md" }
+why = "Opus reads a lot and writes little; DeepSeek writes the code (cheap output tokens)"
+
+[pairing.deepseek-opus]
+lead = "deepseek-flash"
+worker = "opus-medium"
+duet_prompts = { plan = "prompts/duet-lead-plan.md", review = "prompts/duet-lead-review.md", retry = "prompts/duet-lead-retry.md", final = "prompts/duet-lead-final.md", worker = "agents/duet-worker.md" }
+why = "the reverse: DeepSeek drives and plans, Opus implements"
+
+[pairing.sonnet-haiku]
+lead = "sonnet-high"
+worker = "haiku-high"
+duet_prompts = { plan = "prompts/duet-lead-plan.md", review = "prompts/duet-lead-review.md", retry = "prompts/duet-lead-retry.md", final = "prompts/duet-lead-final.md", worker = "agents/duet-worker.md" }
+
+[pairing.haiku-haiku]
+lead = "haiku-high"
+worker = "haiku-high"
+duet_prompts = { plan = "prompts/duet-lead-plan.md", review = "prompts/duet-lead-review.md", retry = "prompts/duet-lead-retry.md", final = "prompts/duet-lead-final.md", worker = "agents/duet-worker.md" }
+why = "control: no frontier lead"
+
+[pairing.deepseek-haiku]
+lead = "deepseek-flash"
+worker = "haiku-high"
+duet_prompts = { plan = "prompts/duet-lead-plan.md", review = "prompts/duet-lead-review.md", retry = "prompts/duet-lead-retry.md", final = "prompts/duet-lead-final.md", worker = "agents/duet-worker.md" }
+why = "owner 2026-11-13: cheapest guided pair - DeepSeek plans and reviews, Haiku edits, builds and tests"
+
+[pairing.sol-luna]
+lead = "sol-medium"
+worker = "luna-high"
+duet_prompts = { plan = "prompts/duet-lead-plan.md", review = "prompts/duet-lead-review.md", retry = "prompts/duet-lead-retry.md", final = "prompts/duet-lead-final.md", worker = "agents/duet-worker.md" }
+why = "owner 2026-11-13: OpenAI-only pair - Sol leads, Luna workers"
+
+[pairing.fable-haiku]
+lead = "fable-low"
+worker = "haiku-high"
+duet_prompts = { plan = "prompts/duet-lead-plan.md", review = "prompts/duet-lead-review.md", retry = "prompts/duet-lead-retry.md", final = "prompts/duet-lead-final.md", worker = "agents/duet-worker.md" }
+why = "owner 2026-11-13: Rune Phase 0 - Fable 5.2 low leads, Haiku works (no lane runs it; Fable removed from the ladder 2026-11-10)"
+
+[pairing.sonnet-deepseek]
+lead = "sonnet-high"
+worker = "deepseek-flash"
+duet_prompts = { plan = "prompts/duet-lead-plan.md", review = "prompts/duet-lead-review.md", retry = "prompts/duet-lead-retry.md", final = "prompts/duet-lead-final.md", worker = "agents/duet-worker.md" }
+why = "owner 2026-11-14 matrix: Sonnet plans and reviews, DeepSeek writes the code"
+
+[pairing.opus-terra]
+lead = "opus-high"
+worker = "terra-high"
+duet_prompts = { plan = "prompts/duet-lead-plan.md", review = "prompts/duet-lead-review.md", retry = "prompts/duet-lead-retry.md", final = "prompts/duet-lead-final.md", worker = "agents/duet-worker.md" }
+why = "owner 2026-11-14: hard-task pair - Opus high leads, GPT-6.1 Terra works"
+
+[pairing.opus-high-deepseek]
+lead = "opus-high"
+worker = "deepseek-flash"
+duet_prompts = { plan = "prompts/duet-lead-plan.md", review = "prompts/duet-lead-review.md", retry = "prompts/duet-lead-retry.md", final = "prompts/duet-lead-final.md", worker = "agents/duet-worker.md" }
+why = "owner 2026-11-14: hard-task pair - Opus high leads (xhigh dropped: too costly for the gain), DeepSeek writes the code"
+
+[pairing.opus-high-deepseek-free]
+lead = "opus-high"
+worker = "deepseek-free"
+duet_prompts = { plan = "prompts/duet-lead-plan.md", review = "prompts/duet-lead-review.md", retry = "prompts/duet-lead-retry.md", final = "prompts/duet-lead-final.md", worker = "agents/duet-worker.md" }
+why = "Owner 2026-11-15: Opus high plans and reviews; free DeepSeek V4.1 Flash implements. No OpenAI model selected."

@@ -1,0 +1,11 @@
+# LEGACY PROMPT misc.submit-check-asks-sibling (verbatim copy)
+# source: submit_check.py:218-220
+# builder: check() in submit_check.py:62, bug units only
+# dynamic inputs (python names, as they appear as {placeholders} in the body): ', '.join(sorted(set(siblings))[:15]); siblings = ids of the commands in the same group as commands registered in the changed ControlCommands/ControlReversibilityTable files (groups of at most 30 ids, never 'control')
+# output goes to: same as submit-check-asks-feature
+# receiver: the bug-fix implementer session
+# composition: one extra ask appended to the bug asks when siblings is non-empty
+# ---- verbatim body follows ----
+        if siblings:
+            asks.append("Sibling commands in the command files you changed - confirm each is consistent with your fix "
+                        "(or say why it is not affected): " + ", ".join(sorted(set(siblings))[:15]))

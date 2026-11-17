@@ -1,0 +1,10 @@
+# LEGACY PROMPT qwen.qa_rereview_note (verbatim copy)
+# source: qwen/qwenfix.py:2484-2485
+# builder: rereview_note(rec) qwen/qwenfix.py:2484-2485
+# dynamic inputs (python names, as they appear as {placeholders} in the body): rec['rereview']
+# output goes to: context for the reviewer
+# receiver: Luna reviewer (codex exec -m gpt-6-luna via light_cmd) or Haiku 5.5 second reviewer (haiku-exec), qwen/qwenfix.py:2907-2914; the same text for both
+# composition: interpolated as {rereview_note(rec)}; '' unless rec['rereview'] is set (written by qwen/rereview.py --note)
+# ---- verbatim body follows ----
+def rereview_note(rec):
+    return f"\nRE-REVIEW (loop note): {rec['rereview']}\n" if rec.get("rereview") else ""

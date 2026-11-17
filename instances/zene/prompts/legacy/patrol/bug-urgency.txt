@@ -1,0 +1,42 @@
+# LEGACY PROMPT patrol.bug-urgency (verbatim copy)
+# source: patrol/bug_urgency_sort.py:49-82 (CTX, RUBRIC, QUESTIONS dict of 9 questions, SCORE5 list, CHOICE4 dict)
+# builder: module constants in patrol/bug_urgency_sort.py; build_questions() (105-114) turns QUESTIONS into the request questions (score5 gets criteria=SCORE5, choice4 gets criteria=CHOICE4); features() (126-131) posts {context: CTX, bug: text(item)} via clef_client.post; called from main() at patrol/bug_urgency_sort.py:263. Writes qwen/BUG-URGENCY.json at :271.
+# dynamic inputs (python names, as they appear as {placeholders} in the body): none in the text; state = {context: CTX, bug: text(item)}, text(item) = '<title>. File: <file>. <body, whitespace collapsed, BUG n: prefix removed>'[:900] (bug_urgency_sort.py:100-102)
+# output goes to: Clef answers parsed by parse_answers() (bug_urgency_sort.py:117-123): 7 'noul' questions -> floats 0..1 (answers[name]['noul']); score5 -> answers['score5']['score']/4.0 (index 0..4 into SCORE5); choice4 -> answers['choice4']['probabilities'] A..D, feature=(3A+2B+C)/3. A fixed linear model (research/reviews/bug-urgency/weights.json) + PATH_LOW prior gives the score; percentile -> qwen/BUG-URGENCY.json {cluster: 0..1, 1 = most urgent}. Question names and order are part of the weights file's contract.
+# receiver: local Clef (clef-flash, /v1/systemone); ONE request per bug carries all nine questions
+# composition: CTX goes into state['context']; RUBRIC is the instruction of score5 and choice4 and the prefix of noul_top; the other questions use their own text
+# ---- verbatim body follows ----
+CTX = ("Zene Studio is a large C++20/Qt digital audio workstation (an LMMS fork with realtime audio threads, plug-in "
+       "hosting, undo, project files and an agent control API). One bug report follows.")
+RUBRIC = ("How urgent is it to fix this bug, judged as user impact x likelihood x reach for a DAW? MOST urgent: "
+          "crashes, loss or corruption of the user's project or files, and realtime audio-thread violations (locks, "
+          "allocation, data races, use-after-free in audio processing) that normal use can hit. Then a broken, commonly "
+          "used feature. Then edge cases needing unusual input or state, and hardening against malformed files. LEAST "
+          "urgent: cosmetic issues, tests, vendored third-party code, internal cleanups.")
+# name -> (type, instructions/criteria). Order is part of the weights file's contract.
+QUESTIONS = {
+    "noul_top": ("noul", RUBRIC + " Is this among the MOST urgent bugs (a crash, data loss, or realtime audio "
+                 "violation that normal use can hit)?"),
+    "n_top2": ("noul", "A senior DAW engineer is deciding what to fix first. Is this bug in the top tier: a crash, data "
+               "loss, or audio-thread problem that ordinary users can reach, as opposed to an edge case, hardening, "
+               "cosmetic or test-only issue?"),
+    "n_crash": ("noul", "Can this bug crash the program or read/write freed, uninitialised or out-of-range memory in "
+                "normal use of the application?"),
+    "n_rt": ("noul", "Does this bug put a lock, allocation, data race or blocking call on the realtime audio thread, or "
+             "cause audio glitches, dropouts or wrong audio output?"),
+    "n_loss": ("noul", "Can this bug lose, corrupt or silently overwrite the user's project, recordings or exported "
+               "audio files?"),
+    "n_common": ("noul", "Would a typical DAW user hit this bug in everyday work? Answer no if it needs a malformed "
+                 "file, an extreme or non-finite value, API misuse, a rare platform, or a test or vendored library."),
+    "noul_low": ("noul", "Is this bug minor: cosmetic, test-only, vendored third-party code, internal cleanup, or an "
+                 "edge case that needs unusual input or state?"),
+    "score5": ("score", RUBRIC),
+    "choice4": ("choice", RUBRIC),
+}
+SCORE5 = ["cosmetic, test-only, vendored or internal", "edge case or rare trigger",
+          "real defect in a moderately used feature", "crash, data race or data loss on an ordinary path",
+          "realtime audio violation or common crash/data loss"]
+CHOICE4 = {"A": "crash, data loss/corruption, or realtime audio-thread violation reachable in normal use",
+           "B": "a broken commonly used feature",
+           "C": "edge case, rare trigger, or hardening against malformed input",
+           "D": "cosmetic, test-only, vendored or internal"}

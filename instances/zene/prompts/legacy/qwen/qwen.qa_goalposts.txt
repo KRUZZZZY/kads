@@ -1,0 +1,35 @@
+# LEGACY PROMPT qwen.qa_goalposts (verbatim copy)
+# source: qwen/qwenfix.py:2488-2514
+# builder: goalposts(rec) qwen/qwenfix.py:2488-2514, called from qa_brief()/feature_qa_brief()
+# dynamic inputs (python names, as they appear as {placeholders} in the body): listing, rule, k, f, v (earlier review: verdict, rework_instructions, summary)
+# output goes to: constrains the reviewer's verdict; parsed with the rest of the review
+# receiver: Luna reviewer (codex exec -m gpt-6-luna via light_cmd) or Haiku 5.5 second reviewer (haiku-exec), qwen/qwenfix.py:2907-2914; the same text for both; also Qwen? no (qa_brief_qwen does not call goalposts)
+# composition: returns one of three texts: first-review text (no earlier review files), or a listing of earlier reviews (read from qa/reviews/<slug>.r<k>[.stage].md, the last json block of each) plus the one-earlier-review rule or the VERIFY ONLY rule
+# ---- verbatim body follows ----
+def goalposts(rec):
+    """Owner 2026-10-19: goalposts are set up front - round one lists every blocking issue, the next review may add one
+    more round of them, after that reviews only verify (new non-blocking findings become ACCEPT-NOTE)."""
+    s, rnd = slug(rec["cluster"]), int(rec["round"])
+    stage = rec.get("qa_stage", "code") if rec.get("kind") == "feature" else None
+    prior = []
+    for k in range(1, rnd):
+        for f in sorted(D["qa/reviews"].glob(f"{s}.r{k}.{stage}.md" if stage else f"{s}.r{k}.md")):
+            m = re.findall(r"```json\s*(\{.*?\})\s*```", f.read_text(errors="replace"), re.S)
+            try:
+                v = json.loads(m[-1]) if m else {}
+            except ValueError:
+                v = {}
+            prior.append((k, f, v))
+    if not prior:
+        return ("\nGOALPOSTS: this is the first review of this work. List EVERY blocking issue now, against the unit's "
+                "acceptance criteria and the merge rule; later reviews will only check that these are resolved.\n")
+    listing = "".join(f"- round {k} ({f}): {v.get('verdict', '?')} - {str(v.get('rework_instructions') or v.get('summary', ''))[:500]}\n"
+                      for k, f, v in prior)
+    if len(prior) == 1:
+        rule = ("First check that every point of the earlier review is resolved. You may still raise NEW blocking issues "
+                "this round - it is the last round that may; anything non-blocking goes under ACCEPT-NOTE.")
+    else:
+        rule = ("VERIFY ONLY: check that the earlier reviews' points are resolved. A NEW issue may block only if the latest "
+                "changes introduced it, or it is a crash, data loss, a realtime violation or a CI compile error; every other "
+                "new finding goes under ACCEPT-NOTE, never REWORK.")
+    return f"\nGOALPOSTS - earlier reviews of this work:\n{listing}{rule}\n"

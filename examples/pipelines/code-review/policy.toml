@@ -1,0 +1,16 @@
+# policy.toml: global dispatch limits and review settings. Everything not set here takes the
+# engine default.
+
+[global]
+# Sessions running at once across all lanes.
+max_concurrent = 4
+# Review sessions running at once.
+max_reviews = 2
+# How often the dispatcher looks for work (a duration: s, m, h, d, w).
+tick = "15s"
+
+[budgets]
+# Implementation sessions a unit may run before the issue ledger's checkpoint applies. This matches
+# the fix step's max_rounds (pipeline.toml) of 3, so every fix round can run. With the default of 2,
+# the third round would be held at the checkpoint. `kads doctor` warns when the two disagree.
+implementation_attempts_per_checkpoint = 3

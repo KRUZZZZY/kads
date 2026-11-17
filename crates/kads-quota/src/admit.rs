@@ -1,0 +1,382 @@
+//! Account admission (DESIGN 4.3, decision D-02): may a lane start a session on an account now,
+//! and if not, which failover account may take it. Every check looks only at the account it is
+//! asked about, so a limit on one account never blocks another.
+
+use std::collections::BTreeMap;
+
+use chrono::{DateTime, Duration, Utc};
+use kads_core::config::{Account, BrakePeriod, ConfigSet};
+use kads_core::model::{BlockKind, OnStale, WindowKind};
+use kads_core::records::{AccountBlock, QuotaSample, Unit};
+use kads_store::Store;
+use serde::{Deserialize, Serialize};
+
+use crate::pace::{load_paces, Pace};
+use crate::Result;
+
+/// kv prefix of the latest external-usage record per (account, window) (D-46).
+pub const EXTERNAL_KEY_PREFIX: &str = "external.";
+
+/// A usage jump on one (account, window) that no KADS session explains (D-46): the used
+/// percentage rose by more than `[reliability].external_usage_pct` between two samples while the
+/// KADS sessions of that account in between were none, or used under 1000 tokens.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ExternalUsage {
+    pub account: String,
+    pub window: WindowKind,
+    /// When the jump was recorded (the newer sample's time).
+    pub at: DateTime<Utc>,
+    pub from_pct: f64,
+    pub to_pct: f64,
+    pub delta: f64,
+    pub kads_sessions: u32,
+    /// The older sample's time: the start of the interval the jump happened in.
+    pub since: DateTime<Utc>,
+}
+
+/// How far back an external-usage record still explains a brake or limit on its window.
+fn explanation_period(window: WindowKind) -> Option<Duration> {
+    match window {
+        WindowKind::FiveHour => Some(Duration::hours(5)),
+        WindowKind::SevenDay => Some(Duration::days(7)),
+        _ => None,
+    }
+}
+
+/// The quota state admission reads: latest sample per (account, window), all blocks, and the
+/// latest external-usage record per (account, window).
+#[derive(Debug, Clone, Default)]
+pub struct QuotaView {
+    pub samples: Vec<QuotaSample>,
+    pub blocks: Vec<AccountBlock>,
+    pub external: Vec<ExternalUsage>,
+    /// The latest pace per paced account (D-54). Read by the dispatch `pace` gate.
+    pub paces: BTreeMap<String, Pace>,
+}
+
+impl QuotaView {
+    pub fn load(store: &Store) -> Result<QuotaView> {
+        let external = store
+            .kv_prefix(EXTERNAL_KEY_PREFIX)?
+            .into_iter()
+            .filter_map(|(_, value)| serde_json::from_str::<ExternalUsage>(&value).ok())
+            .collect();
+        Ok(QuotaView {
+            samples: store.latest_samples()?,
+            blocks: store.blocks()?,
+            external,
+            paces: load_paces(store)?,
+        })
+    }
+
+    /// The note a brake or limit on `account`/`window` carries when outside usage explains it:
+    /// the newest external-usage record for that window, if it is inside the window's period.
+    pub fn external_note(&self, account: &str, window: WindowKind, now: DateTime<Utc>) -> Option<String> {
+        let period = explanation_period(window)?;
+        let record = self
+            .external
+            .iter()
+            .filter(|e| e.account == account && e.window == window && now - e.at <= period)
+            .max_by_key(|e| e.at)?;
+        Some(format!(
+            "{:+.1}% since {}, {} kads session{}",
+            record.delta,
+            record.since.format("%H:%M"),
+            record.kads_sessions,
+            if record.kads_sessions == 1 { "" } else { "s" }
+        ))
+    }
+}
+
+/// The verdict for one account at one moment. Anything but `Ok` keeps the lane off the account.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub enum Admit {
+    Ok,
+    Unknown,
+    Disabled,
+    Identity { reason: String },
+    Limit { window: Option<WindowKind>, until: Option<DateTime<Utc>>, reason: String },
+    Infra { until: Option<DateTime<Utc>> },
+    Reserve { until: Option<DateTime<Utc>> },
+    Manual { reason: String },
+    Stale { window: WindowKind, age_s: i64 },
+    Brake { window: WindowKind, used_pct: f64, brake_pct: f64, until: Option<DateTime<Utc>> },
+}
+
+impl Admit {
+    pub fn is_ok(&self) -> bool {
+        matches!(self, Admit::Ok)
+    }
+
+    /// When the verdict is expected to lift, if the verdict carries a time.
+    pub fn until(&self) -> Option<DateTime<Utc>> {
+        match self {
+            Admit::Limit { until, .. }
+            | Admit::Infra { until }
+            | Admit::Reserve { until }
+            | Admit::Brake { until, .. } => *until,
+            _ => None,
+        }
+    }
+
+    /// One human sentence with the numbers behind the verdict.
+    pub fn explain(&self, account: &str) -> String {
+        match self {
+            Admit::Ok => format!("account {account} admitted"),
+            Admit::Unknown => format!("account {account} is not defined in accounts.toml"),
+            Admit::Disabled => format!("account {account} is disabled"),
+            Admit::Identity { reason } => format!("account {account} identity check failed: {reason}"),
+            Admit::Limit { window, until, reason } => {
+                let w = window.map_or(String::new(), |w| format!("{w} "));
+                format!("account {account} {w}limit: {reason}{}", until_text(until))
+            }
+            Admit::Infra { until } => {
+                format!("account {account} infrastructure block{}", until_text(until))
+            }
+            Admit::Reserve { until } => format!("account {account} held by reserve gate{}", until_text(until)),
+            Admit::Manual { reason } => format!("account {account} manual block: {reason}"),
+            Admit::Stale { window, age_s } => {
+                if *age_s == i64::MAX {
+                    format!("account {account} has no {window} sample (on_stale = assume_limited)")
+                } else {
+                    format!("account {account} {window} sample is {age_s}s old (on_stale = assume_limited)")
+                }
+            }
+            Admit::Brake { window, used_pct, brake_pct, until } => format!(
+                "account {account} {window} at {used_pct}% >= brake {brake_pct}%{}",
+                until_text(until)
+            ),
+        }
+    }
+}
+
+impl Admit {
+    /// [`Admit::explain`], plus the outside-usage note (D-46) when this is a brake or a limit on a
+    /// window whose recent usage jump no KADS session explains. Gate reasons, and so stall
+    /// reasons, are built with this.
+    pub fn explain_with(&self, account: &str, view: &QuotaView, now: DateTime<Utc>) -> String {
+        let base = self.explain(account);
+        let (window, what) = match self {
+            Admit::Brake { window, .. } => (*window, "brake tripped"),
+            Admit::Limit { window: Some(window), .. } => (*window, "limit reached"),
+            _ => return base,
+        };
+        match view.external_note(account, window, now) {
+            Some(note) => format!("{base} \u{2014} {what} by usage not attributed to kads sessions ({note})"),
+            None => base,
+        }
+    }
+}
+
+fn until_text(until: &Option<DateTime<Utc>>) -> String {
+    until.map_or(String::new(), |u| format!(" until {}", u.format("%m-%d %H:%M UTC")))
+}
+
+/// `until` is None (no end) or later than `now`.
+fn is_active(until: Option<DateTime<Utc>>, now: DateTime<Utc>) -> bool {
+    match until {
+        None => true,
+        Some(u) => u > now,
+    }
+}
+
+/// The active block of `kind` that lasts longest (no end counts as longest).
+fn latest_active<'a>(mine: &[&'a AccountBlock], kind: BlockKind, now: DateTime<Utc>) -> Option<&'a AccountBlock> {
+    mine.iter()
+        .copied()
+        .filter(|b| b.kind == kind && is_active(b.until, now))
+        .max_by_key(|b| (b.until.is_none(), b.until))
+}
+
+/// The limit for a window: the window's own `limit_pct`, else the defaults.
+pub(crate) fn limit_for(cfg: &ConfigSet, account: &str, window: WindowKind) -> f64 {
+    cfg.quotas
+        .window
+        .iter()
+        .find(|w| w.account == account && w.window == window)
+        .and_then(|w| w.limit_pct)
+        .unwrap_or(cfg.quotas.defaults.limit_pct)
+}
+
+/// True when `observed` is more than `secs` before `now`.
+pub(crate) fn older_than(now: DateTime<Utc>, observed: DateTime<Utc>, secs: u64) -> bool {
+    let limit_ms = i64::try_from(secs.saturating_mul(1000)).unwrap_or(i64::MAX);
+    (now - observed).num_milliseconds() > limit_ms
+}
+
+fn period_bounds(p: &BrakePeriod) -> Option<(DateTime<Utc>, DateTime<Utc>)> {
+    let start = DateTime::parse_from_rfc3339(&p.start).ok()?.with_timezone(&Utc);
+    let end = DateTime::parse_from_rfc3339(&p.end).ok()?.with_timezone(&Utc);
+    Some((start, end))
+}
+
+/// The account period in force at `now`, if any.
+fn active_period(acct: &Account, now: DateTime<Utc>) -> Option<&BrakePeriod> {
+    acct.period.iter().find(|p| match period_bounds(p) {
+        Some((start, end)) => start <= now && now < end,
+        None => false,
+    })
+}
+
+/// The brake a period sets on the five-hour window: none (100) when the window ends at or before
+/// the period's end and the period allows a full window, else the period's own brake.
+fn period_brake(p: &BrakePeriod, sample: &QuotaSample) -> f64 {
+    let end = period_bounds(p).map(|(_, end)| end);
+    let full_window = p.allow_full_window_ending_at_end
+        && end.is_some_and(|end| sample.resets_at.is_some_and(|r| r <= end));
+    if full_window {
+        100.0
+    } else {
+        p.brake_five_hour_pct
+    }
+}
+
+/// The brake in force for one window at `now`, given the latest sample. Precedence (five_hour
+/// only): an active account period wins over everything, else the window's own `brake_pct`, else
+/// the account's `brake_five_hour_pct`. Other windows use only their own `brake_pct`.
+fn window_brake(
+    acct: &Account,
+    window: WindowKind,
+    own: Option<f64>,
+    sample: &QuotaSample,
+    now: DateTime<Utc>,
+) -> Option<f64> {
+    if window != WindowKind::FiveHour {
+        return own;
+    }
+    if let Some(p) = active_period(acct, now) {
+        return Some(period_brake(p, sample));
+    }
+    Some(own.unwrap_or(acct.brake_five_hour_pct))
+}
+
+/// Admission for one account. `urgent` lifts the brake but not a limit, a stale sample or a block.
+pub fn admit(cfg: &ConfigSet, view: &QuotaView, account: &str, urgent: bool, now: DateTime<Utc>) -> Admit {
+    let Some(acct) = cfg.account(account) else {
+        return Admit::Unknown;
+    };
+    if !acct.enabled {
+        return Admit::Disabled;
+    }
+    let mine: Vec<&AccountBlock> = view.blocks.iter().filter(|b| b.account == account).collect();
+
+    if let Some(b) = mine.iter().find(|b| b.kind == BlockKind::Identity) {
+        return Admit::Identity { reason: b.reason.clone() };
+    }
+    if let Some(b) = latest_active(&mine, BlockKind::Limit, now) {
+        return Admit::Limit { window: b.window, until: b.until, reason: b.reason.clone() };
+    }
+    if let Some(b) = latest_active(&mine, BlockKind::Infra, now) {
+        return Admit::Infra { until: b.until };
+    }
+    if let Some(b) = latest_active(&mine, BlockKind::Reserve, now) {
+        return Admit::Reserve { until: b.until };
+    }
+    if let Some(b) = latest_active(&mine, BlockKind::Manual, now) {
+        return Admit::Manual { reason: b.reason.clone() };
+    }
+
+    let defaults = &cfg.quotas.defaults;
+    // Hard verdicts (stale-as-limited, limit) return at once; a brake is held back so that a
+    // hard verdict on a later window still wins over it.
+    let mut brake: Option<Admit> = None;
+    for w in cfg.quotas.window.iter().filter(|w| w.account == account) {
+        let stale_after_s = w.stale_after_s.unwrap_or(defaults.stale_after_s);
+        let on_stale = w.on_stale.unwrap_or(defaults.on_stale);
+        let latest = view
+            .samples
+            .iter()
+            .filter(|s| s.account == account && s.window == w.window)
+            .max_by_key(|s| s.observed_at);
+        let fresh = latest.filter(|s| !older_than(now, s.observed_at, stale_after_s));
+        let Some(s) = fresh else {
+            if on_stale == OnStale::AssumeLimited {
+                let age_s = latest.map_or(i64::MAX, |s| (now - s.observed_at).num_seconds());
+                return Admit::Stale { window: w.window, age_s };
+            }
+            continue;
+        };
+
+        let limit = w.limit_pct.unwrap_or(defaults.limit_pct);
+        if s.used_pct >= limit {
+            return Admit::Limit {
+                window: Some(w.window),
+                until: s.resets_at,
+                reason: format!("sample at {}%", s.used_pct),
+            };
+        }
+
+        let brake_pct = window_brake(acct, w.window, w.brake_pct, s, now);
+        if let Some(b) = brake_pct {
+            if !urgent && b < 100.0 && s.used_pct >= b && brake.is_none() {
+                brake = Some(Admit::Brake {
+                    window: w.window,
+                    used_pct: s.used_pct,
+                    brake_pct: b,
+                    until: s.resets_at,
+                });
+            }
+        }
+    }
+    brake.unwrap_or(Admit::Ok)
+}
+
+/// The account a lane's unit runs on, and why.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct AccountChoice {
+    pub account: String,
+    pub via_failover: bool,
+    pub admit: Admit,
+    pub primary: String,
+    pub primary_admit: Admit,
+}
+
+fn has_edge(cfg: &ConfigSet, from: &str, to: &str) -> bool {
+    cfg.accounts.failover.iter().any(|e| e.from == from && e.to == to)
+}
+
+/// Verdicts a failover can route around. Unknown, disabled, identity and manual are not quota.
+fn is_quota_block(a: &Admit) -> bool {
+    matches!(
+        a,
+        Admit::Limit { .. } | Admit::Brake { .. } | Admit::Stale { .. } | Admit::Infra { .. } | Admit::Reserve { .. }
+    )
+}
+
+/// DESIGN 4.3 / D-02. `unit.account_pin` is advisory history and is never consulted. A unit that
+/// was started through a failover edge stays on that edge's target; otherwise the lane's account
+/// is used, and a quota block on it moves the unit to the first failover target that is admitted.
+pub fn choose_account(
+    cfg: &ConfigSet,
+    view: &QuotaView,
+    lane_account: &str,
+    unit: Option<&Unit>,
+    urgent: bool,
+    now: DateTime<Utc>,
+) -> AccountChoice {
+    let primary_admit = admit(cfg, view, lane_account, urgent, now);
+    let choose = |account: &str, via_failover: bool| AccountChoice {
+        account: account.to_string(),
+        via_failover,
+        admit: admit(cfg, view, account, urgent, now),
+        primary: lane_account.to_string(),
+        primary_admit: primary_admit.clone(),
+    };
+
+    if let Some(pinned) = unit.and_then(|u| u.failover_account.as_deref()) {
+        if has_edge(cfg, lane_account, pinned) {
+            return choose(pinned, true);
+        }
+    }
+    if primary_admit.is_ok() {
+        return choose(lane_account, false);
+    }
+    if is_quota_block(&primary_admit) {
+        for edge in cfg.accounts.failover.iter().filter(|e| e.from == lane_account) {
+            if admit(cfg, view, &edge.to, urgent, now).is_ok() {
+                return choose(&edge.to, true);
+            }
+        }
+    }
+    choose(lane_account, false)
+}

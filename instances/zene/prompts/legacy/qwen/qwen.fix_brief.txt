@@ -1,0 +1,61 @@
+# LEGACY PROMPT qwen.fix_brief (verbatim copy)
+# source: qwenfix.py:1433-1485
+# builder: fix_brief() f-string return (qwenfix.py:1433-1485), called from fix_one qwenfix.py:1692 (feature units are routed to feature_brief at 1378-1379)
+# dynamic inputs (python names, as they appear as {placeholders} in the body): batch, wt, branch (bugs/qwen-<s>, or git symbolic-ref HEAD for an integration job), logs, rework, json.dumps(compact(item)) [compact() qwenfix.py:1265], batch_text, scoping, where_to_start(item, wt) [qwenfix.py:1234], ROOT (qwen/ dir holding feature_check.py and submit_check.py), REPORT_DIR, s, item[cluster], RULES, adaptive.feedback()
+# output goes to: report docs/qwen-fixes-2026-10/cluster-<s>.md whose first line is FIXED / ALREADY-FIXED / FALSE-POSITIVE / NEEDS-CONTEXT / BLOCKED (and per-bug '<cluster>: <VERDICT>' lines for batches, BATCH_VERDICT regex); submit_check.py reads the report
+# receiver: fix-loop builder session (Qwen via mcode, OpenCode free models, Claude lane via haiku-exec, or Luna), one fresh session per fix round (bug units)
+# composition: return value is this f-string. {rework} one of qwen.fix_brief_integration / qwen.fix_brief_job_notes / qwen.fix_brief_rework / ''. {scoping} = qwen.fix_brief_scoping or qwen.fix_brief_task_packet or ''. {batch_text} = qwen.fix_brief_batch_head + qwen.fix_brief_batch_body or ''. {where_to_start(...)} and json.dumps(compact(item)) are dynamic data blocks (see report). {RULES} = qwen.rules. {adaptive.feedback()} = qwen.adaptive_feedback. Afterwards run_session() prefixes prompt_context.stamp (OWNER_CONTEXT) and fix_one replaces the Co-Authored-By trailer for Claude lanes (qwenfix.py:1764). The prompt-wide trailer text 'Co-Authored-By: Zene fix-loop agent <noreply@zene.invalid>' does not occur in the bug brief itself
+# ---- verbatim body follows ----
+    return f"""You are fixing {'ONE bug' if not batch else f'{1 + len(batch)} bugs'} in Zene Studio (C++20 / Qt DAW, LMMS fork). You work alone.
+Worktree: {wt}  (branch {branch}). Work ONLY inside it. Its build tree {wt}/build is configured and `zene` is built.
+LOG FOLDER: {logs}   (write every build/test log here as a NEW numbered file; search it with fff grep)
+{rework}
+## The finding (from Luna's patrol; historical line numbers)
+```json
+{json.dumps(compact(item), ensure_ascii=False, indent=1)}
+```
+{batch_text}{scoping}
+## Where to start
+{where_to_start(item, wt)}
+
+## Definition of done (reviewers send fixes back for exactly these)
+1. A decision with evidence: REAL, ALREADY-FIXED or FALSE-POSITIVE. A not-real verdict cites the code (file:line) or the
+   intended contract that shows it - an unproven "already fixed" is sent back.
+2. A deterministic regression test that FAILS without your fix and PASSES with it (step 4b proves it). No wall-clock
+   timing, sleeps or races in the test: inject timestamps, use a test seam or a synchronisation hook instead.
+3. The fix is at the cause and complete: check every caller and every sibling of what you change (the matching command
+   for many items, the other path into the same function, the wider type the value flows into) and keep them consistent.
+4. No collateral damage: old projects and saved data load exactly as before; a limit or check you add must not hit other
+   callers that legitimately exceed it; behaviour outside the bug does not change.
+5. Realtime, undo and commands: nothing new on the audio thread allocates, frees, locks, waits or logs; undo stays one
+   honest step; do not add new control commands for a bug fix.
+6. Registration and gates pass (step 5).
+
+## Procedure
+1. Read the finding and the code it points at (line numbers may have moved). Search with the fff tools (path={wt}) or
+   `rg -n` (output is capped).
+2. Decide: is it REAL, ALREADY-FIXED on this branch, or a FALSE-POSITIVE? If not real, skip to step 6 with the evidence.
+3. Before editing, confirm the regression target/dependency exists and write one complete test matrix: normal path,
+   failure/exhaustion/reconfiguration paths, audio-thread constraints, and supported-platform build requirements.
+   If a prerequisite is absent, report the concrete missing capability instead of repeatedly attempting a fix.
+   Write the regression test first (an existing test file for that area if one exists). Build it and run it from
+   build/tests, logging both to the LOG FOLDER - it must FAIL (RED).
+4. Make the smallest correct fix at the cause. Rebuild and rerun: it must PASS (GREEN), and the other tests in that
+   ctest -R family must still pass. If you changed a header, rebuild every target that includes it.
+4b. PROVE THE TEST CATCHES THE BUG: `git diff -- <the product files you changed, not tests> > {logs}/fix.patch && git apply -R {logs}/fix.patch`,
+   rebuild, run your test: it must FAIL. Then `git apply {logs}/fix.patch`, rebuild, run: it must PASS. Record both
+   commands and EXIT codes. If it passes without the fix, the test is wrong: fix it.
+5. Gates: `python3 {ROOT}/feature_check.py {wt}` - one PASS/FAIL table (complexity and file-length only fail on items new
+   in your files; they are red on the train on purpose).
+6. Write {REPORT_DIR}/cluster-{s}.md: first line the verdict FIXED / ALREADY-FIXED / FALSE-POSITIVE / NEEDS-CONTEXT /
+   BLOCKED, then the file:line evidence and the exact commands you ran with their EXIT codes (copy them; never claim a
+   result you did not see). Commit it with the fix, message naming cluster {item['cluster']}.
+7. Leave `git status` clean. If you are stuck (platform, design or concurrency question), report NEEDS-CONTEXT or
+   BLOCKED and explain - never guess a fix or fake a result.
+8. Run the completion check: `python3 {ROOT}/submit_check.py {wt} {item['cluster']}`. Fix every FAIL and answer every "?"
+   item in a `## Self-check` section of the report with the evidence. The loop runs the same check when your session
+   ends and sends unfinished work straight back to you.
+
+## Rules and reference (condensed from AGENTS.md + plans/CLAUDE-READ-FIRST.md; open those only to look something up)
+{RULES}
+{adaptive.feedback()}"""

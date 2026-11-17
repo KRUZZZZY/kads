@@ -1,0 +1,11 @@
+# LEGACY PROMPT patrol.dedup (verbatim copy)
+# source: patrol/dedup.py:30-32 (QUESTION)
+# builder: module constant QUESTION in patrol/dedup.py:30, used in judge_band() at patrol/dedup.py:106-107
+# dynamic inputs (python names, as they appear as {placeholders} in the body): none in the question; the request state is {"finding_a": findings[a]["text"][:2500], "finding_b": findings[b]["text"][:2500]} (patrol/dedup.py:105)
+# output goes to: Clef /v1/systemone question type 'noul' named 'same'; parser reads ans['answers']['same']['noul'] (a probability 0..1, patrol/dedup.py:108); None raises RuntimeError. Pairs in the cosine band lo..hi only. Not a text verdict.
+# receiver: local Clef (clef-flash via ollama custom endpoint /v1/systemone, structured questions API, not a chat model)
+# composition: instructions string only; Clef request body = {model:'clef-flash', state:{finding_a,finding_b}, questions:{same:{type:'noul', instructions:QUESTION}}}
+# ---- verbatim body follows ----
+QUESTION = ("Do the two findings describe the SAME root cause in the SAME place? "
+            "Shared file, theme, symptom or proposed fix alone is insufficient. Distinct operations "
+            "or independent defects count as different. Judge original claims regardless of whether fixed.")

@@ -1,0 +1,11 @@
+# LEGACY PROMPT misc.rereview-note (verbatim copy)
+# source: rereview.py:66-68 (the rereview= value in plan())
+# builder: plan(slug, note='') in rereview.py:41, run by 'rereview.py --apply <slug>' (owner tool, one-off 2026-10-20)
+# dynamic inputs (python names, as they appear as {placeholders} in the body): note (the --note text, appended as '. <note>' when non-empty)
+# output goes to: the reviewer's normal verdict; rec['rereview'] is read by qwenfix.rereview_note(rec) (qwenfix.py, shown in the review brief)
+# receiver: the independent QA reviewer (Luna) of a bug branch re-reviewed as a whole
+# composition: stored in the pending review record under 'rereview'; the file's first line carries the code prefix rereview= and the last the ', note' tail
+# ---- verbatim body follows ----
+               rereview="2026-10-20: re-review of the whole branch after the review-brief fixes (gates red on purpose, "
+                        "report-only problems, no native macOS/Windows runs, the whole branch is reviewed rather than one round)"
+                        + (f". {note}" if note else ""))

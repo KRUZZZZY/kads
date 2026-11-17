@@ -1,0 +1,92 @@
+# agents.toml: the "who". An agent is a model or a pairing, an account, an effort, prompt files,
+# the tools it may call, a sandbox and optional subagents. Roles pick agents by name.
+
+[[agent]]
+# Name roles refer to.
+name = "luna-scanner"
+# Model run: a model id from providers.toml and its effort (low | medium | high | xhigh | max).
+runner = { model = "gpt-6-luna", effort = "max" }
+# Login the sessions run under. Required for claude models; here it selects the Codex login.
+account = "codex"
+# Agent-level prompt files, read from this directory and prepended to the role prompt.
+prompt = "agents/luna.md"
+# MCP tools and tool patterns this agent may call (see the MCP tool list in the role prompt).
+tools = ["kads.*"]
+# Sandbox profile from sandboxes.toml. Read-only: a scan never changes the repository.
+sandbox = "read-only-scan"
+
+[[agent]]
+name = "clef"
+# Clef is a local decision model. Its runner is the model clef-flash on the ollama provider.
+runner = { model = "clef-flash" }
+# Local model server login (no directory to check).
+account = "ollama-local"
+prompt = "agents/clef.md"
+# A decision model only reads findings and records its decision. No file or shell access.
+tools = ["kads_task_get", "kads_findings_list", "kads_decision_submit"]
+# Read-only: a decision model never edits the repository.
+sandbox = "read-only-scan"
+
+[[agent]]
+# The duet: Opus leads, DeepSeek works through a delegate subagent.
+name = "opus-deepseek-duet"
+runner = { model = "claude-opus-5-5", effort = "medium" }
+account = "work"
+prompt = "agents/duet-lead.md"
+tools = ["kads.*"]
+# Worktree sandbox: the session may write its own worktree, nothing else.
+sandbox = "worktree-rw"
+
+  [[agent.subagent]]
+  # The worker. The lead hands it a subtask through kads_subagent_call and gets the result back.
+  name = "partner"
+  runner = { model = "opencode-go/deepseek-v4.1-flash" }
+  prompt = "agents/partner.md"
+  # delegate | verify | scout | parallel (DESIGN-ROLES §2.2)
+  mode = "delegate"
+  # Hard cap on calls to this subagent per parent session.
+  max_calls = 12
+  # Token budget for the subagent over the session.
+  budget = { tokens = 400000 }
+
+  [[agent.subagent]]
+  # An independent check, offered only for large changes.
+  name = "verifier"
+  runner = { model = "claude-haiku-5-5" }
+  # verify: an independent check of the lead's claim.
+  mode = "verify"
+  # Boolean expression. The subagent is offered only when it is true. unit.files_changed is read
+  # from the unit's data; nothing in this example sets it yet, so the verifier is not offered.
+  when = "unit.files_changed > 5"
+
+[[agent]]
+name = "luna-reviewer"
+runner = { model = "gpt-6-luna", effort = "high" }
+account = "codex"
+prompt = "agents/luna-review.md"
+# A review reads the change and submits its verdict. No edits.
+tools = ["kads_task_get", "kads_evidence_attach", "kads_result_submit"]
+sandbox = "read-only-scan"
+
+[[agent]]
+name = "sonnet-deepseek"
+# Sonnet integrates accepted fixes into the train branch, with a DeepSeek partner.
+runner = { model = "claude-sonnet-5-5", effort = "high" }
+account = "work"
+tools = ["kads.*"]
+sandbox = "worktree-rw"
+
+  [[agent.subagent]]
+  name = "partner"
+  runner = { model = "opencode-go/deepseek-v4.1-flash" }
+  prompt = "agents/partner.md"
+  mode = "delegate"
+  max_calls = 8
+
+[[agent]]
+name = "sol-supervisor"
+# Sol watches the merge train. It acts only through the declared train tools below.
+runner = { model = "gpt-6.1-sol", effort = "medium" }
+account = "codex"
+tools = ["kads_train_status", "kads_train_action", "kads_why", "kads_unit_query", "kads_progress", "kads_result_submit", "kads_hold", "kads_ask_human"]
+sandbox = "read-only-scan"

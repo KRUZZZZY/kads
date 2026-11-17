@@ -1,0 +1,27 @@
+kads why — 2026-11-16 17:42:20   (21 lanes, 0 running sessions, 0 would start)
+
+duet-features         BLOCKED at account_brake
+  why:    account work five_hour at 46% >= brake 40% until 11-16 21:00 UTC
+  clears: clears at 11-16 21:00 (in 3h17m)
+  change: accounts.toml brake_five_hour_pct / quotas.toml [[window]] brake_pct
+duet-opus-deepseek    BLOCKED at account_brake
+  why:    account work five_hour at 46% >= brake 40% until 11-16 21:00 UTC
+  clears: clears at 11-16 21:00 (in 3h17m)
+  change: accounts.toml brake_five_hour_pct / quotas.toml [[window]] brake_pct
+duet-deepseek-haiku   BLOCKED at account_brake
+  why:    account work five_hour at 46% >= brake 40% until 11-16 21:00 UTC
+  clears: clears at 11-16 21:00 (in 3h17m)
+  change: accounts.toml brake_five_hour_pct / quotas.toml [[window]] brake_pct
+duet-sonnet-deepseek  BLOCKED at account_brake
+  why:    account work five_hour at 46% >= brake 40% until 11-16 21:00 UTC
+  clears: clears at 11-16 21:00 (in 3h17m)
+  change: accounts.toml brake_five_hour_pct / quotas.toml [[window]] brake_pct
+duet-sonnet-haiku     BLOCKED at account_brake
+  why:    account work five_hour at 46% >= brake 40% until 11-16 21:00 UTC
+  clears: clears at 11-16 21:00 (in 3h17m)
+  change: accounts.toml brake_five_hour_pct / quotas.toml [[window]] brake_pct
+luna-qa               BLOCKED at queue_has_work_for_tiers
+  why:    review queue has 0 units awaiting review, 0 match kind any
+  clears: when a unit matching the lane's kind and tiers becomes ready
+  change: lanes.toml: lane 'luna-qa' kind
+disabled: sonnet-1, opus-1, haiku-bugs, sonnet-2, haiku-bugs-2, urgent-1, urgent-2, haiku-urgent, sonnet-urgent, opus-2, sonnet-escalated, duet-bugs, duet-hard, duet-opus-terra, duet-work-deepseek-free

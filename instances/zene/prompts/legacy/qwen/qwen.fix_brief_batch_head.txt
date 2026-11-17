@@ -1,0 +1,17 @@
+# LEGACY PROMPT qwen.fix_brief_batch_head (verbatim copy)
+# source: qwenfix.py:1412-1420
+# builder: fix_brief() batch head (qwenfix.py:1410-1420), two variants of one conditional expression
+# dynamic inputs (python names, as they appear as {placeholders} in the body): len(ids), item[root_cause], bug_file(item) [= item[resolved_path] or item[file], qwenfix.py:546]
+# output goes to: the model reads it; no parser
+# receiver: fix-loop builder session (Qwen via mcode, OpenCode free models, Claude lane via haiku-exec, or Luna), one fresh session per fix round (bug batch units)
+# composition: variant A (root-cause group, 1412-1418) when item[root_cause] is set, else variant B (same-file batch, 1418-1420, starts at the 'else f"""' on line 1418). Concatenated in front of qwen.fix_brief_batch_body
+# ---- verbatim body follows ----
+        head = (f"""
+## THIS JOB IS A ROOT-CAUSE GROUP ({item['root_cause']}): {len(ids)} bugs that likely share ONE underlying cause
+An independent judge (Clef, measured ~80 % precise) found these reports probably come from one shared defect - one
+function, helper, data structure or duplicated piece of logic. FIRST find that shared cause and fix it ONCE, in the
+place all of them go through (a shared helper is better than {len(ids)} local patches). A member that turns out NOT to
+share it: fix it separately here if it is small, otherwise report it NEEDS-CONTEXT (it goes back to the queue).
+""" if item.get("root_cause") else f"""
+## THIS JOB IS A SAME-FILE BATCH: {len(ids)} bugs in {bug_file(item)}
+""")

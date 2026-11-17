@@ -1,0 +1,88 @@
+# Zene instance, translated from the live Python knobs on 2026-11-17; source: crates/kads-core/src/config/classic.toml (fix, review, integrate), examples/pipelines/code-review/roles.toml (patrol-scan, triage, train-supervise)
+# roles.toml: the "job". A role says what kind of work it is, which agents may fill it, its prompt,
+# its output schema and where its output goes. The steps in pipeline.toml run these roles.
+#
+# fix, review and integrate are the classic built-in engines. Their lanes supply the model (the lane
+# runner), so they name no agents. patrol-scan, triage and train-supervise are generic roles: they
+# name the agents in agents.toml and their output schemas in schemas/.
+
+[[role]]
+name = "fix"
+# A work role changes the repository for one unit. Built-in engine: its lanes run the model.
+kind = "work"
+engine = "builtin:fix"
+# D-55: the brief is this prompt (feature or bug, by kind), rendered with the unit context.
+prompt = "prompts/fix-brief.md"
+# D-61: a Claude session gets the commit trailer and the run note after the brief (PY: qwenfix.py:1763-1767).
+prompt_by_adapter = { claude = ["prompts/qwen-claude-trailer.md", "prompts/qwen-fix-claude-run-note.md"] }
+note = "Implementation session for one unit (the fix outcome table stays in the built-in engine)."
+
+[[role]]
+name = "review"
+# An independent session judges a fix. Built-in engine; the luna-qa lane runs it.
+kind = "review"
+engine = "builtin:review"
+# D-55: the review brief is this prompt (feature or QA, by kind); the answer format is appended by the engine.
+prompt = "prompts/review-brief.md"
+# A rejection must cite evidence (file:line or an exit code). Keep this on.
+evidence = true
+note = "Independent review of a fix; the verdict table stays in the built-in engine."
+
+[[role]]
+name = "integrate"
+# Merges an accepted fix into the train branch. Built-in train engine.
+kind = "integrate"
+engine = "internal:train"
+note = "Merge accepted units into the train branch."
+
+[[role]]
+name = "patrol-scan"
+# The bug-finding scan. Each finding becomes a child unit on the findings channel.
+kind = "scan"
+agents = ["luna-patrol"]
+# The finder slice prompt (ported from patrol/finder-slice.txt). The angle comes from unit.data.angle.
+prompt = "prompts/patrol-finder-slice.md"
+output = "schemas/findings.json"
+output_to = "findings"
+# Longest a single session may run.
+timeout = "45m"
+# Invalid output: retry-once | fail | hold.
+on_invalid = "retry-once"
+note = "PATROL-DISABLED (owner 2026-10-24). No enabled lane serves this role until the patrol lane is re-enabled."
+
+[[role]]
+name = "triage"
+# A decision model: it sorts and dedupes the findings and returns JSON; it does not edit code.
+kind = "decide"
+agents = ["clef"]
+output = "schemas/triage-decision.json"
+# Deterministic fallback when the decision stays invalid. The Python parks needs_context units in
+# their own queue, which has no tier here; "bug" (the normal rung) is the nearest tier. Verify this.
+fallback = "route:bug"
+note = "Clef decision: difficulty, tier, priority and duplicates for each pending finding."
+
+[[role]]
+name = "train-supervise"
+# A long-lived session that watches the merge train (Sol). Restarted on continue, on compaction or on a
+# missed heartbeat, within the daily limits below (D-47).
+kind = "supervise"
+agents = ["sol-train"]
+# Dispatcher (D-63): the failure brief (train-sol-unblocker.md, ported from train_sol.py brief()) or the
+# postponed brief (train-sol-postponed.md), by unit.data.job that the train hand-off sets.
+prompt = "prompts/train-supervise-brief.md"
+output = "schemas/supervise.json"
+# done completes the unit; continue asks for a fresh session (D-47, [role.supervise] below).
+outcomes = ["done", "continue"]
+note = "Persistent Sol train supervisor. Replaces the Python train watch."
+
+[role.supervise]
+# Silence allowed before the watchdog stops the session.
+heartbeat = "10m"
+# Compaction budget: a session above this peak context, with no answer, is replaced (Sol COMPACT_AT).
+max_session_tokens = 254000
+# Restarts per role per UTC day before the next one holds the unit and notifies.
+max_restarts_per_day = 5
+# Spend allowed per role per UTC day, in USD.
+cost_ceiling_usd_per_day = 20.0
+# Concurrent sessions of this role (its serving lane's max_open must not be smaller).
+max_sessions = 1

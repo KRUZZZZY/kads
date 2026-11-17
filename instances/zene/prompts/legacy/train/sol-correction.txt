@@ -1,0 +1,11 @@
+# LEGACY PROMPT train.sol-correction (verbatim copy)
+# source: train_sol.py:646-648
+# builder: inline string in handle() train_sol.py:616, passed to session() at train_sol.py:645
+# dynamic inputs (python names, as they appear as {placeholders} in the body): error (the verification failure text), WT
+# output goes to: same fenced json repair/checks verdict as sol-brief; train_sol.verdict() then queue_repair is retried (up to 3 attempts)
+# receiver: GPT 6.1 Sol, same persistent session (second/third turn after a failed repair verification)
+# composition: three adjacent string literals concatenated, the first an f-string; lines 645 and 649 are the surrounding session() call; delegation_policy() is appended and the owner stamp prefixed by session()
+# ---- verbatim body follows ----
+                    f"Your repair did not pass verification: {error}\nContinue fixing the SAME worktree {WT}. "
+                    "The runner may have committed your previous files; keep those and correct the failure. "
+                    "Return the same fenced JSON repair/checks format. Do not weaken tests or gates.", out)

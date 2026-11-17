@@ -1,0 +1,12 @@
+# LEGACY PROMPT qwen.fix_resume_opencode (verbatim copy)
+# source: qwenfix.py:1736-1739
+# builder: fix_one() short resume brief for an OpenCode session that already holds the work (qwenfix.py:1734-1741); written to run_dir/resume.json[brief] after evidence_note is appended (qwenfix.py:1740)
+# dynamic inputs (python names, as they appear as {placeholders} in the body): rnd, job[notes]
+# output goes to: the final report's verdict word on the last line
+# receiver: OpenCode free fixer, resumed session
+# composition: Python string pieces in parentheses: this f-string is the whole brief (it REPLACES fix_brief for a resumed OpenCode session); then short += review_hooks.author_note (qwen.review_hooks_author_note)
+# ---- verbatim body follows ----
+        short = (f"## The review of your work (round {rnd - 1}) asked for changes\n"
+                 f"Your commits are on the branch. Address every point below on top of them, then rebuild, rerun the "
+                 f"targeted tests and the gates, commit, and finish with the same final report as before (the verdict "
+                 f"word on the last line).\n\n{job.get('notes') or ''}\n")

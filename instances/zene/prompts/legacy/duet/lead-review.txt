@@ -1,0 +1,37 @@
+# LEGACY PROMPT duet.lead_review (verbatim copy)
+# source: duet/prompts/lead-review.md:1-29
+# builder: render('lead-review') in duet/duet.py:91-95 (plain file read; each {{NAME}} is replaced with str.replace), called from duet/duet.py:257
+# dynamic inputs (python names, as they appear as {{PLACEHOLDERS}} in the body): CONTEXT (Duet.context(): lead-context text or ''), ID (packet id), PACKET (json.dumps indent=1), HANDOFF (worker's clipped final message), KILLED ('' or the worker-stopped NOTE, see duet.worker_killed_note), STAT (git diff --stat vs the packet's base + untracked files + commit list), DIFF (git diff, clipped to limits.review_diff_chars 30000), QUEUE (remaining packets as 'id: goal[:80]' joined by ', ', or 'none')
+# output goes to: extract_json(): keys verdict ('next'|'done'|'blocked'), notes, packets, keep_queue; duet.py:261-271 acts on them
+# receiver: the LEAD model (resumed lead session when possible)
+# composition: complete prompt for one lead review call, one per worker packet
+# ---- verbatim body follows ----
+{{CONTEXT}}Packet {{ID}} came back from the worker.
+
+<packet>
+{{PACKET}}
+</packet>
+
+<worker_report>
+{{HANDOFF}}
+</worker_report>
+{{KILLED}}
+<diff_stat since this packet started>
+{{STAT}}
+</diff_stat>
+
+<diff>
+{{DIFF}}
+</diff>
+
+Remaining planned packets: {{QUEUE}}
+
+Check the result against the packet and the brief. Where the report or the diff is not enough evidence, read the files or logs yourself: trust evidence, not claims.
+
+Before you say done: for each test or checker the worker added, find the evidence that it fails with the product change reversed (or on a mutated input), and that it exercises the surface the acceptance criterion names. A green test with no such evidence is not verification: put a packet for it first.
+
+Reply with exactly one JSON object and nothing else, as short as possible:
+{"verdict": "next" | "done" | "blocked", "notes": "<= 2 sentences", "packets": [ ...packets to run next, only if needed... ], "keep_queue": true | false}
+- next: continue. Put any fix for this packet first in "packets". keep_queue false drops the remaining planned packets.
+- done: the whole task is complete and verified the way the brief demands; the final report comes next.
+- blocked: it cannot be finished; say why in notes.

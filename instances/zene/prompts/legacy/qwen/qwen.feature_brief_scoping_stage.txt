@@ -1,0 +1,14 @@
+# LEGACY PROMPT qwen.feature_brief_scoping_stage (verbatim copy)
+# source: qwenfix.py:1352-1357
+# builder: feature_brief() stage_note + scoping (qwenfix.py:1346-1357), plus the scoped-brief file read research/reviews/feature-briefs/<slug>.md (or the parent unit's file for a Q050-nnn.m stage)
+# dynamic inputs (python names, as they appear as {placeholders} in the body): item[stage], item[stages], parent (= s.rsplit('.',1)[0]), scoped.read_text() [the scoping brief file written by feature_scope.py, read-only Luna]
+# output goes to: the model reads it; no parser
+# receiver: fix-loop builder session (Qwen via mcode, OpenCode free models, Claude lane via haiku-exec, or Luna), one fresh session per fix round (feature units)
+# composition: stage_note is built only when the unit has no brief of its own and its slug matches Q050-\d{3}\.\d+; scoping = stage_note + the '## Scoping brief for this unit' block only when the brief file exists. Both go into {scoping} of qwen.feature_brief unless a prepared packet replaces them (see qwen.feature_brief_packet). The 1352-1354 lines are the stage_note; 1355-1357 the scoping block
+# ---- verbatim body follows ----
+        stage_note = (f"\nTHIS IS STAGE {item.get('stage')} of {item.get('stages')} of {parent} (the scoping brief below planned the "
+                      f"split). Build ONLY this stage's acceptance criteria above, so that it is useful and mergeable on its own; "
+                      f"leave the other stages for later units, but do not design anything they would have to undo.\n")
+    scoping = stage_note + (f"\n## Scoping brief for this unit (a reviewer read the code and the specs for you; start from it, but "
+               f"verify each pointer: the line numbers are from the base and may have moved)\n{scoped.read_text()}\n"
+               if scoped.exists() else "")

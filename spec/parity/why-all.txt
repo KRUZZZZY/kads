@@ -1,0 +1,86 @@
+kads why — 2026-11-16 17:42:20   (21 lanes, 0 running sessions, 0 would start)
+
+sonnet-1                 BLOCKED at enabled
+  why:    lane is disabled
+  clears: when the lane is enabled
+  change: lanes.toml: lane 'sonnet-1' enabled = true
+opus-1                   BLOCKED at enabled
+  why:    lane is disabled
+  clears: when the lane is enabled
+  change: lanes.toml: lane 'opus-1' enabled = true
+haiku-bugs               BLOCKED at enabled
+  why:    lane is disabled
+  clears: when the lane is enabled
+  change: lanes.toml: lane 'haiku-bugs' enabled = true
+sonnet-2                 BLOCKED at enabled
+  why:    lane is disabled
+  clears: when the lane is enabled
+  change: lanes.toml: lane 'sonnet-2' enabled = true
+haiku-bugs-2             BLOCKED at enabled
+  why:    lane is disabled
+  clears: when the lane is enabled
+  change: lanes.toml: lane 'haiku-bugs-2' enabled = true
+urgent-1                 BLOCKED at enabled
+  why:    lane is disabled
+  clears: when the lane is enabled
+  change: lanes.toml: lane 'urgent-1' enabled = true
+urgent-2                 BLOCKED at enabled
+  why:    lane is disabled
+  clears: when the lane is enabled
+  change: lanes.toml: lane 'urgent-2' enabled = true
+haiku-urgent             BLOCKED at enabled
+  why:    lane is disabled
+  clears: when the lane is enabled
+  change: lanes.toml: lane 'haiku-urgent' enabled = true
+sonnet-urgent            BLOCKED at enabled
+  why:    lane is disabled
+  clears: when the lane is enabled
+  change: lanes.toml: lane 'sonnet-urgent' enabled = true
+opus-2                   BLOCKED at enabled
+  why:    lane is disabled
+  clears: when the lane is enabled
+  change: lanes.toml: lane 'opus-2' enabled = true
+sonnet-escalated         BLOCKED at enabled
+  why:    lane is disabled
+  clears: when the lane is enabled
+  change: lanes.toml: lane 'sonnet-escalated' enabled = true
+duet-features            BLOCKED at account_brake
+  why:    account work five_hour at 46% >= brake 40% until 11-16 21:00 UTC
+  clears: clears at 11-16 21:00 (in 3h17m)
+  change: accounts.toml brake_five_hour_pct / quotas.toml [[window]] brake_pct
+duet-bugs                BLOCKED at enabled
+  why:    lane is disabled
+  clears: when the lane is enabled
+  change: lanes.toml: lane 'duet-bugs' enabled = true
+duet-opus-deepseek       BLOCKED at account_brake
+  why:    account work five_hour at 46% >= brake 40% until 11-16 21:00 UTC
+  clears: clears at 11-16 21:00 (in 3h17m)
+  change: accounts.toml brake_five_hour_pct / quotas.toml [[window]] brake_pct
+duet-deepseek-haiku      BLOCKED at account_brake
+  why:    account work five_hour at 46% >= brake 40% until 11-16 21:00 UTC
+  clears: clears at 11-16 21:00 (in 3h17m)
+  change: accounts.toml brake_five_hour_pct / quotas.toml [[window]] brake_pct
+duet-sonnet-deepseek     BLOCKED at account_brake
+  why:    account work five_hour at 46% >= brake 40% until 11-16 21:00 UTC
+  clears: clears at 11-16 21:00 (in 3h17m)
+  change: accounts.toml brake_five_hour_pct / quotas.toml [[window]] brake_pct
+duet-sonnet-haiku        BLOCKED at account_brake
+  why:    account work five_hour at 46% >= brake 40% until 11-16 21:00 UTC
+  clears: clears at 11-16 21:00 (in 3h17m)
+  change: accounts.toml brake_five_hour_pct / quotas.toml [[window]] brake_pct
+duet-hard                BLOCKED at enabled
+  why:    lane is disabled
+  clears: when the lane is enabled
+  change: lanes.toml: lane 'duet-hard' enabled = true
+duet-opus-terra          BLOCKED at enabled
+  why:    lane is disabled
+  clears: when the lane is enabled
+  change: lanes.toml: lane 'duet-opus-terra' enabled = true
+duet-work-deepseek-free  BLOCKED at enabled
+  why:    lane is disabled
+  clears: when the lane is enabled
+  change: lanes.toml: lane 'duet-work-deepseek-free' enabled = true
+luna-qa                  BLOCKED at queue_has_work_for_tiers
+  why:    review queue has 0 units awaiting review, 0 match kind any
+  clears: when a unit matching the lane's kind and tiers becomes ready
+  change: lanes.toml: lane 'luna-qa' kind

@@ -1,0 +1,210 @@
+{
+ "cluster": 4832,
+ "round": 2,
+ "title": "Project merge overwrites a file but is registered as non-mutating",
+ "tier": "needs_context",
+ "lane_tree": "/home/kruzzzzy/Documents/AI_KOS_PROJECT/projects/zene-studio-program/zene-bunny-cmds2",
+ "started": "2026-11-06T03:11:33",
+ "worktree": "/home/kruzzzzy/Documents/AI_KOS_PROJECT/projects/zene-studio-program/zene-qwen-4832",
+ "branch": "bugs/qwen-4832",
+ "engine": "opencode",
+ "model": "opencode/crouton-alpha-free",
+ "harness": "opencode run (verified free models only)",
+ "model_name": "Crouton Alpha Free",
+ "free_cost_verified": {
+  "input": 0,
+  "output": 0,
+  "cache": {
+   "read": 0,
+   "write": 0
+  }
+ },
+ "housekeeping": [],
+ "rc": 0,
+ "minutes": 45.0,
+ "head_before": "081630835b2a363caaf46dc7fda140d294ad800c",
+ "head_after": "4577e58f451d3df1b2332aea9ca9d5a14d6bf39b",
+ "commits": [
+  "4577e58f45 4832, new-p19-6, new-p16-28: project.merge mutating+Irreversible, staged merge, bounded tool output"
+ ],
+ "files": [
+  "docs/RELEASE-NOTES-v0.3.0-alpha.md",
+  "docs/qwen-fixes-2026-10/cluster-4832.md",
+  "src/core/CMakeLists.txt",
+  "src/core/ControlCommandsProjectMmpzGit.cpp",
+  "src/core/ControlCommandsProjectMmpzGitMerge.cpp",
+  "src/core/ControlCommandsProjectMmpzGitShared.h",
+  "src/core/ControlReversibilityTableMmpzGit.cpp",
+  "tests/CMakeLists.txt",
+  "tests/all-sources.txt",
+  "tests/fork-sources.txt",
+  "tests/src/core/ControlProjectMmpzGitTest.cpp"
+ ],
+ "leftovers": false,
+ "qwen_verdict": "FIXED",
+ "finished": "2026-11-06T03:57:27",
+ "batch_verdicts": {
+  "4832": "FIXED",
+  "new-p19-6": "FIXED",
+  "new-p16-28": "FIXED"
+ },
+ "batch_size": 3,
+ "negctl": {
+  "ok": null,
+  "detail": "the tests also fail WITH the change restored (rc 8) - see /home/kruzzzzy/.local/share/zene-bunny-fix/qwen/runs/4832.r2/negctl",
+  "tests": [
+   "ControlProjectMmpzGitTest",
+   "ControlSuccessPathsTest",
+   "MmpzGitDepthTest",
+   "ReversibilityContractTest"
+  ],
+  "product_files": [
+   "src/core/ControlCommandsProjectMmpzGit.cpp",
+   "src/core/ControlCommandsProjectMmpzGitMerge.cpp",
+   "src/core/ControlCommandsProjectMmpzGitShared.h",
+   "src/core/ControlReversibilityTableMmpzGit.cpp"
+  ],
+  "reverted_build_rc": 2,
+  "reverted_rc": 1,
+  "restored_rc": 8,
+  "tree_clean": true,
+  "proof_key": "28b36d6ad25e79c7caec03e7b83070303c790e901062e3d583e781013b2bfbef",
+  "proof_dir": "/home/kruzzzzy/.local/share/zene-bunny-fix/qwen/runs/4832.r2/negctl",
+  "proof_base": "081630835b2a363caaf46dc7fda140d294ad800c",
+  "artifact_hashes": {}
+ },
+ "kind": "fix",
+ "item": {
+  "cluster": 4832,
+  "members": [
+   247,
+   1177,
+   2058,
+   3964,
+   4832
+  ],
+  "finding_id": 4832,
+  "lane": "cmds2",
+  "worktree": "/home/kruzzzzy/Documents/AI_KOS_PROJECT/projects/zene-studio-program/zene-bunny-cmds2",
+  "revision": "57038e5231a2604245b31aa70753ea172f52b66c",
+  "title": "Project merge overwrites a file but is registered as non-mutating",
+  "file": "src/core/ControlCommandsProjectMmpzGit.cpp",
+  "line": 286,
+  "text": "BUG 11: Project merge overwrites a file but is registered as non-mutating\n  where: src/core/ControlCommandsProjectMmpzGit.cpp:286\n  what: `project.merge` writes the merged document to `ours`, but `cmd.mutating` is false, so the control layer has no mutation transaction or undo record for that overwrite.\n  when: Merge different inputs into `ours`; its contents change, but `control.undo` cannot restore the previous file.\n  fix: Register the file write as a mutation and record the previous bytes for undo, or refuse to overwrite without an explicit backup.\n  confidence: high",
+  "original_revision": "57980beef",
+  "assignments": [
+   {
+    "lane": "cmds2",
+    "batch": "batch-07",
+    "brief": "/home/kruzzzzy/.local/share/zene-bunny-fix/bunny/lanes/cmds2/batches/batch-07.md",
+    "sha256": "26f9f9e4e522153831374721e75642cc95c60fbd3cf649f485626b98f8a00539"
+   }
+  ],
+  "report_evidence": [
+   {
+    "lane": "cmds2",
+    "path": "/home/kruzzzzy/Documents/AI_KOS_PROJECT/projects/zene-studio-program/zene-bunny-cmds2/docs/bunny-fixes-2026-10-05/cmds2/batch-07.md",
+    "sha256": "dba5f14af8046e64e307905c6a2cfcfe4a80b6cc39ec2de05f65a98dbab0d23b",
+    "verdict": "SKIPPED-SCOPE",
+    "text": "### Cluster 4832 — Project merge overwrites a file but is registered as non-mutating\n\nVerdict: SKIPPED-SCOPE\n\nEvidence: the observation is accurate —\n`src/core/ControlCommandsProjectMmpzGit.cpp:286` sets `cmd.mutating = false`\nwhile the handler writes the merged document to `ours`. But `mutating` is not\nfree to flip: the A16 reversibility row at\n`src/core/ControlReversibilityTableMmpzGit.cpp:52` classifies `project.merge` as\n`RC::NotMutating`, and `tests/src/core/ControlSurfaceReferenceTest.cpp:184-189`\nasserts that any command the table classes `NotMutating` must have\n`!cmd->mutating`. Correcting the flag therefore requires a contract-table change\nand a new undo payload for a byte-for-byte file overwrite, which is rule 8\n(schema/contract surface, parent's canary) rather than a defect-local fix.\n\nCommit: none\n\nTest: none\n\nRed/green: none\n\n"
+   }
+  ],
+  "prior_disposition": "likely_open_bug",
+  "difficulty": "needs_context",
+  "context_required": true,
+  "question_version": 2,
+  "conditional_on_realness": true,
+  "resolved_path": "src/core/ControlCommandsProjectMmpzGit.cpp",
+  "answers": {
+   "easy": {
+    "type": "noul",
+    "noul": 0.22458481810478337
+   },
+   "hard": {
+    "type": "noul",
+    "noul": 0.3380914764023357
+   },
+   "context": {
+    "type": "noul",
+    "noul": 0.733484840000718
+   }
+  },
+  "context_sha256": "38f1c7074f006b0c68a3dd6ecdbf8584e0a5a45c3a6637d57504effd1bbca09b",
+  "model": "clef-flash:latest",
+  "model_digest": "2aa4d39fd93b09c84236c5721a4a482c9c376ec32028f7a800b192d33adaad45",
+  "clef_tier": "needs_context",
+  "bug_pct": 0.707,
+  "urgency_pct": 0.9227,
+  "batch": [
+   {
+    "cluster": "new-p19-6",
+    "title": "Killing a timed-out merge can leave the `ours` project partially written",
+    "file": "src/core/ControlCommandsProjectMmpzGit.cpp",
+    "line": 149,
+    "text": "BUG 16: Killing a timed-out merge can leave the `ours` project partially written\n  where: `src/core/ControlCommandsProjectMmpzGit.cpp:149`\n  what: On timeout, the child is killed without backing up or restoring `ours`, the file the merge tool writes in place.\n  when: A large merge reaches its output write and then exceeds the timeout; the command returns a refusal, but `ours` may be truncated or incomplete.\n  fix: Have the tool write to a temporary file and replace `ours` only after the merge finishes successfully.\n  difficulty: hard\n  confidence: low\n\nTOTAL: 16 bugs",
+    "clef_tier": "new:needs_context",
+    "difficulty": "needs_context"
+   },
+   {
+    "cluster": "new-p16-28",
+    "title": "Large project-tool output is buffered without a limit",
+    "file": "src/core/ControlCommandsProjectMmpzGit.cpp",
+    "line": 147,
+    "text": "BUG 10: Large project-tool output is buffered without a limit\n  where: `src/core/ControlCommandsProjectMmpzGit.cpp:147`\n  what: `runTool` retains the child’s complete stdout and stderr, then converts them to strings; diff output is also copied into a JSON array. There is no output or input-size bound.\n  when: Run `project.diff` on sufficiently large files with many operations. The Python process and control process can hold several copies of a huge report at once and exhaust memory.\n  fix: Set a size cap and refuse oversized reports, or stream output while enforcing a bounded response size.\n  difficulty: easy\n  confidence: medium\n\nTOTAL: 10 bugs",
+    "clef_tier": "new:needs_context",
+    "difficulty": "needs_context"
+   }
+  ],
+  "issue_id": "4832"
+ },
+ "qa": {
+  "rc": 0,
+  "minutes": 25.1,
+  "review": "/home/kruzzzzy/.local/share/zene-bunny-fix/qwen/qa/reviews/4832.r2.md",
+  "reviewer": "luna",
+  "reviewer_model": "gpt-6-luna",
+  "left_tree_dirty": false,
+  "moved_head": false,
+  "verdict": "REWORK",
+  "summary": "The classification fix for 4832 and the timeout/output refusal paths show RED/GREEN evidence, but the batch does not meet all acceptance criteria: failed staged publication can leave files changed, the timeout regression uses wall-clock sleep without a synchronization seam, output is checked only after readAll materializes it, and Windows hard-link aliases bypass the report-path refusal.",
+  "blocking": [
+   {
+    "category": "crash-or-data-loss",
+    "what": "[new-p19-6] publishStaged replaces the report and ours before attempting the sidecar. If the sidecar replacement fails, it returns an error without restoring the files already replaced.",
+    "evidence": "Temporary mergePublishFailurePreservesAllOutputs regression: ctest -R '^ControlProjectMmpzGitTest$' --output-on-failure from build/tests exited 8; actual ours was <lmms><merged/></lmms> instead of the original bytes. See src/core/ControlCommandsProjectMmpzGitMerge.cpp:108-116 and log 47-qa-publish-failure-test.log."
+   },
+   {
+    "category": "test-proves-nothing",
+    "what": "[new-p19-6] The timeout test uses time.sleep(30) and a 500 ms timeout, with no handshake proving the fake child wrote the partial file before timeout starts. Under delayed scheduling it can pass without exercising partial output; this also violates the brief's ban on sleeps and wall-clock timing in regression tests.",
+    "evidence": "tests/src/core/ControlProjectMmpzGitTest.cpp:93-96, 115-126."
+   },
+   {
+    "category": "not-fixed",
+    "what": "[new-p16-28] The output cap is checked after readAllStandardOutput/readAllStandardError have returned and been appended. The final reads after process completion are also whole-buffer reads. A large burst can therefore be materialized before the cap rejects it, so the code does not strictly bound buffering.",
+    "evidence": "src/core/ControlCommandsProjectMmpzGitShared.h:136-146, 164-180."
+   },
+   {
+    "category": "not-fixed",
+    "what": "[4832 batch staging] Windows hard-link aliases are not identified: samePathFor uses file identity only on Unix/macOS and returns false on other platforms. A report path hard-linked to an input therefore bypasses the stated alias-refusal check on Windows.",
+    "evidence": "src/core/ControlCommandsProjectMmpzGitShared.h:88-105; src/core/ControlCommandsProjectMmpzGitMerge.cpp:65-70, 187-190."
+   }
+  ],
+  "notes": [
+   "The 4832 metadata correction is sound: project.merge is mutating and its A16 row is Irreversible with reversible=false. ControlSurfaceReferenceTest and ReversibilityContractTest passed.",
+   "The feature gate passed with no new items. The branch worktree is clean.",
+   "MmpzGitDepthTest exited 8 with Python/tool-family failures recorded in log 36-qa-mmpz-git-depth.log; I did not establish baseline parity."
+  ],
+  "rework_instructions": "Keep the 4832 mutating/Irreversible correction. Make staged publication preserve prior bytes when any later destination replacement fails, and add a regression for a sidecar replacement failure after report and ours would otherwise publish. Replace the sleep-based timeout regression with a deterministic clock or synchronization seam that proves the child wrote partial staging before timeout. Enforce stdout/stderr limits before materializing oversized reads, with a regression that exercises the bounded-consumption path. Add cross-platform file-identity handling and a hard-link alias regression for platforms that support hard links. Rebuild the affected targets, run the focused CTests, prove each regression fails with its product change reversed, restore the product files, rebuild, rerun the focused tests, and rerun feature_check.py.",
+  "fix_commit": "",
+  "focused_tests": [
+   "ControlProjectMmpzGitTest",
+   "ControlSuccessPathsTest",
+   "ControlSurfaceReferenceTest",
+   "ReversibilityContractTest",
+   "MmpzGitDepthTest"
+  ],
+  "fix_summary": "",
+  "dropped_reasons": []
+ },
+ "outcome": "rework"
+}

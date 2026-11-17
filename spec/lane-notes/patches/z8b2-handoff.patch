@@ -1,0 +1,1714 @@
+diff -ruN -x target -x .git base/CONFIG.md work/CONFIG.md
+--- base/CONFIG.md	2026-11-17 02:07:15.337696633 +0000
++++ work/CONFIG.md	2026-11-17 02:14:43.272402858 +0000
+@@ -160,6 +160,13 @@
+ | `[train.versions.seed].sha` | string | (none) | Promoted commit of the seed train. |
+ | `[train.versions.seed].feature_train` | u32 | (none) | Feature number of the seed version. |
+ | `[train.versions.seed].revision` | u32 | (none) | Revision of the seed version. |
++| `[train.handoff].enabled` | bool | `false` | A failed or aborted train (and a postponement past `[train.watch].postponed_alert_h`) is handed once to the supervise step as a `train-watch` unit with `data.job` `failure` or `postponed`, and the doctor ladder does not run while it is on (the Python SOL-QUEUE). Dedupe: one hand-off per train failure (its `trains` row) and per postponed next train (`kads-train/src/handoff.rs`). |
++| `[train.handoff].step` | string | `"train-watch"` | Pipeline step the handed-off unit enters. Its role must be a supervise role (`kads-train/src/handoff.rs`). |
++| `[train.handoff].configure_file` | string | `""` | Legacy options file whose `-D` lines form the configure command in the brief (`cmake -S . -B build -G Ninja <lines> -DWANT_WASM=<ON\|OFF>`; WASM from the train build's CMakeCache). Empty: no options. |
++| `[train.watch]` | table | (absent) | Alerts of the `train-watch` schedule task (`kads-train/src/watch.rs`). Absent: no alerts and no postponed hand-off. Each alert is sent once per occurrence. |
++| `[train.watch].running_alert_h` | f64 | `4.0` | Hours a train may run before a notice says it may be stuck. |
++| `[train.watch].repeat_blocks` | u32 | `3` | Consecutive refusals of the same reason (train numbers and hashes ignored) before a notice. |
++| `[train.watch].postponed_alert_h` | f64 | `6.0` | Hours a train may be postponed before a notice, and before the next train is handed off as a `postponed` unit. |
+ | `[resources].ram_floor_gb` | f64 | `6.0` | Free RAM, in GB, that must remain after a new session starts. Used by the `ram_floor` gate. |
+ | `[resources].ram_floor_gaming_gb` | f64 | `12.0` | RAM floor used while a game is running. |
+ | `[resources].gaming_command` | [string] | `[]` | Command whose result says whether a game is running (`kads-ui/src/snapshot.rs:42`). Empty disables the gaming floor. |
+diff -ruN -x target -x .git base/crates/kads-cli/src/supervisor.rs work/crates/kads-cli/src/supervisor.rs
+--- base/crates/kads-cli/src/supervisor.rs	2026-11-17 01:49:02.074669261 +0000
++++ work/crates/kads-cli/src/supervisor.rs	2026-11-17 02:16:56.219495223 +0000
+@@ -500,6 +500,7 @@
+                 Ok(if paced.is_empty() { probed } else { format!("{probed}; {}", paced.join("; ")) })
+             }
+             "train" => Ok(self.start_train(ctx, set, now)),
++            "train-watch" => Ok(kads_train::watch::tick(store, set, now)?),
+             "autopilot" => autopilot(store, set, now),
+             "digest" => digest_job(store, set, last, now),
+             "doctor" => doctor_job(store, set, now),
+diff -ruN -x target -x .git base/crates/kads-core/src/config/repo.rs work/crates/kads-core/src/config/repo.rs
+--- base/crates/kads-core/src/config/repo.rs	2026-11-17 02:07:15.340246950 +0000
++++ work/crates/kads-core/src/config/repo.rs	2026-11-17 02:14:25.508033016 +0000
+@@ -211,6 +211,53 @@
+     pub process_rss_mb: u64,
+     /// Display-version scheme of promoted trains. None keeps no version ledger.
+     pub versions: Option<VersionsCfg>,
++    /// `[train.handoff]`: a failed or aborted train goes once to the supervise role as a train-watch
++    /// unit, and the doctor ladder does not run while it is on (the Python SOL-QUEUE). Off by default.
++    #[serde(default)]
++    pub handoff: HandoffCfg,
++    /// `[train.watch]`: alerts for a running, postponed or repeatedly refused train. The table absent
++    /// (None) keeps them off.
++    #[serde(default)]
++    pub watch: Option<WatchCfg>,
++}
++
++/// `[train.handoff]`: the failure handoff to a supervising session (kads-train `handoff`).
++#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
++#[serde(deny_unknown_fields, default)]
++pub struct HandoffCfg {
++    /// Hand each failed or aborted train, and each long postponement, to the supervise step.
++    pub enabled: bool,
++    /// Pipeline step the handed-off unit enters. The step's role is a supervise role.
++    pub step: String,
++    /// Legacy configure options file: the `-D` lines in it become the configure command in the brief
++    /// (`cmake -S . -B build -G Ninja <lines> -DWANT_WASM=<ON|OFF>`, WASM read from the train build's
++    /// CMakeCache). Empty: the configure command has no options.
++    pub configure_file: String,
++}
++
++impl Default for HandoffCfg {
++    fn default() -> Self {
++        HandoffCfg { enabled: false, step: "train-watch".into(), configure_file: String::new() }
++    }
++}
++
++/// `[train.watch]`: alert thresholds of the train watch (kads-train `watch`). Each alert is sent once
++/// per occurrence.
++#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
++#[serde(deny_unknown_fields, default)]
++pub struct WatchCfg {
++    /// Hours a train may run before the owner is told it may be stuck.
++    pub running_alert_h: f64,
++    /// Consecutive refusals with the same reason (train numbers and hashes ignored) before a notice.
++    pub repeat_blocks: u32,
++    /// Hours a train may be postponed before the owner is told, and the next train is handed off.
++    pub postponed_alert_h: f64,
++}
++
++impl Default for WatchCfg {
++    fn default() -> Self {
++        WatchCfg { running_alert_h: 4.0, repeat_blocks: 3, postponed_alert_h: 6.0 }
++    }
+ }
+ 
+ /// `[train.versions]`: the display-version scheme of promoted trains (kads-train `versions`).
+@@ -268,6 +315,8 @@
+             doctor_max_exclusions: 3,
+             process_rss_mb: 0,
+             versions: None,
++            handoff: HandoffCfg::default(),
++            watch: None,
+         }
+     }
+ }
+diff -ruN -x target -x .git base/crates/kads-core/src/config/validate.rs work/crates/kads-core/src/config/validate.rs
+--- base/crates/kads-core/src/config/validate.rs	2026-11-17 01:49:02.075999074 +0000
++++ work/crates/kads-core/src/config/validate.rs	2026-11-17 02:14:28.614042564 +0000
+@@ -46,7 +46,7 @@
+ const ON_FAIL: &[&str] = &["log", "hold", "notify"];
+ const EFFECTS: &[&str] = &["block", "prefer"];
+ const JOB_TASKS: &[&str] =
+-    &["dispatch", "review", "quota-probe", "train", "autopilot", "digest", "ci", "backup", "doctor"];
++    &["dispatch", "review", "quota-probe", "train", "train-watch", "autopilot", "digest", "ci", "backup", "doctor"];
+ /// Terminal rungs that a ladder may name besides a tier.
+ const LADDER_TERMINALS: &[&str] = &["human", "defer"];
+ 
+diff -ruN -x target -x .git base/crates/kads-core/tests/config_doc.rs work/crates/kads-core/tests/config_doc.rs
+--- base/crates/kads-core/tests/config_doc.rs	2026-11-17 02:05:29.369492864 +0000
++++ work/crates/kads-core/tests/config_doc.rs	2026-11-17 02:14:34.514060700 +0000
+@@ -71,6 +71,12 @@
+     "doctor_max_exclusions",
+     "process_rss_mb",
+     "versions",
++    "handoff",
++    "configure_file",
++    "watch",
++    "running_alert_h",
++    "repeat_blocks",
++    "postponed_alert_h",
+     "milestone",
+     "stage",
+     "feature_cluster_prefixes",
+diff -ruN -x target -x .git base/crates/kads-job/src/agent_run/supervise.rs work/crates/kads-job/src/agent_run/supervise.rs
+--- base/crates/kads-job/src/agent_run/supervise.rs	2026-11-16 23:03:28.114500449 +0000
++++ work/crates/kads-job/src/agent_run/supervise.rs	2026-11-17 02:18:00.703501238 +0000
+@@ -360,6 +360,20 @@
+             run.write_output(out)?;
+         }
+         run.finish(&*store, "done", Some(&outcome), now)?;
++        // A postponed train's answer names what the owner must decide (train-sol-postponed.md). It is
++        // sent as one pipeline notice, "Needs you", as the Python handle_postponed sent it. An answer
++        // with no owner_decision sends nothing.
++        if let Some(decision) = output.as_ref().and_then(|o| o.get("owner_decision")).and_then(Value::as_str) {
++            let decision = decision.trim();
++            if !decision.is_empty() {
++                let summary = output.as_ref().and_then(|o| o.get("summary")).and_then(Value::as_str).unwrap_or_default();
++                store.append_event(
++                    &EventRecord::new(EventKind::Notify, "supervisor", format!("{unit_id}: {summary} Needs you: {decision}"))
++                        .at(now)
++                        .data(json!({ "severity": Severity::Pipeline.as_str(), "category": "pipeline" })),
++                )?;
++            }
++        }
+         let placed = pipeline::advance(store, cfg, unit_id, &outcome, now)?;
+         if let Some(parent) = unit.parent.clone() {
+             pipeline::check_join(store, cfg, &parent, now)?;
+diff -ruN -x target -x .git base/crates/kads-job/src/pipeline.rs work/crates/kads-job/src/pipeline.rs
+--- base/crates/kads-job/src/pipeline.rs	2026-11-17 01:11:52.928368417 +0000
++++ work/crates/kads-job/src/pipeline.rs	2026-11-17 02:14:50.263109090 +0000
+@@ -224,6 +224,20 @@
+ /// `unit_kind` key of the trigger, else `bug`. The unit enters the trigger's `step`, else the
+ /// first `entry` step. Returns the new unit id.
+ pub fn submit(store: &mut Store, cfg: &ConfigSet, kind: &str, target: &str, now: DateTime<Utc>, extra: Value) -> Result<String> {
++    submit_at(store, cfg, kind, target, now, extra, None)
++}
++
++/// [`submit`] with the entry step named by the caller: `step` (when given) replaces the trigger's own
++/// `step`. The train hand-off uses it for `[train.handoff].step`.
++pub fn submit_at(
++    store: &mut Store,
++    cfg: &ConfigSet,
++    kind: &str,
++    target: &str,
++    now: DateTime<Utc>,
++    extra: Value,
++    step: Option<&str>,
++) -> Result<String> {
+     let head = cfg.pipeline.pipeline.as_ref().ok_or_else(|| anyhow!("no pipeline is configured"))?;
+     let trigger = cfg
+         .pipeline
+@@ -251,8 +265,8 @@
+         data.extend(extra);
+     }
+     // A trigger's `step` names the step its units enter; unset, they enter entry[0].
+-    let entry = match &trigger.step {
+-        Some(step) => step.clone(),
++    let entry = match step.or(trigger.step.as_deref()) {
++        Some(step) => step.to_string(),
+         None => head.entry.first().ok_or_else(|| anyhow!("pipeline has no entry step"))?.clone(),
+     };
+ 
+diff -ruN -x target -x .git base/crates/kads-train/src/handoff.rs work/crates/kads-train/src/handoff.rs
+--- base/crates/kads-train/src/handoff.rs	1970-01-01 01:00:00.000000000 +0100
++++ work/crates/kads-train/src/handoff.rs	2026-11-17 02:16:27.397406994 +0000
+@@ -0,0 +1,267 @@
++//! The hand-off of a train failure, or of a long postponement, to the supervising session (the
++//! Python `train_sol.note_failure` and `note_postponement`, owner 2026-11-03 and 2026-11-13).
++//!
++//! A hand-off is one unit of the trigger `train-watch` (kind `train-watch`), placed at
++//! `[train.handoff].step`. Its `data.job` says which brief the supervise role renders: `failure` (the
++//! train failed or aborted) or `postponed` (the next train has not started for hours). The role prompt
++//! (`prompts/train-supervise-brief.md`) routes on it.
++//!
++//! Dedupe: a failure is handed off once per (train, failure id), the failure id being the `trains` row
++//! (or the time, for an abort before the train branch existed). A postponed next train is handed off
++//! once. Merge conflicts and postponements never hand off a failure (the Python rule of
++//! `note_failure`).
++//!
++//! The brief data is what the Python `brief()` computed from the bar log and the merge list. The
++//! ports are noted where they differ.
++
++use crate::repair;
++use anyhow::Result;
++use chrono::{DateTime, Utc};
++use kads_core::config::repo::{HandoffCfg, RepoFile};
++use kads_core::config::ConfigSet;
++use kads_core::model::EventKind;
++use kads_job::pipeline;
++use kads_store::{EventFilter, Store};
++use regex::Regex;
++use serde_json::{json, Value};
++use std::fs;
++use std::path::{Path, PathBuf};
++
++/// `data.job` of a failure hand-off.
++pub const JOB_FAILURE: &str = "failure";
++/// `data.job` of a postponed-train hand-off.
++pub const JOB_POSTPONED: &str = "postponed";
++/// Trigger kind the hand-off units are submitted under (pipeline.toml `[[trigger]]`).
++pub const TRIGGER_KIND: &str = "train-watch";
++/// Lines of the bar log the excerpt carries (the Python brief's tail when no error line matched).
++const EXCERPT_LINES: usize = 40;
++/// Most file names the brief lists.
++const FILES_MAX: usize = 20;
++
++/// One failed or aborted train, as the hand-off needs it.
++#[derive(Debug, Clone)]
++pub struct Failure {
++    /// The train's branch name (`[branches].train` with its number).
++    pub train: String,
++    /// The fix base the train was cut from.
++    pub base: String,
++    /// The reason the train failed or aborted, as recorded.
++    pub reason: String,
++    /// The `trains` row of this attempt (or the time of an abort before the train branch existed).
++    pub failure_id: i64,
++    /// Failed or aborted attempts of this train, this one included.
++    pub attempt: u32,
++    /// The train's bar log.
++    pub bar_log: String,
++    /// Branches merged on the train, oldest first.
++    pub merges: Vec<String>,
++    /// The train worktree (its build directory holds the CMakeCache the configure line reads).
++    pub wt: PathBuf,
++}
++
++/// kv key of the once-per-failure dedupe.
++fn failure_key(train: &str, failure_id: i64) -> String {
++    format!("train.handoff.failure.{train}.{failure_id}")
++}
++
++/// kv key of the once-per-next-train dedupe of a postponed hand-off.
++fn postponed_key(train: &str) -> String {
++    format!("train.handoff.postponed.{train}")
++}
++
++/// Hands a failed or aborted train to the supervise step. Returns the new unit id, or None when the
++/// failure was already handed off or is not a failure that hands off (a merge conflict or a
++/// postponement, as the Python `note_failure`).
++pub fn failure(store: &mut Store, cfg: &ConfigSet, repo: &RepoFile, f: &Failure, now: DateTime<Utc>) -> Result<Option<String>> {
++    let low = f.reason.to_lowercase();
++    if low.contains("postponed") || low.contains("merge conflict") {
++        return Ok(None);
++    }
++    let key = failure_key(&f.train, f.failure_id);
++    if store.kv_get(&key)?.is_some() {
++        return Ok(None);
++    }
++    let data = failure_data(store, repo, f)?;
++    let id = submit(store, cfg, &repo.train.handoff, &f.train, data, now)?;
++    store.kv_set(&key, &id, now)?;
++    Ok(Some(id))
++}
++
++/// Hands a train that has been postponed for hours to the supervise step, once per next train.
++/// `terra` is the gate state as JSON and `log_tail` the recent attempt lines (see [`log_tail`]).
++#[allow(clippy::too_many_arguments)]
++pub fn postponed(
++    store: &mut Store,
++    cfg: &ConfigSet,
++    repo: &RepoFile,
++    next: &str,
++    base: &str,
++    hours: f64,
++    reason: &str,
++    terra: Value,
++    log_tail: &str,
++    now: DateTime<Utc>,
++) -> Result<Option<String>> {
++    let key = postponed_key(next);
++    if store.kv_get(&key)?.is_some() {
++        return Ok(None);
++    }
++    let data = json!({
++        "job": JOB_POSTPONED,
++        "train": next,
++        "base": base,
++        "hours": hours,
++        "reason": reason,
++        // The Python note_postponement wording: the postponed-brief reads it as the case.
++        "why": format!("the train has been postponed for {hours:.0} h: {reason}"),
++        "log_tail": log_tail,
++        "terra": terra.to_string(),
++        "history": [],
++    });
++    let id = submit(store, cfg, &repo.train.handoff, next, data, now)?;
++    store.kv_set(&key, &id, now)?;
++    Ok(Some(id))
++}
++
++/// Creates the hand-off unit at the configured step. The trigger's own `step` is replaced by
++/// `[train.handoff].step`.
++fn submit(store: &mut Store, cfg: &ConfigSet, handoff: &HandoffCfg, target: &str, data: Value, now: DateTime<Utc>) -> Result<String> {
++    pipeline::submit_at(store, cfg, TRIGGER_KIND, target, now, data, Some(&handoff.step))
++}
++
++/// The brief data of a failure: the Python `brief()` inputs (`why`, `log`, `error_excerpt`,
++/// `running_tests`, `files`, `merges`, `worktree`, `configure`, `pending_repairs`, `history`), plus the
++/// hand-off's own keys.
++fn failure_data(store: &Store, repo: &RepoFile, f: &Failure) -> Result<Value> {
++    let text = fs::read_to_string(&f.bar_log).unwrap_or_default();
++    let excerpt = tail_lines(&text, EXCERPT_LINES);
++    let base_commit = repair::resolve_base(&f.wt, &f.base).unwrap_or_default();
++    let pending: Vec<Value> = if base_commit.is_empty() {
++        Vec::new()
++    } else {
++        repair::pending_for(store, &base_commit)?
++            .into_iter()
++            .map(|r| json!({ "id": r.id, "summary": r.summary }))
++            .collect()
++    };
++    let worktree = if repo.repair.enabled && !repo.repair.trees_dir.trim().is_empty() {
++        repo.repair.trees_dir.clone()
++    } else {
++        "(no repair checkout: [repair] enabled is false; report the diagnosis and do not edit)".to_string()
++    };
++    Ok(json!({
++        "job": JOB_FAILURE,
++        "train": f.train,
++        "base": f.base,
++        "reason": f.reason,
++        "bar_log": f.bar_log,
++        "attempt": f.attempt,
++        "failure_id": f.failure_id,
++        "why": f.reason,
++        "log": f.bar_log,
++        "error_excerpt": excerpt,
++        "running_tests": killed_tests(&text),
++        "files": named_files(&excerpt),
++        "merges": f.merges.iter().map(|b| json!({ "branch": b })).collect::<Vec<_>>(),
++        "worktree": worktree,
++        "configure": configure_command(&repo.train.handoff, &f.wt),
++        "pending_repairs": serde_json::to_string_pretty(&pending)?,
++        "history": [],
++    }))
++}
++
++/// The configure command of the brief: `cmake -S . -B build -G Ninja <-D lines> -DWANT_WASM=<ON|OFF>`.
++/// The `-D` lines come from `configure_file`; WASM is read from the train build's CMakeCache.
++pub fn configure_command(handoff: &HandoffCfg, wt: &Path) -> String {
++    let options: Vec<String> = fs::read_to_string(&handoff.configure_file)
++        .unwrap_or_default()
++        .lines()
++        .map(str::trim)
++        .filter(|l| l.starts_with("-D"))
++        .map(str::to_string)
++        .collect();
++    let cache = fs::read_to_string(wt.join("build/CMakeCache.txt")).unwrap_or_default();
++    let wasm = if cache.contains("WANT_WASM:BOOL=ON") { "ON" } else { "OFF" };
++    let mut argv: Vec<String> = ["cmake", "-S", ".", "-B", "build", "-G", "Ninja"].iter().map(|s| s.to_string()).collect();
++    argv.extend(options);
++    argv.push(format!("-DWANT_WASM={wasm}"));
++    argv.iter().map(|a| shell_word(a)).collect::<Vec<_>>().join(" ")
++}
++
++/// Quotes one word the way Python's `shlex.quote` does: safe words stay bare, anything else is
++/// single-quoted.
++pub fn shell_word(arg: &str) -> String {
++    let safe = !arg.is_empty()
++        && arg.chars().all(|c| c.is_ascii_alphanumeric() || "_@%+=:,./-".contains(c));
++    if safe {
++        arg.to_string()
++    } else {
++        format!("'{}'", arg.replace('\'', "'\"'\"'"))
++    }
++}
++
++/// Tests that had started but not finished when the bar stopped (a resource kill names no test). The
++/// Python `killed_tests`.
++pub fn killed_tests(text: &str) -> Vec<String> {
++    let started = Regex::new(r"Start\s+\d+: (\S+)").expect("static regex");
++    let done = Regex::new(r"Test\s+#\d+: (\S+)").expect("static regex");
++    let finished: Vec<&str> = done.captures_iter(text).map(|c| c.get(1).map_or("", |m| m.as_str())).collect();
++    started
++        .captures_iter(text)
++        .map(|c| c.get(1).map_or("", |m| m.as_str()).to_string())
++        .filter(|t| !finished.contains(&t.as_str()))
++        .collect()
++}
++
++/// File names that appear in the excerpt, each once, in order. The Python brief used
++/// `td.named_files`, which is not ported; this matches source and build file names by extension.
++pub fn named_files(text: &str) -> Vec<String> {
++    let re = Regex::new(r"[A-Za-z0-9_./-]+\.(?:cpp|cc|cxx|hpp|h|cmake|txt|sh|py|json|md)\b").expect("static regex");
++    let mut out: Vec<String> = Vec::new();
++    for m in re.find_iter(text) {
++        let name = m.as_str().to_string();
++        if !out.contains(&name) {
++            out.push(name);
++        }
++        if out.len() == FILES_MAX {
++            break;
++        }
++    }
++    out
++}
++
++/// The last `n` lines of `text`.
++fn tail_lines(text: &str, n: usize) -> String {
++    let lines: Vec<&str> = text.lines().collect();
++    lines[lines.len().saturating_sub(n)..].join("\n")
++}
++
++/// The last 25 train attempt and outcome lines, newest last: the postponed brief's log tail (the
++/// Python tail of merge-train.log, which KADS keeps as Train events).
++pub fn log_tail(store: &Store) -> Result<String> {
++    let events = store.events(&EventFilter { kind: Some(EventKind::Train), ..EventFilter::default() })?;
++    let start = events.len().saturating_sub(25);
++    Ok(events[start..]
++        .iter()
++        .map(|e| format!("[{}] {}", e.at.format("%m-%d %H:%M:%S"), e.summary))
++        .collect::<Vec<_>>()
++        .join("\n"))
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn killed_tests_are_the_started_ones_without_a_result() {
++        let text = "1/3 Test #1: A ...   Passed\n Start 2: B\n Start 3: C\n3/3 Test #3: C ...  Passed\n";
++        assert_eq!(killed_tests(text), vec!["B".to_string()]);
++    }
++
++    #[test]
++    fn shell_word_quotes_only_what_needs_it() {
++        assert_eq!(shell_word("-DWANT_QT6=ON"), "-DWANT_QT6=ON");
++        assert_eq!(shell_word("-DX=a b"), "'-DX=a b'");
++        assert_eq!(shell_word("it's"), "'it'\"'\"'s'");
++    }
++}
+diff -ruN -x target -x .git base/crates/kads-train/src/lib.rs work/crates/kads-train/src/lib.rs
+--- base/crates/kads-train/src/lib.rs	2026-11-17 02:07:15.341478484 +0000
++++ work/crates/kads-train/src/lib.rs	2026-11-17 02:16:51.460480660 +0000
+@@ -11,12 +11,14 @@
+ pub mod ci;
+ pub mod doctor;
+ pub mod gate;
++pub mod handoff;
+ pub mod port;
+ pub mod repair;
+ pub mod sweep;
+ pub mod train;
+ pub mod verdict;
+ pub mod versions;
++pub mod watch;
+ 
+ pub use autopilot::{run_autopilot, AutopilotReport};
+ pub use backup::{backup, secret_scan, train_record, verify_train_record, BackupReport, TrainRecordReport};
+diff -ruN -x target -x .git base/crates/kads-train/src/sweep.rs work/crates/kads-train/src/sweep.rs
+--- base/crates/kads-train/src/sweep.rs	2026-11-17 01:59:23.734002203 +0000
++++ work/crates/kads-train/src/sweep.rs	2026-11-17 02:14:08.809981663 +0000
+@@ -198,7 +198,7 @@
+         train: train_suffix(base).to_string(),
+         kind: kind.to_string(),
+         status: status.to_string(),
+-        started: ts(now),
++        started: ts_precise(now),
+         at: ts(now),
+         summary: summary_path(cfg, base, kind).map(|p| p.display().to_string()).unwrap_or_default(),
+     };
+@@ -223,7 +223,7 @@
+         train: train_suffix(base).to_string(),
+         kind: kind.to_string(),
+         status: "running".into(),
+-        started: ts(now),
++        started: ts_precise(now),
+         at: ts(now),
+         summary: summary_path(cfg, base, kind).map(|p| p.display().to_string()).unwrap_or_default(),
+     };
+@@ -479,3 +479,11 @@
+ fn ts(t: DateTime<Utc>) -> String {
+     t.to_rfc3339_opts(SecondsFormat::Millis, true)
+ }
++
++/// The run's start stamp at full precision. The SUMMARY check compares a file's mtime with it
++/// (`>=`, as qwen/terra_priority.py does with `st_mtime` against `time.time()`). A millisecond stamp
++/// truncates the start, so a SUMMARY written in the same millisecond, before the run, counted as
++/// fresh (test_failed_sweep_does_not_satisfy_gate failed once that way).
++fn ts_precise(t: DateTime<Utc>) -> String {
++    t.to_rfc3339_opts(SecondsFormat::Nanos, true)
++}
+diff -ruN -x target -x .git base/crates/kads-train/src/train.rs work/crates/kads-train/src/train.rs
+--- base/crates/kads-train/src/train.rs	2026-11-17 02:07:15.341693747 +0000
++++ work/crates/kads-train/src/train.rs	2026-11-17 02:17:06.429526461 +0000
+@@ -28,6 +28,7 @@
+ use kads_core::records::{AcceptedRow, EventRecord, Unit};
+ use kads_job::checks::{git, sh_contained, Contained, RESOURCE_RC, TIMEOUT_RC};
+ use kads_job::glob::any_match;
++use crate::handoff;
+ use crate::repair;
+ use kads_store::{EventFilter, RepairRecord, Store};
+ use regex::Regex;
+@@ -152,13 +153,13 @@
+         Ok(v) => v,
+         Err(e) => abort(store, now, &mut work, format!("{e:#}")),
+     };
+-    // Doctor bookkeeping happens before the lock is released. Its error is returned after
+-    // the release, and the verdict is already recorded in `trains`.
+-    let doctor = if dry_run { Ok(()) } else { settle_doctor(store, repo, &verdict, now) };
++    // Settling happens before the lock is released. Its error is returned after the release, and
++    // the verdict is already recorded in `trains`.
++    let settled = if dry_run { Ok(()) } else { settle(store, repo, cfg, &verdict, &work, now) };
+     if !dry_run {
+         store.kv_delete(LOCK_KEY)?;
+     }
+-    doctor?;
++    settled?;
+     Ok(verdict)
+ }
+ 
+@@ -731,6 +732,13 @@
+     Ok(count_trains(store)? + 1)
+ }
+ 
++/// The name of the train that follows `base`, as the train names it (`[branches].train` with the
++/// next number).
++pub(crate) fn next_train_name(store: &Store, repo: &RepoFile, base: &str) -> Result<String> {
++    let n = next_number(store, repo, base)?;
++    Ok(repo.branches.train.replace("{n}", &n.to_string()))
++}
++
+ fn count_trains(store: &Store) -> Result<u64> {
+     let mut stmt = store.conn().prepare("SELECT COUNT(*) FROM trains")?;
+     let n: i64 = stmt.query_row([], |r| r.get(0))?;
+@@ -883,19 +891,90 @@
+     Ok(())
+ }
+ 
+-/// Doctor bookkeeping for a finished attempt: a Failed verdict extends the streak and may
+-/// store a pending request; a Promoted verdict clears the streak.
+-fn settle_doctor(store: &Store, repo: &RepoFile, verdict: &TrainVerdict, now: DateTime<Utc>) -> Result<()> {
++/// Settles a finished attempt. A postponement or a no-run verdict is written as a Train event with
++/// its reason (the watch reads the streak from these; `trains` holds real runs only). A failure or an
++/// abort goes to the supervise step once when `[train.handoff]` is on, and then the doctor ladder does
++/// not run (the Python SOL-QUEUE replaced it). Otherwise the doctor bookkeeping is as before: a Failed
++/// verdict extends the streak and may store a pending request; a Promoted verdict clears the streak.
++fn settle(
++    store: &mut Store,
++    repo: &RepoFile,
++    cfg: Option<&ConfigSet>,
++    verdict: &TrainVerdict,
++    w: &Work,
++    now: DateTime<Utc>,
++) -> Result<()> {
+     match verdict {
+-        TrainVerdict::Failed { reason } => {
+-            if let Some(req) = doctor::note_failure(store, repo, reason, now)? {
+-                store.kv_set(doctor::PENDING_KEY, &serde_json::to_string(&req)?, now)?;
++        TrainVerdict::Postponed { reason, clears } => record_attempt(store, repo, "postponed", reason, Some(clears), now),
++        TrainVerdict::NotDue { reason } => record_attempt(store, repo, "not_due", reason, None, now),
++        TrainVerdict::Failed { reason } | TrainVerdict::Aborted { error: reason } => {
++            if let Some(cfg) = cfg.filter(|_| repo.train.handoff.enabled) {
++                // An abort before the train branch existed wrote no `trains` row: its train is the
++                // next number, and its failure id is the time (a row id would name an older failure).
++                let base = fix_base(store, repo)?;
++                let (train, failure_id, attempt) = match &w.name {
++                    Some(name) => (name.clone(), last_train_id(store)?.unwrap_or(0), train_attempts(store, name)?),
++                    None => {
++                        let name = next_train_name(store, repo, &base)?;
++                        let attempt = train_attempts(store, &name)? + 1;
++                        (name, now.timestamp_millis(), attempt)
++                    }
++                };
++                let failure = handoff::Failure {
++                    train,
++                    base,
++                    reason: reason.clone(),
++                    failure_id,
++                    attempt,
++                    bar_log: w.logs.join("bar.log").display().to_string(),
++                    merges: w.merged.iter().map(|m| m.branch.clone()).collect(),
++                    wt: w.wt.clone(),
++                };
++                handoff::failure(store, cfg, repo, &failure, now)?;
++            } else if let TrainVerdict::Failed { reason } = verdict {
++                if let Some(req) = doctor::note_failure(store, repo, reason, now)? {
++                    store.kv_set(doctor::PENDING_KEY, &serde_json::to_string(&req)?, now)?;
++                }
+             }
++            Ok(())
+         }
+-        TrainVerdict::Promoted { .. } => doctor::note_promoted(store)?,
+-        _ => {}
++        TrainVerdict::Promoted { .. } => doctor::note_promoted(store),
+     }
+-    Ok(())
++}
++
++/// Writes a postponement or a no-run verdict as a Train event: `train_verdict` (`postponed` or
++/// `not_due`), the reason, and what clears a postponement.
++fn record_attempt(
++    store: &Store,
++    repo: &RepoFile,
++    verdict: &str,
++    reason: &str,
++    clears: Option<&String>,
++    now: DateTime<Utc>,
++) -> Result<()> {
++    let summary = match verdict {
++        "postponed" => format!("train postponed: {reason}"),
++        _ => format!("no train due: {reason}"),
++    };
++    let base = fix_base(store, repo)?;
++    record_event(store, now, &summary, json!({ "train_verdict": verdict, "reason": reason, "clears": clears, "base": base }))
++}
++
++/// Id of the newest `trains` row, the failure id of the train that just ended.
++pub(crate) fn last_train_id(store: &Store) -> Result<Option<i64>> {
++    let mut stmt = store.conn().prepare("SELECT id FROM trains ORDER BY id DESC LIMIT 1")?;
++    let rows = stmt.query_map([], |r| r.get::<_, i64>(0))?.collect::<std::result::Result<Vec<_>, _>>()?;
++    Ok(rows.into_iter().next())
++}
++
++/// Failed or aborted attempts of train `name` so far, this one included (the `attempt` of a hand-off).
++fn train_attempts(store: &Store, name: &str) -> Result<u32> {
++    let n: i64 = store.conn().query_row(
++        "SELECT COUNT(*) FROM trains WHERE name = ?1 AND verdict IN ('failed', 'aborted')",
++        [name],
++        |r| r.get(0),
++    )?;
++    Ok(u32::try_from(n).unwrap_or(0))
+ }
+ 
+ fn ensure_testfix(store: &mut Store, now: DateTime<Utc>, name: &str) -> Result<()> {
+diff -ruN -x target -x .git base/crates/kads-train/src/watch.rs work/crates/kads-train/src/watch.rs
+--- base/crates/kads-train/src/watch.rs	1970-01-01 01:00:00.000000000 +0100
++++ work/crates/kads-train/src/watch.rs	2026-11-17 02:17:06.446526513 +0000
+@@ -0,0 +1,241 @@
++//! The train watch (the Python `train_watch.py` alerts that the train's own failure path cannot send).
++//! It runs as the `train-watch` schedule task and does three things, each once per occurrence:
++//!
++//! - a train running for more than `[train.watch].running_alert_h` hours may be stuck: a notice;
++//! - the same refusal (`[train.watch].repeat_blocks` times in a row, train numbers and hashes
++//!   ignored) is a loop: a notice;
++//! - a train postponed for `postponed_alert_h` hours or more: a notice, and (with `[train.handoff]` on)
++//!   the next train is handed to the supervise step as a `postponed` unit.
++//!
++//! Every alert is off when `[train.watch]` is absent. The notices are pipeline-severity Notify events,
++//! which the supervisor's notice hook sends.
++
++use crate::doctor;
++use crate::handoff;
++use crate::sweep::{self, GitContainment};
++use crate::train::{current_fix_base, next_train_name};
++use anyhow::Result;
++use chrono::{DateTime, Utc};
++use kads_core::config::repo::WatchCfg;
++use kads_core::config::ConfigSet;
++use kads_core::model::EventKind;
++use kads_core::records::EventRecord;
++use kads_store::{EventFilter, Store};
++use serde_json::{json, Value};
++use std::path::PathBuf;
++
++/// kv key of the train lock (set while a train runs, see `train::LOCK_KEY`).
++const LOCK_KEY: &str = "train.lock";
++/// kv keys of the once-per-occurrence alerts.
++const RUNNING_TOLD: &str = "train.watch.running_told";
++const POSTPONED_TOLD: &str = "train.watch.postponed_told";
++const REPEAT_TOLD: &str = "train.watch.repeat_told";
++
++/// A train postponed without a real run since: the first postponement of the streak, the newest
++/// reason, and the hours since the first.
++#[derive(Debug, Clone, PartialEq)]
++pub struct Streak {
++    pub since: DateTime<Utc>,
++    pub reason: String,
++    pub hours: f64,
++}
++
++/// The postponement streak: postponements since the last real run (a promoted, failed or aborted
++/// train row), ended by a "no train due" verdict. None when the latest attempt was not postponed.
++pub fn postponement_streak(store: &Store, now: DateTime<Utc>) -> Result<Option<Streak>> {
++    let last_real = last_real_run(store)?;
++    let events = store.events(&EventFilter { kind: Some(EventKind::Train), ..EventFilter::default() })?;
++    let mut since: Option<DateTime<Utc>> = None;
++    let mut reason = String::new();
++    for e in events.iter().rev() {
++        let Some(verdict) = e.data.get("train_verdict").and_then(Value::as_str) else {
++            continue;
++        };
++        if last_real.is_some_and(|t| e.at <= t) {
++            break;
++        }
++        if verdict != "postponed" {
++            break;
++        }
++        if reason.is_empty() {
++            reason = e.data.get("reason").and_then(Value::as_str).unwrap_or_default().to_string();
++        }
++        since = Some(e.at);
++    }
++    Ok(since.map(|since| Streak {
++        since,
++        reason,
++        hours: (now - since).num_seconds() as f64 / 3600.0,
++    }))
++}
++
++/// The finish time of the newest `trains` row, if any train has finished.
++fn last_real_run(store: &Store) -> Result<Option<DateTime<Utc>>> {
++    let mut stmt = store.conn().prepare("SELECT COALESCE(finished, '') FROM trains ORDER BY id DESC LIMIT 1")?;
++    let rows = stmt.query_map([], |r| r.get::<_, String>(0))?.collect::<std::result::Result<Vec<_>, _>>()?;
++    Ok(rows
++        .into_iter()
++        .next()
++        .and_then(|t| DateTime::parse_from_rfc3339(&t).ok())
++        .map(|t| t.with_timezone(&Utc)))
++}
++
++/// One watch pass. Returns the one-line summary of the schedule event. Disabled (and a no-op) when
++/// `[train.watch]` is absent.
++pub fn tick(store: &mut Store, set: &ConfigSet, now: DateTime<Utc>) -> Result<String> {
++    let Some(watch) = set.repo.train.watch.clone() else {
++        return Ok("disabled (no [train.watch])".to_string());
++    };
++    let base = current_fix_base(store, &set.repo)?;
++    let mut notes: Vec<String> = Vec::new();
++
++    if let Some(text) = running_alert(store, &watch, now)? {
++        notes.push(text);
++    }
++
++    match postponement_streak(store, now)? {
++        Some(streak) if streak.hours >= watch.postponed_alert_h => {
++            let since = streak.since.to_rfc3339();
++            if store.kv_get(POSTPONED_TOLD)?.as_deref() != Some(since.as_str()) {
++                let text = format!(
++                    "Merge train postponed for {:.0} h (fix base {base}): {}. Sol is looking at it.",
++                    streak.hours,
++                    truncate(&streak.reason, 300)
++                );
++                notice(store, &text, now)?;
++                store.kv_set(POSTPONED_TOLD, &since, now)?;
++                notes.push(format!("postponed {:.0} h", streak.hours));
++                if set.repo.train.handoff.enabled {
++                    let next = next_train_name(store, &set.repo, &base)?;
++                    let terra = terra_state(store, set, &base)?;
++                    let tail = handoff::log_tail(store)?;
++                    handoff::postponed(store, set, &set.repo, &next, &base, streak.hours, &streak.reason, terra, &tail, now)?;
++                }
++            }
++        }
++        Some(_) => {}
++        None => store.kv_delete(POSTPONED_TOLD)?,
++    }
++
++    let repeat = repeat_streak(store)?;
++    if repeat.count >= watch.repeat_blocks as usize && repeat.count > 0 {
++        let first = repeat.first.clone().unwrap_or_default();
++        if store.kv_get(REPEAT_TOLD)?.as_deref() != Some(first.as_str()) {
++            let text = format!(
++                "Merge train refused {} times in a row for the same reason (fix base {base}): {}. \
++                 Retrying will not change it; something upstream needs fixing.",
++                repeat.count,
++                truncate(&repeat.reason, 300)
++            );
++            notice(store, &text, now)?;
++            store.kv_set(REPEAT_TOLD, &first, now)?;
++            notes.push(format!("refused {} times", repeat.count));
++        }
++    } else {
++        store.kv_delete(REPEAT_TOLD)?;
++    }
++
++    Ok(if notes.is_empty() { "no alert".to_string() } else { notes.join("; ") })
++}
++
++/// The running alert: a train whose lock is older than `running_alert_h`, once per lock.
++fn running_alert(store: &Store, watch: &WatchCfg, now: DateTime<Utc>) -> Result<Option<String>> {
++    let Some(lock) = store.kv_get(LOCK_KEY)? else {
++        store.kv_delete(RUNNING_TOLD)?;
++        return Ok(None);
++    };
++    // The lock reads `<pid> <started RFC 3339>`.
++    let Some(started_text) = lock.split_whitespace().nth(1) else {
++        return Ok(None);
++    };
++    let Ok(started) = DateTime::parse_from_rfc3339(started_text) else {
++        return Ok(None);
++    };
++    let started = started.with_timezone(&Utc);
++    let hours = (now - started).num_seconds() as f64 / 3600.0;
++    if hours <= watch.running_alert_h || store.kv_get(RUNNING_TOLD)?.as_deref() == Some(started_text) {
++        return Ok(None);
++    }
++    let text = format!(
++        "Merge train has been running for {hours:.1} h (started {}); it may be stuck.",
++        started.format("%Y-%m-%d %H:%M:%S UTC")
++    );
++    notice(store, &text, now)?;
++    store.kv_set(RUNNING_TOLD, started_text, now)?;
++    Ok(Some(format!("running {hours:.1} h")))
++}
++
++/// A run of refusals with the same signature, newest first, since the last promotion.
++#[derive(Debug, Default)]
++struct Repeat {
++    count: usize,
++    /// Start stamp of the oldest refusal of the run (the once-per-run key).
++    first: Option<String>,
++    reason: String,
++}
++
++/// The consecutive failed or aborted rows with the same [`doctor::signature`], since the last
++/// promotion. Postponements are not rows, so they neither count nor break the run (as in the Python).
++fn repeat_streak(store: &Store) -> Result<Repeat> {
++    let mut stmt = store
++        .conn()
++        .prepare("SELECT COALESCE(verdict, ''), COALESCE(reason, ''), COALESCE(started, '') FROM trains ORDER BY id DESC")?;
++    let rows = stmt
++        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)))?
++        .collect::<std::result::Result<Vec<_>, _>>()?;
++    let mut out = Repeat::default();
++    let mut key: Option<String> = None;
++    for (verdict, reason, started) in rows {
++        if verdict == "promoted" {
++            break;
++        }
++        if verdict != "failed" && verdict != "aborted" {
++            continue;
++        }
++        let sig = doctor::signature(&reason);
++        match &key {
++            None => {
++                key = Some(sig);
++                out.reason = reason;
++            }
++            Some(k) if *k != sig => break,
++            Some(_) => {}
++        }
++        out.count += 1;
++        out.first = Some(started);
++    }
++    Ok(out)
++}
++
++/// The Terra gate state as JSON, for the postponed brief (open, waiting, swept_failed, exclusive,
++/// required). Empty when the sweep gate is off.
++fn terra_state(store: &Store, set: &ConfigSet, base: &str) -> Result<Value> {
++    let cfg = &set.policy.sweep_gate;
++    if !cfg.enabled {
++        return Ok(json!({}));
++    }
++    let excludes = sweep::excluded_branches(&set.repo)?;
++    let git = GitContainment { repo: PathBuf::from(&set.repo.repo.path) };
++    let snap = sweep::snapshot(store, cfg, base, &excludes, &git)?;
++    Ok(json!({
++        "open": snap.open,
++        "waiting": snap.waiting,
++        "swept_failed": snap.swept_failed,
++        "exclusive": snap.exclusive,
++        "required": snap.required.iter().map(|r| r.unit.clone()).collect::<Vec<_>>(),
++    }))
++}
++
++/// A pipeline-severity Notify event: the supervisor's notice hook sends it.
++fn notice(store: &Store, text: &str, now: DateTime<Utc>) -> Result<()> {
++    store.append_event(
++        &EventRecord::new(EventKind::Notify, "train-watch", text)
++            .at(now)
++            .data(json!({ "severity": "pipeline", "category": "pipeline" })),
++    )?;
++    Ok(())
++}
++
++fn truncate(text: &str, max: usize) -> String {
++    text.chars().take(max).collect()
++}
+diff -ruN -x target -x .git base/crates/kads-train/tests/handoff.rs work/crates/kads-train/tests/handoff.rs
+--- base/crates/kads-train/tests/handoff.rs	1970-01-01 01:00:00.000000000 +0100
++++ work/crates/kads-train/tests/handoff.rs	2026-11-17 02:21:24.233312825 +0000
+@@ -0,0 +1,495 @@
++//! The train failure hand-off, the postponement streak and the train watch (D-63). Ported from
++//! `qwen/test_train_failure_handoff.py`, `qwen/test_train_watch_postponed.py` and
++//! `qwen/test_train_sol_prompt.py`. Test names are the Python names in snake_case where a Python test
++//! has the same behaviour. The trains run for real on a throwaway repository; the config is the
++//! instance's (`instances/zene`), loaded read-only.
++
++use chrono::{DateTime, Duration, SecondsFormat, Utc};
++use kads_core::config::repo::{RepoFile, RepoSection};
++use kads_core::config::ConfigSet;
++use kads_core::model::{EventKind, UnitKind, Verdict};
++use kads_core::prompt::{compose_role, render_composition_in, PromptContext};
++use kads_core::records::{AcceptedRow, EventRecord, Unit};
++use kads_store::{EventFilter, Store};
++use kads_train::doctor;
++use kads_train::handoff::{self, Failure};
++use kads_train::watch;
++use kads_train::{run_train, TrainCtx, TrainVerdict};
++use serde_json::json;
++use std::fs;
++use std::path::{Path, PathBuf};
++use std::process::Command;
++use tempfile::TempDir;
++
++/// A bar whose output names no test and exits 1: the train fails ("bar exited rc 1 ...").
++const FAILING_BAR: &str = "echo 'no ctest summary here'; exit 1";
++
++fn instance_dir() -> PathBuf {
++    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../instances/zene")
++}
++
++/// The instance's config, read-only, with the Terra sweep gate off (its summaries and git are not
++/// under test here).
++fn instance() -> ConfigSet {
++    let mut set = ConfigSet::load(&instance_dir()).unwrap_or_else(|e| panic!("instance config rejected: {e:?}"));
++    set.policy.sweep_gate.enabled = false;
++    set
++}
++
++struct Fixture {
++    _dir: TempDir,
++    repo_dir: PathBuf,
++    runs: PathBuf,
++}
++
++fn git(dir: &Path, args: &[&str]) -> String {
++    let out = Command::new("git").args(args).current_dir(dir).output().expect("spawn git");
++    assert!(out.status.success(), "git {args:?} failed: {}", String::from_utf8_lossy(&out.stderr));
++    String::from_utf8_lossy(&out.stdout).trim().to_string()
++}
++
++fn write(dir: &Path, file: &str, text: &str) {
++    let p = dir.join(file);
++    if let Some(parent) = p.parent() {
++        fs::create_dir_all(parent).unwrap();
++    }
++    fs::write(p, text).unwrap();
++}
++
++fn commit(dir: &Path, msg: &str) -> String {
++    git(dir, &["add", "-A"]);
++    git(dir, &["commit", "-q", "-m", msg]);
++    git(dir, &["rev-parse", "HEAD"])
++}
++
++/// main: base.txt. fix: created from main, checked out.
++fn fixture() -> Fixture {
++    let dir = tempfile::tempdir().unwrap();
++    let repo_dir = dir.path().join("repo");
++    fs::create_dir_all(&repo_dir).unwrap();
++    git(&repo_dir, &["init", "-q", "-b", "main"]);
++    git(&repo_dir, &["config", "user.name", "train-test"]);
++    git(&repo_dir, &["config", "user.email", "train-test@example.invalid"]);
++    write(&repo_dir, "base.txt", "base\n");
++    commit(&repo_dir, "init");
++    git(&repo_dir, &["branch", "fix", "main"]);
++    git(&repo_dir, &["checkout", "-q", "fix"]);
++    let runs = dir.path().join("runs");
++    Fixture { _dir: dir, repo_dir, runs }
++}
++
++/// A feature branch from `main` with one file, then back on `fix`. Returns its head.
++fn feature(repo: &Path, branch: &str, file: &str, text: &str) -> String {
++    git(repo, &["checkout", "-q", "-b", branch, "main"]);
++    write(repo, file, text);
++    let head = commit(repo, branch);
++    git(repo, &["checkout", "-q", "fix"]);
++    head
++}
++
++/// A repo config for a repository at `path` (no runs directory, no bar).
++fn bare_repo(path: &Path) -> RepoFile {
++    let mut r = RepoFile {
++        repo: RepoSection {
++            name: "train-test".into(),
++            path: path.display().to_string(),
++            base_branch: "main".into(),
++            fix_base: "fix".into(),
++            worktree_root: String::new(),
++            upstream_base: None,
++        },
++        ..RepoFile::default()
++    };
++    r.commands.build = "true".into();
++    r
++}
++
++fn repo_cfg(f: &Fixture, bar: &str) -> RepoFile {
++    let mut r = bare_repo(&f.repo_dir);
++    r.paths.runs_dir = f.runs.display().to_string();
++    r.commands.build = "true".into();
++    r.train.min_candidates = 1;
++    r.train.bar_command = bar.into();
++    r
++}
++
++fn accept(store: &Store, unit: &str, branch: &str, head: &str, at: DateTime<Utc>) {
++    store
++        .add_accepted(&AcceptedRow {
++            unit: unit.into(),
++            branch: branch.into(),
++            head: head.into(),
++            verdict: Verdict::Accept,
++            title: format!("fix {unit}"),
++            reviewer: "reviewer".into(),
++            kind: UnitKind::Bug,
++            ci: false,
++            at,
++            batch_of: None,
++        })
++        .unwrap();
++    store.upsert_unit(&Unit::new(unit, UnitKind::Bug, format!("fix {unit}"), at)).unwrap();
++}
++
++fn run_with(repo: &RepoFile, set: &ConfigSet, store: &mut Store, now: DateTime<Utc>) -> TrainVerdict {
++    run_train(TrainCtx { repo, store, now, force: true, dry_run: false, disk_free_gb: None, cfg: Some(set), sweep: None })
++        .unwrap()
++}
++
++/// The id of the newest `trains` row (the failure id of the train that just ended).
++fn newest_train_id(store: &Store) -> i64 {
++    store.conn().query_row("SELECT id FROM trains ORDER BY id DESC LIMIT 1", [], |r| r.get(0)).unwrap()
++}
++
++/// The hand-off unit recorded for a failure, through its dedupe key.
++fn handed_off(store: &Store, train: &str, failure_id: i64) -> Option<Unit> {
++    let id = store.kv_get(&format!("train.handoff.failure.{train}.{failure_id}")).unwrap()?;
++    store.get_unit(&id).unwrap()
++}
++
++fn notices(store: &Store) -> Vec<String> {
++    store
++        .events(&EventFilter { kind: Some(EventKind::Notify), ..EventFilter::default() })
++        .unwrap()
++        .into_iter()
++        .map(|e| e.summary)
++        .collect()
++}
++
++fn stamp(at: DateTime<Utc>) -> String {
++    at.to_rfc3339_opts(SecondsFormat::Millis, true)
++}
++
++/// One postponed or not-due attempt, as `train.rs` writes it.
++fn attempt(store: &Store, at: DateTime<Utc>, verdict: &str, reason: &str) {
++    let summary = if verdict == "postponed" { format!("train postponed: {reason}") } else { format!("no train due: {reason}") };
++    store
++        .append_event(
++            &EventRecord::new(EventKind::Train, "train", summary)
++                .at(at)
++                .data(json!({ "train_verdict": verdict, "reason": reason, "base": "fix" })),
++        )
++        .unwrap();
++}
++
++/// A real run's `trains` row (promoted, failed or aborted), inserted as `record_train` does.
++fn real_run(store: &Store, name: &str, at: DateTime<Utc>, verdict: &str, reason: &str) {
++    let t = stamp(at);
++    store
++        .conn()
++        .execute(
++            "INSERT INTO trains (name, base, branch, started, finished, verdict, reason, sha, json) \
++             VALUES (?1, 'fix', ?1, ?2, ?2, ?3, ?4, NULL, '{}')",
++            (name, t.as_str(), verdict, reason),
++        )
++        .unwrap();
++}
++
++// ---- the failure hand-off ----------------------------------------------------------------------
++
++#[test]
++fn a_failed_train_is_handed_off_once_with_its_reason_and_bar_log() {
++    let f = fixture();
++    let mut repo = repo_cfg(&f, FAILING_BAR);
++    repo.train.handoff.enabled = true;
++    let set = instance();
++    let a = feature(&f.repo_dir, "feat-a", "a.txt", "a\n");
++    let now = Utc::now();
++    let mut store = Store::open_in_memory().unwrap();
++    accept(&store, "u-a", "feat-a", &a, now - Duration::hours(1));
++
++    let verdict = run_with(&repo, &set, &mut store, now);
++    let TrainVerdict::Failed { reason } = verdict else { panic!("expected Failed, got {verdict:?}") };
++    assert!(reason.contains("bar exited rc 1"), "reason: {reason}");
++
++    let failure_id = newest_train_id(&store);
++    let unit = handed_off(&store, "train-1", failure_id).expect("one hand-off for the failure");
++    assert_eq!(unit.step.as_deref(), Some("train-watch"), "the hand-off enters the configured step");
++    assert_eq!(unit.data["job"], "failure");
++    assert_eq!(unit.data["train"], "train-1");
++    assert_eq!(unit.data["base"], "fix");
++    assert_eq!(unit.data["attempt"], 1);
++    assert_eq!(unit.data["reason"], reason.as_str());
++    assert!(unit.data["bar_log"].as_str().unwrap().ends_with("bar.log"), "bar_log: {}", unit.data["bar_log"]);
++    assert_eq!(unit.data["merges"][0]["branch"], "feat-a");
++
++    // The doctor ladder does not run while the hand-off is on (the Python SOL-QUEUE replaced it).
++    assert_eq!(store.kv_get(doctor::STREAK_KEY).unwrap(), None);
++    assert_eq!(store.kv_get(doctor::PENDING_KEY).unwrap(), None);
++
++    // The same failure, settled again, hands nothing else off.
++    let failure = Failure {
++        train: "train-1".into(),
++        base: "fix".into(),
++        reason: reason.clone(),
++        failure_id,
++        attempt: 1,
++        bar_log: unit.data["bar_log"].as_str().unwrap().to_string(),
++        merges: vec!["feat-a".into()],
++        wt: f.repo_dir.clone(),
++    };
++    assert_eq!(handoff::failure(&mut store, &set, &repo, &failure, now).unwrap(), None);
++}
++
++#[test]
++fn with_the_handoff_off_the_doctor_ladder_takes_the_failure_and_no_unit_is_made() {
++    let f = fixture();
++    let mut repo = repo_cfg(&f, FAILING_BAR);
++    repo.train.handoff.enabled = false;
++    let set = instance();
++    let a = feature(&f.repo_dir, "feat-a", "a.txt", "a\n");
++    let now = Utc::now();
++    let mut store = Store::open_in_memory().unwrap();
++    accept(&store, "u-a", "feat-a", &a, now - Duration::hours(1));
++
++    assert!(matches!(run_with(&repo, &set, &mut store, now), TrainVerdict::Failed { .. }));
++    assert!(store.kv_get(doctor::STREAK_KEY).unwrap().is_some(), "the doctor streak is recorded");
++    assert!(handed_off(&store, "train-1", newest_train_id(&store)).is_none());
++}
++
++#[test]
++fn an_unexpected_error_inside_the_train_hands_off_once_with_its_message() {
++    // The train's worktree does not exist: git fails inside run_locked, which is the Rust form of an
++    // exception inside the train. The verdict is Aborted, and the hand-off carries its message.
++    let f = fixture();
++    let mut repo = repo_cfg(&f, FAILING_BAR);
++    repo.repo.path = f._dir.path().join("missing").display().to_string();
++    repo.train.handoff.enabled = true;
++    let set = instance();
++    let now = Utc::now();
++    let mut store = Store::open_in_memory().unwrap();
++
++    let verdict = run_with(&repo, &set, &mut store, now);
++    let TrainVerdict::Aborted { error } = verdict else { panic!("expected Aborted, got {verdict:?}") };
++    assert!(!error.is_empty());
++
++    // An abort before the train branch exists writes no `trains` row: its failure id is the time.
++    let unit = handed_off(&store, "train-1", now.timestamp_millis()).expect("one hand-off for the abort");
++    assert_eq!(unit.data["job"], "failure");
++    assert_eq!(unit.data["reason"], error.as_str());
++    assert_eq!(unit.data["attempt"], 1);
++}
++
++#[test]
++fn a_merge_conflict_or_a_postponement_is_never_handed_off() {
++    let f = fixture();
++    let repo = repo_cfg(&f, FAILING_BAR);
++    let set = instance();
++    let mut store = Store::open_in_memory().unwrap();
++    for reason in ["train merge conflict: src/a.cpp", "train postponed: Terra priority: x"] {
++        let failure = Failure {
++            train: "train-1".into(),
++            base: "fix".into(),
++            reason: reason.into(),
++            failure_id: 7,
++            attempt: 1,
++            bar_log: String::new(),
++            merges: vec![],
++            wt: f.repo_dir.clone(),
++        };
++        assert_eq!(handoff::failure(&mut store, &set, &repo, &failure, Utc::now()).unwrap(), None, "{reason}");
++    }
++}
++
++// ---- the postponement streak -------------------------------------------------------------------
++
++#[test]
++fn streak_starts_at_the_first_postponement_after_the_last_real_run() {
++    // test_streak_starts_at_the_first_postponement_after_the_last_real_run
++    let now = Utc::now();
++    let store = Store::open_in_memory().unwrap();
++    real_run(&store, "train-27", now - Duration::hours(20), "promoted", "");
++    attempt(&store, now - Duration::hours(14), "postponed", "Terra priority: waiting for completed buttons sweeps");
++    attempt(&store, now - Duration::hours(11), "postponed", "Terra priority: waiting for completed buttons sweeps");
++    attempt(&store, now - Duration::hours(1), "postponed", "only 30 GB free");
++
++    let streak = watch::postponement_streak(&store, now).unwrap().expect("a streak");
++    assert!((streak.hours - 14.0).abs() < 0.1, "hours: {}", streak.hours);
++    assert_eq!(streak.reason, "only 30 GB free", "the newest reason is the one reported");
++}
++
++#[test]
++fn no_streak_after_a_real_run() {
++    // test_no_streak_after_a_real_run
++    let now = Utc::now();
++    let store = Store::open_in_memory().unwrap();
++    attempt(&store, now - Duration::hours(5), "postponed", "Terra priority: x");
++    real_run(&store, "train-28", now - Duration::hours(1), "failed", "bar exited rc 1");
++    assert_eq!(watch::postponement_streak(&store, now).unwrap(), None);
++}
++
++#[test]
++fn nothing_to_merge_ends_a_streak() {
++    // test_nothing_to_merge_ends_a_streak
++    let now = Utc::now();
++    let store = Store::open_in_memory().unwrap();
++    attempt(&store, now - Duration::hours(9), "postponed", "x");
++    attempt(&store, now - Duration::hours(2), "not_due", "nothing to merge");
++    assert_eq!(watch::postponement_streak(&store, now).unwrap(), None);
++}
++
++// ---- the watch ---------------------------------------------------------------------------------
++
++#[test]
++fn a_postponed_train_past_the_threshold_is_told_once_and_its_next_train_handed_off() {
++    // test_note_postponement_queues_a_postponed_job_for_the_next_train, through the watch tick.
++    let now = Utc::now();
++    let mut set = instance();
++    set.repo.train.handoff.enabled = true;
++    set.repo.train.watch = Some(kads_core::config::repo::WatchCfg::default());
++    let mut store = Store::open_in_memory().unwrap();
++    store.kv_set("fix_base", "050/m0-train-27", now).unwrap();
++    attempt(&store, now - Duration::hours(14) - Duration::minutes(10), "postponed", "Terra priority: waiting");
++
++    let summary = watch::tick(&mut store, &set, now).unwrap();
++    assert!(summary.contains("postponed 14 h"), "summary: {summary}");
++    let told: Vec<String> = notices(&store).into_iter().filter(|n| n.contains("postponed for")).collect();
++    assert_eq!(told.len(), 1, "notices: {told:?}");
++    assert!(told[0].contains("14 h") && told[0].contains("Terra priority: waiting"), "{}", told[0]);
++
++    let id = store.kv_get("train.handoff.postponed.050/m0-train-28").unwrap().expect("next train handed off");
++    let unit = store.get_unit(&id).unwrap().unwrap();
++    assert_eq!(unit.step.as_deref(), Some("train-watch"));
++    assert_eq!(unit.data["job"], "postponed");
++    assert_eq!(unit.data["train"], "050/m0-train-28");
++    assert_eq!(unit.data["base"], "050/m0-train-27");
++    assert!(unit.data["why"].as_str().unwrap().contains("14 h"), "why: {}", unit.data["why"]);
++
++    // The next pass says nothing new: one notice and one hand-off per streak and next train.
++    watch::tick(&mut store, &set, now + Duration::minutes(5)).unwrap();
++    assert_eq!(notices(&store).iter().filter(|n| n.contains("postponed for")).count(), 1);
++}
++
++#[test]
++fn a_running_train_past_its_threshold_is_flagged_once() {
++    let now = Utc::now();
++    let mut set = instance();
++    set.repo.train.watch = Some(kads_core::config::repo::WatchCfg::default());
++    let mut store = Store::open_in_memory().unwrap();
++    let started = stamp(now - Duration::hours(5));
++    store.kv_set("train.lock", &format!("4242 {started}"), now).unwrap();
++
++    assert!(watch::tick(&mut store, &set, now).unwrap().contains("running 5.0 h"));
++    watch::tick(&mut store, &set, now + Duration::minutes(5)).unwrap();
++    let flagged: Vec<String> = notices(&store).into_iter().filter(|n| n.contains("running for")).collect();
++    assert_eq!(flagged.len(), 1, "notices: {flagged:?}");
++}
++
++#[test]
++fn the_same_refusal_three_times_in_a_row_is_flagged_once() {
++    // test_same_reason_with_different_hashes_counts_as_a_streak, as the watch's count.
++    let now = Utc::now();
++    let mut set = instance();
++    set.repo.train.watch = Some(kads_core::config::repo::WatchCfg::default());
++    let mut store = Store::open_in_memory().unwrap();
++    real_run(&store, "train-28", now - Duration::hours(9), "failed", "gates that passed now fail: abc1234 3");
++    real_run(&store, "train-28", now - Duration::hours(6), "failed", "gates that passed now fail: def5678 4");
++    real_run(&store, "train-29", now - Duration::hours(1), "failed", "gates that passed now fail: 9999999 5");
++
++    watch::tick(&mut store, &set, now).unwrap();
++    let flagged: Vec<String> = notices(&store).into_iter().filter(|n| n.contains("refused")).collect();
++    assert_eq!(flagged.len(), 1, "notices: {flagged:?}");
++    assert!(flagged[0].contains("refused 3 times"), "{}", flagged[0]);
++    watch::tick(&mut store, &set, now + Duration::minutes(5)).unwrap();
++    assert_eq!(notices(&store).iter().filter(|n| n.contains("refused")).count(), 1);
++}
++
++#[test]
++fn a_different_refusal_or_a_promotion_ends_the_repeat_run() {
++    let now = Utc::now();
++    let mut set = instance();
++    set.repo.train.watch = Some(kads_core::config::repo::WatchCfg::default());
++    let mut store = Store::open_in_memory().unwrap();
++    real_run(&store, "train-28", now - Duration::hours(9), "failed", "gates that passed now fail: 3");
++    real_run(&store, "train-28", now - Duration::hours(8), "promoted", "");
++    real_run(&store, "train-29", now - Duration::hours(7), "failed", "gates that passed now fail: 3");
++    real_run(&store, "train-30", now - Duration::hours(6), "failed", "other reason");
++    real_run(&store, "train-31", now - Duration::hours(5), "failed", "gates that passed now fail: 3");
++    watch::tick(&mut store, &set, now).unwrap();
++    assert!(notices(&store).iter().all(|n| !n.contains("refused")));
++}
++
++#[test]
++fn without_a_watch_table_nothing_is_told_and_nothing_is_handed_off() {
++    let now = Utc::now();
++    let mut set = instance();
++    set.repo.train.watch = None;
++    set.repo.train.handoff.enabled = true;
++    let mut store = Store::open_in_memory().unwrap();
++    store.kv_set("fix_base", "050/m0-train-27", now).unwrap();
++    store.kv_set("train.lock", &format!("4242 {}", stamp(now - Duration::hours(50))), now).unwrap();
++    attempt(&store, now - Duration::hours(30), "postponed", "x");
++
++    assert_eq!(watch::tick(&mut store, &set, now).unwrap(), "disabled (no [train.watch])");
++    assert!(notices(&store).is_empty());
++    assert_eq!(store.kv_get("train.handoff.postponed.050/m0-train-28").unwrap(), None);
++}
++
++// ---- the supervise brief -----------------------------------------------------------------------
++
++/// Renders the instance's train-supervise role prompt for `unit`, through the instance's own dispatcher.
++fn render_supervise(set: &ConfigSet, unit: &Unit) -> String {
++    let composition = compose_role(set, "train-supervise", "").expect("role composes");
++    let mut ctx = PromptContext::sample(set, "train-supervise", Some("train-watch"), "sol-train");
++    ctx.unit = serde_json::to_value(unit).unwrap();
++    render_composition_in(&composition, &ctx, Some(&instance_dir())).expect("role renders").text
++}
++
++#[test]
++fn the_persistent_session_is_authorized_to_edit_build_and_submit_repairs() {
++    // test_persistent_session_is_authorized_to_edit_build_and_submit_repairs: the brief the failure
++    // hand-off produces, rendered by the instance's train-supervise prompt.
++    let dir = tempfile::tempdir().unwrap();
++    let wt = dir.path().join("wt");
++    write(&wt, "build/CMakeCache.txt", "WANT_WASM:BOOL=ON\n");
++    let legacy = dir.path().join("FIX-CMAKE-ARGS");
++    fs::write(&legacy, "-DWANT_QT6=ON\n").unwrap();
++    let bar = dir.path().join("bar.log");
++    fs::write(&bar, "Start 3: SomeTest\n").unwrap();
++    let mut repo = bare_repo(&wt);
++    repo.train.handoff.configure_file = legacy.display().to_string();
++    let set = instance();
++    let mut store = Store::open_in_memory().unwrap();
++    let failure = Failure {
++        train: "050/m0-train-25".into(),
++        base: "050/m0-train-24".into(),
++        reason: "failed gates".into(),
++        failure_id: 1,
++        attempt: 1,
++        bar_log: bar.display().to_string(),
++        merges: vec!["bugs/qwen-one".into()],
++        wt: wt.clone(),
++    };
++    let id = handoff::failure(&mut store, &set, &repo, &failure, Utc::now()).unwrap().expect("handed off");
++    let unit = store.get_unit(&id).unwrap().unwrap();
++
++    let prompt = render_supervise(&set, &unit);
++    assert!(!prompt.contains("may build nothing here"));
++    assert!(!prompt.contains("Your only output is the verdict"));
++    assert!(prompt.contains("OWNER UPDATE 2026-11-05"));
++    assert!(prompt.contains("\"repair\""));
++    assert!(prompt.contains("\"targets\""));
++    assert!(prompt.contains("-j12"));
++    assert!(prompt.contains("-DWANT_WASM=ON"), "configure line: {}", unit.data["configure"]);
++    assert!(prompt.contains("-DWANT_QT6=ON"));
++    assert!(prompt.contains("050/m0-train-25"), "the failed train is named");
++    assert!(prompt.contains("SomeTest"), "a test that was still running is named");
++    assert!(prompt.contains("bugs/qwen-one"), "every merge is listed");
++    assert!(!prompt.contains("{{"), "no unrendered placeholder");
++}
++
++#[test]
++fn a_postponed_hand_off_renders_the_postponed_brief() {
++    let now = Utc::now();
++    let set = instance();
++    let repo = bare_repo(Path::new("/nonexistent-train-worktree"));
++    let mut store = Store::open_in_memory().unwrap();
++    let id = handoff::postponed(&mut store, &set, &repo, "050/m0-train-28", "050/m0-train-27", 14.2, "Terra priority: x", json!({}), "", now)
++        .unwrap()
++        .expect("handed off");
++    let unit = store.get_unit(&id).unwrap().unwrap();
++    let prompt = render_supervise(&set, &unit);
++    assert!(prompt.contains("NOT a failed train"), "the postponed brief is rendered");
++    assert!(prompt.contains("the train has been postponed for 14 h"));
++    assert!(!prompt.contains("OWNER UPDATE 2026-11-05"));
++}
+diff -ruN -x target -x .git base/crates/kads-train/tests/terra_gate.rs work/crates/kads-train/tests/terra_gate.rs
+--- base/crates/kads-train/tests/terra_gate.rs	2026-11-17 01:59:23.734171621 +0000
++++ work/crates/kads-train/tests/terra_gate.rs	2026-11-17 02:14:12.365992602 +0000
+@@ -383,6 +383,10 @@
+ #[test]
+ fn test_failed_sweep_does_not_satisfy_gate() {
+     let e = env();
++    // The SUMMARY from setUp is an hour older than this run, set explicitly: whether it counts as
++    // fresh must not depend on the clock resolution of the same millisecond.
++    let old = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
++    fs::File::options().write(true).open(e.summary(BASE, "buttons")).unwrap().set_modified(old).unwrap();
+     let rc = sweep::sweep_run(&e.store, &e.cfg, BASE, "buttons", &argv("exit 1"), Utc::now()).unwrap();
+     assert_eq!(rc, 1);
+     assert!(e.gate().unwrap().contains("buttons"));
+diff -ruN -x target -x .git base/instances/zene/prompts/train-sol-postponed.md work/instances/zene/prompts/train-sol-postponed.md
+--- base/instances/zene/prompts/train-sol-postponed.md	2026-11-17 01:47:28.376477351 +0000
++++ work/instances/zene/prompts/train-sol-postponed.md	2026-11-17 02:17:49.002656626 +0000
+@@ -38,7 +38,8 @@
+ ## Answer
+ End your reply with exactly one fenced json block and nothing after it:
+ ```json
+-{"urgent": [{"cluster": "...", "why": "one sentence"}],
++{"outcome": "done",
++  "urgent": [{"cluster": "...", "why": "one sentence"}],
+   "owner_decision": "what the owner must decide or change, or empty if nothing",
+   "summary": "two sentences for the owner: why the train cannot start and what happens next"}
+ ```
+diff -ruN -x target -x .git base/instances/zene/prompts/train-sol-unblocker.md work/instances/zene/prompts/train-sol-unblocker.md
+--- base/instances/zene/prompts/train-sol-unblocker.md	2026-11-17 01:47:28.376826459 +0000
++++ work/instances/zene/prompts/train-sol-unblocker.md	2026-11-17 02:17:31.568603339 +0000
+@@ -1,7 +1,7 @@
+ {# PORT train.sol-brief from prompts/legacy/train/sol-brief.txt #}
+ {# PORT-GAP: id train.sol.unblocker. Receiver is ONE persistent GPT 6.1 Sol session (medium effort, codex resume of a stored thread id, auto-compaction at 254000 tokens, always the same model). Model, effort, thread reuse and compaction are runner/agent settings in train_sol.py:codex_cmd, not prompt text; the KADS side needs a session-reuse setting on the agent. The delegation policy that follows this brief on every turn is train-sol-delegation-policy.md; the owner-context stamp (prompt_context.stamp) is a prefix both sessions get and is not ported here. #}
+ {# PORT-GAP: "failure #{n}" is len(history)+1 (cases handled by this persistent session), not a unit round; mapped to {{ round }} as the nearest context key. #}
+-{# PORT-GAP: the failed train's branch name (Python job["train"]) is mapped to {{ unit.id }}; the fix base (job["base"]) is unit.data.base, falling back to repo.fix_base. Everything else computed by brief() (why, running tests, repair checkout path, configure command, log path, error excerpt, files, merges, pending repairs, history) is unit.data.* and the KADS side must fill it: why, running_tests (list), worktree, configure, log, error_excerpt, files (list of paths), merges (list of {branch}, oldest first), pending_repairs (JSON text), history (list of {at, train, result}, newest last). #}
++{# PORT-GAP: the failed train's branch name (Python job["train"]) is unit.data.train, set by the hand-off (kads-train/src/handoff.rs); it was mapped to {{ unit.id }} before the hand-off existed, and unit.id is the fallback here. The fix base (job["base"]) is unit.data.base, falling back to repo.fix_base. Everything else computed by brief() (why, running tests, repair checkout path, configure command, log path, error excerpt, files, merges, pending repairs, history) is unit.data.* and the KADS side must fill it: why, running_tests (list), worktree, configure, log, error_excerpt, files (list of paths), merges (list of {branch}, oldest first), pending_repairs (JSON text), history (list of {at, train, result}, newest last). #}
+ {# PORT-GAP: module constants with no context key kept literal: ROOT (qwen dir), mt.PROG, TRAIN_WT (zene-cachyos), mt.LOG is not used here; MAX_EXCLUDE = 3. The 6 GB per-process RSS limit and the 12 GB free-space floor and -j12 are literal text in the Python brief. #}
+ {# PORT-GAP: the output JSON shape is Sol's own verdict format, parsed by train_sol.verdict() (not a KADS role schema), so it stays literal rather than {{ schema }}. #}
+ {%- set base = unit.data.base if unit.data.base is defined else (repo.fix_base if repo.fix_base is defined else "") -%}
+@@ -15,12 +15,13 @@
+ {%- set merges = unit.data.merges if unit.data.merges is defined else [] -%}
+ {%- set pending_repairs = unit.data.pending_repairs if unit.data.pending_repairs is defined else "[]" -%}
+ {%- set history = unit.data.history if unit.data.history is defined else [] -%}
++{%- set train = unit.data.train if unit.data.train is defined else unit.id -%}
+ Train failure #{{ round }} for you in this session. You are the merge-train unblocker for Zene Studio (an LMMS-derived
+ C++/Qt6 DAW). This is ONE long-running session: every time the automatic merge train fails, the next failure comes
+ to you here, so use what you learned from earlier failures (listed below) and do not repeat a verdict that did not help.
+ 
+ ## What failed
+-The train merged accepted branches onto the fix base {{ base }} as {{ unit.id }}, built it and ran the test bar:
++The train merged accepted branches onto the fix base {{ base }} as {{ train }}, built it and ran the test bar:
+ 
+   {{ why }}
+ 
+@@ -38,12 +39,12 @@
+ - Register changed/new files with reasons; follow AGENTS.md. Add a failing-then-passing regression for behavioral
+   changes. Record exact commands/results in a short Markdown report. For metadata-only fixes, run the actual failed
+   gates; use their documented declaration/exemption mechanisms and retain all enforcement rules.
+-- {{ vars.product_root | default("<product-root>") }}/zene-cachyos/build: the FAILED TRAIN's build ({{ unit.id }}'s binaries). Its source checkout was switched back to {{ base }}, so a
++- {{ vars.product_root | default("<product-root>") }}/zene-cachyos/build: the FAILED TRAIN's build ({{ train }}'s binaries). Its source checkout was switched back to {{ base }}, so a
+   test that reads source files (docs, snapshots) compares train binaries with BASE files - a mismatch of that kind
+   is a stale artifact, not the bug. Never edit {{ vars.product_root | default("<product-root>") }}/zene-cachyos sources and never run git there.
+ - `{{ vars.pipeline_root | default("<pipeline-root>") }}/qwen/sol-test '<ctest -R regex>' [timeout_s]` runs those test binaries one at a time under an 8 GB cap and
+   prints the output and the peak RSS per process. Use it to confirm which test blows up (it refuses while a train runs).
+-- Read-only git in {{ vars.product_root | default("<product-root>") }}/zene-studio: `git log --first-parent {{ base }}..{{ unit.id }}`, `git show <merge>`, `git diff`.
++- Read-only git in {{ vars.product_root | default("<product-root>") }}/zene-studio: `git log --first-parent {{ base }}..{{ train }}`, `git show <merge>`, `git diff`.
+ - LUNA WORKERS (owner 2026-11-13: you lead, GPT 6 Luna workers do the legwork): `{{ vars.pipeline_root | default("<pipeline-root>") }}/qwen/luna-task --cwd <dir>
+   [--write] --label <name> "<task>"` starts a fresh Luna session for ONE self-contained task and prints its short
+   report. Hand it the mechanical work - reading and summarising long logs, bisecting, running sol-test or a targeted
+@@ -73,7 +74,7 @@
+ {% if files %}{% for f in files %}- {{ f }}
+ {% endfor %}{% else %}- (none)
+ {% endif %}
+-## Every merge on {{ unit.id }} (oldest first)
++## Every merge on {{ train }} (oldest first)
+ {% for r in merges %}- {{ r.branch }}
+ {% endfor %}
+ ## Pending verified repairs
+diff -ruN -x target -x .git base/instances/zene/prompts/train-supervise-brief.md work/instances/zene/prompts/train-supervise-brief.md
+--- base/instances/zene/prompts/train-supervise-brief.md	1970-01-01 01:00:00.000000000 +0100
++++ work/instances/zene/prompts/train-supervise-brief.md	2026-11-17 02:17:36.244617634 +0000
+@@ -0,0 +1,2 @@
++{# D-63: the brief of role train-supervise. The hand-off (kads-train/src/handoff.rs) sets unit.data.job: "failure" for a failed or aborted train, "postponed" for a train that has not started for hours. A failure gets the unblocker brief, and so does a unit with no job (a manual `kads submit train-watch`), as the Python train_sol did for every failure. A postponed train gets the postponed brief. #}
++{% if unit.data.job is defined and unit.data.job == "postponed" %}{% include "prompts/train-sol-postponed.md" %}{% else %}{% include "prompts/train-sol-unblocker.md" %}{% endif %}
+diff -ruN -x target -x .git base/instances/zene/repo.toml work/instances/zene/repo.toml
+--- base/instances/zene/repo.toml	2026-11-17 02:07:26.307273982 +0000
++++ work/instances/zene/repo.toml	2026-11-17 02:18:05.711707676 +0000
+@@ -97,6 +97,25 @@
+ # Per-process memory budget of a train command, in MiB (PY merge_train default 6144). A process over
+ # it is killed and the train fails as a RESOURCE FAILURE. ZENE_TRAIN_PROCESS_RSS_MB overrides it.
+ process_rss_mb = 6144
++
++# Failure hand-off (D-63; PY owner 2026-11-03 SOL-QUEUE): a failed or aborted train goes once to the
++# train-supervise role (Sol) as a train-watch unit, and the doctor ladder does not run while it is on.
++[train.handoff]
++enabled = true
++# The pipeline step the unit enters (pipeline.toml, role train-supervise).
++step = "train-watch"
++# Legacy options file: its -D lines are the configure command in the brief (PY qwen/FIX-CMAKE-ARGS,
++# CachyOS fix-tree configure). Read-only; the file lives in the Python pipeline checkout.
++configure_file = "/home/kruzzzzy/.local/share/zene-bunny-fix/qwen/FIX-CMAKE-ARGS"
++
++# Train watch alerts (PY train_watch.py): each is sent once per occurrence by the train-watch schedule
++# task. Absent means no alerts. Values are the Python constants (RUNNING_ALERT_H, REPEAT_BLOCKS,
++# POSTPONED_ALERT_H).
++[train.watch]
++running_alert_h = 4.0
++repeat_blocks = 3
++postponed_alert_h = 6.0
++
+ # Display versions of promoted trains (0.4.x). Left commented: the ledger needs a seed, the promoted
+ # train and sha the owner confirms first. Without a seed the first promotion is refused, so do not
+ # enable this block until the seed is verified.
+diff -ruN -x target -x .git base/instances/zene/roles.toml work/instances/zene/roles.toml
+--- base/instances/zene/roles.toml	2026-11-17 01:47:28.377497243 +0000
++++ work/instances/zene/roles.toml	2026-11-17 02:17:44.517642920 +0000
+@@ -65,8 +65,9 @@
+ # missed heartbeat, within the daily limits below (D-47).
+ kind = "supervise"
+ agents = ["sol-train"]
+-# The merge-train unblocker prompt (ported from train_sol.py); one persistent session per train failure.
+-prompt = "prompts/train-sol-unblocker.md"
++# Dispatcher (D-63): the failure brief (train-sol-unblocker.md, ported from train_sol.py brief()) or the
++# postponed brief (train-sol-postponed.md), by unit.data.job that the train hand-off sets.
++prompt = "prompts/train-supervise-brief.md"
+ output = "schemas/supervise.json"
+ # done completes the unit; continue asks for a fresh session (D-47, [role.supervise] below).
+ outcomes = ["done", "continue"]
+diff -ruN -x target -x .git base/instances/zene/schedule.toml work/instances/zene/schedule.toml
+--- base/instances/zene/schedule.toml	2026-11-17 00:55:00.705346022 +0000
++++ work/instances/zene/schedule.toml	2026-11-17 02:18:09.819720223 +0000
+@@ -32,6 +32,13 @@
+ every = "1h"
+ 
+ [[job]]
++name = "train-watch"
++# Alerts for a running, postponed or repeatedly refused train, and the postponed hand-off (see
++# [train.watch] in repo.toml; absent there, this job does nothing).
++task = "train-watch"
++every = "5m"
++
++[[job]]
+ name = "digest"
+ # Daily digest at 09:00 (host local clock; schedule times are not UTC).
+ task = "digest"
+diff -ruN -x target -x .git base/instances/zene/schemas/supervise.json work/instances/zene/schemas/supervise.json
+--- base/instances/zene/schemas/supervise.json	2026-11-17 00:57:15.317668535 +0000
++++ work/instances/zene/schemas/supervise.json	2026-11-17 02:17:52.395666994 +0000
+@@ -7,6 +7,17 @@
+   "additionalProperties": false,
+   "properties": {
+     "outcome": {"enum": ["done", "continue"]},
+-    "summary": {"type": "string", "description": "What the train looked like and what was done about it."}
++    "summary": {"type": "string", "description": "What the train looked like and what was done about it."},
++    "owner_decision": {"type": "string", "description": "A postponed train: what the owner must decide or change. Empty or absent when nothing. A non-empty one is sent to the owner as a notice (Needs you)."},
++    "urgent": {
++      "type": "array",
++      "description": "A postponed train: queued bug clusters to fix first.",
++      "items": {
++        "type": "object",
++        "required": ["cluster", "why"],
++        "additionalProperties": false,
++        "properties": {"cluster": {"type": "string"}, "why": {"type": "string"}}
++      }
++    }
+   }
+ }
+diff -ruN -x target -x .git base/LANE-NOTES.md work/LANE-NOTES.md
+--- base/LANE-NOTES.md	1970-01-01 01:00:00.000000000 +0100
++++ work/LANE-NOTES.md	2026-11-17 02:22:54.342532228 +0000
+@@ -0,0 +1,73 @@
++# Lane z8b2-handoff: notes for the lead
++
++## Decision D-63 (for spec/DECISIONS.md; not edited here)
++
++| ID | Decision | Why | Status |
++|---|---|---|---|
++| D-63 | The train failure hand-off and the train watch, ported from `qwen/train_sol.py` (note_failure, note_postponement, brief, postponed_brief), `qwen/train_watch.py` (postponed_streak, repeat_block_streak, the running alert) and `qwen/merge_train.py` (fail, execute_train). (a) `[train.handoff]` (kads-core `HandoffCfg`: `enabled` default false, `step` default `train-watch`, `configure_file`). A failed or aborted train (not a merge conflict or a postponement, as note_failure) is handed once to the supervise step as a unit of trigger `train-watch` with `data.job = "failure"` (kads-train/src/handoff.rs). Dedupe key `train.handoff.failure.<train>.<trains row id>` (an abort before the train branch existed uses the time). While the hand-off is on, the doctor ladder does not run (settle in kads-train/src/train.rs), as the Python SOL-QUEUE. (b) Postponements and no-run verdicts are written as Train events with `train_verdict` (`postponed` / `not_due`) and their reason, because `trains` holds real runs only. The streak is `watch::postponement_streak`: postponed events after the newest `trains` row, ended by a `not_due` event. (c) `[train.watch]` (kads-core `WatchCfg`; absent = no alerts, no postponed hand-off): running alert (lock older than `running_alert_h`), repeat refusal (`repeat_blocks` failed or aborted rows with the same `doctor::signature`), postponed alert (`postponed_alert_h`, and with the hand-off on, one `postponed` unit per next train). Each alert is a pipeline-severity Notify event sent once per occurrence (kads-train/src/watch.rs, scheduled as task `train-watch`). (d) The brief: the role prompt is the dispatcher `prompts/train-supervise-brief.md`, routing on `unit.data.job` to `train-sol-unblocker.md` or `train-sol-postponed.md`. The unblocker names `unit.data.train`. (e) A supervise answer with a non-empty `owner_decision` sends one "Needs you" notice (kads-job/src/agent_run/supervise.rs); `supervise.json` gains the optional `owner_decision` and `urgent` properties. (f) Flake fix: sweep `started` is stored at full precision and compared with the SUMMARY mtime with `>=`, as Python does; the test sets the SUMMARY mtime explicitly. (g) `pipeline::submit_at` names the entry step. | Owner 2026-11-03 and 2026-11-13 (Sol queue, postponed hand-off); the packet of z8b2-handoff. Off unless the instance turns it on (the instance has it on). | proposed (lead to confirm) |
++
++## Files changed (all under WORK)
++
++- crates/kads-core/src/config/repo.rs: `TrainCfg.handoff`, `TrainCfg.watch`, `HandoffCfg`, `WatchCfg` (+ Default impls).
++- crates/kads-core/src/config/validate.rs: `train-watch` added to the job task list.
++- crates/kads-core/tests/config_doc.rs: CONFIG_FIELDS gained six names (handoff, configure_file, watch, running_alert_h, repeat_blocks, postponed_alert_h).
++- CONFIG.md: rows for `[train.handoff]` and `[train.watch]`.
++- crates/kads-job/src/pipeline.rs: `submit` now delegates to `submit_at(..., step: Option<&str>)`.
++- crates/kads-job/src/agent_run/supervise.rs: "Needs you" notice on a non-empty owner_decision.
++- crates/kads-train/src/handoff.rs (new): failure and postponed hand-off, brief data (ports of `brief()` inputs), configure line, killed_tests, named_files, log_tail. Two unit tests.
++- crates/kads-train/src/watch.rs (new): postponement_streak, tick (running, postponed, repeat alerts).
++- crates/kads-train/src/train.rs: settle replaces settle_doctor (attempt events, hand-off, doctor fallback); record_attempt, last_train_id, train_attempts, next_train_name.
++- crates/kads-train/src/sweep.rs: `ts_precise` (nanosecond stamp) for the run's `started`.
++- crates/kads-train/src/lib.rs: `pub mod handoff; pub mod watch;`.
++- crates/kads-cli/src/supervisor.rs: schedule task `train-watch` calls `kads_train::watch::tick`.
++- crates/kads-train/tests/handoff.rs (new): 14 tests (below).
++- crates/kads-train/tests/terra_gate.rs: `test_failed_sweep_does_not_satisfy_gate` sets the SUMMARY mtime explicitly one hour back.
++- instances/zene/repo.toml: `[train.handoff]` (enabled, step, configure_file) and `[train.watch]` (4.0, 3, 6.0).
++- instances/zene/schedule.toml: job `train-watch`, every 5m.
++- instances/zene/roles.toml: train-supervise prompt is the dispatcher.
++- instances/zene/prompts/train-supervise-brief.md (new dispatcher).
++- instances/zene/prompts/train-sol-unblocker.md: `{{ unit.id }}` replaced by `{{ train }}` (set from unit.data.train, unit.id as fallback).
++- instances/zene/prompts/train-sol-postponed.md: answer block gains `"outcome": "done"`.
++- instances/zene/schemas/supervise.json: optional `owner_decision` and `urgent`.
++- spec/TEST-PORT.md: row statuses changed as below. No count or summary line changed.
++- LANE-NOTES.md (new).
++
++## Tests added (kads-train/tests/handoff.rs)
++
++1. a_failed_train_is_handed_off_once_with_its_reason_and_bar_log (real failing train; unit data; doctor off; dedupe)
++2. with_the_handoff_off_the_doctor_ladder_takes_the_failure_and_no_unit_is_made
++3. an_unexpected_error_inside_the_train_hands_off_once_with_its_message (missing worktree; Aborted)
++4. a_merge_conflict_or_a_postponement_is_never_handed_off
++5. streak_starts_at_the_first_postponement_after_the_last_real_run
++6. no_streak_after_a_real_run
++7. nothing_to_merge_ends_a_streak
++8. a_postponed_train_past_the_threshold_is_told_once_and_its_next_train_handed_off
++9. a_running_train_past_its_threshold_is_flagged_once
++10. the_same_refusal_three_times_in_a_row_is_flagged_once
++11. a_different_refusal_or_a_promotion_ends_the_repeat_run
++12. without_a_watch_table_nothing_is_told_and_nothing_is_handed_off
++13. the_persistent_session_is_authorized_to_edit_build_and_submit_repairs (render of the instance dispatcher)
++14. a_postponed_hand_off_renders_the_postponed_brief
++
++Plus two unit tests in handoff.rs: killed_tests_are_the_started_ones_without_a_result, shell_word_quotes_only_what_needs_it.
++
++## TEST-PORT row changes (per section; summary lines untouched)
++
++- qwen/test_train_failure_handoff.py: GAP 3 -> 1. COVERED +2: test_unexpected_exception_handoffs_once, test_failure_uses_enabled_sol_handoff. test_exhausted_rebuilds_handoff_latest_failure_once stays GAP (partly covered; no rebuild-without loop in KADS).
++- qwen/test_train_sol_prompt.py: GAP 1 -> COVERED 1.
++- qwen/test_train_watch_postponed.py: GAP 5 -> 1. COVERED +4: test_streak_starts..., test_no_streak_after_a_real_run, test_nothing_to_merge_ends_a_streak, test_note_postponement_queues.... test_a_postponed_job_is_answered_without_a_train_checkout stays GAP (partly covered).
++- qwen/test_train_watch_handoff.py: unchanged (NOT-APPLICABLE rows).
++- Net: 10 GAP rows changed; 7 now COVERED, 3 remain GAP (one of them, test_exhausted..., and the postponed-answer row are partial).
++
++## Deviations and gaps (read before merging)
++
++1. **Sol's authority is not what the prompt says.** The brief (ported, and now asserted by the render test) tells the session it may edit, build and submit repairs. The sol-train agent is `sandbox = "read-only-scan"` with tools that include no edit or build action, and `[repair] enabled = false` in instances/zene/repo.toml. The render test proves the text, not the authority. Do not turn repairs on until the sandbox and tools match the brief.
++2. **`configure_file` reads the Python checkout** (`~/.local/share/zene-bunny-fix/qwen/FIX-CMAKE-ARGS`), read-only, at run time. It must move into the instance (or be copied) before the Python pipeline is retired, or the configure line silently loses its -D options.
++3. **Brief data not ported exactly:** `files` uses an extension match on the excerpt (PY td.named_files not ported); `error_excerpt` is the last 40 lines (PY td.excerpt not ported); `history` is always empty (KADS keeps supervise memory in its session digest, not in unit data); `log_tail` is the last 25 Train events, not merge-train.log; `worktree` is the trees_dir (or a "no repair checkout" note while [repair] is off) and nothing creates a checkout.
++4. **`urgent` is accepted by the schema and ignored by KADS.** The postponed brief still says the Sol session may mark bug clusters urgent. KADS has no such action; this is a gap.
++5. **The delegation policy is not appended.** The PY sends train-sol-delegation-policy.md with every turn; the KADS sol-train agent has no prompt field for it, so it is not wired.
++6. **Repeat-refusal and running alerts** count KADS rows and the in-process lock, not log lines; the thresholds are the Python constants. The running alert can only fire while the supervisor is alive, which is the same condition the Python watch had.
++7. **The sweep gate is off in the new tests** (tests call `instance()` with `policy.sweep_gate.enabled = false`), so the terra_state path of the postponed hand-off is compiled and not exercised by a test.
++8. **Events per attempt:** every 3 h train tick that postpones or finds nothing due now writes one Train event. Volume is small; `kads why` output and parity files are unchanged by this (no why_train change).
++9. **Flake:** the reproduction was the same-millisecond race (a SUMMARY written just before the run compared against a millisecond-truncated start). Fixed in code (nanosecond start) and in the test (explicit mtime). The failure was seen once in a full run (per the packet); I did not reproduce it on demand.
++10. **Known-lane-only failure** (kads-mcp socket SUN_LEN): see the test results section in the final report.
+diff -ruN -x target -x .git base/spec/TEST-PORT.md work/spec/TEST-PORT.md
+--- base/spec/TEST-PORT.md	2026-11-17 02:07:21.764716867 +0000
++++ work/spec/TEST-PORT.md	2026-11-17 02:22:22.808456619 +0000
+@@ -760,12 +760,12 @@
+ 
+ | Python test | Behaviour | Class | Rust test / reason |
+ |---|---|---|---|
+-| test_exhausted_rebuilds_handoff_latest_failure_once | Two RebuildWithout rebuilds then exhaustion: one handoff naming the next train, base, last reason and the bar log | GAP | No rebuild-without loop (train.rs:9-10 "no bisect"), and a Failed verdict reaches only doctor::note_failure (train.rs:722-733), which requests a diagnosis after a streak of 2 and is not a handoff. grep: handoff, note_failure(sol), RebuildWithout in kads-train/src, kads-cli/src found nothing |
+-| test_unexpected_exception_handoffs_once | A RuntimeError inside the train hands off once with the message | GAP | Errors become TrainVerdict::Aborted with a train row and event (train.rs:843-866), but settle_doctor ignores Aborted (train.rs:722-733); no supervisor handoff. Same grep |
++| test_exhausted_rebuilds_handoff_latest_failure_once | Two RebuildWithout rebuilds then exhaustion: one handoff naming the next train, base, last reason and the bar log | GAP | Partly covered: one handoff of a failed train naming its train, base, reason and bar log is kads-train/tests/handoff.rs::a_failed_train_is_handed_off_once_with_its_reason_and_bar_log. Not covered: KADS has no rebuild-without loop (no RebuildWithout in kads-train/src; a build revert or max_reverts ends in one Failed verdict), so the two rebuilds and the exhaustion path have no counterpart yet |
++| test_unexpected_exception_handoffs_once | A RuntimeError inside the train hands off once with the message | COVERED | kads-train/tests/handoff.rs::an_unexpected_error_inside_the_train_hands_off_once_with_its_message (an error inside run_locked is an Aborted verdict; the hand-off is made once and carries the message) |
+ | test_successful_rebuild_does_not_report_failure | A train that succeeds after a rebuild reports no failure | PORT | train.rs:728-729 clears the doctor streak on Promoted; kads-train/tests/train.rs::broken_build_reverts_last_merge shows Promoted after a revert but asserts nothing about the streak. Propose kads-train/tests/train.rs::a_promoted_train_after_a_revert_leaves_no_doctor_streak |
+ | test_normal_failure_is_not_reported_twice | A failure already reported inside run() is not reported again by the wrapper | NOT-APPLICABLE | Python has two reporting layers (inner fail() and the execute_train wrapper). KADS returns one TrainVerdict and settles the doctor once (train.rs:119-141) |
+ | test_failed_dry_run_does_not_queue_repair | A dry run that errors queues nothing | PORT | train.rs:136 skips settle_doctor for dry runs; kads-train/tests/train.rs::dry_run_forecasts_without_touching_git_or_state covers only a successful dry run. Propose kads-train/tests/train.rs::a_dry_run_that_errors_never_extends_the_doctor_streak |
+-| test_failure_uses_enabled_sol_handoff | fail() calls train_sol.note_failure when Sol is enabled | GAP | No Sol train-supervisor handoff exists; the supervise role (DESIGN-ROLES.md:124, examples/pipelines/code-review/prompts/supervise.md) is a generic pipeline step and no code enqueues it on train failure. grep: note_failure, supervise in kads-train/src found nothing |
++| test_failure_uses_enabled_sol_handoff | fail() calls train_sol.note_failure when Sol is enabled | COVERED | kads-train/tests/handoff.rs::a_failed_train_is_handed_off_once_with_its_reason_and_bar_log (handoff on: one train-watch unit at the configured step, and no doctor streak); ::with_the_handoff_off_the_doctor_ladder_takes_the_failure_and_no_unit_is_made (off: the doctor streak, no unit) |
+ 
+ ## qwen/test_train_sol_prompt.py
+ Priority area: train-watch/handoff/repairs/versions/backup
+@@ -774,7 +774,7 @@
+ 
+ | Python test | Behaviour | Class | Rust test / reason |
+ |---|---|---|---|
+-| test_persistent_session_is_authorized_to_edit_build_and_submit_repairs | Brief drops "may build nothing here", includes OWNER UPDATE 2026-11-05, "repair", "targets", -j12 and -DWANT_WASM=ON from CMakeCache | GAP | KADS supervise prompt says "You do not edit code" (examples/pipelines/code-review/prompts/supervise.md:4) and offers only rerun-gate/drop-member/promote-request (kads-cli/src/mcp_cmds.rs:171-200). No repair authorisation, no repair answer shape, no build-flag derivation. grep: repair, targets, WANT_, -j12 in crates found nothing |
++| test_persistent_session_is_authorized_to_edit_build_and_submit_repairs | Brief drops "may build nothing here", includes OWNER UPDATE 2026-11-05, "repair", "targets", -j12 and -DWANT_WASM=ON from CMakeCache | COVERED | kads-train/tests/handoff.rs::the_persistent_session_is_authorized_to_edit_build_and_submit_repairs: the failure hand-off's unit rendered by the instance's train-supervise dispatcher (instances/zene/prompts/train-supervise-brief.md, then train-sol-unblocker.md). Caveat, not part of this row: the prompt grants repair authority that the sol-train agent does not have (sandbox read-only-scan, tools without an edit or build action) and [repair] enabled = false in instances/zene/repo.toml |
+ 
+ ## qwen/test_train_sol_repairs.py
+ Priority area: train-watch/handoff/repairs/versions/backup
+@@ -838,12 +838,12 @@
+ 
+ | Python test | Behaviour | Class | Rust test / reason |
+ |---|---|---|---|
+-| test_streak_starts_at_the_first_postponement_after_the_last_real_run | Streak start = first postponement after the last promotion; newest reason reported | GAP | No postponed streak (Postponed attempts are not recorded as train rows, train.rs:161-241; autopilot.rs:194-222 alerts only on stalled fix loop and 72 h without promotion). grep: postponed_streak, POSTPONED_ALERT, note_postponement in kads-train/src and kads-cli/src found nothing |
+-| test_no_streak_after_a_real_run | A non-postponement line after a postponement ends the streak | GAP | Same |
+-| test_nothing_to_merge_ends_a_streak | A "no train due" line ends the streak | GAP | Same |
+-| test_note_postponement_queues_a_postponed_job_for_the_next_train | Sol receives a postponed job for the next train with the hours | GAP | No Sol/supervise queue for postponements |
++| test_streak_starts_at_the_first_postponement_after_the_last_real_run | Streak start = first postponement after the last promotion; newest reason reported | COVERED | kads-train/tests/handoff.rs::streak_starts_at_the_first_postponement_after_the_last_real_run. Postponed and not-due attempts are Train events with `train_verdict` (train.rs record_attempt), since trains rows hold real runs only; the streak is kads-train/src/watch.rs postponement_streak |
++| test_no_streak_after_a_real_run | A non-postponement line after a postponement ends the streak | COVERED | kads-train/tests/handoff.rs::no_streak_after_a_real_run (a later real run, a trains row, ends it) |
++| test_nothing_to_merge_ends_a_streak | A "no train due" line ends the streak | COVERED | kads-train/tests/handoff.rs::nothing_to_merge_ends_a_streak (a not_due attempt ends it) |
++| test_note_postponement_queues_a_postponed_job_for_the_next_train | Sol receives a postponed job for the next train with the hours | COVERED | kads-train/tests/handoff.rs::a_postponed_train_past_the_threshold_is_told_once_and_its_next_train_handed_off (watch tick: one owner notice, one postponed unit for 050/m0-train-28 with its hours in data.why, and no repeat) |
+ | test_note_failure_still_ignores_postponements | A failure reason containing "postponed" queues nothing | COVERED | kads-train/tests/doctor_ci.rs::streak_two_triggers_request_postponed_does_not_count_promotion_clears (a postponed reason is ignored and leaves the streak at one); doctor.rs:68 |
+-| test_a_postponed_job_is_answered_without_a_train_checkout | Sol answers a postponed job with owner_decision and the owner gets a "Needs you" notice, no checkout | GAP | No postponed-job handler. grep: owner_decision, handle_postponed found nothing |
++| test_a_postponed_job_is_answered_without_a_train_checkout | Sol answers a postponed job with owner_decision and the owner gets a "Needs you" notice, no checkout | GAP | Partly built, not covered: the postponed brief renders (kads-train/tests/handoff.rs::a_postponed_hand_off_renders_the_postponed_brief), and a non-empty owner_decision in a supervise answer sends a "Needs you" notice (kads-job/src/agent_run/supervise.rs, run_supervised). No test runs a supervise session on a postponed unit, and "answered without a train checkout" is not asserted |
+ | test_same_reason_with_different_hashes_counts_as_a_streak | Repeated NOT PROMOTED with the same reason but different hashes/trains counts 3 | COVERED | kads-train/tests/doctor_ci.rs::signature_strips_shas_numbers_and_paths plus streak_two_triggers_request_postponed_does_not_count_promotion_clears (abc1234 and def5678 form one streak). Caveat: the Rust consumer is the doctor (threshold 2), not an owner alert; the count value 3 is not asserted |
+ | test_a_different_reason_or_a_promotion_ends_it | A different reason or a promotion in between ends the streak | COVERED | kads-train/tests/doctor_ci.rs::a_different_signature_restarts_the_streak and ...promotion_clears (note_promoted deletes the streak) |
+ 
+@@ -894,12 +894,12 @@
+ - [COVERED] qwen/test_train_backup.py::test_compression_is_reproducible_and_original_bytes_can_be_verified -> kads-train/tests/train_record.rs::test_compression_is_reproducible_and_original_bytes_can_be_verified
+ - [COVERED] qwen/test_train_backup.py::test_missing_validation_history_fails_closed -> kads-train/tests/train_record.rs::test_missing_validation_history_fails_closed
+ - [PORT] qwen/test_train_backup.py::test_real_scanner_allows_only_proof_hashes_in_repair_records -> kads-train/backup -> proposed kads-train/tests/doctor_ci.rs::a_sha256_digest_in_a_json_field_is_not_a_finding
+-- [GAP] qwen/test_train_failure_handoff.py::test_exhausted_rebuilds_handoff_latest_failure_once -> missing: handoff of a failed train to a supervisor session; rebuild-without loop ; grep: handoff, note_failure, RebuildWithout in kads-train/src, kads-cli/src
+-- [GAP] qwen/test_train_failure_handoff.py::test_unexpected_exception_handoffs_once -> missing: supervisor handoff for Aborted verdicts (settle_doctor ignores them, train.rs:722-733) ; grep: handoff, note_failure
++- [GAP] qwen/test_train_failure_handoff.py::test_exhausted_rebuilds_handoff_latest_failure_once -> partly: one hand-off naming train, base, reason and bar log (kads-train/tests/handoff.rs::a_failed_train_is_handed_off_once_with_its_reason_and_bar_log); missing: the rebuild-without loop (no RebuildWithout in kads-train/src)
++- [COVERED] qwen/test_train_failure_handoff.py::test_unexpected_exception_handoffs_once -> kads-train/tests/handoff.rs::an_unexpected_error_inside_the_train_hands_off_once_with_its_message
+ - [PORT] qwen/test_train_failure_handoff.py::test_successful_rebuild_does_not_report_failure -> kads-train/train (settle_doctor, train.rs:728-729) -> proposed kads-train/tests/train.rs::a_promoted_train_after_a_revert_leaves_no_doctor_streak
+ - [PORT] qwen/test_train_failure_handoff.py::test_failed_dry_run_does_not_queue_repair -> kads-train/train (train.rs:136) -> proposed kads-train/tests/train.rs::a_dry_run_that_errors_never_extends_the_doctor_streak
+-- [GAP] qwen/test_train_failure_handoff.py::test_failure_uses_enabled_sol_handoff -> missing: Sol/supervise handoff on train failure ; grep: note_failure, supervise in kads-train/src
+-- [GAP] qwen/test_train_sol_prompt.py::test_persistent_session_is_authorized_to_edit_build_and_submit_repairs -> missing: repair-authorised supervisor brief with build flags ; grep: repair, targets, WANT_, -j12 in crates
++- [COVERED] qwen/test_train_failure_handoff.py::test_failure_uses_enabled_sol_handoff -> kads-train/tests/handoff.rs::a_failed_train_is_handed_off_once_with_its_reason_and_bar_log
++- [COVERED] qwen/test_train_sol_prompt.py::test_persistent_session_is_authorized_to_edit_build_and_submit_repairs -> kads-train/tests/handoff.rs::the_persistent_session_is_authorized_to_edit_build_and_submit_repairs (brief text only; the sol-train agent has no edit or build authority, see the row above)
+ - [COVERED] qwen/test_train_sol_repairs.py::test_verified_repair_is_preserved_and_queued -> kads-train/tests/repair.rs::verified_repair_is_preserved_and_queued
+ - [COVERED] qwen/test_train_sol_repairs.py::test_next_train_gets_only_repair_not_failed_candidate -> kads-train/tests/repair.rs::next_train_gets_only_repair_not_failed_candidate
+ - [COVERED] qwen/test_train_sol_repairs.py::test_failed_verification_does_not_queue_and_keeps_work -> kads-train/tests/repair.rs::failed_verification_does_not_queue_and_keeps_work
+@@ -925,11 +925,11 @@
+ - [COVERED] qwen/test_train_versions.py::test_repeated_promotion_is_idempotent -> kads-train/tests/versions.rs::test_repeated_promotion_is_idempotent
+ - [COVERED] qwen/test_train_versions.py::test_cannot_relabel_existing_commit_or_skip_a_promoted_base -> kads-train/tests/versions.rs::test_cannot_relabel_existing_commit_or_skip_a_promoted_base
+ - [COVERED] qwen/test_train_versions.py::test_unpromoted_or_wrong_sha_has_no_version -> kads-train/tests/versions.rs::test_unpromoted_or_wrong_sha_has_no_version
+-- [GAP] qwen/test_train_watch_postponed.py::test_streak_starts_at_the_first_postponement_after_the_last_real_run -> missing: postponed-streak computation and 6 h owner alert ; grep: postponed_streak, POSTPONED_ALERT, note_postponement in kads-train/src, kads-cli/src
+-- [GAP] qwen/test_train_watch_postponed.py::test_no_streak_after_a_real_run -> missing: postponed streak ; grep: same
+-- [GAP] qwen/test_train_watch_postponed.py::test_nothing_to_merge_ends_a_streak -> missing: postponed streak ; grep: same
+-- [GAP] qwen/test_train_watch_postponed.py::test_note_postponement_queues_a_postponed_job_for_the_next_train -> missing: postponed job for a supervisor session ; grep: note_postponement
+-- [GAP] qwen/test_train_watch_postponed.py::test_a_postponed_job_is_answered_without_a_train_checkout -> missing: postponed-job handler with owner_decision and notice ; grep: owner_decision, handle_postponed
++- [COVERED] qwen/test_train_watch_postponed.py::test_streak_starts_at_the_first_postponement_after_the_last_real_run -> kads-train/tests/handoff.rs::streak_starts_at_the_first_postponement_after_the_last_real_run
++- [COVERED] qwen/test_train_watch_postponed.py::test_no_streak_after_a_real_run -> kads-train/tests/handoff.rs::no_streak_after_a_real_run
++- [COVERED] qwen/test_train_watch_postponed.py::test_nothing_to_merge_ends_a_streak -> kads-train/tests/handoff.rs::nothing_to_merge_ends_a_streak
++- [COVERED] qwen/test_train_watch_postponed.py::test_note_postponement_queues_a_postponed_job_for_the_next_train -> kads-train/tests/handoff.rs::a_postponed_train_past_the_threshold_is_told_once_and_its_next_train_handed_off
++- [GAP] qwen/test_train_watch_postponed.py::test_a_postponed_job_is_answered_without_a_train_checkout -> partly: the postponed brief renders (kads-train/tests/handoff.rs::a_postponed_hand_off_renders_the_postponed_brief); missing: a supervise session run on the postponed unit, the "Needs you" notice from its owner_decision (kads-job/src/agent_run/supervise.rs), and the no-checkout assertion
+ - [PORT] duet/test_duet.py::test_review_packets_go_first_and_keep_queue_false_drops_the_plan -> kads-job/duet (duet.rs:459-475) -> proposed kads-job/tests/duet.rs::review_packets_run_first_and_keep_queue_false_drops_the_queue
+ - [PORT] duet/test_duet.py::test_bad_json_is_retried_once -> kads-job/duet (duet.rs:605-640) -> proposed kads-job/tests/duet.rs::a_bad_plan_reply_is_retried_once_and_the_valid_retry_is_used
+ - [PORT] duet/test_duet.py::test_lead_quota_stops_before_json_retry -> kads-job/duet (duet.rs:620-625) -> proposed kads-job/tests/duet.rs::a_lead_limit_stops_before_the_json_retry

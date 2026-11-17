@@ -1,0 +1,50 @@
+# accounts.toml: the logins (accounts) that lanes run under, their brake periods and the
+# one-way failover edges between them. An account name must be 1-32 characters of
+# a-z, 0-9, _ or -, starting with a letter or digit.
+
+[[account]]
+name = "personal"
+# Provider this login belongs to (from providers.toml).
+provider = "anthropic"
+# Config directory the CLI reads its login from. ~ is expanded.
+config_dir = "~/.claude"
+# Needed because config_dir is the CLI's default directory (no separate profile).
+allow_default_dir = true
+# Brake: stop starting sessions when the five-hour window reaches this percentage. 100 = never brake.
+brake_five_hour_pct = 100.0
+
+[[account]]
+name = "work"
+provider = "anthropic"
+# A separate profile directory, created by the account manager (ccam).
+config_dir = "~/.local/share/ccam/profiles/work"
+# Brake the five-hour window at 40% so the work login is kept in reserve.
+brake_five_hour_pct = 40.0
+# Time-boxed override of the brake. Inside [start, end) the brake is brake_five_hour_pct below.
+# Expired (ended 2026-11-10); kept as an example of the format.
+[[account.period]]
+# RFC 3339 timestamps with an offset.
+start = "2026-11-10T09:00:00+00:00"
+end = "2026-11-10T17:00:00+00:00"
+# Brake percentage used only inside this period.
+brake_five_hour_pct = 40.0
+# If true, a full five-hour window that ends exactly at `end` may be used up to 100%.
+allow_full_window_ending_at_end = true
+
+[[account]]
+# OpenCode Go login: no CLI config directory to check, so the check is off.
+name = "opencode-go"
+provider = "opencode-go"
+check_config_dir = false
+
+[[account]]
+# Codex login used by the Luna reviewer: no config directory to check.
+name = "codex"
+provider = "openai-codex"
+check_config_dir = false
+
+[[failover]]
+# When `from` is exhausted, lanes move to `to`. Edges are one-way: work never rotates back to personal.
+from = "personal"
+to = "work"
+note = "one-way; never rotates back"

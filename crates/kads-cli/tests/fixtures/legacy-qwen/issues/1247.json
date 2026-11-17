@@ -1,0 +1,188 @@
+{
+  "id": "1247",
+  "status": "ready",
+  "events": [
+    {
+      "key": "/home/kruzzzzy/.local/share/zene-bunny-fix/qwen/runs/1247.r1",
+      "kind": "implementation",
+      "alias": "1247",
+      "at": "2026-11-04T12:51:38",
+      "model": "opencode/free",
+      "run_dir": "/home/kruzzzzy/.local/share/zene-bunny-fix/qwen/runs/1247.r1",
+      "state": "finished",
+      "session_group": "/home/kruzzzzy/.local/share/zene-bunny-fix/qwen/runs/1247.r1",
+      "cancelled": false,
+      "minutes": 1.1666666666666667,
+      "head_after": "2a7fd9f9c7891256caed49d922dfbc649a8a9188",
+      "rc": 0,
+      "qwen_verdict": null
+    },
+    {
+      "key": "/home/kruzzzzy/.local/share/zene-bunny-fix/qwen/runs/1247.r2",
+      "kind": "implementation",
+      "alias": "1247",
+      "at": "2026-11-04T12:55:16",
+      "model": "opencode/free",
+      "run_dir": "/home/kruzzzzy/.local/share/zene-bunny-fix/qwen/runs/1247.r2",
+      "state": "finished",
+      "session_group": "/home/kruzzzzy/.local/share/zene-bunny-fix/qwen/runs/1247.r2",
+      "cancelled": false,
+      "minutes": 1.3333333333333333,
+      "head_after": "2a7fd9f9c7891256caed49d922dfbc649a8a9188",
+      "rc": 0,
+      "qwen_verdict": null
+    },
+    {
+      "key": "/home/kruzzzzy/.local/share/zene-bunny-fix/qwen/diagnostics/1247/1793797160526926946",
+      "kind": "diagnostic",
+      "alias": "1247",
+      "at": "2026-11-04T12:59:20",
+      "model": "gpt-6-luna",
+      "run_dir": "/home/kruzzzzy/.local/share/zene-bunny-fix/qwen/diagnostics/1247/1793797160526926946",
+      "state": "finished",
+      "session_group": "/home/kruzzzzy/.local/share/zene-bunny-fix/qwen/diagnostics/1247/1793797160526926946",
+      "cancelled": false,
+      "minutes": 7.82,
+      "head_after": null,
+      "rc": 0,
+      "qwen_verdict": null
+    },
+    {
+      "key": "/home/kruzzzzy/.local/share/zene-bunny-fix/qwen/runs/1247.r3",
+      "kind": "implementation",
+      "alias": "1247",
+      "at": "2026-11-04T13:07:16",
+      "model": "opencode/free",
+      "run_dir": "/home/kruzzzzy/.local/share/zene-bunny-fix/qwen/runs/1247.r3",
+      "state": "finished",
+      "session_group": "/home/kruzzzzy/.local/share/zene-bunny-fix/qwen/runs/1247.r3",
+      "cancelled": false,
+      "minutes": 1.1666666666666667,
+      "head_after": "2a7fd9f9c7891256caed49d922dfbc649a8a9188",
+      "rc": 0,
+      "qwen_verdict": null
+    },
+    {
+      "key": "/home/kruzzzzy/.local/share/zene-bunny-fix/qwen/runs/1247.r4",
+      "kind": "implementation",
+      "alias": "1247",
+      "at": "2026-11-04T13:11:03",
+      "model": "opencode/free",
+      "run_dir": "/home/kruzzzzy/.local/share/zene-bunny-fix/qwen/runs/1247.r4",
+      "state": "finished",
+      "session_group": "/home/kruzzzzy/.local/share/zene-bunny-fix/qwen/runs/1247.r4",
+      "cancelled": false,
+      "minutes": 1.1666666666666667,
+      "head_after": "2a7fd9f9c7891256caed49d922dfbc649a8a9188",
+      "rc": 0,
+      "qwen_verdict": null
+    },
+    {
+      "key": "/home/kruzzzzy/.local/share/zene-bunny-fix/qwen/diagnostics/1247/1793798088662299552",
+      "kind": "diagnostic",
+      "alias": "1247",
+      "at": "2026-11-04T13:14:48",
+      "model": "gpt-6-luna",
+      "run_dir": "/home/kruzzzzy/.local/share/zene-bunny-fix/qwen/diagnostics/1247/1793798088662299552",
+      "state": "finished",
+      "session_group": "/home/kruzzzzy/.local/share/zene-bunny-fix/qwen/diagnostics/1247/1793798088662299552",
+      "cancelled": false,
+      "minutes": 6.69,
+      "head_after": null,
+      "rc": 0,
+      "qwen_verdict": null
+    },
+    {
+      "key": "/home/kruzzzzy/.local/share/zene-bunny-fix/qwen/runs/1247.r5",
+      "kind": "implementation",
+      "alias": "1247",
+      "at": "2026-11-04T13:21:36",
+      "model": "opencode/free",
+      "run_dir": "/home/kruzzzzy/.local/share/zene-bunny-fix/qwen/runs/1247.r5",
+      "state": "finished",
+      "session_group": "/home/kruzzzzy/.local/share/zene-bunny-fix/qwen/runs/1247.r5",
+      "cancelled": false,
+      "minutes": 9.5,
+      "head_after": "2a7fd9f9c7891256caed49d922dfbc649a8a9188",
+      "rc": 0,
+      "qwen_verdict": null
+    }
+  ],
+  "checkpoints": [
+    {
+      "plan": "{\"changed_plan\": \"On the next implementation pass, make setlist reads and writes one validated persistence path: reject malformed selected entries before project.open, persist successful setlist changes and navigation indexes, and surface config-write failure without claiming the value was saved. Keep session.setlist's existing undo behavior, and preserve setlist_go's documented irreversible classification; do not add an undo step for project navigation.\", \"root_cause\": \"The shared setlist state boundary is not a durable, validated operation. In src/core/ControlCommandsSessionPerform.cpp:217-227, storeSetlist only calls ConfigManager::setValue; src/core/ConfigManager.cpp:392-413 shows that changes the in-memory map, while saveConfigFile performs the disk write. session.setlist therefore does not flush its change immediately. For navigation, setlist_go calls project.open before writing the new index at ControlCommandsSessionPerform.cpp:265-270; loading a project saves the recent-project list first (Song.cpp:2289 and ConfigManager.cpp:335-349), so that save can contain the old index. The same reader trusts stored JSON: line 267 converts a selected non-string entry to an empty path and passes it to project.open. ConfigManager::saveConfigFile also returns no success status and skips unreadable configs or warns on write failure. Companion issue new-p11-53 is a false positive: ControlReversibilityTableDevices.cpp:236-237 and docs/KNOWN-LIMITATIONS.md:3248-3251 explicitly classify setlist_go as irreversible and say control.undo refuses it.\", \"tests\": [\"Ordinary persistence: in SessionPerformTest, use a temporary config file, set items, inspect the file, reload it, and verify items and index. The new disk assertion should fail before the fix because the command only changes memory, then pass after. Also verify setlist undo and redo persist their restored and reapplied values.\", \"Navigation persistence: open two temporary project files with session.setlist_go, then inspect and reload the config immediately. The index assertion should fail before because project.open saves before the new index is stored, then pass after.\", \"Failure and exhaustion: inject config-save open/write/commit failures and load tampered setlist JSON containing an empty string or non-string selected entry. Before the fix, the command can report success without durable persistence or pass an empty path to project.open; after, write failure is reported and malformed entries return InvalidArgs before project.open, without changing the saved index.\", \"Realtime: retain the existing SessionPerformTest releaseAndJumpQueue coverage and audit that setlist persistence, JSON parsing, and project.open remain outside the audio callback. No realtime code change is indicated.\", \"Portability: run the target in Qt 5.15 and Qt 6 CI, including MSVC and supported macOS jobs. The inspected local build is Linux with Qt 6.12 only, so it does not establish those portability results.\"], \"why_different\": \"Both recorded attempts ended with the same HEAD and no changed files or commits. The first built and ran the existing SessionPerformTest baseline, which passed 13 tests but only checks in-memory setlist state; both attempts stopped at analysis completion before adding the missing regression coverage. This plan covers the disk round trip, navigation save ordering, and tampered-config path together. The SessionPerformTest target and its Linux Qt 6 dependencies are present; prior logs show the baseline target built and passed.\"}",
+      "result": {
+        "decision": "retry",
+        "root_cause": "The shared setlist state boundary is not a durable, validated operation. In src/core/ControlCommandsSessionPerform.cpp:217-227, storeSetlist only calls ConfigManager::setValue; src/core/ConfigManager.cpp:392-413 shows that changes the in-memory map, while saveConfigFile performs the disk write. session.setlist therefore does not flush its change immediately. For navigation, setlist_go calls project.open before writing the new index at ControlCommandsSessionPerform.cpp:265-270; loading a project saves the recent-project list first (Song.cpp:2289 and ConfigManager.cpp:335-349), so that save can contain the old index. The same reader trusts stored JSON: line 267 converts a selected non-string entry to an empty path and passes it to project.open. ConfigManager::saveConfigFile also returns no success status and skips unreadable configs or warns on write failure. Companion issue new-p11-53 is a false positive: ControlReversibilityTableDevices.cpp:236-237 and docs/KNOWN-LIMITATIONS.md:3248-3251 explicitly classify setlist_go as irreversible and say control.undo refuses it.",
+        "changed_plan": "On the next implementation pass, make setlist reads and writes one validated persistence path: reject malformed selected entries before project.open, persist successful setlist changes and navigation indexes, and surface config-write failure without claiming the value was saved. Keep session.setlist's existing undo behavior, and preserve setlist_go's documented irreversible classification; do not add an undo step for project navigation.",
+        "why_different": "Both recorded attempts ended with the same HEAD and no changed files or commits. The first built and ran the existing SessionPerformTest baseline, which passed 13 tests but only checks in-memory setlist state; both attempts stopped at analysis completion before adding the missing regression coverage. This plan covers the disk round trip, navigation save ordering, and tampered-config path together. The SessionPerformTest target and its Linux Qt 6 dependencies are present; prior logs show the baseline target built and passed.",
+        "tests": [
+          "Ordinary persistence: in SessionPerformTest, use a temporary config file, set items, inspect the file, reload it, and verify items and index. The new disk assertion should fail before the fix because the command only changes memory, then pass after. Also verify setlist undo and redo persist their restored and reapplied values.",
+          "Navigation persistence: open two temporary project files with session.setlist_go, then inspect and reload the config immediately. The index assertion should fail before because project.open saves before the new index is stored, then pass after.",
+          "Failure and exhaustion: inject config-save open/write/commit failures and load tampered setlist JSON containing an empty string or non-string selected entry. Before the fix, the command can report success without durable persistence or pass an empty path to project.open; after, write failure is reported and malformed entries return InvalidArgs before project.open, without changing the saved index.",
+          "Realtime: retain the existing SessionPerformTest releaseAndJumpQueue coverage and audit that setlist persistence, JSON parsing, and project.open remain outside the audio callback. No realtime code change is indicated.",
+          "Portability: run the target in Qt 5.15 and Qt 6 CI, including MSVC and supported macOS jobs. The inspected local build is Linux with Qt 6.12 only, so it does not establish those portability results."
+        ],
+        "blockers": [
+          "This turn explicitly requires read-only work, so I made no edits and cannot produce the requested committed report.",
+          "Qt 5.15, MSVC, and macOS toolchains were not available in the inspected local build; portability checks need CI."
+        ]
+      },
+      "covered": [
+        "/home/kruzzzzy/.local/share/zene-bunny-fix/qwen/runs/1247.r1",
+        "/home/kruzzzzy/.local/share/zene-bunny-fix/qwen/runs/1247.r2",
+        "/home/kruzzzzy/.local/share/zene-bunny-fix/qwen/diagnostics/1247/1793797160526926946"
+      ]
+    },
+    {
+      "plan": "{\"changed_plan\": \"Use one test-first persistence change for issue 1247: configure a temporary config file, assert setlist items and undo/redo survive a disk reload, then assert setlist_go's index survives an immediate reload after opening projects. Make the setlist persistence path report save success, handle unreadable/open/write/commit failures without claiming the config was saved, and ensure a failed setlist write does not add an undo step. Keep setlist_go irreversible and do not add an undo record for project replacement. Keep malformed persisted JSON validation as a separate task unless it is explicitly re-added as a companion.\", \"root_cause\": \"The setlist state boundary is not durable. In src/core/ControlCommandsSessionPerform.cpp:223-227, storeSetlist only calls ConfigManager::setValue; src/core/ConfigManager.cpp:392-413 shows that updates memory, while saveConfigFile is the disk-write path. saveConfigFile returns void and can return early for an unreadable config or a failed QSaveFile write (src/core/ConfigManager.cpp:646-666, 709-740), so session.setlist cannot know whether its value was saved. setlist_go has the same gap: it opens the project before storing the new index (src/core/ControlCommandsSessionPerform.cpp:265-270); the project-open path saves recent projects first (src/core/Song.cpp:2289; src/core/ConfigManager.cpp:335-349), which can write the old index. Existing tests check the in-memory value and opened project, not a config reload (tests/src/core/SessionPerformTest.cpp:150-171, 288-303). The malformed persisted-entry case found in earlier evidence is on the same state boundary's read side, but this task lists no companion issues, so track that validation fix separately. The reported missing undo for setlist_go is a false positive: src/core/ControlReversibilityTableDevices.cpp:236-237 and docs/KNOWN-LIMITATIONS.md:3248-3251 classify project navigation as irreversible.\", \"tests\": [\"Ordinary persistence \\u2014 SessionPerformTest: set items using a temporary config path, inspect and reload the config, and verify items and index. Verify undo and redo also persist their restored and reapplied state. These disk assertions should fail before the fix and pass after.\", \"Navigation persistence \\u2014 SessionPerformTest: open two temporary projects with setlist_go, then immediately reload the config and check the new index. This should expose the old-index save ordering before the fix.\", \"Failure and exhaustion \\u2014 exercise ConfigManager save-open, short-write, and commit failures through a portable test seam; require a reported command failure and preservation of the prior config bytes. Cover empty setlists and next/previous boundaries, and verify invalid destinations do not advance the index. ConfigMigrationTest::failedConfigWritePreservesExistingFile currently uses RLIMIT_FSIZE and skips non-Unix platforms, so it is not sufficient as the only portable failure path.\", \"Realtime \\u2014 retain SessionPerformTest::releaseAndJumpQueue and the existing session scheduler coverage; audit that setlist parsing, config I/O, and project.open stay outside the audio callback.\", \"Portability \\u2014 run SessionPerformTest and the save-failure cases on Qt 5.15 and Qt 6, including supported Linux, MSVC, and macOS CI jobs. The local configured build has BUILD_TESTING=ON, Qt6Test, and a SessionPerformTest target/binary; the prior diagnostic also recorded a passing focused CTest run.\"], \"why_different\": \"The r1 and r2 records show the same HEAD, no changed files, and no commits; their build logs target the application executable zene rather than SessionPerformTest. A separate diagnostic run did build and pass SessionPerformTest, establishing that the focused target works, but its existing cases only verify memory state. This plan adds disk round trips and save-failure assertions before relying on an application-only build.\"}",
+      "result": {
+        "decision": "retry",
+        "root_cause": "The setlist state boundary is not durable. In src/core/ControlCommandsSessionPerform.cpp:223-227, storeSetlist only calls ConfigManager::setValue; src/core/ConfigManager.cpp:392-413 shows that updates memory, while saveConfigFile is the disk-write path. saveConfigFile returns void and can return early for an unreadable config or a failed QSaveFile write (src/core/ConfigManager.cpp:646-666, 709-740), so session.setlist cannot know whether its value was saved. setlist_go has the same gap: it opens the project before storing the new index (src/core/ControlCommandsSessionPerform.cpp:265-270); the project-open path saves recent projects first (src/core/Song.cpp:2289; src/core/ConfigManager.cpp:335-349), which can write the old index. Existing tests check the in-memory value and opened project, not a config reload (tests/src/core/SessionPerformTest.cpp:150-171, 288-303). The malformed persisted-entry case found in earlier evidence is on the same state boundary's read side, but this task lists no companion issues, so track that validation fix separately. The reported missing undo for setlist_go is a false positive: src/core/ControlReversibilityTableDevices.cpp:236-237 and docs/KNOWN-LIMITATIONS.md:3248-3251 classify project navigation as irreversible.",
+        "changed_plan": "Use one test-first persistence change for issue 1247: configure a temporary config file, assert setlist items and undo/redo survive a disk reload, then assert setlist_go's index survives an immediate reload after opening projects. Make the setlist persistence path report save success, handle unreadable/open/write/commit failures without claiming the config was saved, and ensure a failed setlist write does not add an undo step. Keep setlist_go irreversible and do not add an undo record for project replacement. Keep malformed persisted JSON validation as a separate task unless it is explicitly re-added as a companion.",
+        "why_different": "The r1 and r2 records show the same HEAD, no changed files, and no commits; their build logs target the application executable zene rather than SessionPerformTest. A separate diagnostic run did build and pass SessionPerformTest, establishing that the focused target works, but its existing cases only verify memory state. This plan adds disk round trips and save-failure assertions before relying on an application-only build.",
+        "tests": [
+          "Ordinary persistence \u2014 SessionPerformTest: set items using a temporary config path, inspect and reload the config, and verify items and index. Verify undo and redo also persist their restored and reapplied state. These disk assertions should fail before the fix and pass after.",
+          "Navigation persistence \u2014 SessionPerformTest: open two temporary projects with setlist_go, then immediately reload the config and check the new index. This should expose the old-index save ordering before the fix.",
+          "Failure and exhaustion \u2014 exercise ConfigManager save-open, short-write, and commit failures through a portable test seam; require a reported command failure and preservation of the prior config bytes. Cover empty setlists and next/previous boundaries, and verify invalid destinations do not advance the index. ConfigMigrationTest::failedConfigWritePreservesExistingFile currently uses RLIMIT_FSIZE and skips non-Unix platforms, so it is not sufficient as the only portable failure path.",
+          "Realtime \u2014 retain SessionPerformTest::releaseAndJumpQueue and the existing session scheduler coverage; audit that setlist parsing, config I/O, and project.open stay outside the audio callback.",
+          "Portability \u2014 run SessionPerformTest and the save-failure cases on Qt 5.15 and Qt 6, including supported Linux, MSVC, and macOS CI jobs. The local configured build has BUILD_TESTING=ON, Qt6Test, and a SessionPerformTest target/binary; the prior diagnostic also recorded a passing focused CTest run."
+        ],
+        "blockers": [
+          "This turn is explicitly read-only, so no edits, build, tests, or commit were made.",
+          "Only the Linux Qt 6 environment is available locally; Qt 5.15, MSVC, and macOS portability runs require CI."
+        ]
+      },
+      "covered": [
+        "/home/kruzzzzy/.local/share/zene-bunny-fix/qwen/runs/1247.r1",
+        "/home/kruzzzzy/.local/share/zene-bunny-fix/qwen/runs/1247.r2",
+        "/home/kruzzzzy/.local/share/zene-bunny-fix/qwen/diagnostics/1247/1793797160526926946",
+        "/home/kruzzzzy/.local/share/zene-bunny-fix/qwen/runs/1247.r3",
+        "/home/kruzzzzy/.local/share/zene-bunny-fix/qwen/runs/1247.r4",
+        "/home/kruzzzzy/.local/share/zene-bunny-fix/qwen/diagnostics/1247/1793798088662299552"
+      ]
+    }
+  ],
+  "aliases": [
+    "1247"
+  ],
+  "title": "The setlist is written in memory but not saved to the config file",
+  "updated_at": "2026-11-04T13:31:07",
+  "diagnostic_plan": {
+    "decision": "retry",
+    "root_cause": "The setlist state boundary is not durable. In src/core/ControlCommandsSessionPerform.cpp:223-227, storeSetlist only calls ConfigManager::setValue; src/core/ConfigManager.cpp:392-413 shows that updates memory, while saveConfigFile is the disk-write path. saveConfigFile returns void and can return early for an unreadable config or a failed QSaveFile write (src/core/ConfigManager.cpp:646-666, 709-740), so session.setlist cannot know whether its value was saved. setlist_go has the same gap: it opens the project before storing the new index (src/core/ControlCommandsSessionPerform.cpp:265-270); the project-open path saves recent projects first (src/core/Song.cpp:2289; src/core/ConfigManager.cpp:335-349), which can write the old index. Existing tests check the in-memory value and opened project, not a config reload (tests/src/core/SessionPerformTest.cpp:150-171, 288-303). The malformed persisted-entry case found in earlier evidence is on the same state boundary's read side, but this task lists no companion issues, so track that validation fix separately. The reported missing undo for setlist_go is a false positive: src/core/ControlReversibilityTableDevices.cpp:236-237 and docs/KNOWN-LIMITATIONS.md:3248-3251 classify project navigation as irreversible.",
+    "changed_plan": "Use one test-first persistence change for issue 1247: configure a temporary config file, assert setlist items and undo/redo survive a disk reload, then assert setlist_go's index survives an immediate reload after opening projects. Make the setlist persistence path report save success, handle unreadable/open/write/commit failures without claiming the config was saved, and ensure a failed setlist write does not add an undo step. Keep setlist_go irreversible and do not add an undo record for project replacement. Keep malformed persisted JSON validation as a separate task unless it is explicitly re-added as a companion.",
+    "why_different": "The r1 and r2 records show the same HEAD, no changed files, and no commits; their build logs target the application executable zene rather than SessionPerformTest. A separate diagnostic run did build and pass SessionPerformTest, establishing that the focused target works, but its existing cases only verify memory state. This plan adds disk round trips and save-failure assertions before relying on an application-only build.",
+    "tests": [
+      "Ordinary persistence \u2014 SessionPerformTest: set items using a temporary config path, inspect and reload the config, and verify items and index. Verify undo and redo also persist their restored and reapplied state. These disk assertions should fail before the fix and pass after.",
+      "Navigation persistence \u2014 SessionPerformTest: open two temporary projects with setlist_go, then immediately reload the config and check the new index. This should expose the old-index save ordering before the fix.",
+      "Failure and exhaustion \u2014 exercise ConfigManager save-open, short-write, and commit failures through a portable test seam; require a reported command failure and preservation of the prior config bytes. Cover empty setlists and next/previous boundaries, and verify invalid destinations do not advance the index. ConfigMigrationTest::failedConfigWritePreservesExistingFile currently uses RLIMIT_FSIZE and skips non-Unix platforms, so it is not sufficient as the only portable failure path.",
+      "Realtime \u2014 retain SessionPerformTest::releaseAndJumpQueue and the existing session scheduler coverage; audit that setlist parsing, config I/O, and project.open stay outside the audio callback.",
+      "Portability \u2014 run SessionPerformTest and the save-failure cases on Qt 5.15 and Qt 6, including supported Linux, MSVC, and macOS CI jobs. The local configured build has BUILD_TESTING=ON, Qt6Test, and a SessionPerformTest target/binary; the prior diagnostic also recorded a passing focused CTest run."
+    ],
+    "blockers": [
+      "This turn is explicitly read-only, so no edits, build, tests, or commit were made.",
+      "Only the Linux Qt 6 environment is available locally; Qt 5.15, MSVC, and macOS portability runs require CI."
+    ]
+  }
+}

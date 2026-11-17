@@ -1,0 +1,26 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Scan findings",
+  "description": "Defects a scan found. Each finding becomes a child unit of the scan.",
+  "type": "object",
+  "required": ["findings"],
+  "additionalProperties": false,
+  "properties": {
+    "findings": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["title", "file", "line", "what", "severity", "confidence"],
+        "additionalProperties": false,
+        "properties": {
+          "title": {"type": "string", "description": "One line naming the defect."},
+          "file": {"type": "string", "description": "Repository-relative path."},
+          "line": {"type": "integer", "minimum": 1},
+          "what": {"type": "string", "description": "What is wrong and why it matters."},
+          "severity": {"enum": ["low", "medium", "high"]},
+          "confidence": {"enum": ["low", "medium", "high"]}
+        }
+      }
+    }
+  }
+}

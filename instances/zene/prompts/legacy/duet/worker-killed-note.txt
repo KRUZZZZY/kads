@@ -1,0 +1,12 @@
+# LEGACY PROMPT duet.worker_killed_note (verbatim copy)
+# source: duet/duet.py:248-251
+# builder: inline literal in Duet.run() (duet.py:248-251), used only when the worker was stopped early (wres.killed)
+# dynamic inputs (python names, as they appear as {placeholders} in the body): wres.killed (the stop reason, e.g. 'request cap 60 reached' or 'context N > cap M'); the body is Python source: an f-string, adjacent literals concatenate; it becomes {{KILLED}} in lead-review
+# output goes to: inside lead-review: the LEAD reads it; extract_json() on the lead's reply
+# receiver: the LEAD model, as the {{KILLED}} part of lead-review
+# composition: KILLED = '' unless the worker was stopped; placed between </worker_report> and <diff_stat>
+# ---- verbatim body follows ----
+            killed = (f"\nNOTE: duet stopped the worker early ({wres.killed}); treat the packet as partial. Whatever it had not "
+                      "committed is in the diff below or lost. Do not re-issue the whole packet: check git log/status, then "
+                      "send only what is missing, split into smaller packets that each commit when green.\n"
+                      if wres.killed else "")

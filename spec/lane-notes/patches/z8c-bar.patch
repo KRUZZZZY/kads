@@ -1,0 +1,1835 @@
+diff -ruN -x target -x .git base/Cargo.lock work/Cargo.lock
+--- base/Cargo.lock	2026-11-16 23:28:12.311360860 +0000
++++ work/Cargo.lock	2026-11-17 01:59:52.547267833 +0000
+@@ -3,6 +3,12 @@
+ version = 4
+ 
+ [[package]]
++name = "adler2"
++version = "2.0.1"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
++
++[[package]]
+ name = "ahash"
+ version = "0.8.12"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+@@ -240,6 +246,15 @@
+ ]
+ 
+ [[package]]
++name = "crc32fast"
++version = "1.5.5"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "2b929dd2a135771f40afabd1073f85eed59c800b7c61901e5c254270497dad64"
++dependencies = [
++ "cfg-if",
++]
++
++[[package]]
+ name = "crossterm"
+ version = "0.28.1"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+@@ -365,6 +380,17 @@
+ checksum = "1c66915cc5391097de7a2b0b972e8505aa33c0df401fd3a6811dbdb32881ba48"
+ 
+ [[package]]
++name = "flate2"
++version = "1.1.11"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "626d4928326b646e70f65ed36fc7cf9f206bdb68a0019ee7c6b4709da4e084c4"
++dependencies = [
++ "crc32fast",
++ "miniz_oxide",
++ "zlib-rs",
++]
++
++[[package]]
+ name = "foldhash"
+ version = "0.1.5"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+@@ -713,6 +739,7 @@
+ dependencies = [
+  "anyhow",
+  "chrono",
++ "flate2",
+  "kads-adapters",
+  "kads-core",
+  "kads-job",
+@@ -720,6 +747,7 @@
+  "regex",
+  "serde",
+  "serde_json",
++ "sha2",
+  "tempfile",
+ ]
+ 
+@@ -816,6 +844,16 @@
+ ]
+ 
+ [[package]]
++name = "miniz_oxide"
++version = "0.9.1"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "b63fbc4a50860e98e7b2aa7804ded1db5cbc3aff9193adaff57a6931bf7c4b4c"
++dependencies = [
++ "adler2",
++ "simd-adler32",
++]
++
++[[package]]
+ name = "mio"
+ version = "1.2.5"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+@@ -1133,6 +1171,12 @@
+ ]
+ 
+ [[package]]
++name = "simd-adler32"
++version = "0.3.10"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "3a219298ac11a56ea9a6d2120044824d6f01aeb034955e7af7bc16858527deea"
++
++[[package]]
+ name = "slab"
+ version = "0.4.12"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+@@ -1576,6 +1620,12 @@
+ ]
+ 
+ [[package]]
++name = "zlib-rs"
++version = "0.6.8"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "b268e58e7c693d7c271f93ffc4ba3b380412554231c85bf61ca7af91042a4112"
++
++[[package]]
+ name = "zmij"
+ version = "1.0.23"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+diff -ruN -x target -x .git base/Cargo.toml work/Cargo.toml
+--- base/Cargo.toml	2026-11-16 20:36:17.355328413 +0000
++++ work/Cargo.toml	2026-11-17 01:59:51.556182063 +0000
+@@ -20,6 +20,7 @@
+ anyhow = "1"
+ regex = "1"
+ sha2 = "0.10"
++flate2 = "1"
+ tempfile = "3"
+ libc = "0.2"
+ tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync", "signal", "process"] }
+diff -ruN -x target -x .git base/CONFIG.md work/CONFIG.md
+--- base/CONFIG.md	2026-11-17 01:49:02.070266567 +0000
++++ work/CONFIG.md	2026-11-17 01:58:42.773438856 +0000
+@@ -151,6 +151,15 @@
+ | `[train].worktree` | string | `""` | Checkout the train merges into (`train.rs:588`). |
+ | `[train].doctor_streak` | u32 | `2` | Consecutive identical failures before the train doctor runs (`kads-train/src/doctor.rs:89`). |
+ | `[train].doctor_max_exclusions` | u32 | `3` | Most branches the train doctor may name in one diagnosis (`doctor.rs:99`). |
++| `[train].process_rss_mb` | u64 | `0` | Resident-memory budget per process of a train command (bar, build, focused test, gate), in MiB. A process over it is killed and the train fails with `RESOURCE FAILURE`. `0` is no budget. `ZENE_TRAIN_PROCESS_RSS_MB` overrides it (`kads-train/src/train.rs`, `rss_limit_mb`). |
++| `[train.versions].milestone` | [u32; 2] | (none) | Milestone `[major, minor]` of the display versions, for example `[0, 4]` for 0.4.x (`kads-train/src/versions.rs`). Present enables the version ledger. |
++| `[train.versions].stage` | string | (none) | Pre-release word of the display versions, for example `"alpha"`. |
++| `[train.versions].feature_cluster_prefixes` | [string] | `[]` | Cluster-id prefixes that make a promoted train a feature delivery, for example `"Q050-"`. A feature train advances the feature number and resets the revision. |
++| `[train.versions].feature_branch_prefixes` | [string] | `[]` | Branch prefixes that make a merged lane a feature delivery, for example `"feat/050-"`. |
++| `[train.versions.seed].train` | string | (none) | Already promoted train the ledger starts from, used only while the ledger is empty. Without a seed the first promotion is refused. |
++| `[train.versions.seed].sha` | string | (none) | Promoted commit of the seed train. |
++| `[train.versions.seed].feature_train` | u32 | (none) | Feature number of the seed version. |
++| `[train.versions.seed].revision` | u32 | (none) | Revision of the seed version. |
+ | `[resources].ram_floor_gb` | f64 | `6.0` | Free RAM, in GB, that must remain after a new session starts. Used by the `ram_floor` gate. |
+ | `[resources].ram_floor_gaming_gb` | f64 | `12.0` | RAM floor used while a game is running. |
+ | `[resources].gaming_command` | [string] | `[]` | Command whose result says whether a game is running (`kads-ui/src/snapshot.rs:42`). Empty disables the gaming floor. |
+diff -ruN -x target -x .git base/crates/kads-core/src/config/repo.rs work/crates/kads-core/src/config/repo.rs
+--- base/crates/kads-core/src/config/repo.rs	2026-11-17 01:47:28.362942682 +0000
++++ work/crates/kads-core/src/config/repo.rs	2026-11-17 01:57:12.452221920 +0000
+@@ -202,6 +202,45 @@
+     pub worktree: String,
+     pub doctor_streak: u32,
+     pub doctor_max_exclusions: u32,
++    /// Per-process resident-memory budget of the train's commands, in MiB (0 = no budget). The
++    /// environment variable `ZENE_TRAIN_PROCESS_RSS_MB` overrides it.
++    pub process_rss_mb: u64,
++    /// Display-version scheme of promoted trains. None keeps no version ledger.
++    pub versions: Option<VersionsCfg>,
++}
++
++/// `[train.versions]`: the display-version scheme of promoted trains (kads-train `versions`).
++#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
++#[serde(deny_unknown_fields)]
++pub struct VersionsCfg {
++    /// Milestone as `[major, minor]`, for example `[0, 4]` for 0.4.x.
++    pub milestone: [u32; 2],
++    /// Pre-release stage word, for example `"alpha"`.
++    pub stage: String,
++    /// Cluster-id prefixes that make a promoted train a feature delivery, for example `"Q050-"`.
++    #[serde(default)]
++    pub feature_cluster_prefixes: Vec<String>,
++    /// Branch prefixes that make a merged lane a feature delivery, for example `"feat/050-"`.
++    #[serde(default)]
++    pub feature_branch_prefixes: Vec<String>,
++    /// The first ledger row, used only while the ledger is empty. Without it the first
++    /// promotion is refused.
++    #[serde(default)]
++    pub seed: Option<VersionSeed>,
++}
++
++/// `[train.versions.seed]`: an already promoted train the ledger starts from.
++#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
++#[serde(deny_unknown_fields)]
++pub struct VersionSeed {
++    /// Train name, as the fix base names it.
++    pub train: String,
++    /// Promoted commit of that train.
++    pub sha: String,
++    /// Feature train number of the seed version.
++    pub feature_train: u32,
++    /// Revision of the seed version.
++    pub revision: u32,
+ }
+ 
+ impl Default for TrainCfg {
+@@ -223,6 +262,8 @@
+             worktree: String::new(),
+             doctor_streak: 2,
+             doctor_max_exclusions: 3,
++            process_rss_mb: 0,
++            versions: None,
+         }
+     }
+ }
+diff -ruN -x target -x .git base/crates/kads-core/tests/config_doc.rs work/crates/kads-core/tests/config_doc.rs
+--- base/crates/kads-core/tests/config_doc.rs	2026-11-17 01:49:02.076709835 +0000
++++ work/crates/kads-core/tests/config_doc.rs	2026-11-17 01:57:24.016765754 +0000
+@@ -69,6 +69,16 @@
+     "worktree",
+     "doctor_streak",
+     "doctor_max_exclusions",
++    "process_rss_mb",
++    "versions",
++    "milestone",
++    "stage",
++    "feature_cluster_prefixes",
++    "feature_branch_prefixes",
++    "seed",
++    "feature_train",
++    "sha",
++    "revision",
+     "ram_floor_gb",
+     "ram_floor_gaming_gb",
+     "gaming_command",
+diff -ruN -x target -x .git base/crates/kads-job/src/checks.rs work/crates/kads-job/src/checks.rs
+--- base/crates/kads-job/src/checks.rs	2026-11-16 18:44:30.699902266 +0000
++++ work/crates/kads-job/src/checks.rs	2026-11-17 01:56:44.971099867 +0000
+@@ -17,7 +17,7 @@
+ use std::time::{Duration, Instant};
+ 
+ /// Exit code reported for a command killed by its timeout.
+-const TIMEOUT_RC: i32 = 124;
++pub const TIMEOUT_RC: i32 = 124;
+ 
+ /// Result of one shell command.
+ #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+@@ -95,6 +95,164 @@
+     }
+ }
+ 
++/// Exit code of a contained command killed for its resident-memory budget (PY merge_train: 125).
++pub const RESOURCE_RC: i32 = 125;
++/// Log marker written when a contained command is killed for its memory budget.
++pub const RESOURCE_MARK: &str = "TRAIN RESOURCE FAILURE";
++/// Log marker written when a contained command hits its timeout.
++pub const TIMEOUT_MARK: &str = "TRAIN COMMAND TIMEOUT";
++
++/// Outcome of [`sh_contained`]: the shell result, and the memory kill when one fired.
++#[derive(Debug, Clone, PartialEq, Eq)]
++pub struct Contained {
++    pub cmd: Cmd,
++    /// `pid=<n> rss=<bytes>` of the process that broke the budget. None when no budget fired.
++    pub resource_failure: Option<String>,
++}
++
++/// Like [`sh`], but the command's whole session is contained (merge train commands only).
++///
++/// The command starts a new session (`setsid`), so a descendant that moved into its own
++/// process group still belongs to it. On timeout every session member is killed (rc 124,
++/// `TRAIN COMMAND TIMEOUT` in the log). After the shell exits, anything left in the session
++/// is killed too; its rc is the shell's. A process over `rss_limit_mb` MiB of resident
++/// memory (0 = no budget) kills the session: rc 125, `TRAIN RESOURCE FAILURE` in the log.
++///
++/// Linux only: the session is read from `/proc`. Elsewhere this is plain [`sh`] with no budget.
++#[cfg(target_os = "linux")]
++pub fn sh_contained(cmd: &str, cwd: &Path, timeout: Duration, log: &Path, rss_limit_mb: u64) -> Contained {
++    if let Some(parent) = log.parent() {
++        let _ = fs::create_dir_all(parent);
++    }
++    let (stdout, stderr) = match OpenOptions::new().create(true).append(true).open(log) {
++        Ok(f) => match f.try_clone() {
++            Ok(g) => (Stdio::from(f), Stdio::from(g)),
++            Err(_) => (Stdio::from(f), Stdio::null()),
++        },
++        Err(_) => (Stdio::null(), Stdio::null()),
++    };
++    let mut command = Command::new("sh");
++    command
++        .arg("-c")
++        .arg(cmd)
++        .current_dir(cwd)
++        .envs(kads_adapters::no_push_env())
++        .stdin(Stdio::null())
++        .stdout(stdout)
++        .stderr(stderr);
++    // SAFETY: setsid is async-signal-safe and runs in the forked child before exec; it touches
++    // no shared state. The child becomes a session and process-group leader (pgid = pid).
++    unsafe {
++        command.pre_exec(|| {
++            if libc::setsid() < 0 {
++                return Err(std::io::Error::last_os_error());
++            }
++            Ok(())
++        });
++    }
++    let mut child = match command.spawn() {
++        Ok(c) => c,
++        Err(e) => {
++            append_line(log, &format!("spawn failed: {e}"));
++            return Contained { cmd: Cmd { rc: 127, timed_out: false }, resource_failure: None };
++        }
++    };
++    let sid = child.id() as libc::pid_t;
++    let limit = rss_limit_mb.saturating_mul(1024 * 1024);
++    let deadline = Instant::now() + timeout;
++    let result = loop {
++        match child.try_wait() {
++            Ok(Some(status)) => {
++                break Contained {
++                    cmd: Cmd { rc: status.code().unwrap_or(-1), timed_out: false },
++                    resource_failure: None,
++                };
++            }
++            Ok(None) => {}
++            Err(_) => {
++                kill_session(sid);
++                let _ = child.wait();
++                break Contained { cmd: Cmd { rc: -1, timed_out: false }, resource_failure: None };
++            }
++        }
++        if limit > 0 {
++            if let Some(m) = session_members(sid).into_iter().find(|m| m.rss > limit) {
++                let line = format!("pid={} rss={}", m.pid, m.rss);
++                append_line(log, &format!("{RESOURCE_MARK}: {line}"));
++                kill_session(sid);
++                let _ = child.wait();
++                break Contained {
++                    cmd: Cmd { rc: RESOURCE_RC, timed_out: false },
++                    resource_failure: Some(line),
++                };
++            }
++        }
++        if Instant::now() >= deadline {
++            append_line(log, &format!("{TIMEOUT_MARK} after {}s", timeout.as_secs_f64()));
++            kill_session(sid);
++            let _ = child.wait();
++            break Contained { cmd: Cmd { rc: TIMEOUT_RC, timed_out: true }, resource_failure: None };
++        }
++        thread::sleep(Duration::from_millis(50));
++    };
++    // Leftovers: a background child that outlived the shell (or a killed run) is still in the session.
++    kill_session(sid);
++    result
++}
++
++/// Off Linux there is no session to read, so a contained command is a plain [`sh`] with no budget.
++#[cfg(not(target_os = "linux"))]
++pub fn sh_contained(cmd: &str, cwd: &Path, timeout: Duration, log: &Path, _rss_limit_mb: u64) -> Contained {
++    Contained { cmd: sh(cmd, cwd, timeout, log), resource_failure: None }
++}
++
++/// A process of a session: pid, and resident memory in bytes.
++#[cfg(target_os = "linux")]
++#[derive(Debug, Clone, Copy)]
++struct Member {
++    pid: libc::pid_t,
++    rss: u64,
++}
++
++/// Live processes (not zombies) whose session is `sid`. Read from `/proc/<pid>/stat`.
++#[cfg(target_os = "linux")]
++fn session_members(sid: libc::pid_t) -> Vec<Member> {
++    // SAFETY: sysconf with a constant name is a plain query.
++    let page = match unsafe { libc::sysconf(libc::_SC_PAGESIZE) } {
++        p if p > 0 => p as u64,
++        _ => 4096,
++    };
++    let mut out = Vec::new();
++    let Ok(dir) = fs::read_dir("/proc") else { return out };
++    for entry in dir.flatten() {
++        let Some(pid) = entry.file_name().to_str().and_then(|s| s.parse::<libc::pid_t>().ok()) else {
++            continue;
++        };
++        let Ok(stat) = fs::read_to_string(entry.path().join("stat")) else { continue };
++        // After the last ')' come fields 3.. of stat: state(3), ppid(4), ..., session(6), ..., rss(24).
++        let Some((_, rest)) = stat.rsplit_once(')') else { continue };
++        let f: Vec<&str> = rest.split_whitespace().collect();
++        if f.len() < 22 || f[0] == "Z" || f[3].parse::<libc::pid_t>().ok() != Some(sid) {
++            continue;
++        }
++        let rss_pages: u64 = f[21].parse().unwrap_or(0);
++        out.push(Member { pid, rss: rss_pages * page });
++    }
++    out
++}
++
++/// SIGKILLs every live member of session `sid`. Only pids read as members of that session are
++/// signalled, never a pid taken from elsewhere.
++#[cfg(target_os = "linux")]
++fn kill_session(sid: libc::pid_t) {
++    for m in session_members(sid) {
++        // SAFETY: plain libc call; the pid was just read as a member of session `sid`.
++        unsafe {
++            libc::kill(m.pid, libc::SIGKILL);
++        }
++    }
++}
++
+ /// Runs `git args` in `cwd` and returns stdout. A non-zero exit is an error carrying
+ /// stderr.
+ pub fn git(cwd: &Path, args: &[&str]) -> Result<String> {
+diff -ruN -x target -x .git base/crates/kads-job/tests/contained.rs work/crates/kads-job/tests/contained.rs
+--- base/crates/kads-job/tests/contained.rs	1970-01-01 01:00:00.000000000 +0100
++++ work/crates/kads-job/tests/contained.rs	2026-11-17 01:55:43.670403409 +0000
+@@ -0,0 +1,86 @@
++//! Containment of the merge train's commands (`sh_contained`): timeout and leftover kills,
++//! the per-process memory budget. Linux only, like the containment itself.
++#![cfg(target_os = "linux")]
++
++use std::fs;
++use std::path::Path;
++use std::time::{Duration, Instant};
++
++use kads_job::checks::{sh_contained, RESOURCE_RC};
++use tempfile::TempDir;
++
++/// Whether `pid` is gone or a zombie. Polls for up to about one second.
++fn assert_dead(pid: i32) {
++    let deadline = Instant::now() + Duration::from_secs(1);
++    loop {
++        match fs::read_to_string(format!("/proc/{pid}/stat")) {
++            Err(_) => return,
++            Ok(stat) => {
++                let state = stat.rsplit_once(')').map(|(_, r)| r.trim_start().chars().next());
++                if state == Some(Some('Z')) {
++                    return;
++                }
++            }
++        }
++        if Instant::now() >= deadline {
++            unsafe {
++                libc::kill(pid, libc::SIGKILL);
++            }
++            panic!("child {pid} survived cleanup");
++        }
++        std::thread::sleep(Duration::from_millis(20));
++    }
++}
++
++fn read_pid(dir: &Path) -> i32 {
++    fs::read_to_string(dir.join("pid")).unwrap().trim().parse().unwrap()
++}
++
++#[test]
++fn test_preserves_exit_code() {
++    let t = TempDir::new().unwrap();
++    let c = sh_contained("exit 7", t.path(), Duration::from_secs(10), &t.path().join("log"), 0);
++    assert_eq!(c.cmd.rc, 7);
++    assert!(!c.cmd.timed_out);
++    assert!(c.resource_failure.is_none());
++}
++
++#[test]
++fn test_timeout_kills_descendant_in_separate_process_group() {
++    let t = TempDir::new().unwrap();
++    let log = t.path().join("log");
++    let body = "python3 -c 'import subprocess,time\n\
++p=subprocess.Popen([\"sleep\",\"60\"],process_group=0)\n\
++open(\"pid\",\"w\").write(str(p.pid))\n\
++time.sleep(60)'";
++    let c = sh_contained(body, t.path(), Duration::from_millis(700), &log, 0);
++    assert_eq!(c.cmd.rc, 124);
++    assert!(c.cmd.timed_out);
++    let text = fs::read_to_string(&log).unwrap();
++    assert!(text.contains("TRAIN COMMAND TIMEOUT"), "{text}");
++    assert_dead(read_pid(t.path()));
++}
++
++#[test]
++fn test_normal_exit_kills_leftover_descendant() {
++    let t = TempDir::new().unwrap();
++    let body = "python3 -c 'import subprocess\n\
++p=subprocess.Popen([\"sleep\",\"60\"])\n\
++open(\"pid\",\"w\").write(str(p.pid))'";
++    let c = sh_contained(body, t.path(), Duration::from_secs(30), &t.path().join("log"), 0);
++    assert_eq!(c.cmd.rc, 0);
++    assert_dead(read_pid(t.path()));
++}
++
++#[test]
++fn test_runaway_memory_is_a_failure() {
++    let t = TempDir::new().unwrap();
++    let log = t.path().join("log");
++    let body = "python3 -c 'import time\nx=bytearray(96*1024*1024)\ntime.sleep(60)'";
++    let c = sh_contained(body, t.path(), Duration::from_secs(30), &log, 48);
++    assert_eq!(c.cmd.rc, RESOURCE_RC);
++    assert_ne!(c.cmd.rc, 0);
++    assert!(c.resource_failure.is_some());
++    let text = fs::read_to_string(&log).unwrap();
++    assert!(text.contains("TRAIN RESOURCE FAILURE"), "{text}");
++}
+diff -ruN -x target -x .git base/crates/kads-train/Cargo.toml work/crates/kads-train/Cargo.toml
+--- base/crates/kads-train/Cargo.toml	2026-11-16 18:44:30.751902424 +0000
++++ work/crates/kads-train/Cargo.toml	2026-11-17 01:59:51.556521059 +0000
+@@ -7,6 +7,7 @@
+ 
+ [dependencies]
+ anyhow.workspace = true
++flate2.workspace = true
+ chrono.workspace = true
+ kads-adapters.workspace = true
+ kads-core.workspace = true
+@@ -15,6 +16,7 @@
+ regex.workspace = true
+ serde.workspace = true
+ serde_json.workspace = true
++sha2.workspace = true
+ 
+ [dev-dependencies]
+ tempfile.workspace = true
+diff -ruN -x target -x .git base/crates/kads-train/src/autopilot.rs work/crates/kads-train/src/autopilot.rs
+--- base/crates/kads-train/src/autopilot.rs	2026-11-17 00:41:30.535630052 +0000
++++ work/crates/kads-train/src/autopilot.rs	2026-11-17 01:57:56.482822660 +0000
+@@ -13,6 +13,7 @@
+ use kads_core::config::ConfigSet;
+ use kads_core::model::{EventKind, UnitStatus};
+ use kads_core::records::{EventRecord, Unit};
++use crate::train::last_oom_train_id;
+ use kads_store::Store;
+ use serde::Serialize;
+ use serde_json::{json, Value};
+@@ -25,6 +26,8 @@
+ const TRAIN_WINDOW_H: i64 = 72;
+ const ALERT_COOLDOWN_H: i64 = 24;
+ 
++/// kv key: the id of the last OOM-killed train whose halving and alert are already done.
++const OOM_HANDLED_KEY: &str = "autopilot.bar_oom_train";
+ const ALERT_STALLED: &str = "fix loop stalled: no session started in 2 h while units are queued";
+ const ALERT_NO_TRAIN: &str = "no train promoted for 72 h";
+ const ALERT_OOM_FLOOR: &str = "merge train OOM at the bar_jobs floor; a person is needed";
+@@ -181,12 +184,23 @@
+ 
+ /// F-038: after an out-of-memory train the bar runs with half as many jobs, never below the
+ /// floor. Reaching the floor raises an alert.
++///
++/// One kill is one failed train row. The row's id is recorded once it has been handled, so
++/// repeated autopilot runs over the same kill neither halve again nor alert again (PY
++/// tune_train dedupes on the unit's exit stamp the same way).
+ fn adapt_bar_jobs(
+     store: &mut Store,
+     cfg: &ConfigSet,
+     now: DateTime<Utc>,
+     report: &mut AutopilotReport,
+ ) -> Result<()> {
++    let Some(kill) = last_oom_train_id(store)? else {
++        return Ok(());
++    };
++    let kill = kill.to_string();
++    if store.kv_get(OOM_HANDLED_KEY)?.as_deref() == Some(kill.as_str()) {
++        return Ok(());
++    }
+     let floor = cfg.repo.train.bar_jobs_floor;
+     let old = match store.kv_get(BAR_JOBS_KEY)? {
+         Some(v) => v.trim().parse::<u32>().unwrap_or(cfg.repo.train.bar_jobs),
+@@ -194,6 +208,7 @@
+     };
+     let new = (old / 2).max(floor);
+     store.kv_set(BAR_JOBS_KEY, &new.to_string(), now)?;
++    store.kv_set(OOM_HANDLED_KEY, &kill, now)?;
+     report.bar_jobs = Some((old, new));
+     if new == floor {
+         report.alerts.push(ALERT_OOM_FLOOR.to_string());
+diff -ruN -x target -x .git base/crates/kads-train/src/backup.rs work/crates/kads-train/src/backup.rs
+--- base/crates/kads-train/src/backup.rs	2026-11-16 18:11:57.808915258 +0000
++++ work/crates/kads-train/src/backup.rs	2026-11-17 01:59:51.574649271 +0000
+@@ -3,11 +3,16 @@
+ //! secret-scanned before the backup counts. Any finding deletes the snapshot and fails.
+ //! Nothing is pushed and nothing leaves the machine.
+ 
++use crate::versions;
+ use anyhow::{bail, Context, Result};
+ use chrono::{DateTime, Utc};
++use kads_core::config::repo::VersionsCfg;
+ use kads_store::{EventFilter, Store};
+ use regex::Regex;
++use serde::{Deserialize, Serialize};
+ use serde_json::{json, Value};
++use sha2::{Digest, Sha256};
++use std::collections::BTreeMap;
+ use std::fs;
+ use std::path::{Path, PathBuf};
+ 
+@@ -159,3 +164,205 @@
+         .collect::<std::result::Result<Vec<_>, _>>()?;
+     Ok(rows)
+ }
++
++// ----- train record: evidence of each promoted train -------------------------------------------
++
++/// Result of [`train_record`].
++#[derive(Debug, Clone, PartialEq)]
++pub struct TrainRecordReport {
++    pub dir: PathBuf,
++    /// Promoted trains recorded: one folder per ledger row.
++    pub trains: usize,
++    /// Evidence files kept (gzip'd), over all trains.
++    pub evidence: usize,
++}
++
++/// One evidence file of a train record, as listed in its `evidence-index.json`.
++#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
++pub struct EvidenceEntry {
++    /// Path of the gzip'd file, relative to the train folder.
++    pub file: String,
++    /// Size of the original bytes.
++    pub bytes: u64,
++    /// SHA-256 (hex) of the original bytes. The check for a round trip.
++    pub sha256_uncompressed: String,
++}
++
++/// Writes a train record to `out_dir/kads-train-record-<stamp>/` and secret-scans it. Local only:
++/// nothing is pushed.
++///
++/// The record holds `versions.json` (the whole ledger), and per promoted train a folder with
++/// `version.json` (its ledger row), `source.json` (the promoted sha), and `evidence/` with that
++/// train's bar log gzip'd (mtime 0) and listed in `evidence-index.json` by the SHA-256 of the
++/// original bytes. A train whose bar log is no longer on disk has no evidence entry: missing stays
++/// missing. KADS keeps no CI status and no repair table in this tree, so the record carries neither.
++///
++/// Fails closed when `versions` is None or the ledger has no promotion history.
++pub fn train_record(
++    store: &Store,
++    versions: Option<&VersionsCfg>,
++    out_dir: &Path,
++    now: DateTime<Utc>,
++) -> Result<TrainRecordReport> {
++    let Some(cfg) = versions else {
++        bail!("no train version ledger configured ([train.versions]); refusing an empty backup");
++    };
++    let ledger = versions::history(store, cfg)?;
++    if ledger.is_empty() {
++        bail!("no validated promotion history; refusing an empty backup");
++    }
++    fs::create_dir_all(out_dir).with_context(|| format!("creating {}", out_dir.display()))?;
++    let dir = out_dir.join(format!("kads-train-record-{}", now.format("%Y%m%dT%H%M%S%3fZ")));
++    fs::create_dir(&dir).with_context(|| format!("creating record {}", dir.display()))?;
++
++    let raw = match write_record(store, &ledger, &dir) {
++        Ok(raw) => raw,
++        Err(e) => {
++            let _ = fs::remove_dir_all(&dir);
++            return Err(e.context("writing train record; the partial record was removed"));
++        }
++    };
++    // Scan the original bytes, as the snapshot scan does, before anything is compressed.
++    let mut scanned = walk(&dir);
++    scanned.sort();
++    let findings = secret_scan(&scanned);
++    if !findings.is_empty() {
++        fs::remove_dir_all(&dir).with_context(|| format!("removing refused record {}", dir.display()))?;
++        bail!(
++            "train record refused, secret-like content found ({} finding(s)); record removed: {}",
++            findings.len(),
++            findings.join("; ")
++        );
++    }
++    let evidence = compress_evidence(&dir, &raw)?;
++    verify_train_record(&dir)?;
++    Ok(TrainRecordReport { dir, trains: ledger.len(), evidence })
++}
++
++/// Writes the ledger, and per train its row, sha and raw bar log. Returns the raw evidence files
++/// with their train folder, to be compressed.
++fn write_record(store: &Store, ledger: &[versions::VersionRow], dir: &Path) -> Result<Vec<(PathBuf, PathBuf)>> {
++    write_json(&dir.join("versions.json"), &serde_json::to_value(ledger)?)?;
++    let mut raw = Vec::new();
++    for row in ledger {
++        let folder = dir.join("trains").join(row.train.rsplit('/').next().unwrap_or(&row.train));
++        fs::create_dir_all(&folder).with_context(|| format!("creating {}", folder.display()))?;
++        write_json(&folder.join("version.json"), &serde_json::to_value(row)?)?;
++        write_json(&folder.join("source.json"), &json!({ "train": row.train, "sha": row.sha }))?;
++        if let Some(log) = bar_log_of(store, &row.train, &row.sha)? {
++            if log.is_file() {
++                let target = folder.join("evidence").join("bar.log");
++                fs::create_dir_all(target.parent().unwrap_or(&folder))?;
++                fs::copy(&log, &target).with_context(|| format!("copying {}", log.display()))?;
++                raw.push((folder.clone(), target));
++            }
++        }
++    }
++    Ok(raw)
++}
++
++/// The bar log of the promoted run of `train` at `sha`, from its `trains` row (`json.logs`).
++fn bar_log_of(store: &Store, train: &str, sha: &str) -> Result<Option<PathBuf>> {
++    let mut stmt = store.conn().prepare(
++        "SELECT json FROM trains WHERE name = ?1 AND verdict = 'promoted' AND sha = ?2 ORDER BY id DESC LIMIT 1",
++    )?;
++    let details: Option<String> = stmt
++        .query_map((train, sha), |r| r.get::<_, String>(0))?
++        .next()
++        .transpose()?;
++    let Some(details) = details else { return Ok(None) };
++    let value: Value = serde_json::from_str(&details).unwrap_or(Value::Null);
++    Ok(value.get("logs").and_then(Value::as_str).map(|dir| PathBuf::from(dir).join("bar.log")))
++}
++
++/// Gzips each raw evidence file (mtime 0, so the bytes are reproducible), removes the raw file, and
++/// writes one `evidence-index.json` per train folder. Returns the number of files kept.
++fn compress_evidence(dir: &Path, raw: &[(PathBuf, PathBuf)]) -> Result<usize> {
++    let mut by_folder: BTreeMap<PathBuf, Vec<EvidenceEntry>> = BTreeMap::new();
++    for (folder, file) in raw {
++        let bytes = fs::read(file).with_context(|| format!("reading {}", file.display()))?;
++        let gz = gzip_reproducible(&bytes)?;
++        let packed = PathBuf::from(format!("{}.gz", file.display()));
++        fs::write(&packed, gz).with_context(|| format!("writing {}", packed.display()))?;
++        fs::remove_file(file).with_context(|| format!("removing {}", file.display()))?;
++        let name = packed.file_name().unwrap_or_default().to_string_lossy().into_owned();
++        by_folder.entry(folder.clone()).or_default().push(EvidenceEntry {
++            file: format!("evidence/{name}"),
++            bytes: bytes.len() as u64,
++            sha256_uncompressed: hex(&Sha256::digest(&bytes)),
++        });
++    }
++    let kept = raw.len();
++    for folder in train_folders(dir) {
++        let entries = by_folder.remove(&folder).unwrap_or_default();
++        write_json(&folder.join("evidence-index.json"), &serde_json::to_value(&entries)?)?;
++    }
++    Ok(kept)
++}
++
++/// gzip of `bytes` with mtime 0 and no file name: the same input gives the same bytes.
++fn gzip_reproducible(bytes: &[u8]) -> Result<Vec<u8>> {
++    use flate2::{Compression, GzBuilder};
++    use std::io::Write;
++    let mut enc = GzBuilder::new().mtime(0).write(Vec::new(), Compression::default());
++    enc.write_all(bytes)?;
++    Ok(enc.finish()?)
++}
++
++/// Checks a train record: every evidence file in every `evidence-index.json` must gunzip to the
++/// recorded length and SHA-256. Returns the number of files verified.
++pub fn verify_train_record(dir: &Path) -> Result<usize> {
++    use flate2::read::GzDecoder;
++    use std::io::Read;
++    let mut verified = 0;
++    for folder in train_folders(dir) {
++        let index_path = folder.join("evidence-index.json");
++        let index: Vec<EvidenceEntry> = serde_json::from_str(
++            &fs::read_to_string(&index_path).with_context(|| format!("reading {}", index_path.display()))?,
++        )?;
++        for entry in index {
++            let mut out = Vec::new();
++            GzDecoder::new(fs::File::open(folder.join(&entry.file))?).read_to_end(&mut out)?;
++            if out.len() as u64 != entry.bytes || hex(&Sha256::digest(&out)) != entry.sha256_uncompressed {
++                bail!("evidence {} does not match its index entry", entry.file);
++            }
++            verified += 1;
++        }
++    }
++    Ok(verified)
++}
++
++/// The per-train folders of a record: `dir/trains/<name>`.
++fn train_folders(dir: &Path) -> Vec<PathBuf> {
++    let mut out: Vec<PathBuf> = fs::read_dir(dir.join("trains"))
++        .map(|rd| rd.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect())
++        .unwrap_or_default();
++    out.sort();
++    out
++}
++
++/// Every regular file under `dir`.
++fn walk(dir: &Path) -> Vec<PathBuf> {
++    let mut out = Vec::new();
++    let mut stack = vec![dir.to_path_buf()];
++    while let Some(d) = stack.pop() {
++        let Ok(rd) = fs::read_dir(&d) else { continue };
++        for entry in rd.flatten() {
++            let p = entry.path();
++            if p.is_dir() {
++                stack.push(p);
++            } else if p.is_file() {
++                out.push(p);
++            }
++        }
++    }
++    out
++}
++
++fn write_json(path: &Path, value: &Value) -> Result<()> {
++    fs::write(path, serde_json::to_string_pretty(value)?).with_context(|| format!("writing {}", path.display()))
++}
++
++fn hex(bytes: &[u8]) -> String {
++    bytes.iter().map(|b| format!("{b:02x}")).collect()
++}
+diff -ruN -x target -x .git base/crates/kads-train/src/gate.rs work/crates/kads-train/src/gate.rs
+--- base/crates/kads-train/src/gate.rs	2026-11-16 18:06:14.741657891 +0000
++++ work/crates/kads-train/src/gate.rs	2026-11-17 01:56:40.612615848 +0000
+@@ -3,7 +3,7 @@
+ //! decides whether a run regresses against the last good run.
+ 
+ use kads_core::config::repo::GateCfg;
+-use kads_job::checks::sh;
++use kads_job::checks::sh_contained;
+ use regex::Regex;
+ use serde::{Deserialize, Serialize};
+ use std::collections::BTreeMap;
+@@ -36,24 +36,35 @@
+     fn run(&self, wt: &Path, log: &Path) -> GateRun;
+ }
+ 
+-/// A gate defined by a `[[gate]]` entry in repo.toml.
+-pub struct CommandGate(GateCfg);
++/// A gate defined by a `[[gate]]` entry in repo.toml. Its command is contained like every train
++/// command (a timeout or leftover kills its session); `rss_mb` is the per-process memory budget
++/// (0 = none).
++pub struct CommandGate {
++    cfg: GateCfg,
++    rss_mb: u64,
++}
+ 
+ impl CommandGate {
+     pub fn new(cfg: GateCfg) -> Self {
+-        CommandGate(cfg)
++        CommandGate { cfg, rss_mb: 0 }
++    }
++
++    /// Sets the per-process memory budget in MiB for this gate's command.
++    pub fn with_rss_mb(mut self, rss_mb: u64) -> Self {
++        self.rss_mb = rss_mb;
++        self
+     }
+ }
+ 
+ impl Gate for CommandGate {
+     fn name(&self) -> &str {
+-        &self.0.name
++        &self.cfg.name
+     }
+ 
+     fn run(&self, wt: &Path, log: &Path) -> GateRun {
+         let _ = fs::remove_file(log);
+-        let cmd = sh(&self.0.command, wt, Duration::from_secs(self.0.timeout_s), log);
+-        let re = match Regex::new(&self.0.row_regex) {
++        let cmd = sh_contained(&self.cfg.command, wt, Duration::from_secs(self.cfg.timeout_s), log, self.rss_mb).cmd;
++        let re = match Regex::new(&self.cfg.row_regex) {
+             Ok(re) => re,
+             Err(_) => return GateRun { rc: BAD_ROW_REGEX_RC, rows: BTreeMap::new() },
+         };
+diff -ruN -x target -x .git base/crates/kads-train/src/lib.rs work/crates/kads-train/src/lib.rs
+--- base/crates/kads-train/src/lib.rs	2026-11-17 01:49:02.078870238 +0000
++++ work/crates/kads-train/src/lib.rs	2026-11-17 01:59:51.574957255 +0000
+@@ -15,9 +15,10 @@
+ pub mod sweep;
+ pub mod train;
+ pub mod verdict;
++pub mod versions;
+ 
+ pub use autopilot::{run_autopilot, AutopilotReport};
+-pub use backup::{backup, secret_scan, BackupReport};
++pub use backup::{backup, secret_scan, train_record, verify_train_record, BackupReport, TrainRecordReport};
+ pub use ci::{ci_allowed, submit_ci};
+ pub use doctor::{
+     apply_diagnosis, doctor_brief, ladder_next, note_failure, note_promoted, signature,
+diff -ruN -x target -x .git base/crates/kads-train/src/train.rs work/crates/kads-train/src/train.rs
+--- base/crates/kads-train/src/train.rs	2026-11-17 01:49:02.079668355 +0000
++++ work/crates/kads-train/src/train.rs	2026-11-17 01:59:51.557253438 +0000
+@@ -16,6 +16,7 @@
+ use crate::gate::{compare, CommandGate, Gate, GateRun, GateStatus};
+ use crate::port::queue_port_with_map;
+ use crate::verdict::TrainVerdict;
++use crate::versions;
+ use anyhow::{bail, Context, Result};
+ use chrono::{DateTime, Duration as ChronoDuration, SecondsFormat, Utc};
+ use kads_core::config::pipeline::StatusMap;
+@@ -25,7 +26,7 @@
+ use kads_core::config::ConfigSet;
+ use kads_core::model::{EventKind, UnitKind, UnitStatus};
+ use kads_core::records::{AcceptedRow, EventRecord, Unit};
+-use kads_job::checks::{git, sh};
++use kads_job::checks::{git, sh_contained, Contained, RESOURCE_RC, TIMEOUT_RC};
+ use kads_job::glob::any_match;
+ use kads_store::{EventFilter, Store};
+ use regex::Regex;
+@@ -50,6 +51,12 @@
+ 
+ /// ctest's per-test summary line, failing or throwing.
+ const FAILED_TEST_RE: &str = r"(?m)^\s*\d+/\d+\s+Test\s+#\d+:\s+(\S+)\s+.*\*\*\*(Failed|Exception)";
++/// ctest's closing summary: "N% tests passed, F tests failed out of T".
++const SUMMARY_RE: &str = r"(\d+)% tests passed, (\d+) tests failed out of (\d+)";
++/// Env var that overrides `[train] process_rss_mb` (the same name PY merge_train reads).
++const RSS_ENV: &str = "ZENE_TRAIN_PROCESS_RSS_MB";
++/// Reason prefix of a train whose command was killed for its memory budget.
++const RESOURCE_REASON: &str = "RESOURCE FAILURE";
+ 
+ pub struct TrainCtx<'a> {
+     pub repo: &'a RepoFile,
+@@ -349,7 +356,7 @@
+         loop {
+             attempt += 1;
+             let log = w.logs.join(format!("build-{attempt}.log"));
+-            let c = run_fresh(&repo.commands.build, &wt, BUILD_TIMEOUT, &log);
++            let c = run_fresh(&repo.commands.build, &wt, BUILD_TIMEOUT, &log, rss_limit_mb(repo)).cmd;
+             if c.rc == 0 && !c.timed_out {
+                 break;
+             }
+@@ -398,17 +405,25 @@
+             .unwrap_or(repo.train.bar_jobs);
+         let cmd = repo.train.bar_command.replace("{jobs}", &jobs.to_string());
+         let log = w.logs.join("bar.log");
+-        let c = run_fresh(&cmd, &wt, BAR_TIMEOUT, &log);
++        let run = run_fresh(&cmd, &wt, BAR_TIMEOUT, &log, rss_limit_mb(repo));
++        let c = run.cmd;
+         if c.timed_out {
+             return finish_failed(store, o.now, w, format!("bar timed out after {}s", BAR_TIMEOUT.as_secs()));
+         }
++        if let Some(line) = &run.resource_failure {
++            return finish_failed(store, o.now, w, format!("{RESOURCE_REASON}: bar over its memory budget ({line})"));
++        }
+         let text = fs::read_to_string(&log).unwrap_or_default();
+         let failing = failing_tests(&text)?;
+-        if c.rc != 0 && failing.is_empty() {
+-            let reason = if is_oom_kill(c.rc, &text) {
+-                format!("{OOM_REASON} (rc {})", c.rc)
++        if let Err(why) = judge_bar(&text, c.rc, &failing) {
++            let reason = if c.rc != 0 && failing.is_empty() {
++                if is_oom_kill(c.rc, &text) {
++                    format!("{OOM_REASON} (rc {})", c.rc)
++                } else {
++                    format!("bar exited rc {} with no failing test parsed from its output", c.rc)
++                }
+             } else {
+-                format!("bar exited rc {} with no failing test parsed from its output", c.rc)
++                format!("bar output rejected: {why}")
+             };
+             return finish_failed(store, o.now, w, reason);
+         }
+@@ -439,7 +454,7 @@
+     let mut excludes: Vec<String> = Vec::new();
+     for (i, cfg) in repo.gate.iter().enumerate() {
+         excludes.extend(cfg.exclude.iter().cloned());
+-        let gate = CommandGate::new(cfg.clone());
++        let gate = CommandGate::new(cfg.clone()).with_rss_mb(rss_limit_mb(repo));
+         let mut last_run: Option<GateRun> = None;
+         for attempt in 0..=cfg.retry {
+             let log = w.logs.join(format!("gate-{i}-{attempt}.log"));
+@@ -470,6 +485,14 @@
+     }
+     let name = w.name.clone().unwrap_or_default();
+     let sha = rev_parse(&wt, "HEAD")?;
++    // The display version is recorded before any status moves. An attempt that dies after this
++    // point finds its own row on retry (same train, same sha), so the ledger stays idempotent.
++    if let Some(vcfg) = repo.train.versions.as_ref() {
++        let pairs: Vec<(String, String)> = w.merged.iter().map(|m| (m.unit.clone(), m.branch.clone())).collect();
++        if let Err(e) = versions::promote(store, vcfg, &name, &w.base, &sha, &pairs, o.now) {
++            return finish_failed(store, o.now, w, format!("version ledger refused: {e:#}"));
++        }
++    }
+     for m in &w.merged {
+         set_unit_status(store, w.map.as_ref(), &m.unit, UnitStatus::Integrated, &format!("merged into {name}"), o.now)?;
+     }
+@@ -709,12 +732,55 @@
+ 
+ // ----- build, bar, gates helpers ---------------------------------------------------------
+ 
++/// Failing test names of a bar run: the per-test lines, and ctest's closing "The following tests
++/// FAILED" list (which also names timeouts). A name in either counts once.
+ fn failing_tests(text: &str) -> Result<BTreeSet<String>> {
+     let re = Regex::new(FAILED_TEST_RE)?;
+-    Ok(re
++    let mut names: BTreeSet<String> = re
+         .captures_iter(text)
+         .filter_map(|c| c.get(1).map(|m| m.as_str().to_string()))
+-        .collect())
++        .collect();
++    if let Some((_, tail)) = text.split_once("The following tests FAILED") {
++        let closing = Regex::new(r"\d+ - (\S+) \(")?;
++        names.extend(closing.captures_iter(tail).filter_map(|c| c.get(1).map(|m| m.as_str().to_string())));
++    }
++    Ok(names)
++}
++
++/// Whether a bar run completed (PY `parse_bar`): a truncated, zero-test or inconsistent bar never
++/// authorizes promotion. The exit code is not the timeout or resource kill; ctest's summary line
++/// is present and counts at least one test; its failed count equals the failures parsed from the
++/// output; and the exit code is 0 exactly when no failure is parsed.
++fn judge_bar(text: &str, rc: i32, failing: &BTreeSet<String>) -> std::result::Result<(), String> {
++    if rc == TIMEOUT_RC || rc == RESOURCE_RC {
++        return Err(format!("exit {rc} is a timeout or a resource kill"));
++    }
++    let summary = Regex::new(SUMMARY_RE).expect("static regex");
++    let Some(caps) = summary.captures(text) else {
++        return Err(format!("no ctest summary line (exit {rc})"));
++    };
++    let failed: usize = caps[2].parse().unwrap_or(usize::MAX);
++    let total: usize = caps[3].parse().unwrap_or(0);
++    if total == 0 {
++        return Err("the summary counts zero tests".into());
++    }
++    if failed != failing.len() {
++        return Err(format!("the summary counts {failed} failed, {} parsed", failing.len()));
++    }
++    if (rc == 0) != failing.is_empty() {
++        return Err(format!("exit {rc} disagrees with {} failing test(s)", failing.len()));
++    }
++    Ok(())
++}
++
++/// Per-process resident-memory budget of the train's commands, in MiB. The environment variable
++/// `ZENE_TRAIN_PROCESS_RSS_MB` overrides `[train] process_rss_mb` (PY merge_train reads the same
++/// variable). 0 is no budget.
++fn rss_limit_mb(repo: &RepoFile) -> u64 {
++    std::env::var(RSS_ENV)
++        .ok()
++        .and_then(|v| v.trim().parse::<u64>().ok())
++        .unwrap_or(repo.train.process_rss_mb)
+ }
+ 
+ /// Runs the focused test command for `name`. `None` when no command is configured, so the
+@@ -725,7 +791,7 @@
+         return None;
+     }
+     let cmd = tmpl.replace("{tests}", name);
+-    let c = run_fresh(&cmd, wt, FOCUSED_TIMEOUT, &logs.join(format!("focused-{tag}.log")));
++    let c = run_fresh(&cmd, wt, FOCUSED_TIMEOUT, &logs.join(format!("focused-{tag}.log")), rss_limit_mb(repo)).cmd;
+     Some(c.rc == 0 && !c.timed_out)
+ }
+ 
+@@ -844,6 +910,21 @@
+     rc == 137 || log.to_ascii_lowercase().contains("out of memory")
+ }
+ 
++/// Id of the most recent train row when it ended as a failed bar killed for memory. One OOM kill
++/// is identified by this id.
++pub(crate) fn last_oom_train_id(store: &Store) -> Result<Option<i64>> {
++    let mut stmt = store
++        .conn()
++        .prepare("SELECT id, COALESCE(verdict, ''), reason FROM trains ORDER BY id DESC LIMIT 1")?;
++    let rows = stmt
++        .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)))?
++        .collect::<std::result::Result<Vec<_>, _>>()?;
++    Ok(match rows.into_iter().next() {
++        Some((id, verdict, reason)) if verdict == "failed" && reason.starts_with(OOM_REASON) => Some(id),
++        _ => None,
++    })
++}
++
+ /// Whether the most recent train (the last `trains` row) ended as a failed bar killed for memory.
+ /// Read by the supervisor's autopilot call (`last_train_oom`).
+ pub fn last_train_oom(store: &Store) -> Result<bool> {
+@@ -865,7 +946,10 @@
+     let name = w.name.clone().unwrap_or_default();
+     let started = ts(w.started.unwrap_or(now));
+     let finished = ts(now);
+-    let details = serde_json::to_string(&json!({ "notes": w.notes, "flaky": w.flaky }))?;
++    // `logs` names this attempt's run directory, so the backup can find the train's bar log.
++    let details = serde_json::to_string(
++        &json!({ "notes": w.notes, "flaky": w.flaky, "logs": w.logs.display().to_string() }),
++    )?;
+     let sha_col: Option<&str> = if sha.is_empty() { None } else { Some(sha) };
+     let conn = store.conn();
+     conn.execute(
+@@ -1115,10 +1199,12 @@
+     Ok(())
+ }
+ 
+-/// Runs a shell command with its log truncated first, so the log holds only this run.
+-fn run_fresh(cmd: &str, wt: &Path, timeout: Duration, log: &Path) -> kads_job::checks::Cmd {
++/// Runs a train command with its log truncated first, so the log holds only this run. The command
++/// is contained (see [`sh_contained`]): a timeout or leftover kills its whole session, and a process
++/// over `rss_mb` MiB is a resource failure.
++fn run_fresh(cmd: &str, wt: &Path, timeout: Duration, log: &Path, rss_mb: u64) -> Contained {
+     let _ = fs::remove_file(log);
+-    sh(cmd, wt, timeout, log)
++    sh_contained(cmd, wt, timeout, log, rss_mb)
+ }
+ 
+ /// Lines of a repo-relative list file, trimmed, without blanks and `#` comments. A missing
+@@ -1197,7 +1283,7 @@
+     let mut run = || -> Result<()> {
+         for (i, cfg) in repo.gate.iter().enumerate() {
+             let log = logs.join(format!("gate-{i}.log"));
+-            let r = CommandGate::new(cfg.clone()).run(&wt, &log);
++            let r = CommandGate::new(cfg.clone()).with_rss_mb(rss_limit_mb(repo)).run(&wt, &log);
+             let ok = cfg.ok_exit.contains(&r.rc);
+             out.push(GateCheck { name: cfg.name.clone(), rc: r.rc, ok, rows: r.rows });
+         }
+@@ -1216,3 +1302,40 @@
+ fn hours(d: ChronoDuration) -> f64 {
+     d.num_milliseconds() as f64 / 3_600_000.0
+ }
++
++#[cfg(test)]
++mod bar_tests {
++    //! PY test_merge_train_runtime.py: the bar judgement (`judge_bar`), same inputs and expectations.
++    use super::*;
++
++    /// The failing set and the verdict of one bar output.
++    fn judge(text: &str, rc: i32) -> std::result::Result<BTreeSet<String>, String> {
++        let failing = failing_tests(text).unwrap();
++        judge_bar(text, rc, &failing).map(|()| failing)
++    }
++
++    #[test]
++    fn test_rejects_truncated_and_zero_test_bars() {
++        for (text, rc) in [
++            ("", 124),
++            ("Start 1: Test", 0),
++            ("100% tests passed, 0 tests failed out of 0", 0),
++            ("100% tests passed, 0 tests failed out of 8", 124),
++            ("90% tests passed, 1 tests failed out of 10", 8),
++        ] {
++            assert!(judge(text, rc).is_err(), "accepted rc {rc}: {text:?}");
++        }
++    }
++
++    #[test]
++    fn test_accepts_complete_pass_and_failure() {
++        assert_eq!(judge("100% tests passed, 0 tests failed out of 8", 0).unwrap(), BTreeSet::new());
++        let text = "90% tests passed, 1 tests failed out of 10\nThe following tests FAILED:\n  1 - Broken (Failed)";
++        assert_eq!(judge(text, 8).unwrap(), BTreeSet::from(["Broken".to_string()]));
++    }
++
++    #[test]
++    fn test_rejects_resource_trip_even_with_complete_summary() {
++        assert!(judge("100% tests passed, 0 tests failed out of 8", RESOURCE_RC).is_err());
++    }
++}
+diff -ruN -x target -x .git base/crates/kads-train/src/versions.rs work/crates/kads-train/src/versions.rs
+--- base/crates/kads-train/src/versions.rs	1970-01-01 01:00:00.000000000 +0100
++++ work/crates/kads-train/src/versions.rs	2026-11-17 01:57:24.019765765 +0000
+@@ -0,0 +1,179 @@
++//! Display versions of promoted trains (PY `train_versions.py`).
++//!
++//! Every promoted train gets one ledger row: a display version `M.m.F.R-stage`, where `F` is the
++//! feature train and `R` the revision. A promotion that delivers feature work (a cluster with a
++//! feature prefix, or a merged branch with a feature branch prefix) starts the next feature train
++//! at revision 0; any other promotion (a repair, a CI fix) bumps the revision only. The ledger is
++//! the `train.versions` kv entry, written under the train lock at promotion. It advances only from
++//! the promoted base, and an existing train can never be relabelled to another commit.
++
++use anyhow::{bail, Context, Result};
++use chrono::{DateTime, Utc};
++use kads_core::config::repo::VersionsCfg;
++use kads_store::Store;
++use serde::{Deserialize, Serialize};
++
++/// kv key of the ledger. Value: JSON `{"history": [VersionRow...]}`.
++pub const LEDGER_KEY: &str = "train.versions";
++
++/// The version words of one identity.
++#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
++pub struct Identity {
++    /// `M.m`, for example `0.4`.
++    pub milestone: String,
++    pub feature_train: u32,
++    pub revision: u32,
++    pub stage: String,
++    /// `M.m.F.R-stage`, for example `0.4.21.2-alpha`.
++    pub display_version: String,
++    /// `M.m.F-stage.R`, for example `0.4.21-alpha.2`.
++    pub version: String,
++    /// `F.R`, for example `21.2`.
++    pub train_label: String,
++}
++
++/// One promoted train of the ledger.
++#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
++pub struct VersionRow {
++    #[serde(flatten)]
++    pub id: Identity,
++    /// Internal train name, as the fix base names it.
++    pub train: String,
++    /// The train this one was promoted on top of (`seed` for a seed row).
++    pub base: String,
++    pub sha: String,
++    /// `feature`, `maintenance`, or `seed`.
++    pub kind: String,
++    /// Feature clusters the train delivered, sorted.
++    pub feature_items: Vec<String>,
++}
++
++#[derive(Debug, Default, Serialize, Deserialize)]
++struct Ledger {
++    history: Vec<VersionRow>,
++}
++
++/// The identity words for a feature train and revision.
++pub fn identity(milestone: (u32, u32), feature_train: u32, revision: u32, stage: &str) -> Identity {
++    let (major, minor) = milestone;
++    Identity {
++        milestone: format!("{major}.{minor}"),
++        feature_train,
++        revision,
++        stage: stage.to_string(),
++        display_version: format!("{major}.{minor}.{feature_train}.{revision}-{stage}"),
++        version: format!("{major}.{minor}.{feature_train}-{stage}.{revision}"),
++        train_label: format!("{feature_train}.{revision}"),
++    }
++}
++
++/// The feature clusters among `merged` (cluster, branch) pairs, sorted and unique. A cluster is a
++/// feature when its id has a feature cluster prefix, or its branch has a feature branch prefix.
++pub fn feature_items(cfg: &VersionsCfg, merged: &[(String, String)]) -> Vec<String> {
++    let mut out: Vec<String> = merged
++        .iter()
++        .filter(|(cluster, branch)| {
++            cfg.feature_cluster_prefixes.iter().any(|p| cluster.starts_with(p.as_str()))
++                || cfg.feature_branch_prefixes.iter().any(|p| branch.starts_with(p.as_str()))
++        })
++        .map(|(cluster, _)| cluster.clone())
++        .collect();
++    out.sort();
++    out.dedup();
++    out
++}
++
++/// The ledger as it stands. An empty ledger starts from the configured seed, if any.
++fn load(store: &Store, cfg: &VersionsCfg) -> Result<Ledger> {
++    let mut ledger: Ledger = match store.kv_get(LEDGER_KEY)? {
++        Some(raw) => serde_json::from_str(&raw).context("reading the train version ledger")?,
++        None => Ledger::default(),
++    };
++    if ledger.history.is_empty() {
++        if let Some(seed) = &cfg.seed {
++            let id = identity((cfg.milestone[0], cfg.milestone[1]), seed.feature_train, seed.revision, &cfg.stage);
++            ledger.history.push(VersionRow {
++                id,
++                train: seed.train.clone(),
++                base: "seed".into(),
++                sha: seed.sha.clone(),
++                kind: "seed".into(),
++                feature_items: Vec::new(),
++            });
++        }
++    }
++    Ok(ledger)
++}
++
++/// Records the promotion of `train` at `sha` on top of `base`, and returns its row.
++///
++/// `merged` lists the (cluster, branch) pairs the train merged. A train already in the ledger
++/// returns its row unchanged when the sha matches, and is refused otherwise. A new train must
++/// follow the last ledger row, and an empty ledger without a seed is refused.
++pub fn promote(
++    store: &Store,
++    cfg: &VersionsCfg,
++    train: &str,
++    base: &str,
++    sha: &str,
++    merged: &[(String, String)],
++    now: DateTime<Utc>,
++) -> Result<VersionRow> {
++    let mut ledger = load(store, cfg)?;
++    if let Some(existing) = ledger.history.iter().find(|r| r.train == train) {
++        if existing.sha != sha {
++            bail!("a promoted version cannot be reassigned to another commit ({train} is {})", existing.sha);
++        }
++        return Ok(existing.clone());
++    }
++    let previous = ledger
++        .history
++        .last()
++        .context("the version ledger is empty and has no [train.versions.seed]")?;
++    if previous.train != base {
++        bail!("version base {} does not match {base}", previous.train);
++    }
++    let features = feature_items(cfg, merged);
++    let feature_train = previous.id.feature_train + u32::from(!features.is_empty());
++    let revision = if features.is_empty() { previous.id.revision + 1 } else { 0 };
++    let row = VersionRow {
++        id: identity((cfg.milestone[0], cfg.milestone[1]), feature_train, revision, &cfg.stage),
++        train: train.to_string(),
++        base: base.to_string(),
++        sha: sha.to_string(),
++        kind: if features.is_empty() { "maintenance" } else { "feature" }.to_string(),
++        feature_items: features,
++    };
++    ledger.history.push(row.clone());
++    store.kv_set(LEDGER_KEY, &serde_json::to_string(&ledger)?, now)?;
++    Ok(row)
++}
++
++/// The version of a promoted train. With `train` None, the newest row. With `sha` given, the row
++/// must be at that commit. An unpromoted train, or a different sha, has no version.
++pub fn current(store: &Store, cfg: &VersionsCfg, train: Option<&str>, sha: Option<&str>) -> Result<VersionRow> {
++    let ledger = load(store, cfg)?;
++    let row = match train {
++        None => ledger.history.last(),
++        Some(t) => ledger.history.iter().find(|r| r.train == t),
++    };
++    let Some(row) = row else {
++        bail!("no promoted version for {}", train.unwrap_or("the newest train"));
++    };
++    if let Some(sha) = sha {
++        if row.sha != sha {
++            bail!("no promoted version for {} at {sha}", row.train);
++        }
++    }
++    Ok(row.clone())
++}
++
++/// Whether the ledger holds any promoted history (a seed counts). Used by the backup.
++pub fn has_history(store: &Store, cfg: &VersionsCfg) -> Result<bool> {
++    Ok(!load(store, cfg)?.history.is_empty())
++}
++
++/// The whole ledger, seed included, for the backup.
++pub fn history(store: &Store, cfg: &VersionsCfg) -> Result<Vec<VersionRow>> {
++    Ok(load(store, cfg)?.history)
++}
+diff -ruN -x target -x .git base/crates/kads-train/tests/autopilot.rs work/crates/kads-train/tests/autopilot.rs
+--- base/crates/kads-train/tests/autopilot.rs	2026-11-16 18:20:10.629439722 +0000
++++ work/crates/kads-train/tests/autopilot.rs	2026-11-17 01:58:04.904241817 +0000
+@@ -9,7 +9,7 @@
+ use kads_core::records::{SessionRecord, Unit};
+ use kads_job::ledger::hold;
+ use kads_store::{EventFilter, Store};
+-use kads_train::{run_autopilot, AutopilotReport};
++use kads_train::{run_autopilot, AutopilotReport, OOM_REASON};
+ use serde_json::json;
+ 
+ const FLOOR_ALERT: &str = "merge train OOM at the bar_jobs floor; a person is needed";
+@@ -73,6 +73,19 @@
+         .unwrap();
+ }
+ 
++/// One merge train killed for memory: a failed `trains` row. Each kill is one row.
++fn oom_kill(store: &Store, at: DateTime<Utc>) {
++    let s = at.to_rfc3339_opts(SecondsFormat::Millis, true);
++    store
++        .conn()
++        .execute(
++            "INSERT INTO trains (name, base, branch, started, finished, verdict, reason) \
++             VALUES ('train-oom', 'base', 'train-oom', ?1, ?1, 'failed', ?2)",
++            (s.as_str(), format!("{OOM_REASON} (rc 137)")),
++        )
++        .unwrap();
++}
++
+ fn session_at(store: &Store, unit: &str, at: DateTime<Utc>) {
+     store
+         .start_session(&SessionRecord {
+@@ -230,16 +243,25 @@
+     let cfg = cfg();
+     let now = t0();
+ 
++    oom_kill(&store, now);
+     let r1 = run(&mut store, &cfg, now, "base1", true);
+     assert_eq!(r1.bar_jobs, Some((8, 4)));
+     assert!(r1.alerts.is_empty());
+     assert_eq!(store.kv_get("train.bar_jobs").unwrap().as_deref(), Some("4"));
+ 
++    // The same kill again (no newer train row) halves nothing and alerts nothing.
++    let again = run(&mut store, &cfg, now + Duration::minutes(30), "base1", true);
++    assert_eq!(again.bar_jobs, None, "one kill halves once");
++    assert!(again.alerts.is_empty());
++    assert_eq!(store.kv_get("train.bar_jobs").unwrap().as_deref(), Some("4"));
++
++    oom_kill(&store, now + Duration::hours(1));
+     let r2 = run(&mut store, &cfg, now + Duration::hours(1), "base1", true);
+     assert_eq!(r2.bar_jobs, Some((4, 2)));
+     assert_eq!(r2.alerts, vec![FLOOR_ALERT.to_string()]);
+     assert_eq!(store.kv_get("train.bar_jobs").unwrap().as_deref(), Some("2"));
+ 
++    oom_kill(&store, now + Duration::hours(2));
+     let r3 = run(&mut store, &cfg, now + Duration::hours(2), "base1", true);
+     assert_eq!(r3.bar_jobs, Some((2, 2)), "never below the floor");
+     assert_eq!(r3.alerts, vec![FLOOR_ALERT.to_string()]);
+diff -ruN -x target -x .git base/crates/kads-train/tests/train_record.rs work/crates/kads-train/tests/train_record.rs
+--- base/crates/kads-train/tests/train_record.rs	1970-01-01 01:00:00.000000000 +0100
++++ work/crates/kads-train/tests/train_record.rs	2026-11-17 02:00:18.095567870 +0000
+@@ -0,0 +1,112 @@
++//! Train record of promoted trains (PY test_train_backup.py, the cases this tree can express).
++
++use std::fs;
++use std::path::Path;
++
++use chrono::{TimeZone, Utc};
++use kads_core::config::repo::{VersionSeed, VersionsCfg};
++use kads_store::Store;
++use kads_train::versions::promote;
++use kads_train::{train_record, verify_train_record};
++use serde_json::{json, Value};
++use tempfile::TempDir;
++
++const RAW: &str = "99% tests passed, 1 tests failed out of 10\n";
++
++fn cfg() -> VersionsCfg {
++    VersionsCfg {
++        milestone: [0, 4],
++        stage: "alpha".into(),
++        feature_cluster_prefixes: vec!["Q050-".into()],
++        feature_branch_prefixes: vec!["feat/050-".into()],
++        seed: Some(VersionSeed { train: "050/m0-train-1".into(), sha: "a".repeat(40), feature_train: 0, revision: 1 }),
++    }
++}
++
++/// A store with the seed train and one promoted train (2) whose bar log sits in `logs/`.
++fn store_with_train(root: &Path) -> (Store, String) {
++    let store = Store::open_in_memory().unwrap();
++    let logs = root.join("logs/train-2");
++    fs::create_dir_all(&logs).unwrap();
++    fs::write(logs.join("bar.log"), RAW).unwrap();
++    let sha = "b".repeat(40);
++    let now = Utc.with_ymd_and_hms(2026, 11, 17, 9, 0, 0).unwrap();
++    promote(&store, &cfg(), "050/m0-train-2", "050/m0-train-1", &sha, &[], now).unwrap();
++    let details = json!({ "notes": [], "flaky": [], "logs": logs.display().to_string() }).to_string();
++    store
++        .conn()
++        .execute(
++            "INSERT INTO trains (name, base, branch, started, finished, verdict, reason, sha, json) \
++             VALUES ('050/m0-train-2', '050/m0-train-1', '050/m0-train-2', '2026-11-17T08:00:00Z', \
++             '2026-11-17T08:30:00Z', 'promoted', '', ?1, ?2)",
++            (sha.as_str(), details.as_str()),
++        )
++        .unwrap();
++    (store, sha)
++}
++
++#[test]
++fn test_snapshot_pins_source_and_failure_evidence() {
++    // PY also pins CI status and an unmerged repair patch. KADS keeps neither in this tree, so
++    // those two parts are not checked here (TEST-PORT keeps the row GAP).
++    let root = TempDir::new().unwrap();
++    let (store, sha) = store_with_train(root.path());
++    let out = root.path().join("out");
++    let report = train_record(&store, Some(&cfg()), &out, Utc.with_ymd_and_hms(2026, 11, 17, 10, 0, 0).unwrap()).unwrap();
++    assert_eq!(report.trains, 2);
++    assert_eq!(report.evidence, 1);
++    let row = report.dir.join("trains/m0-train-2");
++    let source: Value = serde_json::from_str(&fs::read_to_string(row.join("source.json")).unwrap()).unwrap();
++    assert_eq!(source["sha"], sha);
++    let version: Value = serde_json::from_str(&fs::read_to_string(row.join("version.json")).unwrap()).unwrap();
++    assert_eq!(version["display_version"], "0.4.0.2-alpha");
++    assert!(!row.join("evidence/bar.log").exists(), "the raw log is gone; only the .gz remains");
++    assert!(row.join("evidence/bar.log.gz").is_file());
++    // Missing evidence stays missing: the seed train has no trains row, so no entry.
++    let seed_index: Value = serde_json::from_str(&fs::read_to_string(report.dir.join("trains/m0-train-1/evidence-index.json")).unwrap()).unwrap();
++    assert_eq!(seed_index, json!([]));
++    assert_eq!(verify_train_record(&report.dir).unwrap(), 1);
++}
++
++#[test]
++fn test_compression_is_reproducible_and_original_bytes_can_be_verified() {
++    let root = TempDir::new().unwrap();
++    let (store, _) = store_with_train(root.path());
++    let at = |h| Utc.with_ymd_and_hms(2026, 11, 17, h, 0, 0).unwrap();
++    let first = train_record(&store, Some(&cfg()), &root.path().join("a"), at(10)).unwrap();
++    let second = train_record(&store, Some(&cfg()), &root.path().join("b"), at(11)).unwrap();
++    let gz = |r: &Path| fs::read(r.join("trains/m0-train-2/evidence/bar.log.gz")).unwrap();
++    assert_eq!(gz(&first.dir), gz(&second.dir), "mtime 0: the same bytes every time");
++    let index: Value = serde_json::from_str(&fs::read_to_string(first.dir.join("trains/m0-train-2/evidence-index.json")).unwrap()).unwrap();
++    let entry = &index[0];
++    assert_eq!(entry["file"], "evidence/bar.log.gz");
++    assert_eq!(entry["bytes"], RAW.len());
++    let original = {
++        use std::io::Read;
++        let mut out = Vec::new();
++        flate2::read::GzDecoder::new(&gz(&first.dir)[..]).read_to_end(&mut out).unwrap();
++        out
++    };
++    assert_eq!(original, RAW.as_bytes());
++    use sha2::{Digest, Sha256};
++    let digest: String = Sha256::digest(&original).iter().map(|b| format!("{b:02x}")).collect();
++    assert_eq!(entry["sha256_uncompressed"], digest.as_str());
++    // A tampered evidence file fails verification.
++    fs::write(first.dir.join("trains/m0-train-2/evidence/bar.log.gz"), b"not gzip").unwrap();
++    assert!(verify_train_record(&first.dir).is_err());
++}
++
++#[test]
++fn test_missing_validation_history_fails_closed() {
++    let root = TempDir::new().unwrap();
++    let store = Store::open_in_memory().unwrap();
++    let out = root.path().join("out");
++    let now = Utc.with_ymd_and_hms(2026, 11, 17, 10, 0, 0).unwrap();
++    let no_config = train_record(&store, None, &out, now).unwrap_err().to_string();
++    assert!(no_config.contains("refusing an empty backup"), "{no_config}");
++    let mut seedless = cfg();
++    seedless.seed = None;
++    let no_history = train_record(&store, Some(&seedless), &out, now).unwrap_err().to_string();
++    assert!(no_history.contains("promotion history"), "{no_history}");
++    assert!(!out.exists() || fs::read_dir(&out).unwrap().next().is_none(), "nothing written");
++}
+diff -ruN -x target -x .git base/crates/kads-train/tests/train.rs work/crates/kads-train/tests/train.rs
+--- base/crates/kads-train/tests/train.rs	2026-11-17 01:49:02.080471385 +0000
++++ work/crates/kads-train/tests/train.rs	2026-11-17 02:04:09.610106715 +0000
+@@ -455,3 +455,52 @@
+     let new_fail = run_of(0, &[("1", GateStatus::Pass), ("2", GateStatus::Pass), ("9", GateStatus::Fail)]);
+     assert!(compare(&cfg, &new_fail, &last).is_ok());
+ }
++
++// 16. The version ledger is written by a promotion and a refused ledger stops it before the fix base moves.
++fn versioned(repo: &mut RepoFile, seed_train: &str) {
++    use kads_core::config::repo::{VersionSeed, VersionsCfg};
++    repo.train.versions = Some(VersionsCfg {
++        milestone: [0, 4],
++        stage: "alpha".into(),
++        feature_cluster_prefixes: vec!["Q050-".into()],
++        feature_branch_prefixes: vec!["feat/050-".into()],
++        seed: Some(VersionSeed { train: seed_train.into(), sha: "0".repeat(40), feature_train: 0, revision: 0 }),
++    });
++}
++
++#[test]
++fn a_promoted_train_records_its_display_version() {
++    let f = fixture();
++    let mut repo = repo_cfg(&f);
++    versioned(&mut repo, "fix");
++    let a = feature(&f.repo_dir, "feat-a", &[("a.txt", "a\n")]);
++    let now = Utc::now();
++    let mut store = Store::open_in_memory().unwrap();
++    accept(&store, "u-a", "feat-a", &a, now - Duration::hours(2));
++    let v = run(&repo, &mut store, now, true, false);
++    let TrainVerdict::Promoted { train, sha, .. } = v else { panic!("expected Promoted, got {v:?}") };
++    let ledger: serde_json::Value = serde_json::from_str(&kv(&store, "train.versions").unwrap()).unwrap();
++    let last = ledger["history"].as_array().unwrap().last().unwrap().clone();
++    assert_eq!(last["train"], train.as_str());
++    assert_eq!(last["sha"], sha.as_str());
++    assert_eq!(last["display_version"], "0.4.0.1-alpha");
++    assert_eq!(last["kind"], "maintenance");
++}
++
++#[test]
++fn a_refused_version_stops_the_promotion_before_the_fix_base_moves() {
++    let f = fixture();
++    let mut repo = repo_cfg(&f);
++    // The seed names a train that is not the fix base, so the ledger refuses this promotion.
++    versioned(&mut repo, "some-other-train");
++    let a = feature(&f.repo_dir, "feat-a", &[("a.txt", "a\n")]);
++    let now = Utc::now();
++    let mut store = Store::open_in_memory().unwrap();
++    accept(&store, "u-a", "feat-a", &a, now - Duration::hours(2));
++    let v = run(&repo, &mut store, now, true, false);
++    match v {
++        TrainVerdict::Failed { reason } => assert!(reason.contains("version ledger refused"), "{reason}"),
++        other => panic!("expected Failed, got {other:?}"),
++    }
++    assert_eq!(kv(&store, "fix_base"), None, "the fix base did not move");
++}
+diff -ruN -x target -x .git base/crates/kads-train/tests/versions.rs work/crates/kads-train/tests/versions.rs
+--- base/crates/kads-train/tests/versions.rs	1970-01-01 01:00:00.000000000 +0100
++++ work/crates/kads-train/tests/versions.rs	2026-11-17 01:57:31.677285482 +0000
+@@ -0,0 +1,91 @@
++//! Version ledger of promoted trains (PY test_train_versions.py, same cases).
++
++use chrono::{TimeZone, Utc};
++use kads_core::config::repo::{VersionSeed, VersionsCfg};
++use kads_store::Store;
++use kads_train::versions::{current, promote};
++
++fn cfg() -> VersionsCfg {
++    VersionsCfg {
++        milestone: [0, 4],
++        stage: "alpha".into(),
++        feature_cluster_prefixes: vec!["Q050-".into()],
++        feature_branch_prefixes: vec!["feat/050-".into()],
++        seed: Some(VersionSeed { train: "train-30".into(), sha: "base-sha".into(), feature_train: 21, revision: 1 }),
++    }
++}
++
++fn store() -> Store {
++    Store::open_in_memory().unwrap()
++}
++
++fn now() -> chrono::DateTime<Utc> {
++    Utc.with_ymd_and_hms(2026, 11, 17, 9, 0, 0).unwrap()
++}
++
++fn pairs(v: &[(&str, &str)]) -> Vec<(String, String)> {
++    v.iter().map(|(c, b)| (c.to_string(), b.to_string())).collect()
++}
++
++#[test]
++fn test_repairs_advance_revision_only() {
++    let s = store();
++    let row = promote(&s, &cfg(), "train-31", "train-30", "new-sha", &pairs(&[("ci-bug", "fix/ci")]), now()).unwrap();
++    assert_eq!(row.id.display_version, "0.4.21.2-alpha");
++    assert_eq!(row.id.version, "0.4.21-alpha.2");
++    assert_eq!(row.kind, "maintenance");
++}
++
++#[test]
++fn test_feature_delivery_starts_next_train_and_resets_revision() {
++    let s = store();
++    let row = promote(&s, &cfg(), "train-31", "train-30", "new-sha", &pairs(&[("Q050-123", "integration/Q050-123")]), now())
++        .unwrap();
++    assert_eq!(row.id.display_version, "0.4.22.0-alpha");
++    assert_eq!(row.feature_items, vec!["Q050-123".to_string()]);
++}
++
++#[test]
++fn test_manual_feature_lanes_are_counted() {
++    let s = store();
++    let row = promote(&s, &cfg(), "train-31", "train-30", "new-sha", &pairs(&[("L02", "feat/050-L02")]), now()).unwrap();
++    assert_eq!(row.id.train_label, "22.0");
++}
++
++#[test]
++fn test_repeated_promotion_is_idempotent() {
++    let s = store();
++    let first = promote(&s, &cfg(), "train-31", "train-30", "new-sha", &[], now()).unwrap();
++    let again = promote(&s, &cfg(), "train-31", "train-30", "new-sha", &[], now()).unwrap();
++    assert_eq!(again, first);
++    let ledger: serde_json::Value = serde_json::from_str(&s.kv_get("train.versions").unwrap().unwrap()).unwrap();
++    assert_eq!(ledger["history"].as_array().unwrap().len(), 2);
++}
++
++#[test]
++fn test_cannot_relabel_existing_commit_or_skip_a_promoted_base() {
++    let s = store();
++    promote(&s, &cfg(), "train-31", "train-30", "new-sha", &[], now()).unwrap();
++    let before = s.kv_get("train.versions").unwrap();
++    let refused = [("train-30", "train-29", "changed-sha"), ("train-32", "missing-base", "new-sha")];
++    for (train, base, sha) in refused {
++        assert!(promote(&s, &cfg(), train, base, sha, &[], now()).is_err(), "{train} on {base} at {sha}");
++    }
++    assert_eq!(s.kv_get("train.versions").unwrap(), before);
++}
++
++#[test]
++fn test_unpromoted_or_wrong_sha_has_no_version() {
++    let s = store();
++    assert!(current(&s, &cfg(), Some("train-31"), None).is_err());
++    assert!(current(&s, &cfg(), Some("train-30"), Some("other-sha")).is_err());
++    assert_eq!(current(&s, &cfg(), Some("train-30"), Some("base-sha")).unwrap().id.display_version, "0.4.21.1-alpha");
++}
++
++#[test]
++fn test_no_seed_refuses_the_first_promotion() {
++    let s = store();
++    let mut c = cfg();
++    c.seed = None;
++    assert!(promote(&s, &c, "train-31", "train-30", "new-sha", &[], now()).is_err());
++}
+diff -ruN -x target -x .git base/instances/zene/repo.toml work/instances/zene/repo.toml
+--- base/instances/zene/repo.toml	2026-11-17 01:47:28.377377573 +0000
++++ work/instances/zene/repo.toml	2026-11-17 02:00:45.925143920 +0000
+@@ -94,6 +94,22 @@
+ generated_files = ["README.md", "docs/release-notes.md"]
+ # Checkout the train merges into. Same as repo.path.
+ worktree = "/home/kruzzzzy/Documents/AI_KOS_PROJECT/projects/zene-studio-program/zene-cachyos"
++# Per-process memory budget of a train command, in MiB (PY merge_train default 6144). A process over
++# it is killed and the train fails as a RESOURCE FAILURE. ZENE_TRAIN_PROCESS_RSS_MB overrides it.
++process_rss_mb = 6144
++# Display versions of promoted trains (0.4.x). Left commented: the ledger needs a seed, the promoted
++# train and sha the owner confirms first. Without a seed the first promotion is refused, so do not
++# enable this block until the seed is verified.
++# [train.versions]
++# milestone = [0, 4]
++# stage = "alpha"
++# feature_cluster_prefixes = ["Q050-"]
++# feature_branch_prefixes = ["feat/050-"]
++# [train.versions.seed]
++# train = "<promoted train name>"
++# sha = "<its promoted commit>"
++# feature_train = 0
++# revision = 1
+ 
+ [resources]
+ # Free RAM, in GB, that must remain after a new session starts (AUTOSCALE.json ram_floor_gb).
+diff -ruN -x target -x .git base/LANE-NOTES.md work/LANE-NOTES.md
+--- base/LANE-NOTES.md	1970-01-01 01:00:00.000000000 +0100
++++ work/LANE-NOTES.md	2026-11-17 02:04:58.580805645 +0000
+@@ -0,0 +1,61 @@
++# Lane z8c-bar: notes for the lead
++
++Packet: train-testing pieces from the PY bunny-fix runtime (A bar and command runtime, B OOM
++dedupe, C version ledger, D evidence record). Everything is local. Nothing pushed, no commits.
++
++## Decision D-59 (for spec/DECISIONS.md; not edited here)
++
++| D-59 | Merge-train runtime hardening, ported from PY merge_train and train_versions and train_backup. (a) The bar is judged by `judge_bar` (kads-train/src/train.rs): no ctest summary, zero tests, a timeout or resource exit code, a summary whose failed count differs from the parsed failures, or an exit code that disagrees with the parsed failures, all refuse the bar. Failures are parsed from the per-test lines and from ctest's closing list. (b) Train commands (build, bar, focused test, gates) run through `sh_contained` (kads-job/src/checks.rs): the command gets its own session; on timeout or after the shell exits, every process left in that session is killed (rc 124 with `TRAIN COMMAND TIMEOUT`, or the shell's rc). Linux only; elsewhere it is plain `sh`. (c) A per-process resident-memory budget, `[train] process_rss_mb` (0 = off), overridable by `ZENE_TRAIN_PROCESS_RSS_MB`: a process over it kills the session, rc 125, `TRAIN RESOURCE FAILURE`, and the train fails as RESOURCE FAILURE. (d) The OOM halving and floor alert are keyed on the id of the OOM-killed train row (kv `autopilot.bar_oom_train`), so one kill halves once and alerts once. (e) A display-version ledger (kads-train/src/versions.rs, kv `train.versions`) records each promotion under `[train.versions]`; feature clusters or branches advance the feature number, other promotions bump the revision; it advances only from the promoted base and never relabels a commit; it is off when the table is absent. (f) `train_record` (kads-train/src/backup.rs) writes a local record: the ledger, per promoted train its row, its sha, and its bar log gzip'd with mtime 0 and indexed by SHA-256 of the original bytes; it fails closed without ledger history. Nothing is pushed. |
++
++(Table format is `| D-id | decision |`. The last row in spec/DECISIONS.md at this lane's start was D-57; D-59 is the number the brief gave, so D-58 may be pending in another lane. Check before merging.)
++
++## Files changed (under WORK)
++
++- crates/kads-job/src/checks.rs: `sh_contained`, `Contained`, `RESOURCE_RC`, `RESOURCE_MARK`, `TIMEOUT_MARK`, `TIMEOUT_RC` made pub. `sh` unchanged.
++- crates/kads-job/tests/contained.rs (new): 4 tests.
++- crates/kads-train/src/train.rs: bar section uses `judge_bar`; `run_fresh` takes an RSS budget and returns `Contained`; `failing_tests` also reads the closing list; `rss_limit_mb`; version hook before any status moves; `last_oom_train_id`; record details gain `logs`; `bar_tests` module (3 tests).
++- crates/kads-train/src/gate.rs: `CommandGate` is a struct with `with_rss_mb`; runs through `sh_contained`.
++- crates/kads-train/src/autopilot.rs: `adapt_bar_jobs` keyed on the OOM train id (`OOM_HANDLED_KEY`).
++- crates/kads-train/src/versions.rs (new), src/lib.rs (`pub mod versions`, exports of `train_record`, `verify_train_record`, `TrainRecordReport`).
++- crates/kads-train/src/backup.rs: `train_record`, `verify_train_record`, gzip, index, walk, helpers.
++- crates/kads-train/tests/versions.rs (new): 7 tests. tests/train_record.rs (new): 3 tests. tests/autopilot.rs: one test changed (see below). tests/train.rs: 2 tests appended (16 version hook).
++- crates/kads-core/src/config/repo.rs: `TrainCfg.process_rss_mb`, `TrainCfg.versions`, `VersionsCfg`, `VersionSeed`.
++- crates/kads-core/tests/config_doc.rs: new field names in CONFIG_FIELDS.
++- CONFIG.md: rows for the new keys.
++- Cargo.toml (workspace): `flate2 = "1"`. crates/kads-train/Cargo.toml: `flate2`, `sha2`. Cargo.lock updated by cargo (flate2 and its crc32fast, miniz_oxide, adler2 added). Cargo.lock is in WORK and will show in the diff.
++- instances/zene/repo.toml: `process_rss_mb = 6144`; a commented `[train.versions]` block (see below).
++- spec/TEST-PORT.md: rows and index bullets for the ported tests (per-file sections and index bullets only; no count or summary line changed).
++
++## Test changed (flag for the lead)
++
++crates/kads-train/tests/autopilot.rs::oom_halves_bar_jobs_to_the_floor_and_alerts. The old test called run_autopilot three times with `oom = true` and no new train row, and expected a halving each time. That is the behaviour the packet asked to remove (one kill must halve once). The test now inserts one OOM-killed train row before each halving run (helper `oom_kill`), keeps every original expectation (8->4, 4->2 with the alert, 2->2 with the alert, no OOM no change), and adds two assertions: a repeat run of the same kill changes nothing and alerts nothing. Nothing was weakened, but the test's inputs changed, so please review it.
++
++## Deviations from PY (deliberate)
++
++1. Bar rule: PY accepts only exit 0 or 8. KADS keeps its existing `new_bar_failure_is_pinned_by_reversal` test (exit 1 with a summary and a failing line), so the exit code is not fixed to 0/8. The rule is: not 124/125; summary present; total > 0; summary failed count == parsed failures; exit 0 exactly when none parsed.
++2. Failure names: the closing "The following tests FAILED" list is parsed too, as PY does. This also names ctest timeouts, which the per-line regex never matched. Previously a timeout-only failure was "bar exited rc N with no failing test parsed"; now it is a named failure that goes through baseline, focused rerun and reversal. This is a behaviour change on the failure path; it is the PY behaviour.
++3. Containment: PY also fails a command as RESOURCE FAILURE when a member is orphaned mid-run. KADS does not: the orphan rule races with whether `sh` execs the command, and the packet only required killing leftovers after the shell exits. Leftovers are killed silently; rc is the shell's.
++4. Containment is by session (`setsid`, /proc scan), not by process group. A descendant that calls setsid itself escapes, as in PY.
++5. Gates now run contained too (the packet said "the train's commands"). Gate timeouts and leftovers are killed the same way. The RSS budget also applies to gates and to the build; a resource kill during the build counts as a broken build (it can revert a merge), as a non-zero build exit already does.
++6. Version seed: the zene instance block is commented out. PY's live TRAIN-VERSIONS.json was read only for its first 40 lines (format). The owner's current promoted train and sha are not known to this lane, and without a seed the first promotion is refused, which would stop trains. Enable the block with a verified seed.
++7. Train record is a separate function (`train_record`), not a change to `backup()`. `backup()` is called by kads-cli and its tests; changing it would change behaviour for instances without `[train.versions]`. No CLI command calls `train_record` yet.
++8. Train record gaps: no CI status (KADS has no per-commit CI status store in this tree) and no repair patch (no repair table in kads-store migrations). The record says so in its doc comment. TEST-PORT keeps `test_snapshot_pins_source_failure_evidence_and_unmerged_repair_patch` as GAP with that reason.
++9. Evidence: only `bar.log` per train (PY: all files with the train prefix). Trains recorded before this change have no `logs` key in `trains.json` details, so they have no evidence entry (missing stays missing).
++10. Non-Linux: `sh_contained` falls back to plain `sh` with no budget. This is documented in the function.
++
++## TEST-PORT count deltas (per section; the summary table was not edited)
++
++- qwen/test_merge_train_runtime.py: GAP to COVERED 4 (test_rejects_truncated_and_zero_test_bars, test_timeout_kills_descendant_in_separate_process_group, test_normal_exit_kills_leftover_descendant, test_runaway_memory_is_a_failure); PORT to COVERED 1 (test_rejects_resource_trip_even_with_complete_summary).
++- qwen/test_train_versions.py: GAP to COVERED 6.
++- qwen/test_train_backup.py: GAP to COVERED 2 (test_compression..., test_missing_validation_history_fails_closed); test_snapshot_pins... stays GAP (partial).
++- qwen/test_autopilot.py: GAP to COVERED 1 (test_train_oom_halves...).
++
++Not moved: test_accepts_complete_pass_and_failure already had a COVERED row, pointing at kads-train/tests/train.rs::new_bar_failure_is_pinned_by_reversal. The bar_tests unit test of the same name now asserts it directly; the row note was not edited.
++
++## Results
++
++- cargo build/test of the workspace: `cargo test --workspace --no-fail-fast` log `target/w-test-workspace.out`: 1108 passed, 1 failed. The failure is `kads-mcp socket_round_trip_handshake_then_messages`, "path must be shorter than SUN_LEN" (the known lane-only failure; not fixed).
++- `cargo clippy --workspace --all-targets -- -D warnings`: exit 0 (log `target/w-clippy.out`).
++- `cargo test -p kads-cli --test parity`: exit 0; spec/parity not changed.
++- Shadow config check: `config ok (68d0198c4398)`, exit 0. It also prints 7 warnings about lanes and tiers (train-sol max_open, empty tiers, unserved roles). Those come from lanes.toml and tiers, which this packet did not touch.
++- New tests: 19 (contained 4, bar_tests 3, versions 7, train_record 3, and 2 version-hook integration tests appended to kads-train/tests/train.rs: a_promoted_train_records_its_display_version, a_refused_version_stops_the_promotion_before_the_fix_base_moves). Baseline 1090 + 19 = 1109 = 1108 passed + 1 failed.
+diff -ruN -x target -x .git base/spec/TEST-PORT.md work/spec/TEST-PORT.md
+--- base/spec/TEST-PORT.md	2026-11-17 01:49:02.082114559 +0000
++++ work/spec/TEST-PORT.md	2026-11-17 02:03:52.865514212 +0000
+@@ -213,7 +213,7 @@
+ | test_tree_with_its_own_commits_is_left_alone | A unit whose tree has its own commits is not revived | COVERED | kads-train/tests/autopilot.rs::units_with_own_commits_are_left_alone |
+ | test_lane_tree_is_never_moved | The main repo tree on a train branch is never reset | NOT-APPLICABLE | KADS autopilot performs no git operations (grep git/checkout in kads-train/src/autopilot.rs finds only the own-commits flag at :252); it changes unit status only |
+ | test_failed_diagnostic_is_rerun_once_after_cooldown_but_a_verdict_is_kept | Failed diagnostic retried once after 6 h; real verdicts kept | COVERED | kads-train/tests/autopilot.rs::diagnostic_retry_once_after_six_hours_and_keeps_real_verdicts |
+-| test_train_oom_halves_ctest_jobs_once_per_kill_then_alerts_at_floor | OOM kill halves bar jobs once per distinct kill, alerts at the floor once per kill, the train reads the new value | GAP | Halving and floor alert are tested (kads-train/tests/autopilot.rs::oom_halves_bar_jobs_to_the_floor_and_alerts) and the train reads kv train.bar_jobs (kads-train/src/train.rs). Missing: nothing detects an OOM kill. Both live callers pass `last_train_oom = false` (kads-cli/src/supervisor.rs:892, kads-cli/src/ops_cmds.rs:476), so adapt_bar_jobs never runs, and there is no once-per-kill dedup. grep: last_train_oom, oom, oom-kill, ExecMainExitTimestamp |
++| test_train_oom_halves_ctest_jobs_once_per_kill_then_alerts_at_floor | OOM kill halves bar jobs once per distinct kill, alerts at the floor once per kill, the train reads the new value | COVERED | kads-train/tests/autopilot.rs::oom_halves_bar_jobs_to_the_floor_and_alerts. Halving and the floor alert are keyed on the id of the OOM-killed train row (kads-train/src/autopilot.rs OOM_HANDLED_KEY). The train reads the kv `train.bar_jobs` this sets (train.rs BAR_JOBS_KEY). The test was changed: one OOM row per kill, and a repeat run of the same kill halves and alerts nothing. |
+ | test_service_down_alerts_only_after_two_runs_and_once | A failed service alerts only after two runs, once | NOT-APPLICABLE | Reads systemd unit state; KADS has no systemd units, it supervises its own tasks (TRACEABILITY F-039). Stall alerts at most once a day are covered by kads-train/tests/autopilot.rs::stall_alerts_fire_and_repeat_at_most_once_a_day |
+ | test_off_switch | AUTOPILOT-OFF makes autopilot do nothing | COVERED | kads-train/tests/autopilot.rs::off_switch_does_nothing (kv autopilot.off replaces the file, F-035) |
+ 
+@@ -359,13 +359,13 @@
+ | Python test | Behaviour | Class | Rust test / reason |
+ |---|---|---|---|
+ | test_test_fix_job_has_the_worktree_required_by_the_driver | A test-fix job names the train worktree and the pinned revision | PORT | kads-train/src/train.rs:409 and :745 (ensure_testfix queues a TestFix unit `testfix-<name>`); no test asserts it. The worktree and revision fields are a driver detail (KADS creates the worktree at run, kads-job/src/run.rs:208). Propose `kads-train/tests/train.rs::an_unpinned_new_failure_queues_one_testfix_unit` |
+-| test_rejects_truncated_and_zero_test_bars | Empty output with rc 124, no summary with rc 0, "out of 0" with rc 0, summary with rc 124, failures with rc 8 and no list are all rejected | GAP | KADS fails a timeout and rc nonzero with no failing line (train.rs:381-391) but accepts rc 0 with no summary or with "0 tests". Missing: truncated and zero-test detection on rc 0. grep: "out of", "tests passed", parse_bar in kads-train/src/train.rs |
++| test_rejects_truncated_and_zero_test_bars | Empty output with rc 124, no summary with rc 0, "out of 0" with rc 0, summary with rc 124, failures with rc 8 and no list are all rejected | COVERED | kads-train/src/train.rs::bar_tests::test_rejects_truncated_and_zero_test_bars. `judge_bar` (train.rs) applies PY parse_bar: no summary, zero tests, timeout or resource exit, summary failed count vs parsed failures, and exit 0 exactly when none parsed. Not copied: PY's rc-in-(0,8) rule (KADS keeps rc 1 with failures, kads-train/tests/train.rs::new_bar_failure_is_pinned_by_reversal). |
+ | test_accepts_complete_pass_and_failure | A complete pass or a failure summary is parsed into the failing set | COVERED | kads-train/tests/train.rs::new_bar_failure_is_pinned_by_reversal (a `***Failed` line and summary); kads-train/tests/train.rs::happy_path_promotes_and_leaves_main_alone. KADS parses `Test #N: name ***Failed` lines, not the "The following tests FAILED" list |
+-| test_rejects_resource_trip_even_with_complete_summary | rc 125 with a complete passing summary is rejected | PORT | kads-train/src/train.rs:388-391 (rc nonzero with no failing test parsed fails the train). Propose `kads-train/tests/train.rs::a_bar_that_exits_nonzero_without_a_failing_test_fails_the_train` |
++| test_rejects_resource_trip_even_with_complete_summary | rc 125 with a complete passing summary is rejected | COVERED | kads-train/src/train.rs::bar_tests::test_rejects_resource_trip_even_with_complete_summary (exit 125 is refused whatever the summary says; `judge_bar`). |
+ | test_preserves_exit_code | The command wrapper returns the child exit code | COVERED | kads-job/tests/checks.rs::sh_reports_rc_and_appends_output (rc 3) |
+-| test_timeout_kills_descendant_in_separate_process_group | On timeout rc is 124, the log says TIMEOUT, and a descendant in its own process group is killed | GAP | kads-job/src/checks.rs:68 kills only the child's own group (kill_group, `process_group(0)`); a descendant that moved to another group survives. rc 124 and timed_out are covered by kads-job/tests/checks.rs::timeout_is_not_red. grep: kill_group, setsid, process_group |
+-| test_normal_exit_kills_leftover_descendant | After a normal exit a leftover background child is killed | GAP | kads-job/src/checks.rs:62-65 returns on exit without killing the group. grep: kill_group (called only on timeout and error) |
+-| test_runaway_memory_is_a_failure | A command over ZENE_TRAIN_PROCESS_RSS_MB is killed as a RESOURCE FAILURE | GAP | grep: rss, VmRSS, RESOURCE FAILURE, MemoryMax in crates/*/src (none); only a RAM floor on session starts (kads-quota/src/resources.rs) |
++| test_timeout_kills_descendant_in_separate_process_group | On timeout rc is 124, the log says TIMEOUT, and a descendant in its own process group is killed | COVERED | kads-job/tests/contained.rs::test_timeout_kills_descendant_in_separate_process_group. `sh_contained` (kads-job/src/checks.rs) puts the command in its own session and kills the session by /proc scan: Linux only. Asserts rc 124 and TRAIN COMMAND TIMEOUT. |
++| test_normal_exit_kills_leftover_descendant | After a normal exit a leftover background child is killed | COVERED | kads-job/tests/contained.rs::test_normal_exit_kills_leftover_descendant. Leftovers of the session are killed after the shell exits; rc unchanged. |
++| test_runaway_memory_is_a_failure | A command over ZENE_TRAIN_PROCESS_RSS_MB is killed as a RESOURCE FAILURE | COVERED | kads-job/tests/contained.rs::test_runaway_memory_is_a_failure (command level: rc 125, TRAIN RESOURCE FAILURE, pid and rss in the result). The budget source (`[train] process_rss_mb`, env ZENE_TRAIN_PROCESS_RSS_MB, kads-train/src/train.rs `rss_limit_mb`) is wired but not asserted by a test. |
+ 
+ ## qwen/test_model_switch.py
+ Priority area: other:model-routing
+@@ -423,7 +423,7 @@
+ - [COVERED] test_account_failover.py::test_actual_weekly_reset_is_retained_instead_of_thirty_minute_polling -> kads-quota/tests/quota.rs::py_test_actual_weekly_reset_is_retained_instead_of_thirty_minute_polling
+ - [COVERED] test_account_failover.py::test_bad_usage_observation_is_refused -> kads-quota/tests/quota.rs::py_test_bad_usage_observation_is_refused (fixed 2026-11-17)
+ - [COVERED] test_account_failover.py::test_session_log_timestamp_does_not_rejuvenate_an_old_rate_event -> kads-quota/tests/quota.rs::py_test_session_log_timestamp_does_not_rejuvenate_an_old_rate_event
+-- [GAP] test_autopilot.py::test_train_oom_halves_ctest_jobs_once_per_kill_then_alerts_at_floor -> missing: OOM detection and once-per-kill dedup (callers pass last_train_oom=false at supervisor.rs:892, ops_cmds.rs:476) ; grep: last_train_oom, oom, oom-kill, ExecMainExitTimestamp
++- [COVERED] test_autopilot.py::test_train_oom_halves_ctest_jobs_once_per_kill_then_alerts_at_floor -> kads-train/tests/autopilot.rs::oom_halves_bar_jobs_to_the_floor_and_alerts
+ - [PORT] test_cleanup_regressions.py::test_account_infrastructure_pause_blocks_even_urgent_dispatch -> kads-quota/admit -> proposed kads-quota/tests/quota.rs::an_infra_block_holds_an_urgent_lane_too
+ - [PORT] test_cleanup_regressions.py::test_outage_requeues_same_identity_and_round_with_dirty_tree_preserved -> kads-job/run -> proposed kads-job/tests/run_fix.rs::a_transient_outage_keeps_round_resume_and_the_dirty_tree
+ - [GAP] test_conflict_forecast.py::test_fresh_branch_has_no_overlap -> missing: per-branch behind/overlap/shared_with forecast ; grep: behind, overlap, shared_with, forecast, freshness
+@@ -464,11 +464,11 @@
+ - [PORT] test_merge_train_repairs_due.py::test_empty_queue_does_not_trigger_train -> kads-train/train -> proposed kads-train/tests/train.rs::a_train_with_no_candidates_is_not_due
+ - [GAP] test_merge_train_repairs_due.py::test_terra_gate_still_blocks_pending_repairs (partial: gate half COVERED by kads-train/tests/terra_gate.rs) -> missing: repair queue (Area 2) ; grep: repair, pending_repair
+ - [PORT] test_merge_train_runtime.py::test_test_fix_job_has_the_worktree_required_by_the_driver -> kads-train/train -> proposed kads-train/tests/train.rs::an_unpinned_new_failure_queues_one_testfix_unit
+-- [GAP] test_merge_train_runtime.py::test_rejects_truncated_and_zero_test_bars -> missing: rejection of rc 0 bars with no summary or zero tests ; grep: "out of", "tests passed", parse_bar
++- [COVERED] test_merge_train_runtime.py::test_rejects_truncated_and_zero_test_bars -> kads-train/src/train.rs::bar_tests::test_rejects_truncated_and_zero_test_bars
+ - [PORT] test_merge_train_runtime.py::test_rejects_resource_trip_even_with_complete_summary -> kads-train/train -> proposed kads-train/tests/train.rs::a_bar_that_exits_nonzero_without_a_failing_test_fails_the_train
+-- [GAP] test_merge_train_runtime.py::test_timeout_kills_descendant_in_separate_process_group -> missing: kill of descendants that left the child's process group ; grep: kill_group, setsid, process_group
+-- [GAP] test_merge_train_runtime.py::test_normal_exit_kills_leftover_descendant -> missing: group kill after a normal exit ; grep: kill_group
+-- [GAP] test_merge_train_runtime.py::test_runaway_memory_is_a_failure -> missing: per-process RSS budget ; grep: rss, VmRSS, RESOURCE FAILURE, MemoryMax
++- [COVERED] test_merge_train_runtime.py::test_timeout_kills_descendant_in_separate_process_group -> kads-job/tests/contained.rs::test_timeout_kills_descendant_in_separate_process_group
++- [COVERED] test_merge_train_runtime.py::test_normal_exit_kills_leftover_descendant -> kads-job/tests/contained.rs::test_normal_exit_kills_leftover_descendant
++- [COVERED] test_merge_train_runtime.py::test_runaway_memory_is_a_failure -> kads-job/tests/contained.rs::test_runaway_memory_is_a_failure
+ - [PORT] test_notify.py::test_custom_command -> kads-cli/supervisor -> proposed kads-cli/tests/ops.rs::notify_command_arguments_come_before_the_text
+ - [GAP] test_notify.py::test_webhook_posts_json_with_the_configured_field -> missing: webhook backend (F-030 PARTIAL) ; grep: webhook, url_env, reqwest
+ - [GAP] test_notify.py::test_telegram_reads_token_and_chat_from_env -> missing: Telegram backend (only via the command) ; grep: telegram, token_env
+@@ -745,11 +745,11 @@
+ 
+ | Python test | Behaviour | Class | Rust test / reason |
+ |---|---|---|---|
+-| test_snapshot_pins_source_failure_evidence_and_unmerged_repair_patch | Snapshot holds the promoted sha, CI status, a patch for the unmerged repair, only this train's bar log, a copy of the automation, no provider files, no .github | GAP | KADS snapshot is DB rows only (backup.rs:100-124 writes trains/train_members/accepted/events). No bar-log evidence, CI status file, repair patch or automation copy. grep: evidence, repair, patch, ci in backup.rs found nothing |
+-| test_compression_is_reproducible_and_original_bytes_can_be_verified | Evidence is gzip'd with mtime 0, indexed with sha256 of the uncompressed bytes, and round-trips | GAP | No evidence files and no compression/index in backup.rs. grep: gzip, sha256, compress in kads-train/src found nothing |
++| test_snapshot_pins_source_failure_evidence_and_unmerged_repair_patch | Snapshot holds the promoted sha, CI status, a patch for the unmerged repair, only this train's bar log, a copy of the automation, no provider files, no .github | GAP | Partly. The promoted sha and this train's bar log are pinned by kads-train/tests/train_record.rs::test_snapshot_pins_source_and_failure_evidence (different name, so this row stays GAP). Not built: CI status (KADS keeps no CI status in this tree) and the unmerged repair patch (no repair table in kads-store migrations). |
++| test_compression_is_reproducible_and_original_bytes_can_be_verified | Evidence is gzip'd with mtime 0, indexed with sha256 of the uncompressed bytes, and round-trips | COVERED | kads-train/tests/train_record.rs::test_compression_is_reproducible_and_original_bytes_can_be_verified. gzip mtime 0, sha256 of the original bytes in evidence-index.json, round trip and a tamper check. Local record only; nothing pushed. |
+ | test_scan_failure_prevents_git_staging_commit_and_push | A scan failure aborts publish before any git staging, commit or push | COVERED | kads-train/tests/doctor_ci.rs::backup_with_a_planted_secret_is_refused_and_leaves_no_snapshot (refused, error carries no secret text, no snapshot dir left). Git staging/push half is NOT-APPLICABLE: KADS never pushes (backup.rs:4-5) |
+ | test_unchanged_snapshot_is_identical_despite_poll_timestamp | Rebuilding an unchanged snapshot gives byte-identical files even though the CI poll time changed | NOT-APPLICABLE | Needed so the git publish can be idempotent. KADS writes a new timestamped directory each run (backup.rs:68) and has no git publish. unverified: byte determinism of the JSON files is neither required nor tested |
+-| test_missing_validation_history_fails_closed | A TRAIN-VERSIONS ledger with no promotion history makes the snapshot fail | GAP | Depends on the version ledger, which KADS does not have (kads-train/src/train.rs:9-10 "no version ledger"). Same root gap as test_train_versions.py. grep: promotion history, TRAIN-VERSIONS in crates found nothing |
++| test_missing_validation_history_fails_closed | A TRAIN-VERSIONS ledger with no promotion history makes the snapshot fail | COVERED | kads-train/tests/train_record.rs::test_missing_validation_history_fails_closed (no [train.versions], or an empty ledger: refused, nothing written). |
+ | test_real_scanner_allows_only_proof_hashes_in_repair_records | The real scanner passes a sha256 proof digest in a repair record but still blocks a ghp_ token | PORT | secret_scan blocks ghp_ (doctor_ci.rs::secret_scan_reports_locations_not_secrets) but no test asserts a bare sha256 digest in a JSON field is not a finding; patterns in backup.rs:18-26 do not match bare hex, so it should pass. Propose kads-train/tests/doctor_ci.rs::a_sha256_digest_in_a_json_field_is_not_a_finding |
+ | test_real_git_publish_is_append_only_and_unchanged_snapshot_is_idempotent | Real git publish to a bare remote is append-only, idempotent when unchanged, never force-pushes | DROPPED | Backup publishing is deliberately local-only: DESIGN.md:159 (CI pushes off by default; "the Python's live timer that pushes despite a stop order is a bug not to reproduce") and backup.rs:4-5 ("Nothing is pushed"); spec/areas/05-merge-train-ci-terra.md:224 notes the 5-minute backup push as a violation of the 2026-10-29 stop |
+ 
+@@ -812,12 +812,12 @@
+ 
+ | Python test | Behaviour | Class | Rust test / reason |
+ |---|---|---|---|
+-| test_repairs_advance_revision_only | A CI-bug fix train moves 0.4.21.1 to 0.4.21.2-alpha, kind maintenance | GAP | No version ledger. grep: display_version, train_label, feature_items, maintenance, TRAIN-VERSIONS over crates/*.rs found nothing relevant |
+-| test_feature_delivery_starts_next_train_and_resets_revision | A Q050- feature starts 0.4.22.0-alpha with feature_items | GAP | Same |
+-| test_manual_feature_lanes_are_counted | A feat/050-L02 branch counts as a feature train (label 22.0) | GAP | Same |
+-| test_repeated_promotion_is_idempotent | Promoting the same train/sha twice returns the same row, history length 2 | GAP | Same |
+-| test_cannot_relabel_existing_commit_or_skip_a_promoted_base | A changed sha or a missing base raises and leaves the ledger untouched | GAP | Same |
+-| test_unpromoted_or_wrong_sha_has_no_version | current() raises for an unpromoted train or a different sha | GAP | Same |
++| test_repairs_advance_revision_only | A CI-bug fix train moves 0.4.21.1 to 0.4.21.2-alpha, kind maintenance | COVERED | kads-train/tests/versions.rs::test_repairs_advance_revision_only (ledger in kv `train.versions`, kads-train/src/versions.rs; promotion hook in train.rs). |
++| test_feature_delivery_starts_next_train_and_resets_revision | A Q050- feature starts 0.4.22.0-alpha with feature_items | COVERED | kads-train/tests/versions.rs::test_feature_delivery_starts_next_train_and_resets_revision. |
++| test_manual_feature_lanes_are_counted | A feat/050-L02 branch counts as a feature train (label 22.0) | COVERED | kads-train/tests/versions.rs::test_manual_feature_lanes_are_counted. |
++| test_repeated_promotion_is_idempotent | Promoting the same train/sha twice returns the same row, history length 2 | COVERED | kads-train/tests/versions.rs::test_repeated_promotion_is_idempotent. |
++| test_cannot_relabel_existing_commit_or_skip_a_promoted_base | A changed sha or a missing base raises and leaves the ledger untouched | COVERED | kads-train/tests/versions.rs::test_cannot_relabel_existing_commit_or_skip_a_promoted_base. |
++| test_unpromoted_or_wrong_sha_has_no_version | current() raises for an unpromoted train or a different sha | COVERED | kads-train/tests/versions.rs::test_unpromoted_or_wrong_sha_has_no_version. |
+ 
+ ## qwen/test_train_watch_handoff.py
+ Priority area: train-watch/handoff/repairs/versions/backup
+@@ -890,9 +890,9 @@
+ | test_lead_prompts_carry_testing_rules | lead-plan.md and lead-review.md both tell the lead that tests passing with the change reversed are not proof | GAP | PLAN_TEMPLATE and REVIEW_TEMPLATE are inline constants (duet.rs:35-93) with no testing rules; grep: reversed in duet.rs, examples/pipelines, spec/areas found nothing |
+ 
+ ### PORT and GAP index for this chunk
+-- [GAP] qwen/test_train_backup.py::test_snapshot_pins_source_failure_evidence_and_unmerged_repair_patch -> missing: evidence logs, CI status, repair patches, automation copy in snapshot ; grep: evidence, repair, patch, ci in kads-train/src/backup.rs
+-- [GAP] qwen/test_train_backup.py::test_compression_is_reproducible_and_original_bytes_can_be_verified -> missing: gzip evidence plus sha256 index ; grep: gzip, sha256, compress in kads-train/src
+-- [GAP] qwen/test_train_backup.py::test_missing_validation_history_fails_closed -> missing: promotion-history precondition (needs version ledger) ; grep: promotion history, TRAIN-VERSIONS in crates
++- [GAP] qwen/test_train_backup.py::test_snapshot_pins_source_failure_evidence_and_unmerged_repair_patch -> partly: source pin and bar-log evidence in kads-train/tests/train_record.rs::test_snapshot_pins_source_and_failure_evidence; missing: CI status (no CI status store in KADS) and the unmerged repair patch (no repair table)
++- [COVERED] qwen/test_train_backup.py::test_compression_is_reproducible_and_original_bytes_can_be_verified -> kads-train/tests/train_record.rs::test_compression_is_reproducible_and_original_bytes_can_be_verified
++- [COVERED] qwen/test_train_backup.py::test_missing_validation_history_fails_closed -> kads-train/tests/train_record.rs::test_missing_validation_history_fails_closed
+ - [PORT] qwen/test_train_backup.py::test_real_scanner_allows_only_proof_hashes_in_repair_records -> kads-train/backup -> proposed kads-train/tests/doctor_ci.rs::a_sha256_digest_in_a_json_field_is_not_a_finding
+ - [GAP] qwen/test_train_failure_handoff.py::test_exhausted_rebuilds_handoff_latest_failure_once -> missing: handoff of a failed train to a supervisor session; rebuild-without loop ; grep: handoff, note_failure, RebuildWithout in kads-train/src, kads-cli/src
+ - [GAP] qwen/test_train_failure_handoff.py::test_unexpected_exception_handoffs_once -> missing: supervisor handoff for Aborted verdicts (settle_doctor ignores them, train.rs:722-733) ; grep: handoff, note_failure
+@@ -919,12 +919,12 @@
+ - [GAP] qwen/test_train_sol_repairs.py::test_failed_verification_returns_to_same_session_for_correction -> missing: repair correction loop in one session ; grep: repair
+ - [GAP] qwen/test_train_sol_repairs.py::test_conflicting_pending_repair_can_be_replaced_without_deleting_history -> missing: supersession ; grep: supersede
+ - [GAP] qwen/test_train_sol_repairs.py::test_invalid_supersession_never_replaces_existing_repair -> missing: supersession validation ; grep: supersede
+-- [GAP] qwen/test_train_versions.py::test_repairs_advance_revision_only -> missing: version ledger ; grep: display_version, train_label, feature_items, maintenance, TRAIN-VERSIONS
+-- [GAP] qwen/test_train_versions.py::test_feature_delivery_starts_next_train_and_resets_revision -> missing: version ledger ; grep: same
+-- [GAP] qwen/test_train_versions.py::test_manual_feature_lanes_are_counted -> missing: version ledger ; grep: same
+-- [GAP] qwen/test_train_versions.py::test_repeated_promotion_is_idempotent -> missing: version ledger ; grep: same
+-- [GAP] qwen/test_train_versions.py::test_cannot_relabel_existing_commit_or_skip_a_promoted_base -> missing: version ledger ; grep: same
+-- [GAP] qwen/test_train_versions.py::test_unpromoted_or_wrong_sha_has_no_version -> missing: version ledger ; grep: same
++- [COVERED] qwen/test_train_versions.py::test_repairs_advance_revision_only -> kads-train/tests/versions.rs::test_repairs_advance_revision_only
++- [COVERED] qwen/test_train_versions.py::test_feature_delivery_starts_next_train_and_resets_revision -> kads-train/tests/versions.rs::test_feature_delivery_starts_next_train_and_resets_revision
++- [COVERED] qwen/test_train_versions.py::test_manual_feature_lanes_are_counted -> kads-train/tests/versions.rs::test_manual_feature_lanes_are_counted
++- [COVERED] qwen/test_train_versions.py::test_repeated_promotion_is_idempotent -> kads-train/tests/versions.rs::test_repeated_promotion_is_idempotent
++- [COVERED] qwen/test_train_versions.py::test_cannot_relabel_existing_commit_or_skip_a_promoted_base -> kads-train/tests/versions.rs::test_cannot_relabel_existing_commit_or_skip_a_promoted_base
++- [COVERED] qwen/test_train_versions.py::test_unpromoted_or_wrong_sha_has_no_version -> kads-train/tests/versions.rs::test_unpromoted_or_wrong_sha_has_no_version
+ - [GAP] qwen/test_train_watch_postponed.py::test_streak_starts_at_the_first_postponement_after_the_last_real_run -> missing: postponed-streak computation and 6 h owner alert ; grep: postponed_streak, POSTPONED_ALERT, note_postponement in kads-train/src, kads-cli/src
+ - [GAP] qwen/test_train_watch_postponed.py::test_no_streak_after_a_real_run -> missing: postponed streak ; grep: same
+ - [GAP] qwen/test_train_watch_postponed.py::test_nothing_to_merge_ends_a_streak -> missing: postponed streak ; grep: same

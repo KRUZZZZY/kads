@@ -1,0 +1,12 @@
+# LEGACY PROMPT qwen.qa_brief_qwen_steps_claim (verbatim copy)
+# source: qwen/qwenfix.py:2807-2810
+# builder: qa_brief_qwen() qwen/qwenfix.py:2806-2810 (steps variable, kind claim)
+# dynamic inputs (python names, as they appear as {placeholders} in the body): none
+# output goes to: inserted into qwen.qa_brief_qwen as {steps}
+# receiver: Qwen reviewer
+# composition: plain string; the claim verdict words are CONFIRM | DISPUTE
+# ---- verbatim body follows ----
+        steps = """1. The fixer says this bug is not real or already fixed. Find the code path the finding describes
+   (fff, path=the worktree) and decide yourself whether the bug exists today. Read the fixer's evidence below.
+2. If you can show the bug with a small test or a command, do it (logs in the LOG FOLDER); never commit it.
+3. CONFIRM if the bug really is absent, DISPUTE (with the exact code and reason) if it is present."""

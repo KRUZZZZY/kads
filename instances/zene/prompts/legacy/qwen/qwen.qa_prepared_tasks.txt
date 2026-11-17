@@ -1,0 +1,13 @@
+# LEGACY PROMPT qwen.qa_prepared_tasks (verbatim copy)
+# source: qwen/qwenfix.py:2716-2720
+# builder: qa_brief(rec, reviewer) qwen/qwenfix.py:2711-2720 (kind feature branch), called from qa_one() qwen/qwenfix.py:2892
+# dynamic inputs (python names, as they appear as {placeholders} in the body): packets (json list of the verified prepared task packets: main unit's and each batch companion's)
+# output goes to: appended to the feature QA brief (see qwen.qa_feature_brief); the reviewer's verdict is parsed as for qwen.qa_feature_brief
+# receiver: Luna reviewer (codex exec -m gpt-6-luna via light_cmd) or Haiku 5.5 second reviewer (haiku-exec), qwen/qwenfix.py:2907-2914; the same text for both
+# composition: feature_qa_brief(rec, reviewer) + this section; the section is only added when the main unit or a batch companion has a prepared task_packet
+# ---- verbatim body follows ----
+        packets = [prepared] if prepared else []
+        for companion in (rec.get("item") or {}).get("batch") or []:
+            if companion.get("task_packet"):
+                packets.append(feature_ladder.verify_packet(feature_ladder.read(companion["task_packet"]), companion.get("packet_hash")))
+        return feature_qa_brief(rec, reviewer) + ("\n## Independently verify EVERY original prepared task\n" + json.dumps(packets, indent=1) if packets else "")

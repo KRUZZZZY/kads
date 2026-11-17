@@ -1,0 +1,22 @@
+{
+ "cluster": "1247",
+ "outcome": "escalated",
+ "escalation": {
+  "level": 2,
+  "base": "050/m0-train-24",
+  "history": [
+   {
+    "at": "2026-11-04T13:14:33",
+    "reason": "no commits after 4 rounds",
+    "round": 4,
+    "to_level": 1
+   },
+   {
+    "at": "2026-11-04T13:31:07",
+    "reason": "no commits after 5 rounds",
+    "round": 5,
+    "to_level": 2
+   }
+  ]
+ }
+}

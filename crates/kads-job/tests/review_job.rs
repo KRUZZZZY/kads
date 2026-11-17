@@ -1,0 +1,598 @@
+//! Reviews of units in QA, driven by the scripted `FakeAdapter` on throwaway git repositories.
+//! Each test first drives a unit to `in-qa` with `run_fix`, then reviews it. No model is called.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use chrono::{DateTime, TimeZone, Utc};
+use kads_adapters::{Caps, CancelToken, FakeAdapter, FakeStep};
+use kads_core::config::{from_sources, ConfigSet};
+use kads_core::model::{EventKind, UnitKind, UnitStatus, Verdict};
+use kads_core::records::Unit;
+use kads_job::ledger;
+use kads_job::review_job::{run_review, ReviewJob, ReviewOutcome};
+use kads_job::run::{run_fix, FixJob, FixOutcome};
+use kads_store::{EventFilter, Store};
+use serde_json::{json, Value};
+use tempfile::TempDir;
+
+fn t0() -> DateTime<Utc> {
+    Utc.with_ymd_and_hms(2026, 11, 16, 12, 0, 0).unwrap()
+}
+
+/// Runs git with a fixed identity; panics on failure.
+fn git(cwd: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .args(["-c", "user.name=test", "-c", "user.email=test@localhost", "-c", "commit.gpgsign=false"])
+        .args(args)
+        .current_dir(cwd)
+        .output()
+        .expect("spawn git");
+    assert!(
+        out.status.success(),
+        "git {args:?} failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+struct Fixture {
+    dir: TempDir,
+    repo: PathBuf,
+    worktrees: PathBuf,
+    cfg: ConfigSet,
+}
+
+impl Fixture {
+    fn worktree(&self, unit: &str) -> PathBuf {
+        self.worktrees.join(format!("kads-{unit}"))
+    }
+    fn exports(&self, file: &str) -> PathBuf {
+        self.dir.path().join("config/state/exports").join(file)
+    }
+}
+
+/// A repository with one commit on `main`, and a config whose fix base is `main`.
+fn fixture() -> Fixture {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("remote");
+    let worktrees = dir.path().join("worktrees");
+    let cfg_dir = dir.path().join("config");
+    for d in [&repo, &worktrees, &cfg_dir] {
+        fs::create_dir_all(d).unwrap();
+    }
+    git(&repo, &["init", "-q"]);
+    git(&repo, &["symbolic-ref", "HEAD", "refs/heads/main"]);
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::write(repo.join("src/lib.txt"), "base\n").unwrap();
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-q", "-m", "base"]);
+
+    let mut sources = BTreeMap::new();
+    sources.insert(
+        "repo.toml".to_string(),
+        format!(
+            r#"
+[repo]
+name = "test"
+path = "{}"
+base_branch = "main"
+fix_base = "main"
+worktree_root = "{}"
+
+[report]
+dir = "reports"
+
+[product]
+description = "a test product"
+
+[negctl]
+product_globs = ["src/**"]
+test_globs = ["tests/**"]
+test_command = "sh tests/t.sh"
+timeout_s = 60
+"#,
+            repo.display(),
+            worktrees.display()
+        ),
+    );
+    sources.insert(
+        "tiers.toml".to_string(),
+        r#"
+[[tier]]
+name = "bug-easy"
+kind = "bug"
+
+[[tier]]
+name = "bug"
+kind = "bug"
+
+[[tier]]
+name = "bug-hard"
+kind = "bug"
+
+[ladder]
+feature = ["bug-easy", "bug", "bug-hard", "defer", "human"]
+bug = ["bug-easy", "bug", "bug-hard", "defer"]
+"#
+        .to_string(),
+    );
+    let cfg = from_sources(&cfg_dir, &sources).unwrap_or_else(|e| panic!("config rejected: {e:?}"));
+    Fixture { dir, repo, worktrees, cfg }
+}
+
+fn unit_of(id: &str, kind: UnitKind, round: u32) -> Unit {
+    let mut u = Unit::new(id, kind, format!("Unit {id}"), t0());
+    u.tier = Some("bug-easy".to_string());
+    u.round = round;
+    u.data = json!({
+        "text": "src/lib.txt still says base",
+        "acceptance": "src/lib.txt reads fixed and tests/t.sh passes",
+    });
+    u
+}
+
+fn store_with(units: &[Unit]) -> Store {
+    let store = Store::open_in_memory().unwrap();
+    for u in units {
+        store.upsert_unit(u).unwrap();
+    }
+    store
+}
+
+fn fix(fx: &Fixture, store: &mut Store, runner: &FakeAdapter, unit: &str) -> FixOutcome {
+    run_fix(FixJob {
+        cfg: &fx.cfg,
+        store,
+        runner,
+        runs_root: fx.dir.path().join("runs"),
+        lane: "fix-1".to_string(),
+        unit: unit.to_string(),
+        model: "claude-a".to_string(),
+        account: None,
+        caps: Caps::default(),
+        now: t0(),
+        cancel: CancelToken::default(),
+    })
+    .unwrap_or_else(|e| panic!("run_fix failed: {e:#}"))
+}
+
+fn review(fx: &Fixture, store: &mut Store, runner: &FakeAdapter, unit: &str) -> ReviewOutcome {
+    run_review(ReviewJob {
+        cfg: &fx.cfg,
+        store,
+        runner,
+        runs_root: fx.dir.path().join("runs"),
+        lane: "review-1".to_string(),
+        unit: unit.to_string(),
+        model: "claude-r".to_string(),
+        account: None,
+        caps: Caps::default(),
+        now: t0(),
+        cancel: CancelToken::default(),
+    })
+    .unwrap_or_else(|e| panic!("run_review failed: {e:#}"))
+}
+
+const REPORT_FIXED: &str = "FIXED\n\n## Self-check\n\nRan `sh tests/t.sh`: rc 0.\n";
+
+/// The fix itself, a regression test that fails without it, a report, and one commit.
+fn good_step(id: &str) -> FakeStep {
+    FakeStep {
+        files: vec![
+            ("src/lib.txt".to_string(), "fixed\n".to_string()),
+            ("tests/t.sh".to_string(), "grep -q fixed src/lib.txt\n".to_string()),
+            (format!("reports/cluster-{id}.md"), REPORT_FIXED.to_string()),
+        ],
+        commit_message: Some("fix lib.txt".to_string()),
+        session_id: Some("sess-1".to_string()),
+        ..Default::default()
+    }
+}
+
+/// A review session's answer, as a fenced JSON block after one line of prose.
+fn answer(verdict: &str, blocking: Value, extra: Value) -> String {
+    let mut body = json!({
+        "verdict": verdict,
+        "summary": "reviewed the whole range",
+        "blocking": blocking,
+        "notes": [],
+        "rework_instructions": "change the value in src/lib.txt",
+    });
+    if let (Some(base), Some(more)) = (body.as_object_mut(), extra.as_object()) {
+        for (k, v) in more {
+            base.insert(k.clone(), v.clone());
+        }
+    }
+    format!("Reviewed.\n\n```json\n{body}\n```\n")
+}
+
+fn review_step(text: String) -> FakeStep {
+    FakeStep {
+        report: Some(text),
+        ..Default::default()
+    }
+}
+
+fn entry(category: &str, what: &str, evidence: &str) -> Value {
+    json!([{"category": category, "what": what, "evidence": evidence}])
+}
+
+/// The first file named `name` under `root`, searched recursively.
+fn find_file(root: &Path, name: &str) -> Option<PathBuf> {
+    for entry in fs::read_dir(root).ok()? {
+        let path = entry.ok()?.path();
+        if path.is_dir() {
+            if let Some(found) = find_file(&path, name) {
+                return Some(found);
+            }
+        } else if path.file_name().is_some_and(|n| n == name) {
+            return Some(path);
+        }
+    }
+    None
+}
+
+// ---- 1: accept ----
+
+#[test]
+fn accept_commits_the_row_and_exports_the_tsv() {
+    let fx = fixture();
+    let mut store = store_with(&[unit_of("608", UnitKind::Bug, 0)]);
+    let fixer = FakeAdapter::new(vec![good_step("608")]);
+    assert_eq!(fix(&fx, &mut store, &fixer, "608"), FixOutcome::InQa);
+    let head = git(&fx.worktree("608"), &["rev-parse", "HEAD"]);
+
+    let reviewer = FakeAdapter::new(vec![review_step(answer("ACCEPT", json!([]), json!({})))]);
+    let out = review(&fx, &mut store, &reviewer, "608");
+    assert_eq!(out, ReviewOutcome::Accepted { verdict: Verdict::Accept });
+
+    let u = store.get_unit("608").unwrap().unwrap();
+    assert_eq!(u.status, UnitStatus::Accepted);
+    assert_eq!(u.status_reason, "ACCEPT");
+    assert_eq!(u.data["reviewer_lane"], "review-1");
+
+    let rows = store.accepted_rows().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].unit, "608");
+    assert_eq!(rows[0].head, head);
+    assert_eq!(rows[0].reviewer, "claude-r");
+
+    let reviews: i64 = store
+        .conn()
+        .query_row("SELECT COUNT(*) FROM reviews WHERE unit='608'", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(reviews, 1);
+
+    let tsv = fs::read_to_string(fx.exports("ACCEPTED.tsv")).unwrap();
+    assert_eq!(tsv.lines().count(), 1);
+    assert!(tsv.starts_with("608\tbugs/kads-608\t"), "{tsv}");
+    assert!(tsv.contains("\tACCEPT\t"), "{tsv}");
+
+    let verdicts = store
+        .events(&EventFilter { kind: Some(EventKind::Verdict), unit: Some("608".into()), ..Default::default() })
+        .unwrap();
+    assert_eq!(verdicts.len(), 1, "one verdict event per decision");
+}
+
+// ---- 2: rework with evidence ----
+
+#[test]
+fn rework_with_evidence_goes_back_to_the_same_lane() {
+    let fx = fixture();
+    let mut store = store_with(&[unit_of("608", UnitKind::Bug, 0)]);
+    let fixer = FakeAdapter::new(vec![good_step("608")]);
+    assert_eq!(fix(&fx, &mut store, &fixer, "608"), FixOutcome::InQa);
+
+    let reviewer = FakeAdapter::new(vec![review_step(answer(
+        "REWORK",
+        entry("not-fixed", "src/lib.txt still reads fixed", "src/lib.txt:1"),
+        json!({}),
+    ))]);
+    assert_eq!(review(&fx, &mut store, &reviewer, "608"), ReviewOutcome::Rework { round: 2 });
+
+    let u = store.get_unit("608").unwrap().unwrap();
+    assert_eq!(u.status, UnitStatus::Rework);
+    assert_eq!(u.round, 2);
+    assert_eq!(u.lane.as_deref(), Some("fix-1"), "the fix lane keeps the unit");
+    let notes = u.data["notes"].as_str().unwrap();
+    assert!(notes.contains("src/lib.txt:1"), "{notes}");
+    assert!(notes.contains("[not-fixed]"), "{notes}");
+    assert!(notes.contains("change the value in src/lib.txt"), "{notes}");
+    assert!(store.accepted_rows().unwrap().is_empty());
+    assert!(!fx.exports("ACCEPTED.tsv").exists());
+}
+
+// ---- 3: unfounded rejection, asked again, then accepted as a note ----
+
+#[test]
+fn unfounded_rejection_is_asked_again_then_accepted_as_a_note() {
+    let fx = fixture();
+    let mut store = store_with(&[unit_of("608", UnitKind::Bug, 0)]);
+    let fixer = FakeAdapter::new(vec![good_step("608")]);
+    assert_eq!(fix(&fx, &mut store, &fixer, "608"), FixOutcome::InQa);
+
+    let vague = answer("REWORK", entry("not-fixed", "might be wrong", "might be wrong"), json!({}));
+    let reviewer = FakeAdapter::new(vec![review_step(vague.clone()), review_step(vague)]);
+
+    let first = review(&fx, &mut store, &reviewer, "608");
+    assert!(matches!(first, ReviewOutcome::Retry { .. }), "{first:?}");
+    let u = store.get_unit("608").unwrap().unwrap();
+    assert_eq!(u.status, UnitStatus::InQa);
+    assert_eq!(u.data["review_attempts"]["unfounded_seen"], true);
+    assert!(u.data["last_review_text"].as_str().unwrap().contains("might be wrong"));
+
+    let second = review(&fx, &mut store, &reviewer, "608");
+    assert_eq!(second, ReviewOutcome::Accepted { verdict: Verdict::AcceptNote });
+
+    // The second brief quotes the first answer and asks for evidence.
+    let brief = fs::read_to_string(fx.dir.path().join("runs/608.review.r1.2/brief.md")).unwrap();
+    assert!(brief.contains("had no valid evidence"), "{brief}");
+    assert!(brief.contains("might be wrong"), "{brief}");
+
+    let rejections = fs::read_to_string(fx.exports("REJECTIONS.jsonl")).unwrap();
+    assert_eq!(rejections.lines().count(), 1, "{rejections}");
+    let line: Value = serde_json::from_str(rejections.lines().next().unwrap()).unwrap();
+    assert_eq!(line["unfounded"], true);
+    assert_eq!(line["unit"], "608");
+
+    let u = store.get_unit("608").unwrap().unwrap();
+    assert_eq!(u.status, UnitStatus::Accepted);
+    assert_eq!(store.accepted_rows().unwrap()[0].verdict, Verdict::AcceptNote);
+}
+
+// ---- 4: two unusable answers ----
+
+#[test]
+fn two_unparseable_reviews_escalate_as_qa_error() {
+    let fx = fixture();
+    let mut store = store_with(&[unit_of("608", UnitKind::Bug, 0)]);
+    let fixer = FakeAdapter::new(vec![good_step("608")]);
+    assert_eq!(fix(&fx, &mut store, &fixer, "608"), FixOutcome::InQa);
+
+    let reviewer = FakeAdapter::new(vec![
+        review_step("no verdict anywhere".to_string()),
+        review_step("still no verdict".to_string()),
+    ]);
+    assert!(matches!(review(&fx, &mut store, &reviewer, "608"), ReviewOutcome::Retry { .. }));
+    assert_eq!(
+        review(&fx, &mut store, &reviewer, "608"),
+        ReviewOutcome::Escalated { to: "bug".to_string() }
+    );
+
+    let u = store.get_unit("608").unwrap().unwrap();
+    assert_eq!(u.status, UnitStatus::Queued);
+    assert_eq!(u.tier.as_deref(), Some("bug"));
+    assert!(u.data["notes"].as_str().unwrap().contains("two unusable reviews"));
+}
+
+// ---- 5: a limited review does not count ----
+
+#[test]
+fn limited_review_is_cancelled_and_not_counted() {
+    let fx = fixture();
+    let mut store = store_with(&[unit_of("608", UnitKind::Bug, 0)]);
+    let fixer = FakeAdapter::new(vec![good_step("608")]);
+    assert_eq!(fix(&fx, &mut store, &fixer, "608"), FixOutcome::InQa);
+    let before = ledger::counts(&store, "608").unwrap();
+
+    let reviewer = FakeAdapter::new(vec![FakeStep {
+        outcome: Some("limit".to_string()),
+        until: Some(t0() + chrono::Duration::hours(1)),
+        ..Default::default()
+    }]);
+    assert_eq!(review(&fx, &mut store, &reviewer, "608"), ReviewOutcome::Cancelled);
+
+    let u = store.get_unit("608").unwrap().unwrap();
+    assert_eq!(u.status, UnitStatus::InQa);
+    assert_eq!(u.lane.as_deref(), Some("fix-1"));
+    assert!(u.data.get("review_attempts").is_none(), "a cancelled review leaves no attempt record");
+    assert_eq!(ledger::counts(&store, "608").unwrap(), before, "no counted event was added");
+    assert!(store.rests().unwrap().iter().any(|r| r.target == "claude-r"), "the reviewer model rests");
+}
+
+// ---- 6: small fixes ----
+
+#[test]
+fn accept_fixed_within_limits_is_kept_and_moves_the_head() {
+    let fx = fixture();
+    let mut store = store_with(&[unit_of("608", UnitKind::Bug, 0)]);
+    let fixer = FakeAdapter::new(vec![good_step("608")]);
+    assert_eq!(fix(&fx, &mut store, &fixer, "608"), FixOutcome::InQa);
+
+    let reviewer = FakeAdapter::new(vec![FakeStep {
+        files: vec![("src/lib.txt".to_string(), "fixed!\n".to_string())],
+        commit_message: Some("review: punctuation".to_string()),
+        report: Some(answer("ACCEPT-FIXED", json!([]), json!({"fix_summary": "added punctuation"}))),
+        ..Default::default()
+    }]);
+    let out = review(&fx, &mut store, &reviewer, "608");
+    assert_eq!(out, ReviewOutcome::Accepted { verdict: Verdict::AcceptFixed });
+
+    let wt = fx.worktree("608");
+    let new_head = git(&wt, &["rev-parse", "HEAD"]);
+    let u = store.get_unit("608").unwrap().unwrap();
+    assert_eq!(u.data["head_after"], json!(new_head));
+    assert_eq!(store.accepted_rows().unwrap()[0].head, new_head);
+    assert_eq!(git(&fx.repo, &["rev-parse", "bugs/kads-608"]), new_head);
+    assert_eq!(fs::read_to_string(wt.join("src/lib.txt")).unwrap(), "fixed!\n");
+}
+
+#[test]
+fn accept_fixed_that_removes_an_assertion_is_dropped_and_reworked() {
+    let fx = fixture();
+    let mut store = store_with(&[unit_of("608", UnitKind::Bug, 0)]);
+    // The fixer's test has an assertion-like comment line, which the reviewer will remove.
+    let fixer = FakeAdapter::new(vec![FakeStep {
+        files: vec![
+            ("src/lib.txt".to_string(), "fixed\n".to_string()),
+            ("tests/t.sh".to_string(), "# assert: src/lib.txt reads fixed\ngrep -q fixed src/lib.txt\n".to_string()),
+            ("reports/cluster-608.md".to_string(), REPORT_FIXED.to_string()),
+        ],
+        commit_message: Some("fix lib.txt".to_string()),
+        ..Default::default()
+    }]);
+    assert_eq!(fix(&fx, &mut store, &fixer, "608"), FixOutcome::InQa);
+    let head_after = git(&fx.worktree("608"), &["rev-parse", "HEAD"]);
+
+    let reviewer = FakeAdapter::new(vec![FakeStep {
+        files: vec![("tests/t.sh".to_string(), "grep -q fixed src/lib.txt\n".to_string())],
+        commit_message: Some("review: drop the comment".to_string()),
+        report: Some(answer("ACCEPT-FIXED", json!([]), json!({"fix_summary": "removed a comment"}))),
+        ..Default::default()
+    }]);
+    let out = review(&fx, &mut store, &reviewer, "608");
+    assert_eq!(out, ReviewOutcome::Rework { round: 2 });
+
+    let wt = fx.worktree("608");
+    assert_eq!(git(&wt, &["rev-parse", "HEAD"]), head_after, "the reviewer's commit is dropped");
+    let u = store.get_unit("608").unwrap().unwrap();
+    assert_eq!(u.status, UnitStatus::Rework);
+    assert_eq!(u.data["head_after"], json!(head_after));
+    let notes = u.data["notes"].as_str().unwrap();
+    assert!(notes.contains("reviewer fix dropped: weakening found"), "{notes}");
+    assert!(notes.contains("fix summary: removed a comment"), "{notes}");
+    assert!(store.accepted_rows().unwrap().is_empty());
+
+    let patch = find_file(&fx.dir.path().join("runs"), "dropped-fix.patch").expect("dropped-fix.patch saved");
+    let text = fs::read_to_string(patch).unwrap();
+    assert!(text.contains("# assert"), "{text}");
+    assert!(fx.exports("REJECTIONS.jsonl").exists(), "the dropped fix is an evidenced rejection");
+}
+
+#[test]
+fn a_commit_without_accept_fixed_is_dropped_and_the_answer_is_unusable() {
+    let fx = fixture();
+    let mut store = store_with(&[unit_of("608", UnitKind::Bug, 0)]);
+    let fixer = FakeAdapter::new(vec![good_step("608")]);
+    assert_eq!(fix(&fx, &mut store, &fixer, "608"), FixOutcome::InQa);
+    let head_after = git(&fx.worktree("608"), &["rev-parse", "HEAD"]);
+
+    let reviewer = FakeAdapter::new(vec![FakeStep {
+        files: vec![("src/lib.txt".to_string(), "fixed!\n".to_string())],
+        commit_message: Some("stray".to_string()),
+        report: Some(answer("ACCEPT", json!([]), json!({}))),
+        ..Default::default()
+    }]);
+    assert!(matches!(review(&fx, &mut store, &reviewer, "608"), ReviewOutcome::Retry { .. }));
+    assert_eq!(git(&fx.worktree("608"), &["rev-parse", "HEAD"]), head_after);
+    assert_eq!(store.get_unit("608").unwrap().unwrap().status, UnitStatus::InQa);
+}
+
+// ---- 7: features: code stage, then feature stage ----
+
+#[test]
+fn feature_passes_two_independent_reviews() {
+    let fx = fixture();
+    let mut store = store_with(&[unit_of("700", UnitKind::Feature, 0)]);
+    let feature_report = "IMPLEMENTED\n\n## Self-check\n\nRan `sh tests/t.sh`: rc 0.\n";
+    let fixer = FakeAdapter::new(vec![FakeStep {
+        files: vec![
+            ("src/lib.txt".to_string(), "fixed\n".to_string()),
+            ("tests/t.sh".to_string(), "grep -q fixed src/lib.txt\n".to_string()),
+            ("reports/cluster-700.md".to_string(), feature_report.to_string()),
+        ],
+        commit_message: Some("feature 700".to_string()),
+        ..Default::default()
+    }]);
+    assert_eq!(fix(&fx, &mut store, &fixer, "700"), FixOutcome::InQa);
+
+    let reviewer = FakeAdapter::new(vec![
+        review_step(answer("ACCEPT", json!([]), json!({}))),
+        review_step(answer("ACCEPT", json!([]), json!({}))),
+    ]);
+    assert_eq!(review(&fx, &mut store, &reviewer, "700"), ReviewOutcome::FeatureStage);
+    let u = store.get_unit("700").unwrap().unwrap();
+    assert_eq!(u.status, UnitStatus::FeatureVerify);
+    assert_eq!(u.data["qa_stage"], "feature");
+    assert!(store.accepted_rows().unwrap().is_empty(), "nothing is accepted after the code stage");
+
+    assert_eq!(
+        review(&fx, &mut store, &reviewer, "700"),
+        ReviewOutcome::Accepted { verdict: Verdict::Accept }
+    );
+    let rows = store.accepted_rows().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].kind, UnitKind::Feature);
+    // Both stages are in the unit's review history; the reviews table holds the accepting one.
+    let stages: Vec<String> = store.get_unit("700").unwrap().unwrap().data["reviews"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["stage"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(stages, vec!["code", "feature"]);
+    let table_stage: String = store
+        .conn()
+        .query_row("SELECT stage FROM reviews WHERE unit='700'", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(table_stage, "feature");
+    assert!(fx.exports("FEATURES-ACCEPTED.tsv").exists());
+    assert!(!fx.exports("ACCEPTED.tsv").exists());
+}
+
+// ---- 8: CONFIRM is not a verdict for a fix ----
+
+#[test]
+fn confirm_on_a_fix_review_is_unusable() {
+    let fx = fixture();
+    let mut store = store_with(&[unit_of("608", UnitKind::Bug, 0)]);
+    let fixer = FakeAdapter::new(vec![good_step("608")]);
+    assert_eq!(fix(&fx, &mut store, &fixer, "608"), FixOutcome::InQa);
+
+    let reviewer = FakeAdapter::new(vec![review_step(answer("CONFIRM", json!([]), json!({})))]);
+    assert!(matches!(review(&fx, &mut store, &reviewer, "608"), ReviewOutcome::Retry { .. }));
+    assert_eq!(store.get_unit("608").unwrap().unwrap().status, UnitStatus::InQa);
+    assert!(store.accepted_rows().unwrap().is_empty());
+}
+
+#[test]
+fn a_unit_not_in_qa_is_not_reviewed() {
+    let fx = fixture();
+    let mut store = store_with(&[unit_of("608", UnitKind::Bug, 0)]);
+    let reviewer = FakeAdapter::new(vec![]);
+    assert_eq!(review(&fx, &mut store, &reviewer, "608"), ReviewOutcome::NotAvailable);
+    assert!(reviewer.calls().is_empty());
+}
+
+#[test]
+fn the_brief_names_the_range_and_the_verdict_menu() {
+    let fx = fixture();
+    let mut store = store_with(&[unit_of("608", UnitKind::Bug, 0)]);
+    let fixer = FakeAdapter::new(vec![good_step("608")]);
+    assert_eq!(fix(&fx, &mut store, &fixer, "608"), FixOutcome::InQa);
+    let reviewer = FakeAdapter::new(vec![review_step(answer("ACCEPT", json!([]), json!({})))]);
+    assert_eq!(review(&fx, &mut store, &reviewer, "608"), ReviewOutcome::Accepted { verdict: Verdict::Accept });
+
+    let brief = fs::read_to_string(fx.dir.path().join("runs/608.review.r1/brief.md")).unwrap();
+    assert!(brief.contains("You did not write this code. Verify, do not trust."), "{brief}");
+    assert!(brief.contains("main.."), "the range base is the fix base: {brief}");
+    assert!(brief.contains("ACCEPT-FIXED"), "small fixes are enabled by default: {brief}");
+    assert!(brief.contains("\"blocking\""), "the answer format is in the brief: {brief}");
+    assert!(!brief.contains("reviewed the whole range"), "the fixer's report is not in the brief");
+}
+
+#[test]
+fn pipeline_child_follows_fix_to_review_and_accept_to_integrate() {
+    // D-51: fix:waiting -> (run_fix) review:waiting -> (review accept) integrate:waiting.
+    use kads_core::model::StepState;
+    let fx = fixture();
+    let mut child = unit_of("608", UnitKind::Bug, 0);
+    child.pipeline = Some("classic".to_string());
+    child.step = Some("fix".to_string());
+    child.state = Some(StepState::Waiting);
+    let mut store = store_with(&[child]);
+    let fixer = FakeAdapter::new(vec![good_step("608")]);
+    assert_eq!(fix(&fx, &mut store, &fixer, "608"), FixOutcome::InQa);
+    let mid = store.get_unit("608").unwrap().unwrap();
+    assert_eq!((mid.step.as_deref(), mid.state), (Some("review"), Some(StepState::Waiting)));
+
+    let reviewer = FakeAdapter::new(vec![review_step(answer("ACCEPT", json!([]), json!({})))]);
+    let out = review(&fx, &mut store, &reviewer, "608");
+    assert_eq!(out, ReviewOutcome::Accepted { verdict: Verdict::Accept });
+    let u = store.get_unit("608").unwrap().unwrap();
+    assert_eq!(u.status, UnitStatus::Accepted);
+    assert_eq!((u.step.as_deref(), u.state), (Some("integrate"), Some(StepState::Waiting)));
+}

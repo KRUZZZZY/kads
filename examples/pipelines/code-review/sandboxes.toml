@@ -1,0 +1,31 @@
+# sandboxes.toml: where a session may read and write, and what it may reach over the network.
+# Agents name a profile with `sandbox = "<name>"`.
+# The backend "bwrap" is implemented (D-41, D-42). Without fs.read the whole filesystem is bound
+# read-only; the fs.write paths are the only read-write binds.
+
+[[sandbox]]
+# A worktree the session may write, created fresh for each unit by KADS and removed afterwards.
+name = "worktree-rw"
+# Isolation backend: bwrap | landlock | haiku-exec | none.
+backend = "bwrap"
+# Fresh worktree from the unit's base, on the unit's branch.
+worktree = { mode = "fresh", from = "unit-base", branch = "{unit.branch}" }
+# Paths the session may read.
+fs.read = ["/usr", "{repo.root}/.git/objects", "{instance}/prompts"]
+# Paths the session may write: its worktree, its run directory and a temp directory.
+fs.write = ["{worktree}", "{run_dir}", "{tmp}"]
+# No network.
+net = "deny"
+# Environment variables passed through, and the account's login directory mounted read-only.
+env = { allow = ["PATH", "HOME", "LANG", "KADS_SESSION"], from_account = true }
+# Resource limits for one session.
+limits = { cpu_s = 7200, mem_gb = 6, procs = 512, disk_gb = 40, wall = "90m" }
+
+[[sandbox]]
+# Read-only: a detached worktree of the integration tip. The session writes only its run directory.
+name = "read-only-scan"
+backend = "bwrap"
+worktree = { mode = "detached", from = "integration-tip", readonly = true }
+fs.write = ["{run_dir}", "{tmp}"]
+# Loopback only, so local tools answer and nothing leaves the machine.
+net = "loopback"

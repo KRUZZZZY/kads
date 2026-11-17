@@ -1,0 +1,16 @@
+# LEGACY PROMPT patrol.bug-urgency-pairwise-eval (verbatim copy) - EVAL ONLY, never run in production
+# source: patrol/bug_urgency_eval.py:34-39 (PQ), then patrol/bug_urgency_eval.py:176-177 (the choice question wrapper with criteria A/B); the same request is built again at patrol/bug_urgency_sort_eval.py:39-40 using E.PQ (duplicate)
+# builder: pair_p(i, j) in bug_urgency_eval.main() (patrol/bug_urgency_eval.py:172-179) and Pairwise.p_first (patrol/bug_urgency_sort_eval.py:34-43)
+# dynamic inputs (python names, as they appear as {placeholders} in the body): state {bug_a: U.text(i), bug_b: U.text(j)}; no placeholders in the text
+# output goes to: answers['u']['probabilities']['A'] = P(bug_a more urgent); only used for the held-out evaluation (pair accuracy), the chosen production method is DIRECT scoring (patrol.bug-urgency)
+# receiver: local Clef (clef-flash, /v1/systemone)
+# composition: PQ is the instructions; criteria A='bug_a is more urgent to fix', B='bug_b is more urgent to fix'
+# ---- verbatim body follows ----
+PQ = ("Two bug reports for a large C++20/Qt digital audio workstation follow. Which bug is MORE URGENT to fix, judged as "
+      "user impact x likelihood x reach? Crashes, loss or corruption of the user's project or files, and realtime "
+      "audio-thread violations (locks, allocation, data races, use-after-free in audio processing) that normal use can "
+      "hit are the most urgent; then a broken commonly used feature; then edge cases needing unusual input or state and "
+      "hardening against malformed files; cosmetic issues, tests, vendored third-party code and internal cleanups are "
+      "the least urgent.")
+                v = C.post({"bug_a": U.text(i), "bug_b": U.text(j)}, {"u": {"type": "choice", "instructions": PQ,
+                           "criteria": {"A": "bug_a is more urgent to fix", "B": "bug_b is more urgent to fix"}}})["u"]["probabilities"]["A"]

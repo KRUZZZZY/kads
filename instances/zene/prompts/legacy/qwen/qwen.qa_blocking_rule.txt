@@ -1,0 +1,24 @@
+# LEGACY PROMPT qwen.qa_blocking_rule (verbatim copy)
+# source: qwen/qwenfix.py:2412-2427
+# builder: blocking_rule(rec) qwen/qwenfix.py:2412-2427 (with BLOCKING qwen/qwenfix.py:2393-2406 interpolated as {cats})
+# dynamic inputs (python names, as they appear as {placeholders} in the body): cats, again (prev.get('verdict'), prev.get('summary'))
+# output goes to: the reviewer's reply; its 'blocking' entries are checked by founded_rejection() qwen/qwenfix.py:2430 (known category + stated failure + evidence matching EVIDENCE_RE qwen/qwenfix.py:2407 = file:line or EXIT/exit/rc/ctest followed by a number); an unevidenced REWORK/REJECT/DISPUTE is sent back once, then accepted with notes (qwen/qwenfix.py:2995-3002)
+# receiver: Luna reviewer (codex exec -m gpt-6-luna via light_cmd) or Haiku 5.5 second reviewer (haiku-exec), qwen/qwenfix.py:2907-2914; the same text for both; also Qwen reviewer
+# composition: returned by blocking_rule(rec); {cats} is one '  - category: description' line per BLOCKING entry (see qwen.qa_blocking_categories); {again} is '' unless rec['qa_unfounded'] is set
+# ---- verbatim body follows ----
+def blocking_rule(rec):
+    cats = "".join(f"  - {k}: {v}\n" for k, v in BLOCKING.items())
+    again = ""
+    prev = rec.get("qa_unfounded")
+    if prev:
+        again = (f"YOUR PREVIOUS REVIEW OF THIS SAME ATTEMPT answered {prev.get('verdict')} without one evidenced failure in these "
+                 f"categories (it said: {str(prev.get('summary', ''))[:400]}). Name the failure with evidence, or accept. "
+                 f"If you again name none, the work is accepted with your notes.\n")
+    return f"""REJECTIONS (owner rule: work goes back only when it actually fails; every reason must be visible and matter).
+REWORK, REJECT or DISPUTE only for a concrete failure in one of these categories, each shown by evidence - a command with
+its exit code and the failing output, or file:line where the failure is:
+{cats}Anything else - style, naming, report wording, a concern you could not demonstrate, a "might" with no reachable case -
+is not a failure: put it under "notes" and ACCEPT-NOTE. Put each blocking failure in "blocking" (one entry each); the
+loop checks every entry and passes only those to the builder, so rework_instructions must address exactly them. A
+rejection with no valid entry is sent back to you once; if it still names none, the work is accepted with your notes.
+{again}"""

@@ -1,0 +1,328 @@
+{
+  "at": "2026-11-16T17:42:20Z",
+  "results": [
+    {
+      "lane": "sonnet-1",
+      "gate": "enabled",
+      "passed": false,
+      "reason": "lane is disabled",
+      "until": null,
+      "evidence": {
+        "enabled": false
+      },
+      "fix_hint": "lanes.toml: lane 'sonnet-1' enabled = true",
+      "unit": null,
+      "account": null
+    },
+    {
+      "lane": "opus-1",
+      "gate": "enabled",
+      "passed": false,
+      "reason": "lane is disabled",
+      "until": null,
+      "evidence": {
+        "enabled": false
+      },
+      "fix_hint": "lanes.toml: lane 'opus-1' enabled = true",
+      "unit": null,
+      "account": null
+    },
+    {
+      "lane": "haiku-bugs",
+      "gate": "enabled",
+      "passed": false,
+      "reason": "lane is disabled",
+      "until": null,
+      "evidence": {
+        "enabled": false
+      },
+      "fix_hint": "lanes.toml: lane 'haiku-bugs' enabled = true",
+      "unit": null,
+      "account": null
+    },
+    {
+      "lane": "sonnet-2",
+      "gate": "enabled",
+      "passed": false,
+      "reason": "lane is disabled",
+      "until": null,
+      "evidence": {
+        "enabled": false
+      },
+      "fix_hint": "lanes.toml: lane 'sonnet-2' enabled = true",
+      "unit": null,
+      "account": null
+    },
+    {
+      "lane": "haiku-bugs-2",
+      "gate": "enabled",
+      "passed": false,
+      "reason": "lane is disabled",
+      "until": null,
+      "evidence": {
+        "enabled": false
+      },
+      "fix_hint": "lanes.toml: lane 'haiku-bugs-2' enabled = true",
+      "unit": null,
+      "account": null
+    },
+    {
+      "lane": "urgent-1",
+      "gate": "enabled",
+      "passed": false,
+      "reason": "lane is disabled",
+      "until": null,
+      "evidence": {
+        "enabled": false
+      },
+      "fix_hint": "lanes.toml: lane 'urgent-1' enabled = true",
+      "unit": null,
+      "account": null
+    },
+    {
+      "lane": "urgent-2",
+      "gate": "enabled",
+      "passed": false,
+      "reason": "lane is disabled",
+      "until": null,
+      "evidence": {
+        "enabled": false
+      },
+      "fix_hint": "lanes.toml: lane 'urgent-2' enabled = true",
+      "unit": null,
+      "account": null
+    },
+    {
+      "lane": "haiku-urgent",
+      "gate": "enabled",
+      "passed": false,
+      "reason": "lane is disabled",
+      "until": null,
+      "evidence": {
+        "enabled": false
+      },
+      "fix_hint": "lanes.toml: lane 'haiku-urgent' enabled = true",
+      "unit": null,
+      "account": null
+    },
+    {
+      "lane": "sonnet-urgent",
+      "gate": "enabled",
+      "passed": false,
+      "reason": "lane is disabled",
+      "until": null,
+      "evidence": {
+        "enabled": false
+      },
+      "fix_hint": "lanes.toml: lane 'sonnet-urgent' enabled = true",
+      "unit": null,
+      "account": null
+    },
+    {
+      "lane": "opus-2",
+      "gate": "enabled",
+      "passed": false,
+      "reason": "lane is disabled",
+      "until": null,
+      "evidence": {
+        "enabled": false
+      },
+      "fix_hint": "lanes.toml: lane 'opus-2' enabled = true",
+      "unit": null,
+      "account": null
+    },
+    {
+      "lane": "sonnet-escalated",
+      "gate": "enabled",
+      "passed": false,
+      "reason": "lane is disabled",
+      "until": null,
+      "evidence": {
+        "enabled": false
+      },
+      "fix_hint": "lanes.toml: lane 'sonnet-escalated' enabled = true",
+      "unit": null,
+      "account": null
+    },
+    {
+      "lane": "duet-features",
+      "gate": "account_brake",
+      "passed": false,
+      "reason": "account work five_hour at 46% >= brake 40% until 11-16 21:00 UTC",
+      "until": "2026-11-16T21:00:00.259Z",
+      "evidence": {
+        "account": "work",
+        "admit": {
+          "Brake": {
+            "window": "five_hour",
+            "used_pct": 46.0,
+            "brake_pct": 40.0,
+            "until": "2026-11-16T21:00:00.259Z"
+          }
+        },
+        "urgent": false
+      },
+      "fix_hint": "accounts.toml brake_five_hour_pct / quotas.toml [[window]] brake_pct",
+      "unit": null,
+      "account": null
+    },
+    {
+      "lane": "duet-bugs",
+      "gate": "enabled",
+      "passed": false,
+      "reason": "lane is disabled",
+      "until": null,
+      "evidence": {
+        "enabled": false
+      },
+      "fix_hint": "lanes.toml: lane 'duet-bugs' enabled = true",
+      "unit": null,
+      "account": null
+    },
+    {
+      "lane": "duet-opus-deepseek",
+      "gate": "account_brake",
+      "passed": false,
+      "reason": "account work five_hour at 46% >= brake 40% until 11-16 21:00 UTC",
+      "until": "2026-11-16T21:00:00.259Z",
+      "evidence": {
+        "account": "work",
+        "admit": {
+          "Brake": {
+            "window": "five_hour",
+            "used_pct": 46.0,
+            "brake_pct": 40.0,
+            "until": "2026-11-16T21:00:00.259Z"
+          }
+        },
+        "urgent": false
+      },
+      "fix_hint": "accounts.toml brake_five_hour_pct / quotas.toml [[window]] brake_pct",
+      "unit": null,
+      "account": null
+    },
+    {
+      "lane": "duet-deepseek-haiku",
+      "gate": "account_brake",
+      "passed": false,
+      "reason": "account work five_hour at 46% >= brake 40% until 11-16 21:00 UTC",
+      "until": "2026-11-16T21:00:00.259Z",
+      "evidence": {
+        "account": "work",
+        "admit": {
+          "Brake": {
+            "window": "five_hour",
+            "used_pct": 46.0,
+            "brake_pct": 40.0,
+            "until": "2026-11-16T21:00:00.259Z"
+          }
+        },
+        "urgent": false
+      },
+      "fix_hint": "accounts.toml brake_five_hour_pct / quotas.toml [[window]] brake_pct",
+      "unit": null,
+      "account": null
+    },
+    {
+      "lane": "duet-sonnet-deepseek",
+      "gate": "account_brake",
+      "passed": false,
+      "reason": "account work five_hour at 46% >= brake 40% until 11-16 21:00 UTC",
+      "until": "2026-11-16T21:00:00.259Z",
+      "evidence": {
+        "account": "work",
+        "admit": {
+          "Brake": {
+            "window": "five_hour",
+            "used_pct": 46.0,
+            "brake_pct": 40.0,
+            "until": "2026-11-16T21:00:00.259Z"
+          }
+        },
+        "urgent": false
+      },
+      "fix_hint": "accounts.toml brake_five_hour_pct / quotas.toml [[window]] brake_pct",
+      "unit": null,
+      "account": null
+    },
+    {
+      "lane": "duet-sonnet-haiku",
+      "gate": "account_brake",
+      "passed": false,
+      "reason": "account work five_hour at 46% >= brake 40% until 11-16 21:00 UTC",
+      "until": "2026-11-16T21:00:00.259Z",
+      "evidence": {
+        "account": "work",
+        "admit": {
+          "Brake": {
+            "window": "five_hour",
+            "used_pct": 46.0,
+            "brake_pct": 40.0,
+            "until": "2026-11-16T21:00:00.259Z"
+          }
+        },
+        "urgent": false
+      },
+      "fix_hint": "accounts.toml brake_five_hour_pct / quotas.toml [[window]] brake_pct",
+      "unit": null,
+      "account": null
+    },
+    {
+      "lane": "duet-hard",
+      "gate": "enabled",
+      "passed": false,
+      "reason": "lane is disabled",
+      "until": null,
+      "evidence": {
+        "enabled": false
+      },
+      "fix_hint": "lanes.toml: lane 'duet-hard' enabled = true",
+      "unit": null,
+      "account": null
+    },
+    {
+      "lane": "duet-opus-terra",
+      "gate": "enabled",
+      "passed": false,
+      "reason": "lane is disabled",
+      "until": null,
+      "evidence": {
+        "enabled": false
+      },
+      "fix_hint": "lanes.toml: lane 'duet-opus-terra' enabled = true",
+      "unit": null,
+      "account": null
+    },
+    {
+      "lane": "duet-work-deepseek-free",
+      "gate": "enabled",
+      "passed": false,
+      "reason": "lane is disabled",
+      "until": null,
+      "evidence": {
+        "enabled": false
+      },
+      "fix_hint": "lanes.toml: lane 'duet-work-deepseek-free' enabled = true",
+      "unit": null,
+      "account": null
+    },
+    {
+      "lane": "luna-qa",
+      "gate": "queue_has_work_for_tiers",
+      "passed": false,
+      "reason": "review queue has 0 units awaiting review, 0 match kind any",
+      "until": null,
+      "evidence": {
+        "ready": 0,
+        "kind_ok": 0,
+        "same_family": 0,
+        "filtered_by_policy": 0,
+        "claimed": 0
+      },
+      "fix_hint": "lanes.toml: lane 'luna-qa' kind",
+      "unit": null,
+      "account": null
+    }
+  ],
+  "starts": []
+}

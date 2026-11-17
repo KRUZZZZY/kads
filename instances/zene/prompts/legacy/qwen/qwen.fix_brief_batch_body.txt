@@ -1,0 +1,15 @@
+# LEGACY PROMPT qwen.fix_brief_batch_body (verbatim copy)
+# source: qwenfix.py:1421-1427
+# builder: fix_brief() batch body (qwenfix.py:1421-1427): f-string plus one json block per companion bug
+# dynamic inputs (python names, as they appear as {placeholders} in the body): REPORT_DIR, s, ids, ', '.join(ids), b[cluster] and json.dumps(b, ensure_ascii=False, indent=1) of the whole companion item
+# output goes to: per-bug lines '<cluster>: <VERDICT>' in the cluster report, parsed by BATCH_VERDICT (batch_verdicts(), qwenfix.py:551)
+# receiver: fix-loop builder session (Qwen via mcode, OpenCode free models, Claude lane via haiku-exec, or Luna), one fresh session per fix round (bug batch units)
+# composition: {batch_head}+this; after the f-string the Python appends, per companion b, '\n### Also in this batch: <cluster>\n```json\n<json of b>\n```\n'. Inlined as {batch_text} of qwen.fix_brief
+# ---- verbatim body follows ----
+        batch_text = (head + f"""Fix every bug below in this one tree and build (the first is "The finding" further down). Treat each on its own:
+its own decision (REAL / ALREADY-FIXED / FALSE-POSITIVE), its own regression test that FAILS without its fix, its own
+RED/GREEN proof (step 4b, per bug). One commit per bug is best; name the cluster in each commit message.
+In {REPORT_DIR}/cluster-{s}.md put ONE LINE PER BUG, exactly `<cluster>: <VERDICT>` (VERDICT = FIXED / ALREADY-FIXED /
+FALSE-POSITIVE / NEEDS-CONTEXT / BLOCKED) for {', '.join(ids)}, each followed by its evidence and commands. A bug
+you cannot finish is NEEDS-CONTEXT or BLOCKED - it goes back to the queue without holding up the others.
+""" + "".join(f"\n### Also in this batch: {b['cluster']}\n```json\n{json.dumps(b, ensure_ascii=False, indent=1)}\n```\n" for b in batch))

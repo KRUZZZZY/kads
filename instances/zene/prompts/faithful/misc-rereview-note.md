@@ -1,0 +1,3 @@
+{# PORT misc.rereview-note from prompts/legacy/misc/rereview-note.txt #}
+{# PORT-GAP: one-off owner tool (rereview.py, dated 2026-10-20) that sends an already-reviewed bug branch back to Luna for a whole-branch review. The text is stored in the review record and shown in the reviewer's brief by qwenfix.rereview_note(). The optional "--note" text maps to unit.data.rereview_note, guarded. Python's date prefix and wording are kept as written. #}
+2026-10-20: re-review of the whole branch after the review-brief fixes (gates red on purpose, report-only problems, no native macOS/Windows runs, the whole branch is reviewed rather than one round){% if unit.data.rereview_note is defined %}. {{ unit.data.rereview_note }}{% endif %}

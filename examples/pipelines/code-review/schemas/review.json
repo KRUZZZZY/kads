@@ -1,0 +1,36 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Review verdict",
+  "description": "The reviewer's verdict on a fix. Blocking entries need evidence to count.",
+  "type": "object",
+  "required": ["outcome", "summary", "blocking"],
+  "additionalProperties": false,
+  "properties": {
+    "outcome": {
+      "enum": ["accept", "reject", "unclear"],
+      "description": "accept: the fix is right. reject: send it back with blocking entries. unclear: a person decides."
+    },
+    "summary": {"type": "string"},
+    "blocking": {
+      "type": "array",
+      "description": "Reasons for a reject. Empty when accepting.",
+      "items": {
+        "type": "object",
+        "required": ["category", "what", "evidence"],
+        "additionalProperties": false,
+        "properties": {
+          "category": {
+            "enum": [
+              "not-fixed", "regression", "crash-or-data-loss", "realtime", "ci-compile",
+              "test-proves-nothing", "weakened-check", "new-gate-item", "missing-path",
+              "out-of-scope", "bug-exists", "wrong-approach"
+            ]
+          },
+          "what": {"type": "string"},
+          "evidence": {"type": "string", "description": "file:line or an exit code, e.g. src/a.rs:42 or exit 1."}
+        }
+      }
+    },
+    "notes": {"type": "string"}
+  }
+}

@@ -1,0 +1,85 @@
+{
+ "cluster": "Q050-014",
+ "round": 3,
+ "title": "Document supported plug-in formats and caveats",
+ "tier": "feature:muse",
+ "lane_tree": "/home/kruzzzzy/Documents/AI_KOS_PROJECT/projects/zene-studio-program/zene-cachyos",
+ "started": "2026-10-16T10:20:40",
+ "worktree": "/home/kruzzzzy/Documents/AI_KOS_PROJECT/projects/zene-studio-program/zene-feat-q050-014",
+ "branch": "feat/050-Q050-014-oc",
+ "engine": "opencode",
+ "model": "opencode-go/deepseek-v4.1-flash",
+ "harness": "opencode run (verified free models only)",
+ "model_name": "opencode-go/deepseek-v4.1-flash",
+ "free_cost_verified": "flat OpenCode Go plan (PAID_PLAN)",
+ "rc": 0,
+ "minutes": 3.1,
+ "head_before": "94a3ce4fca0c65aea7427cb74fd583285e6f07ad",
+ "head_after": "296266a01bedef5af9e36f3cc5ffee04501bb65e",
+ "commits": [
+  "296266a01 feat(docs): make the plugin-formats self-test copy instead of symlink (Q050-014)"
+ ],
+ "files": [
+  "docs/050-features/Q050-014.md",
+  "docs/qwen-fixes-2026-10/cluster-Q050-014.md",
+  "tests/plugin-formats-docs-gate.py"
+ ],
+ "leftovers": false,
+ "qwen_verdict": "IMPLEMENTED",
+ "finished": "2026-10-16T10:32:18",
+ "kind": "feature",
+ "item": {
+  "cluster": "Q050-014",
+  "kind": "feature",
+  "worktree": "/home/kruzzzzy/Documents/AI_KOS_PROJECT/projects/zene-studio-program/zene-cachyos",
+  "clef_tier": "feature:muse",
+  "feature_tier": "muse",
+  "prefer_models": "muse-spark-1.3-contributor-free",
+  "difficulty": "easy",
+  "rank": 40,
+  "round_base": 2,
+  "escalation_notes": "This unit was attempted by another model (opencode/mimo-v2.6-flash-free) for 2 round(s) and did not pass review. Its commits are already on this branch; keep what is right, fix what the review asks.\nLast review verdict: REWORK\nThe documentation and Linux gate pass, and reversing the README changes makes the gate fail as intended. The self-test unconditionally creates symlinks in its temporary mirror, which can fail on the Windows ARM CTest job when symlink privileges or Developer Mode are unavailable.\n\nWhat to do:\nIn tests/plugin-formats-docs-gate.py, replace the unconditional os.symlink in mirror_inputs with file copies (for example shutil.copy2), or provide a privilege-free copy fallback. Rerun the direct self-test and both PluginFormatsDocsGate CTests, and confirm the self-test passes on the Windows ARM and MSVC runners.\nFull review: /home/kruzzzzy/.local/share/zene-bunny-fix/qwen/qa/reviews/Q050-014.r2.code.md",
+  "title": "Document supported plug-in formats and caveats",
+  "goal": "Users can distinguish native format support from unverified bridge and Kontakt-library compatibility.",
+  "acceptance": [
+   "Update the Linux plug-in and Kontakt sections to separate format loading from tested third-party compatibility.",
+   "Name the Plug-in Modules list as the GUI location for per-file scan status and quarantine controls."
+  ],
+  "type": "docs",
+  "size": "S",
+  "priority": "P0",
+  "area": "L10",
+  "why": "Current docs blur native support with unverified bridge/Kontakt compatibility and still say per-file scan details are socket-only.",
+  "member_ids": [
+   "R-instruments-11",
+   "R-instruments-26",
+   "R-ui-19"
+  ]
+ },
+ "qa": {
+  "rc": 0,
+  "minutes": 9.2,
+  "review": "/home/kruzzzzy/.local/share/zene-bunny-fix/qwen/qa/reviews/Q050-014.r3.feature.md",
+  "reviewer": "luna",
+  "reviewer_model": "gpt-6-luna",
+  "left_tree_dirty": false,
+  "moved_head": false,
+  "verdict": "ACCEPT-NOTE",
+  "summary": "The documentation criteria and supporting Linux tests pass, and the GUI and agent paths use the same registered commands with verified reversibility. Note the pre-existing ControlPluginScanCommands fixture mismatch and the lack of independently verified Windows runner results; the worktree is clean.",
+  "rework_instructions": ""
+ },
+ "qa_code": {
+  "rc": 0,
+  "minutes": 8.6,
+  "review": "/home/kruzzzzy/.local/share/zene-bunny-fix/qwen/qa/reviews/Q050-014.r3.code.md",
+  "reviewer": "luna",
+  "reviewer_model": "gpt-6-luna",
+  "left_tree_dirty": false,
+  "moved_head": false,
+  "verdict": "ACCEPT-NOTE",
+  "summary": "The documentation acceptance criteria are met, the copy-based self-test passes, and reversing that change reproduces the symlink-privilege failure. Local build, CTests, registration checks, and clean-worktree checks pass; the exact commit has no hosted Windows ARM/MSVC check run available to verify.",
+  "rework_instructions": ""
+ },
+ "qa_stage": "feature",
+ "outcome": "accepted"
+}

@@ -1,0 +1,123 @@
+# happy-path.toml: the DESIGN-ROLES §0 flow on the fake adapter (§13 item 1). Run it with
+#
+#     kads sim examples/pipelines/code-review --scenario examples/pipelines/code-review/scenarios/happy-path.toml
+#
+# The story. The scan finds two defects in src/. Clef's first decision names an id that does not
+# exist; its retry does too, so the triage falls back to route:bug-medium. The duet's Opus lead
+# fixes child 1 and calls its DeepSeek partner once. Luna rejects child 1's first fix with evidence
+# (src/lib.txt:1), the fix is redone, and Luna accepts it. Child 2 is accepted at the first review.
+# Sonnet integrates both fixes, Sol answers done, and the parent completes after both children.
+#
+# Each agent's steps are consumed in order, one per session: [[agents.<name>.steps]] (a step is a
+# FakeStep: lines, report, files, commit_message, outcome, mcp_calls, usage, session_id; files are
+# [path, content] pairs). A subagent is scripted as [[agents."<agent>/<subagent>".steps]].
+
+[sim]
+submit = { kind = "code-review", target = "src/" }
+max_ticks = 60
+
+[[agents.luna-scanner.steps]]
+lines = ["scan: two findings"]
+report = '''
+Two defects.
+```json
+{"findings": [
+  {"title": "lib has no body", "file": "src/lib.txt", "line": 1, "what": "The function is empty; callers get nothing.", "severity": "medium", "confidence": "high"},
+  {"title": "missing test note", "file": "tests/README.txt", "line": 1, "what": "The test directory says nothing about what is tested.", "severity": "low", "confidence": "medium"}
+]}
+```
+'''
+
+# Invalid: "child-404" is not a pending child. The retry repeats the mistake, so the fallback applies.
+[[agents.clef.steps]]
+lines = ["decide: first answer"]
+report = '''
+```json
+{"items": [{"id": "child-404", "difficulty": 0.3, "tier": "bug-easy", "priority": 1, "duplicate_of": null, "rationale": "first try"}], "merge": []}
+```
+'''
+
+[[agents.clef.steps]]
+lines = ["decide: retry"]
+report = '''
+```json
+{"items": [{"id": "child-404", "difficulty": 0.3, "tier": "bug-easy", "priority": 1, "duplicate_of": null, "rationale": "retry"}], "merge": []}
+```
+'''
+
+# Child 1, first fix. The lead calls its partner once, then commits.
+[[agents.opus-deepseek-duet.steps]]
+lines = ["fix: child 1, round 1"]
+files = [["src/lib.txt", "pub fn lib() -> u32 { 1 }\n"]]
+commit_message = "fix child 1: give lib a body"
+mcp_calls = [{ tool = "kads_subagent_call", arguments = { name = "partner", task = "Check the lib body", inputs = { file = "src/lib.txt" } } }]
+report = '{"outcome": "pass", "summary": "Gave lib a body."}'
+
+# Child 2. It runs while child 1 waits in review, so it takes the lane's second fix step; child 1's
+# round 2 comes after it (the order the dispatcher serves the fix lane, and the reviewers' order).
+[[agents.opus-deepseek-duet.steps]]
+lines = ["fix: child 2"]
+files = [["tests/README.txt", "tests: unit checks for lib\n"]]
+commit_message = "fix child 2: describe the tests"
+report = '{"outcome": "pass", "summary": "Described the tests."}'
+
+# Child 1, round 2, after Luna's rejection.
+[[agents.opus-deepseek-duet.steps]]
+lines = ["fix: child 1, round 2"]
+files = [["src/lib.txt", "pub fn lib() -> u32 { 1 }\n// states what lib returns\n"]]
+commit_message = "fix child 1: address the review"
+report = '{"outcome": "pass", "summary": "Addressed the rejection at src/lib.txt:1."}'
+
+[[agents."opus-deepseek-duet/partner".steps]]
+lines = ["partner: checked the lib body"]
+report = '{"result": "lib returns 1; no issue found"}'
+
+# Child 1, first review: rejected, with evidence the lead can point at.
+[[agents.luna-reviewer.steps]]
+lines = ["review: child 1, round 1"]
+report = '''
+{"outcome": "reject", "summary": "lib still says nothing about what it returns.", "blocking": [{"category": "not-fixed", "what": "The body does not state what lib promises.", "evidence": "src/lib.txt:1"}]}
+'''
+
+[[agents.luna-reviewer.steps]]
+lines = ["review: child 2"]
+report = '{"outcome": "accept", "summary": "The test note is accurate.", "blocking": []}'
+
+[[agents.luna-reviewer.steps]]
+lines = ["review: child 1, round 2"]
+report = '{"outcome": "accept", "summary": "The fix now states what lib returns.", "blocking": []}'
+
+[[agents.sonnet-deepseek.steps]]
+lines = ["integrate: child 1"]
+files = [["src/merged-1.txt", "child 1 merged\n"]]
+commit_message = "integrate child 1"
+report = '{"outcome": "pass", "summary": "Merged child 1.", "commits": []}'
+
+[[agents.sonnet-deepseek.steps]]
+lines = ["integrate: child 2"]
+files = [["src/merged-2.txt", "child 2 merged\n"]]
+commit_message = "integrate child 2"
+report = '{"outcome": "pass", "summary": "Merged child 2.", "commits": []}'
+
+[[agents.sol-supervisor.steps]]
+lines = ["supervise: child 1"]
+report = '{"outcome": "done", "summary": "Child 1 is on the train."}'
+
+[[agents.sol-supervisor.steps]]
+lines = ["supervise: child 2"]
+report = '{"outcome": "done", "summary": "Child 2 is on the train."}'
+
+[[agents.sol-supervisor.steps]]
+lines = ["supervise: parent"]
+report = '{"outcome": "done", "summary": "Both fixes are on the train."}'
+
+[expect]
+parent_state = "done"
+children = 2
+children_complete = 2
+decision_fallback = true
+max_ticks_used = 60
+
+[expect.min_runs]
+fix = 3
+review = 3

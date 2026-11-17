@@ -1,0 +1,12 @@
+# LEGACY PROMPT qwen.note_proof_check (verbatim copy)
+# source: qwenfix.py:1976-1979
+# builder: fix_one() negative-control bounce (qwenfix.py:1974-1979), notes of the bounce job
+# dynamic inputs (python names, as they appear as {placeholders} in the body): nc[detail], run_dir/negctl
+# output goes to: the same report
+# receiver: fix-loop builder session
+# composition: a note: job[notes] of the bounce
+# ---- verbatim body follows ----
+                      "notes": ("AUTOMATED PROOF CHECK: the loop reverted your product changes (keeping your tests), rebuilt "
+                                f"and ran the tests - {nc['detail']}. A test that passes without the fix proves nothing and "
+                                "would be rejected. Make the tests exercise the changed behaviour so they FAIL without your "
+                                f"change and PASS with it. Logs: {run_dir / 'negctl'}. Then commit and finish with the same report.")}

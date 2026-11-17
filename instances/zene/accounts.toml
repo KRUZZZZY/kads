@@ -1,0 +1,51 @@
+# Zene instance, translated from the live Python knobs on 2026-11-17; source: qwen/CLAUDE-ACCOUNT-LIMITS.json and qwen/LANES.json (work_after_personal_limit)
+# accounts.toml: the logins lanes run under, their brake periods and the one-way failover edges.
+# An account name is 1-32 characters of a-z, 0-9, _ or -.
+
+[[account]]
+name = "personal"
+provider = "anthropic"
+# The CLI's default config directory (no separate profile), so allow_default_dir is needed.
+config_dir = "~/.claude"
+allow_default_dir = true
+# Personal has no five-hour brake (CLAUDE-ACCOUNT-LIMITS.json: 100). Only real usage limits stop it.
+brake_five_hour_pct = 100.0
+
+[[account]]
+name = "work"
+provider = "anthropic"
+# Separate profile directory, created by the account manager (ccam).
+config_dir = "~/.local/share/ccam/profiles/work"
+# Standing 40% five-hour brake (owner 2026-11-15; CLAUDE-ACCOUNT-LIMITS.json).
+brake_five_hour_pct = 40.0
+
+# Dated override, kept from the live file. It ended 2026-11-10 and has no effect now.
+[[account.period]]
+start = "2026-11-10T09:00:00+00:00"
+end = "2026-11-10T17:00:00+00:00"
+brake_five_hour_pct = 40.0
+allow_full_window_ending_at_end = true
+
+[[account]]
+# Codex login used by the Luna reviewer and Sol and Terra sessions. No CLI config directory to check.
+name = "codex"
+provider = "openai-codex"
+check_config_dir = false
+
+[[account]]
+# OpenCode Go login (DeepSeek and the duet workers). No CLI config directory to check.
+name = "opencode-go"
+provider = "opencode-go"
+check_config_dir = false
+
+[[account]]
+# Local model server login for Clef. No config directory to check.
+name = "ollama-local"
+provider = "ollama-local"
+check_config_dir = false
+
+[[failover]]
+# When personal is quota-blocked, lanes move to work. The move is one-way and never rotates back.
+from = "personal"
+to = "work"
+note = "one-way; never rotates back"

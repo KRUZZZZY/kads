@@ -1,0 +1,10 @@
+# LEGACY PROMPT qwen.fix_run_note_claude (verbatim copy)
+# source: qwenfix.py:1765-1766
+# builder: fix_one() addendum appended to the brief for Claude lanes (qwenfix.py:1765-1766)
+# dynamic inputs (python names, as they appear as {placeholders} in the body): none (static)
+# output goes to: the model reads it
+# receiver: Claude lane session (haiku-exec claude-opus-5-5 / claude-sonnet-5-5)
+# composition: appended with += after the brief; the lines 1765-1766 are one parenthesised literal
+# ---- verbatim body follows ----
+        brief += ("\n## This run\nYou are a Claude lane of the feature loop. Work at -j4 at most (other lanes, Luna and the fix "
+                  "loop share the 30 GB machine). Delete nothing outside your worktree. Commit on the branch; never push.\n")

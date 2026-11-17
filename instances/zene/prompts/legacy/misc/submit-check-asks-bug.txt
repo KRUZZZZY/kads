@@ -1,0 +1,16 @@
+# LEGACY PROMPT misc.submit-check-asks-bug (verbatim copy)
+# source: submit_check.py:191-198 (the bug branch of the asks list)
+# builder: check(wt, unit, item, evidence_dir) in submit_check.py:62, asks built at submit_check.py:173
+# dynamic inputs (python names, as they appear as {placeholders} in the body): none
+# output goes to: same as submit-check-asks-feature
+# receiver: the implementer session whose bug-fix work was just submitted (non-feature units)
+# composition: list of strings; rendered by submit-check-render
+# ---- verbatim body follows ----
+    ] if feature else [
+        "The regression test FAILS with your product change reverted and PASSES with it (exit codes).",
+        "The test is deterministic: no wall-clock timing, sleeps or races (name the seam or injected values it uses).",
+        "The fix is at the cause and complete: every caller and sibling of what you changed was checked and stays consistent.",
+        "No collateral damage: old projects and saved data still load as before, and any limit or check you added does not "
+        "hit other callers that legitimately exceed it.",
+        "If your verdict is ALREADY-FIXED or FALSE-POSITIVE: the code (file:line) or the intended contract that shows it.",
+    ]

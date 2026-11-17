@@ -1,0 +1,9 @@
+# schedule.toml: recurring jobs. Each [[job]] runs a named task.
+
+[[job]]
+# Job name, shown in status views.
+name = "dispatch"
+# Task to run. dispatch hands ready units to free lanes.
+task = "dispatch"
+# Interval between runs (a duration: s, m, h, d, w). Set exactly one of `every` or `at`.
+every = "15s"

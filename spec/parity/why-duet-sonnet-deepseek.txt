@@ -1,0 +1,6 @@
+kads why — 2026-11-16 17:42:20   (21 lanes, 0 running sessions, 0 would start)
+
+duet-sonnet-deepseek  BLOCKED at account_brake
+  why:    account work five_hour at 46% >= brake 40% until 11-16 21:00 UTC
+  clears: clears at 11-16 21:00 (in 3h17m)
+  change: accounts.toml brake_five_hour_pct / quotas.toml [[window]] brake_pct

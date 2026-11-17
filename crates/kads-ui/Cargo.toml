@@ -1,0 +1,22 @@
+[package]
+name = "kads-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "KADS UI: status snapshot, TUI and web view"
+
+[dependencies]
+kads-core.workspace = true
+kads-store.workspace = true
+kads-quota.workspace = true
+kads-dispatch.workspace = true
+kads-job.workspace = true
+kads-train.workspace = true
+anyhow.workspace = true
+chrono.workspace = true
+crossterm.workspace = true
+ratatui.workspace = true
+serde_json = { workspace = true, features = ["preserve_order"] }
+
+[dev-dependencies]
+tempfile.workspace = true

@@ -1,0 +1,22 @@
+# pipeline.toml: work -> review -> complete. A rejected review goes back to work; a fix may run
+# three rounds before the loop is cut off.
+
+[pipeline]
+name = "minimal"
+version = 1
+entry = ["work"]
+
+[[trigger]]
+on = "manual"
+submit = { kind = "minimal", target = "{arg}" }
+
+[[step]]
+name = "work"
+role = "work"
+next = { pass = "review", fail = "work", escalate = "hold:needs-human", hold = "hold:held" }
+max_rounds = 3
+
+[[step]]
+name = "review"
+role = "review"
+next = { accept = "complete", reject = "work", unclear = "hold:needs-human" }

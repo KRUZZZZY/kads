@@ -1,0 +1,15 @@
+# LEGACY PROMPT duet.lead_retry (verbatim copy)
+# source: duet/duet.py:211-217
+# builder: inline literals in Duet.lead_json() (duet.py:205-222), used when the lead's reply did not parse as JSON (limits.json_retries, default 1)
+# dynamic inputs (python names, as they appear as {placeholders} in the body): capped (res.killed truthy: the lead was stopped at its request cap), prompt (the original prompt of the failed call), self.lead_session (resumed or not); the body is Python source lines (comment lines included), adjacent string literals concatenate
+# output goes to: extract_json() again; if still None the run raises RuntimeError
+# receiver: the LEAD model (role + '-retry' call, write=False)
+# composition: resumed lead session: capped + 'Your last reply could not be parsed. ...'; fresh lead session: original prompt + two newlines + capped + 'Reply with exactly one JSON object.'
+# ---- verbatim body follows ----
+            # A lead stopped at its request cap never got to answer (measured: 2 of 16 DeepSeek lead calls, and the
+            # retry then spent 8 more minutes reading): tell it to answer from what it has already read.
+            capped = ("You were stopped for reading too much. Do NOT read or search any more: answer now from what "
+                      "you have already read, and say in the summary what you could not check. " if res.killed else "")
+            retry = (capped + "Your last reply could not be parsed. Reply again with exactly one JSON object in the "
+                     "format asked, nothing else." if self.lead_session else prompt + "\n\n" + capped
+                     + "Reply with exactly one JSON object.")

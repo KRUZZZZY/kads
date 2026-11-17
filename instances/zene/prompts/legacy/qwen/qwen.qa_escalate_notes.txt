@@ -1,0 +1,10 @@
+# LEGACY PROMPT qwen.qa_escalate_notes (verbatim copy)
+# source: qwen/qwenfix.py:3084-3085
+# builder: qa_one() qwen/qwenfix.py:3084-3085 (notes variable, bug not accepted and no rounds left)
+# dynamic inputs (python names, as they appear as {placeholders} in the body): rname, verdict, (v or {}).get('summary'), blocking_text(qa), (v or {}).get('rework_instructions'), out
+# output goes to: passed to bug_escalate(item, rnd, reason, notes) qwen/qwenfix.py:3086 as the next attempt's notes
+# receiver: the escalation fixer for a bug
+# composition: string concatenation in qa_one(); {blocking_text(qa)} is the list described in qwen.qa_blocking_text
+# ---- verbatim body follows ----
+                notes = (f"{rname} verdict: {verdict}\n{(v or {}).get('summary', '')}\n\nBlocking failures:\n{blocking_text(qa)}\n"
+                         f"{(v or {}).get('rework_instructions', '')}\n\nFull review: {out}")

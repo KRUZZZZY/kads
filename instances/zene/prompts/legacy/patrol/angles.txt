@@ -1,0 +1,21 @@
+# LEGACY PROMPT patrol.angles (verbatim copy)
+# source: patrol/patrol.py:31-43 (the ANGLES list, 6 (name, text) tuples)
+# builder: module constant ANGLES in patrol/patrol.py:31; one_pass() picks angle = ANGLES[pass_no % len(ANGLES)] at patrol/patrol.py:258; angle[1] is substituted for {ANGLE} in patrol.finder-slice by prompt_for (patrol/patrol.py:124-126); angle[0] only names the pass folder and findings.jsonl 'angle' field
+# dynamic inputs (python names, as they appear as {placeholders} in the body): none (static list)
+# output goes to: spliced into the finder-slice prompt text; the name is written to findings.jsonl (field 'angle') and the pass folder name
+# receiver: same as patrol.finder-slice (Luna / Beam bug finder)
+# composition: one angle text per pass, rotating by pass number
+# ---- verbatim body follows ----
+ANGLES = [
+    ("general", "Any kind of bug."),
+    ("threads", "Concurrency and the realtime rule: data races between the audio thread and the interface, "
+                "locks, allocation, logging or Qt calls on audio paths, unsafe statics, signal/slot thread affinity."),
+    ("undo", "Undo, redo and the command layer: steps that are not one undo step, inverses that cannot be "
+             "replayed, journal checkpoints that miss state, transaction records that lie, the reversibility class."),
+    ("lifetime", "Object lifetimes and memory: dangling pointers, use after free, deleteLater timing, widgets "
+                 "parented to menus or dialogs that die first, raw pointers kept across an undo, leaks."),
+    ("edges", "Edge cases and input validation: empty, zero, negative, huge and NaN values, off-by-one, "
+              "integer overflow, sentinels, refusal paths that change state, malformed project files."),
+    ("ui", "User-visible state: stale widgets, wrong labels or counts, actions that report success but do "
+           "nothing, errors the user never sees, settings that do not persist or do not apply."),
+]

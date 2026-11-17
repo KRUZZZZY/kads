@@ -1,0 +1,16 @@
+unit              Q050-498.1
+kind              feature
+title             Switch-access scanning and dwell activation - stage 1/2: Switch-access scanning
+status            rework (legacy rework record)
+state             dispatchable: a fix lane may start a session on it
+since             2026-11-16 19:21:18 (-1h38m ago)
+tier              opus-medium
+pct               0.52
+priority/urgent/ci40 / no / no
+holding lane      duet-opus-deepseek
+account_pin       work (advisory only, not used for routing)
+failover_account  -
+depends_on        -
+
+lanes that could take it:
+  duet-opus-deepseek       blocked at account_brake: account work five_hour at 46% >= brake 40% until 11-16 21:00 UTC

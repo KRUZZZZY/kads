@@ -1,0 +1,121 @@
+# policy.toml: global dispatch limits, budgets, review settings, named policy rules, CI and
+# notifications.
+
+[global]
+# Sessions running at once across all lanes.
+max_concurrent = 5
+# Reviews running at once.
+max_reviews = 3
+# Bug rework rounds before a bug is escalated.
+max_rounds_bug = 2
+# Feature rework rounds before a feature is escalated.
+feature_max_rounds = 2
+# Master switch for feature work. false stops all feature dispatch.
+features_on = true
+# How often the dispatcher looks for work (a duration: s, m, h, d, w).
+tick = "15s"
+
+[budgets]
+# Enforce the per-checkpoint and per-run limits below.
+enabled = true
+# New sessions started per dispatch cycle.
+max_new_sessions = 8
+# Implementation attempts per checkpoint before the checkpoint is handed to a person.
+implementation_attempts_per_checkpoint = 2
+# Diagnostic sessions per run.
+max_diagnostics = 2
+# Integration sessions per run.
+max_integration_sessions = 2
+# Automatic revives of a stuck session before it is parked.
+max_auto_revives = 2
+# Hours before a diagnostic can be retried.
+diagnostic_retry_after_h = 6.0
+
+[review]
+# Feature units get a second review stage.
+two_stage_features = true
+# Regex: a review must cite evidence matching this (file:line, or exit/rc/ctest with a number).
+evidence_regex = '(?i)([\w./+-]+\.[A-Za-z0-9]+:\d+|\b(exit|rc|ctest)\b\D{0,12}\d+)'
+
+[review.small_fix]
+# Limits for the small-fix path: a fix no bigger than these is handled on that path.
+enabled = true
+# Product code lines changed, at most.
+product_lines = 40
+# Product files changed, at most.
+product_files = 3
+# Test lines changed, at most.
+test_lines = 120
+# Test files changed, at most.
+test_files = 4
+# Commits in the fix, at most.
+commits = 2
+
+[review.diversity]
+# Require a reviewer from a different model family. Off: REVIEW-DIVERSITY.json was absent.
+enabled = false
+# How diversity is enforced when enabled (schema default "require").
+mode = "require"
+# Hours to wait for a diverse reviewer before going ahead without one (schema default).
+max_wait_h = 6.0
+
+# ---- named rules -----------------------------------------------------------
+# A [[policy]] has a name, an effect and a scope. Scopes: kinds, roles, tiers, providers, lanes,
+# flags, accounts. An empty list does not constrain; a non-empty list must match.
+#   effect = "block"  : lanes in `blocks` do not take work while the rule is on.
+#   effect = "prefer" : matching work is taken ahead of other work.
+#   exempt            : lanes in `exempt` are not affected by this rule.
+#   when              : an expression over policy/lane/unit/signal/account/time/queue.
+#   unit_filter       : an expression over the unit; only units it matches are affected.
+
+[[policy]]
+name = "bugs-hold"
+# Off: bug work is no longer held (lifted 2026-10-19 in the notes).
+enabled = false
+effect = "block"
+# Blocks every lane whose kind is bug.
+blocks = { kinds = ["bug"] }
+note = "BUGS-HOLD (lifted 2026-10-19)"
+
+[[policy]]
+name = "luna-fix-off"
+enabled = true
+effect = "block"
+# Block fix work on the Codex provider: Luna reviews only.
+blocks = { providers = ["openai-codex"], roles = ["fix"] }
+note = "LUNA-CAP fix=0: Luna reviews only (owner 2026-10-27)"
+
+[[policy]]
+name = "terra-priority"
+enabled = true
+# Prefer: Terra and CI work go first.
+effect = "prefer"
+# Applies while the terra_exclusive signal is set (produced by the terra-snapshot stage).
+when = "signal.terra_exclusive"
+# Units that are Terra or CI work.
+unit_filter = "unit.terra or unit.ci"
+# Lanes with the terra_downtime flag may still take features in spare capacity.
+exempt = { flags = ["terra_downtime"] }
+note = "Terra priority (TERRA-PRIORITY.json): Terra/CI work first; terra_downtime lanes may fill spare capacity with features"
+
+[[policy]]
+name = "work-after-personal"
+# Off: the work account is used only after the personal account is limited (not in force today).
+enabled = false
+effect = "block"
+# Blocks lanes on the work account...
+blocks = { accounts = ["work"] }
+# ...while the personal account is not limited.
+when = "not account.personal.limited"
+note = "LANES.json work_after_personal_limit (false today)"
+
+[ci]
+# CI pushes are off: owner stop 2026-10-29. Turning this on needs an explicit push policy.
+enabled = false
+# push_policy, command and trigger_pattern are used only when enabled (schema fields).
+
+[notify]
+# Command run for each notification. The text is passed as one argument.
+command = ["notify-me"]
+# Only notifications at or above this severity are sent at once: info | digest | pipeline.
+min_severity = "pipeline"

@@ -1,0 +1,20 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Work result",
+  "description": "What a fix or integration session did. The outcome routes the unit.",
+  "type": "object",
+  "required": ["outcome", "summary"],
+  "additionalProperties": false,
+  "properties": {
+    "outcome": {
+      "enum": ["pass", "fail", "escalate", "hold"],
+      "description": "pass: the change is committed and builds. fail: try again. escalate: needs a stronger tier. hold: a person must look."
+    },
+    "summary": {"type": "string", "description": "What changed and why, in a few sentences."},
+    "commits": {
+      "type": "array",
+      "items": {"type": "string"},
+      "description": "Commit ids made in this session."
+    }
+  }
+}

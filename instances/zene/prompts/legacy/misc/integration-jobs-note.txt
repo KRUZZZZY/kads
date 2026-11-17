@@ -1,0 +1,18 @@
+# LEGACY PROMPT misc.integration-jobs-note (verbatim copy)
+# source: integration_jobs.py:44-53 (notes f-string in queue())
+# builder: queue(candidate, why, item, target, regression=False) in integration_jobs.py:11
+# dynamic inputs (python names, as they appear as {placeholders} in the body): identity, candidate['branch'], accepted, target, full_target, why
+# output goes to: the implementer's normal report and verdict
+# receiver: an implementer session on an integration job (a Claude lane with a sonnet/opus tier for features, or the bug fixer): job['notes']
+# composition: stored as job['notes'] in the integration request file, shown to the session as the rework notes
+# ---- verbatim body follows ----
+    notes = f'''INTEGRATION JOB for an already accepted patch, issue {identity}.
+Source: {candidate['branch']} @ {accepted}; target pinned at {target} @ {full_target}.
+Reason: {why}. This is integration, not a request to implement the original bug again.
+The driver applies the accepted patch with a three-way merge in your own integration worktree.
+Resolve only its conflicts and any demonstrated regression; retain the accepted design and regression tests.
+Inspect the accepted diff and previous evidence. List all affected failure paths and supported-platform hazards together.
+Build the affected targets, run their focused tests and gates, and verify any semantic difference from the accepted patch.
+Do not change shared worktrees or rewrite the accepted branch. If a conflict requires a new design, report BLOCKED.
+Commit the integrated patch and the existing issue report with an honest verdict and exact evidence.
+'''

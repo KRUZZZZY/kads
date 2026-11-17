@@ -1,0 +1,19 @@
+# LEGACY PROMPT qwen.feature_brief (verbatim copy)
+# source: qwenfix.py:1364-1374
+# builder: feature_brief() f-string return (qwenfix.py:1364-1374), called from fix_brief() qwenfix.py:1379 when is_feature(item), which is called from fix_one qwenfix.py:1692
+# dynamic inputs (python names, as they appear as {placeholders} in the body): batch, wt, s (= slug(item[cluster])), (ROOT / "FIX-BASE").read_text().strip(), logs, rework, json.dumps(unit) [unit = cluster,title,goal,acceptance,type,size,priority,area,why,member_ids, plus prepared_task when a packet exists; qwenfix.py:1325-1328], scoping, batch_text, v2 [FEATURE-BRIEF-V2.md with placeholders replaced, qwenfix.py:1362-1363]
+# output goes to: final report file docs/qwen-fixes-2026-10/cluster-<s>.md (first line IMPLEMENTED or BLOCKED), read by submit_check.py and the Luna code/feature verifiers; the session itself is not parsed
+# receiver: fix-loop builder session (Qwen via mcode, OpenCode free models, Claude lane via haiku-exec, or Luna), one fresh session per fix round (feature units)
+# composition: return value is this f-string; {rework} is '' unless notes are set (see qwen.feature_brief_rework); {scoping} = {stage_note}+scoping-brief or the prepared-task text (see qwen.feature_brief_scoping_stage, qwen.feature_brief_packet); {batch_text} is '' unless item[batch] (see qwen.feature_brief_batch); {v2} = qwen.feature_brief_v2
+# ---- verbatim body follows ----
+    return f"""You implement {'ONE queue unit' if not batch else f'{1 + len(batch)} queue units together'} of Zene Studio, an LMMS-derived DAW (C++20, Qt) with an agent
+control surface (JSON-RPC commands, each exposed to agents through MCP). You work alone; nobody can answer questions.
+Worktree: {wt} (branch feat/050-{s}-oc, cut from the current train {(ROOT / "FIX-BASE").read_text().strip()}). Work ONLY in it.
+Its build tree is configured and `zene` is built. Logs and scratch: {logs} (a NEW numbered file per build/test log).
+{rework}
+## Your queue unit
+```json
+{json.dumps(unit, ensure_ascii=False, indent=1)}
+```
+{scoping}{batch_text}
+{v2}"""

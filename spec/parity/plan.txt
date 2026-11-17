@@ -1,0 +1,3 @@
+shadow plan at 2026-11-16 17:42:20
+0 starts
+shadow mode: nothing written (pass --record to store this tick)

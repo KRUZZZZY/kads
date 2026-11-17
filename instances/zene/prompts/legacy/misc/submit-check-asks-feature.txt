@@ -1,0 +1,27 @@
+# LEGACY PROMPT misc.submit-check-asks-feature (verbatim copy)
+# source: submit_check.py:173-191 (the feature branch of the asks list; line 191 is the shared '] if feature else [' line)
+# builder: check(wt, unit, item, evidence_dir) in submit_check.py:62, asks built at submit_check.py:173
+# dynamic inputs (python names, as they appear as {placeholders} in the body): AUDIO_HINT.search(diff) (adds the 'your diff touches audio-path code' sentence), hits['rt'][:6] (adds ' FLAGGED lines: ...'); both are computed from the git diff
+# output goes to: the session must answer every ASK item in the report's '## Self-check' section; submit_check.render() prints them as '  ?     <ask>'
+# receiver: the implementer session whose work was just submitted (feature units: unit id starts with Q050-)
+# composition: list of strings; rendered by submit-check-render
+# ---- verbatim body follows ----
+    asks = [
+        "Each new test FAILS with your product change reverted (reverse the non-test hunks, rebuild, run: exit code?), then PASSES restored.",
+        "Every acceptance criterion is proven by a test you ran yourself (name the test and its exit code per criterion).",
+        "Each edit is ONE undo step, and every new or changed command has an honest reversibility class.",
+        "Nothing you added runs on the audio thread and allocates, frees, locks, waits, does I/O or emits a signal"
+        + (" (your diff touches audio-path code - name the functions and say why each is safe)" if AUDIO_HINT.search(diff) else "")
+        + (" FLAGGED lines: " + "; ".join(hits["rt"][:6]) if hits["rt"] else "")
+        + ". Past send-backs: Qt signals emitted by a model setter that automation drives on the render thread; "
+        "NotePlayHandleManager::acquire/release or any QReadWriteLock on the audio path; a mutex also held by the UI/engine "
+        "thread; an SPSC queue given several producers; deleting objects inside renderNextPeriod; a UI-thread trigger "
+        "touching a list the audio thread iterates.",
+        "Old projects still load and render exactly as before; new data round-trips through save and load.",
+        "Completeness: walk each acceptance criterion through the REAL user path and the agent path and say which edge case "
+        "you tried (the commonest send-back, 105 blockers: an unmet criterion or a missed edge such as renamed/missing "
+        "targets, undo/redo shifting rows, a stale generation, reopen after save).",
+        "The GUI test drives the visible control (click/trigger/type) and checks that the SAME registered command ran "
+        "(undo depth +1); a GUI that writes the model directly, or a test that calls the handler or command itself, is sent back.",
+        "Qt 5.15 / MSVC / macOS < 10.15 portability: no Qt-6-only API without a guard, no windows.h macro names, no std::filesystem outside _WIN32.",
+    ] if feature else [

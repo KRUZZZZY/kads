@@ -1,0 +1,30 @@
+# accounts.toml: the logins that lanes run under. An account names a provider login and, for
+# CLIs that keep one, the config directory the login lives in.
+
+[[account]]
+# Name lanes and agents refer to (1-32 characters of a-z, 0-9, _ or -).
+name = "work"
+# Provider this login belongs to (a [[provider]] name).
+provider = "anthropic"
+# Config directory the Claude CLI reads its login from. ~ is expanded. Replace with your own.
+config_dir = "~/.config/code-review-example/work"
+# Brake: stop starting sessions when the five-hour window reaches this percentage. 100 = never.
+brake_five_hour_pct = 100.0
+
+[[account]]
+name = "codex"
+provider = "openai-codex"
+# Codex keeps its login elsewhere, so there is no directory to check.
+check_config_dir = false
+
+[[account]]
+name = "opencode-go"
+provider = "opencode-go"
+# OpenCode keeps its login elsewhere, so there is no directory to check.
+check_config_dir = false
+
+[[account]]
+name = "ollama-local"
+provider = "ollama"
+# Local model server: no login directory.
+check_config_dir = false

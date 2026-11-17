@@ -1,0 +1,22 @@
+unit              1247
+kind              bug
+title             The setlist is written in memory but not saved to the config file
+status            rework (legacy rework record)
+state             dispatchable: a fix lane may start a session on it
+since             2026-11-16 19:21:18 (-1h38m ago)
+tier              -
+pct               0.57
+priority/urgent/ci50 / no / no
+holding lane      -
+account_pin       -
+failover_account  -
+depends_on        -
+
+lanes that could take it:
+  (none)
+  duet-features: no — kind bug not accepted (lane kind feature)
+  duet-opus-deepseek: no — kind bug not accepted (lane kind feature)
+  duet-deepseek-haiku: no — kind bug not accepted (lane kind feature)
+  duet-sonnet-deepseek: no — kind bug not accepted (lane kind feature)
+  duet-sonnet-haiku: no — kind bug not accepted (lane kind feature)
+  no enabled lane accepts kind bug — enable a bug lane in lanes.toml (e.g. haiku-bugs)

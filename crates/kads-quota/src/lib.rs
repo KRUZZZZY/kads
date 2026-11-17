@@ -1,0 +1,24 @@
+//! Quota probes, windows, account admission.
+
+pub mod admit;
+pub mod autoscale;
+pub mod limits;
+pub mod pace;
+pub mod probe;
+pub mod resources;
+
+pub use admit::{admit, choose_account, AccountChoice, Admit, ExternalUsage, QuotaView};
+pub use limits::{apply_sample, clear_limits};
+pub use probe::{
+    build_probes, parse_probe_json, should_poll, CommandProbe, FileProbe, JsonFileProbe, QuotaProbe, SessionLogProbe,
+};
+
+#[derive(Debug, thiserror::Error)]
+pub enum QuotaError {
+    #[error(transparent)]
+    Store(#[from] kads_store::StoreError),
+    #[error(transparent)]
+    Json(#[from] serde_json::Error),
+}
+
+pub type Result<T> = std::result::Result<T, QuotaError>;

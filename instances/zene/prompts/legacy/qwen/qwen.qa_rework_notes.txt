@@ -1,0 +1,10 @@
+# LEGACY PROMPT qwen.qa_rework_notes (verbatim copy)
+# source: qwen/qwenfix.py:3048-3049
+# builder: qa_one() qwen/qwenfix.py:3048-3049 (notes variable, REWORK/DISPUTE with rounds left)
+# dynamic inputs (python names, as they appear as {placeholders} in the body): rname, verdict, v.get('summary'), blocking_text(qa), v.get('rework_instructions'), out
+# output goes to: job['notes'] of the queued rework job (rework/<slug>.json), read by the builder's fix_brief as its rework notes
+# receiver: the builder (fixer) of the next round
+# composition: string concatenation in qa_one(); {blocking_text(qa)} is the list described in qwen.qa_blocking_text
+# ---- verbatim body follows ----
+            notes = (f"{rname} verdict: {verdict}\n{v.get('summary', '')}\n\nBlocking failures - the only reasons this came back; fix exactly "
+                     f"these:\n{blocking_text(qa)}\nWhat to do:\n{v.get('rework_instructions', '')}\n\nFull review: {out}")

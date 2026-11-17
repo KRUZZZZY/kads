@@ -1,0 +1,152 @@
+# Zene instance, translated from the live Python knobs on 2026-11-17; source: qwen/LANES.json, duet/duet.json, qwen/OPENCODE-FREE.json, qwen/MODEL-SCHEDULE.json, qwen/MULTI-SESSION.json and examples/zene/providers.toml
+# providers.toml: how to reach each provider ([[provider]]) and which models it serves ([[model]]).
+# Lanes, profiles and tiers refer to models by id.
+#
+# Command templates: {model} {effort} {cwd} {out} {mode} {mode_sandbox} {readonly_flag}
+# {session_out} {resume}. The prompt always goes on stdin. A provider's command with no "{" gets its
+# adapter's default tail (CONFIG.md, Command templates).
+#
+# Concurrency: there are NO slots and NO slots_by_kind limits here. The MULTI-SESSION.json per-model
+# caps (for example beam 5, DeepSeek 4, Crouton 2) were removed on owner request 2026-11-17; only the
+# global cap in policy.toml ([global].max_concurrent) limits concurrency. MODEL-SCHEDULE.json peak
+# hours are kept as [[model.block]] windows: they stop new starts, they are not concurrency caps.
+
+# ---- providers ----------------------------------------------------------------
+
+[[provider]]
+name = "anthropic"
+# Claude models run through the haiku-exec wrapper (the same wrapper the duet sessions use).
+adapter = "claude"
+command = ["python3", "/home/kruzzzzy/Documents/AI_KOS_PROJECT/projects/zene-studio-program/tools/haiku/haiku-exec"]
+
+[[provider]]
+name = "opencode-go"
+# OpenCode Go route: DeepSeek V4.1 Flash for the duet workers and the Go models.
+adapter = "opencode"
+command = ["opencode", "run", "--format", "json", "--model", "{model}", "--session", "{resume}"]
+# Seconds with no output before a session is treated as stuck and restarted.
+quiet_s = 1500
+# Seconds to rest after the provider reports a usage limit.
+limited_rest_s = 1800
+# A model of this provider is checked against this account when the lane's own account is not on it.
+default_account = "opencode-go"
+
+[[provider]]
+name = "opencode-zen"
+# OpenCode Zen route: the free models (DeepSeek free, Crouton, LongCat).
+adapter = "opencode"
+command = ["opencode", "run", "--format", "json", "--model", "{model}", "--session", "{resume}"]
+quiet_s = 1500
+
+[[provider]]
+name = "openai-codex"
+# The luna-exec wrapper runs the Codex CLI (Luna reviews, Sol supervision, Terra duet workers).
+adapter = "codex"
+command = ["python3", "/home/kruzzzzy/Documents/AI_KOS_PROJECT/projects/zene-studio-program/tools/luna/luna-exec"]
+# A Codex session cannot be resumed after a restart; each review starts fresh.
+resumable = false
+default_account = "codex"
+
+[[provider]]
+name = "ollama-local"
+# UNVERIFIED: Clef is a local decision model (clef-flash) that patrol/clef_client.py calls at
+# http://127.0.0.1:11434/v1/systemone. The clef-run wrapper below does not exist in the repository
+# and has not been run. Check it before enabling the triage role.
+adapter = "command"
+command = ["clef-run", "{model}"]
+unverified = "Clef contract differs from the assumed clef-run command: the legacy pipeline POSTs {model: clef-flash, state, questions} to <host>/v1/systemone and reads typed answers (PY patrol/classify.py:74-92); KADS has no adapter for it yet"
+
+# ---- models ----------------------------------------------------------------
+
+[[model]]
+id = "claude-opus-5-5"
+provider = "anthropic"
+family = "anthropic"
+
+[[model]]
+id = "claude-sonnet-5-5"
+provider = "anthropic"
+family = "anthropic"
+
+[[model]]
+# Owner 2026-11-10 removed Fable from the ladder, but duet/duet.json still names it in the
+# fable-haiku pairing. Kept so the pairing loads; no lane runs it.
+id = "claude-fable-5-2"
+provider = "anthropic"
+family = "anthropic"
+
+[[model]]
+id = "claude-haiku-5-5"
+provider = "anthropic"
+# Haiku stays under 100K tokens per prompt; above it the cost is about 5x.
+context_cap = 100000
+family = "anthropic"
+
+[[model]]
+id = "opencode-go/deepseek-v4.1-flash"
+provider = "opencode-go"
+# Paid per token. The session cost cap is PAID_SESSION_CAP_USD = 3.0 (qwen/opencode_free.py).
+paid = true
+cost_cap_usd = 3.0
+family = "deepseek"
+# Minutes before a block window at which new starts stop.
+lead_min = 45
+
+# DeepSeek peak hours (MODEL-SCHEDULE.json, tz UTC, Mon-Fri). No new session starts inside them.
+[[model.block]]
+days = "Mon-Fri"
+from = "01:00"
+to = "04:00"
+tz = "UTC"
+why = "DeepSeek peak hours (double price; Go meters it higher)"
+
+[[model.block]]
+days = "Mon-Fri"
+from = "06:00"
+to = "10:00"
+tz = "UTC"
+why = "DeepSeek peak hours (double price; Go meters it higher)"
+
+[[model]]
+id = "opencode/deepseek-v4.1-flash-free"
+provider = "opencode-zen"
+# Duet worker in duet-work-deepseek-free (the free DeepSeek); free-channel label, parsed only.
+context_cap = 190000
+shared_channel = "zen-free"
+family = "deepseek"
+
+[[model]]
+id = "longcat-2.5-free"
+provider = "opencode-zen"
+# Free Zen model from OPENCODE-FREE.json (bug pool, past the bug hold). No lane runs it today.
+family = "longcat"
+
+[[model]]
+id = "crouton-alpha-free"
+provider = "opencode-zen"
+# Free Zen model from OPENCODE-FREE.json (bug pool, past the bug hold). No lane runs it today.
+family = "crouton"
+
+[[model]]
+# Luna: Codex review model. Reviews only, since LUNA-CAP fix=0 (policy luna-fix-off).
+id = "gpt-6-luna"
+provider = "openai-codex"
+family = "openai"
+
+[[model]]
+# Sol: persistent train supervisor and the Sol side of the sol-luna pairing.
+id = "gpt-6.1-sol"
+provider = "openai-codex"
+family = "openai"
+
+[[model]]
+# Terra: GPT 6.1 Terra, the worker of the opus-terra pairing.
+id = "gpt-6.1-terra"
+provider = "openai-codex"
+family = "openai"
+
+[[model]]
+# Clef: local triage model. UNVERIFIED (see the ollama-local provider).
+id = "clef-flash"
+provider = "ollama-local"
+family = "clef"

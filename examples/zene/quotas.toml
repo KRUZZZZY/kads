@@ -1,0 +1,80 @@
+# quotas.toml: how the queue knows an account's usage. Probes read usage (here, a file that a
+# separate poller keeps current); windows say which usage numbers gate which account, and
+# what to do when a number is stale.
+#
+# OpenCode Go windows need a `command` probe that is not configured yet, so they are not gated.
+
+[defaults]
+# A usage sample older than this is stale.
+stale_after_s = 900
+# What a stale sample means when a window does not set its own on_stale: assume_ok or assume_limited.
+on_stale = "assume_limited"
+# Usage percentage at which a window counts as limited. A window's own limit_pct overrides it.
+limit_pct = 100.0
+# Minimum seconds between two polls of a probe (schema default; not read by the runtime yet).
+poll_s = 300
+# Samples older than this are dropped (schema default; not read by the runtime yet).
+max_age_s = 600
+
+[[probe]]
+# Name referenced by [[window]].probe.
+name = "personal-usage"
+# file: read usage JSON from `path`. Other kinds: command | session_log.
+kind = "file"
+path = "/home/kruzzzzy/.local/share/zene-bunny-fix/qwen/CLAUDE-USAGE.personal.json"
+# Account this probe describes.
+account = "personal"
+# How often the probe is read.
+every = "10m"
+
+[[probe]]
+name = "work-usage"
+kind = "file"
+path = "/home/kruzzzzy/.local/share/zene-bunny-fix/qwen/CLAUDE-USAGE.work.json"
+account = "work"
+every = "10m"
+
+# Windows: one per (account, window). window is five_hour | seven_day | rolling | weekly | monthly.
+
+[[window]]
+account = "personal"
+window = "five_hour"
+probe = "personal-usage"
+# Parity with the Python pipeline, which never checked personal freshness (area 03 P2).
+# Change to "assume_limited" to fail closed.
+on_stale = "assume_ok"
+
+[[window]]
+account = "personal"
+window = "seven_day"
+probe = "personal-usage"
+on_stale = "assume_ok"
+
+[[window]]
+account = "work"
+window = "five_hour"
+probe = "work-usage"
+# Stop starting work on this account when the five-hour window reaches 40%.
+# (brake_pct is the window's brake; the account-level brake_five_hour_pct in accounts.toml is the same idea.)
+brake_pct = 40.0
+
+[[window]]
+account = "work"
+window = "seven_day"
+probe = "work-usage"
+
+[reserve]
+# Reserve gate (schema field). Off today: the owner has not enabled it.
+enabled = false
+# Usage percentage the reserve gate works to (schema field; not read by the runtime yet).
+cutoff_pct = 96.0
+# Look-ahead in hours for the reserve gate (schema field; not read by the runtime yet).
+horizon_h = 24.0
+
+[autoscale]
+# Shrink the fixer slot count as the unit backlog grows. Disable to always run full slots.
+enabled = true
+# At this many queued units the fixer factor drops to 0.5 (half the slots).
+backlog_slow = 12
+# At this many queued units the fixer factor drops to 0.0 (no new fixers).
+backlog_hold = 24

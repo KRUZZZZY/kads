@@ -1,0 +1,107 @@
+# Zene instance, translated from the live Python knobs on 2026-11-17; source: crates/kads-core/src/config/classic.toml (status_map, fix, review, integrate steps) and examples/pipelines/code-review/pipeline.toml (patrol, triage, train-watch steps)
+# pipeline.toml: the flow. A unit enters at an entry step, each step runs one role, and the role's
+# outcome picks the next step. Targets are steps, complete, drop, fail, or hold:<reason>.
+
+[pipeline]
+name = "zene"
+version = 1
+# Steps a new unit may start at. The order is free because each manual trigger names its own entry
+# step with `step` (D-53). Before that key, submit always used entry[0], so patrol had to come first.
+# Every trigger's step must be listed here. An unset `step` means entry[0].
+entry = ["fix", "patrol", "train-watch"]
+
+# One manual trigger per `kads submit <kind> <target>`. Bugs and features start at fix; a patrol
+# starts at patrol; train-watch is submitted by hand to supervise a merge train.
+[[trigger]]
+on = "manual"
+step = "fix"
+submit = { kind = "bug", unit_kind = "bug", target = "{arg}" }
+
+[[trigger]]
+on = "manual"
+step = "fix"
+submit = { kind = "feature", unit_kind = "feature", target = "{arg}" }
+
+[[trigger]]
+on = "manual"
+step = "patrol"
+# Unit created by `kads submit patrol <target>`.
+submit = { kind = "patrol", target = "{arg}" }
+
+[[trigger]]
+on = "manual"
+step = "train-watch"
+submit = { kind = "train-watch", target = "{arg}" }
+
+[[step]]
+name = "patrol"
+role = "patrol-scan"
+# A scan waits for its findings (fan-out, D-30).
+join = "all-children"
+# done: findings were recorded, go to triage. empty: nothing found, the unit completes.
+next = { done = "triage", empty = "complete" }
+
+[[step]]
+name = "triage"
+role = "triage"
+# Runs only when the scan recorded findings. Otherwise the unit completes.
+when = "channel.findings.count > 0"
+else = "complete"
+next = { done = "fix" }
+
+[[step]]
+name = "fix"
+role = "fix"
+# Classic outcomes: pass goes to review; fail tries again here; escalate and hold go to a person.
+next = { pass = "review", fail = "fix", escalate = "hold:escalated", hold = "hold:held" }
+# Rounds of the fix loop before it gives up (classic max_rounds).
+max_rounds = 2
+
+[[step]]
+name = "review"
+role = "review"
+next = { accept = "integrate", rework = "fix", reject = "hold:escalated", escalate = "hold:escalated" }
+
+[[step]]
+name = "integrate"
+role = "integrate"
+next = { pass = "complete", fail = "hold:train-failed", escalate = "hold:escalated", hold = "hold:held" }
+
+[[step]]
+name = "train-watch"
+role = "train-supervise"
+# done completes the unit. continue (the supervisor's restart request, D-47) runs the step again, so
+# the step names it; max_rounds bounds the loop (a cycle needs max_rounds or budget.sessions).
+next = { done = "complete", continue = "train-watch" }
+max_rounds = 50
+
+# The classic status map, copied byte for byte so imported units keep their positions (D-26, D-27).
+[status_map]
+queued = "fix:waiting"
+rework = "fix:waiting"
+retry = "fix:waiting"
+precheck = "fix:waiting"
+waiting = "fix:pending"
+fixing = "fix:running"
+negctl = "fix:running"
+in-qa = "review:waiting"
+feature-verify = "review:waiting"
+reviewing = "review:running"
+accepted = "integrate:waiting"
+integrating = "integrate:running"
+integrated = "complete:done"
+blocked-build = "hold:held"
+blocked-diagnostic = "hold:held"
+held = "hold:held"
+budget-exhausted = "hold:held"
+human-queue = "hold:held"
+frontier-exhausted = "hold:held"
+deferred = "hold:held"
+port-pending = "hold:held"
+integration-request = "hold:held"
+escalated = "hold:held"
+parked = "hold:held"
+driver-error = "fail:failed"
+no-result = "fail:failed"
+build-failed = "fail:failed"
+dropped = "drop:dropped"

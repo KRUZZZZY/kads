@@ -1,0 +1,1 @@
+owner 2026-10-31: 'enable a luna fix lane but only let it fix urgent tasks'. While this file exists, Luna fix slots (LUNA-CAP fix) take only urgent bugs (URGENT-BUGS.txt or a row with urgent:true), past BUGS-HOLD. Delete it and Luna fix slots go back to next_item.

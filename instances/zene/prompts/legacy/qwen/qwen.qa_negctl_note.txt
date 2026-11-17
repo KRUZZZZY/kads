@@ -1,0 +1,22 @@
+# LEGACY PROMPT qwen.qa_negctl_note (verbatim copy)
+# source: qwen/qwenfix.py:2526-2539
+# builder: negctl_note(rec) qwen/qwenfix.py:2526-2539
+# dynamic inputs (python names, as they appear as {placeholders} in the body): nc.get('proof_base'), target, nc.get('detail'), nc['proof_dir']
+# output goes to: constrains the reviewer's verdict
+# receiver: Luna reviewer (codex exec -m gpt-6-luna via light_cmd) or Haiku 5.5 second reviewer (haiku-exec), qwen/qwenfix.py:2907-2914; the same text for both
+# composition: interpolated as {negctl_note(rec)}; one of three texts: INTEGRATION PROOF SCOPE (proof_base differs from the pinned integration target), MECHANICAL PROOF VALID (workflow_evidence.valid_proof holds), or ''
+# ---- verbatim body follows ----
+def negctl_note(rec):
+    nc = rec.get("negctl") or {}
+    target = ((rec.get("item") or {}).get("integration") or {}).get("target_commit")
+    if target and nc.get("proof_base") != target:
+        return (f"\nINTEGRATION PROOF SCOPE: the automated proof used {nc.get('proof_base')}, but this "
+                f"integration is pinned to {target}. That broader reversal does not isolate this repair. "
+                "Independently verify the report's pinned-target reversal or rerun it against that exact target "
+                "on rebuilt product and test targets before accepting. Do not waive this check.\n")
+    if nc.get("proof_base") and workflow_evidence.valid_proof(rec["worktree"], nc["proof_base"], nc):
+        return (f"\nMECHANICAL PROOF VALID FOR THIS SOURCE/TEST/BUILD CONTENT: {nc.get('detail')}. "
+                f"Artifact: {nc['proof_dir']}. Inspect the tests and evidence independently; the same reversal need not "
+                f"be repeated unless code/build inputs changed or you find a specific flaw in that proof. "
+                f"Check semantics, failure paths and compatibility together.\n")
+    return ""

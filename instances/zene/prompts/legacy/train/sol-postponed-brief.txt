@@ -1,0 +1,42 @@
+# LEGACY PROMPT train.sol-postponed-brief (verbatim copy)
+# source: train_sol.py:144-177
+# builder: postponed_brief(job, n, history) in train_sol.py:137, called from train_sol.py:187 (handle_postponed)
+# dynamic inputs (python names, as they appear as {placeholders} in the body): n, job['base'], job['why'], mt.LOG, tail, json.dumps(terra), ROOT, terra_priority.PILOT, history lines (prev); {{ }} are literal braces
+# output goes to: train_sol.verdict(): last fenced json block; keys urgent[{cluster,why}], owner_decision, summary; runner marks urgent clusters and pings the owner
+# receiver: GPT 6.1 Sol, same persistent session as sol-brief (kind=postponed job: the train never starts)
+# composition: sent as prompt_context.stamp(brief + blank line + delegation_policy()) in session(); body is the return f-string, first line carries return f"""
+# ---- verbatim body follows ----
+    return f"""Train case #{n} for you in this session - a different kind: NOT a failed train but one that never starts.
+The automatic merge train keeps postponing the next train after {job['base']}:
+
+  {job['why']}
+
+Find out why it cannot start and get it moving within the rules. Diagnose from the pipeline's own state; do not build.
+- Merge-train orchestration (last lines of {mt.LOG}):
+```
+{tail}
+```
+- Terra priority state (qwen/terra_priority.py snapshot): {json.dumps(terra)}
+  Sweep markers: {ROOT / 'terra-sweeps'}; sweep summaries: {terra_priority.PILOT}/<buttons|session>/runs/<train>/SUMMARY.md.
+- Focused-integration cohort: qwen/integration_jobs.py (unsettled integrations hold the train up to a few hours each).
+- Merge train code: {ROOT / 'merge_train.py'} (run(): the postponement branches), {ROOT / 'terra_priority.py'} (gate()).
+- LUNA WORKERS (owner 2026-11-13: you lead, GPT 6 Luna workers do the legwork): `{ROOT}/luna-task --cwd <dir>
+  [--write] --label <name> "<task>"` starts a fresh Luna session for ONE self-contained task and prints its short
+  report. Hand it the mechanical work - reading and summarising long logs, bisecting, running sol-test or a targeted
+  build, searching the tree, drafting a repair in your checkout (--write; it never commits) - and keep your own
+  context for judgement and the verdict. Each worker has NO memory: put every path, command and fact it needs in the
+  task. Two run at once (run them in the background with & and `wait` to parallelise); exit 75 means Luna is paused
+  or busy - then do it yourself. Check a worker's claims before you rely on them.
+You may mark bug clusters urgent so the fixers take them first. You may NOT change gates, tests, pipeline code or
+limits, push, or edit any worktree: if the way out needs one of those, say exactly what the owner must decide.
+
+## Your earlier verdicts in this session
+{prev}
+
+## Answer
+End your reply with exactly one fenced json block and nothing after it:
+```json
+{{"urgent": [{{"cluster": "...", "why": "one sentence"}}],
+  "owner_decision": "what the owner must decide or change, or empty if nothing",
+  "summary": "two sentences for the owner: why the train cannot start and what happens next"}}
+```"""

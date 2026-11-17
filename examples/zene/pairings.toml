@@ -1,0 +1,148 @@
+# pairings.toml: how two model runs cooperate on one unit (a "duet"), plus the model
+# profiles they are built from.
+#   [profile.X] = one model with its effort and per-session caps.
+#   [pairing.X] = a lead profile (plans, reviews) with a worker profile (edits, builds, tests).
+
+[limits]
+# Lead/worker rounds allowed on one unit before it is escalated.
+max_cycles = 12
+# Work packets the lead may hand out in one plan.
+max_packets_per_plan = 6
+# Model requests a worker may make in one packet.
+worker_max_requests = 60
+# Model requests the lead may make in one plan.
+lead_max_requests = 60
+# Characters of diff the lead is shown when reviewing (the rest is summarised).
+review_diff_chars = 30000
+# Characters of a handoff note carried from one packet to the next.
+handoff_chars = 4000
+# Retries when a model returns malformed JSON before the packet fails.
+json_retries = 1
+
+[lean_tools]
+# Tools a worker session is allowed. Lean sets keep prompts short and sessions cheap.
+worker = ["Read", "Edit", "Write", "Bash", "Grep", "Glob"]
+# Tools the lead is allowed. The lead reads and plans; it does not edit.
+lead = ["Read", "Grep", "Glob"]
+
+# ---- profiles --------------------------------------------------------------
+
+[profile.opus-medium]
+# Model id from providers.toml.
+model = "claude-opus-5-5"
+# Effort level: low | medium | high | xhigh | max.
+effort = "medium"
+
+[profile.opus-high]
+model = "claude-opus-5-5"
+effort = "high"
+
+[profile.sonnet-high]
+model = "claude-sonnet-5-5"
+effort = "high"
+
+[profile.haiku-high]
+model = "claude-haiku-5-5"
+effort = "high"
+# Prompt cap in tokens for a session on this profile. Haiku stays under 100K (above it, about 5x the cost).
+context_cap = 100000
+# Autocompact threshold in tokens (schema field; set equal to context_cap here).
+autocompact = 100000
+
+[profile.haiku-max]
+model = "claude-haiku-5-5"
+effort = "max"
+context_cap = 100000
+autocompact = 100000
+
+[profile.deepseek-flash]
+model = "opencode-go/deepseek-v4.1-flash"
+# Cap on model requests per session.
+max_requests = 90
+# Provider route used to reach the model. Must name a [[provider]] that serves the model.
+provider_route = "opencode-go"
+
+[profile.deepseek-free]
+model = "opencode/deepseek-v4.1-flash-free"
+context_cap = 190000
+
+[profile.luna-max]
+model = "gpt-6-luna"
+effort = "max"
+
+[profile.luna-high]
+model = "gpt-6-luna"
+effort = "high"
+
+[profile.sol-medium]
+model = "gpt-6.1-sol"
+effort = "medium"
+
+[profile.fable-low]
+model = "claude-fable-5-2"
+effort = "low"
+
+[profile.terra-high]
+model = "gpt-6.1-terra"
+effort = "high"
+
+# ---- pairings --------------------------------------------------------------
+
+[pairing.opus-haiku]
+# Lead profile first, then worker profile.
+lead = "opus-medium"
+worker = "haiku-high"
+why = "Fusion default: Opus plans and reviews, Haiku edits, builds and tests in short fresh packets"
+
+[pairing.opus-haikumax]
+lead = "opus-medium"
+worker = "haiku-max"
+why = "As opus-haiku, with max effort for the worker"
+
+[pairing.opus-sonnet]
+lead = "opus-medium"
+worker = "sonnet-high"
+
+[pairing.opus-deepseek]
+lead = "opus-medium"
+worker = "deepseek-flash"
+
+[pairing.deepseek-opus]
+lead = "deepseek-flash"
+worker = "opus-medium"
+
+[pairing.sonnet-haiku]
+lead = "sonnet-high"
+worker = "haiku-high"
+
+[pairing.haiku-haiku]
+lead = "haiku-high"
+worker = "haiku-high"
+
+[pairing.deepseek-haiku]
+lead = "deepseek-flash"
+worker = "haiku-high"
+
+[pairing.sol-luna]
+lead = "sol-medium"
+worker = "luna-high"
+
+[pairing.fable-haiku]
+lead = "fable-low"
+worker = "haiku-high"
+
+[pairing.sonnet-deepseek]
+lead = "sonnet-high"
+worker = "deepseek-flash"
+
+[pairing.opus-terra]
+lead = "opus-high"
+worker = "terra-high"
+
+[pairing.opus-high-deepseek]
+lead = "opus-high"
+worker = "deepseek-flash"
+
+[pairing.opus-high-deepseek-free]
+lead = "opus-high"
+worker = "deepseek-free"

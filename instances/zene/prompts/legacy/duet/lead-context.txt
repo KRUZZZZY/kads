@@ -1,0 +1,21 @@
+# LEGACY PROMPT duet.lead_context (verbatim copy)
+# source: duet/prompts/lead-context.md:1-13
+# builder: render('lead-context') in duet/duet.py:91-95 (plain file read; each {{NAME}} is replaced with str.replace), called from duet/duet.py:199
+# dynamic inputs (python names, as they appear as {{PLACEHOLDERS}} in the body): ROLE (the rendered lead-role text), BRIEF (the task brief), SUMMARY (plan summary, '-' if none), HISTORY (one json.dumps line per history record, or '(none yet)')
+# output goes to: not parsed; it is the head of a lead prompt (lead-review / lead-final) when the lead session cannot be resumed
+# receiver: the LEAD model of the pairing (duet.json profile; adapter claude/opencode/codex), read-only tools Read,Grep,Glob
+# composition: Duet.context() (duet.py:194-199) returns '' while the lead session is resumed (self.lead_session set), else this text; it is passed as {{CONTEXT}} into lead-review and lead-final
+# ---- verbatim body follows ----
+{{ROLE}}
+
+(This is a fresh session: earlier lead turns were in another session. The brief and the history so far follow.)
+
+<brief>
+{{BRIEF}}
+</brief>
+
+Plan summary: {{SUMMARY}}
+
+Packet history:
+{{HISTORY}}
+

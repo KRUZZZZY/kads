@@ -1,0 +1,13 @@
+# LEGACY PROMPT qwen.qa_feature_batch_units (verbatim copy)
+# source: qwen/qwenfix.py:2335-2339
+# builder: feature_qa_brief() qwen/qwenfix.py:2335-2339 (the batch_units variable)
+# dynamic inputs (python names, as they appear as {placeholders} in the body): batch (list of companion unit dicts: cluster, title, goal, acceptance, size)
+# output goes to: inserted into the feature QA brief as {batch_units}
+# receiver: Luna reviewer (codex exec -m gpt-6-luna via light_cmd) or Haiku 5.5 second reviewer (haiku-exec), qwen/qwenfix.py:2907-2914; the same text for both
+# composition: empty string unless the unit has a batch; otherwise the FEATURE BATCH paragraph followed by one fenced json block per companion unit
+# ---- verbatim body follows ----
+    batch_units = ("\nFEATURE BATCH: this branch also implements these units, designed together with the main one; verify EVERY "
+                   "unit against its own acceptance criteria and check the shared design is coherent (no per-unit copy-paste). "
+                   "ACCEPT only if all of them hold; if one does not, REWORK and name it.\n"
+                   + "".join(f"```json\n{json.dumps({k: b.get(k) for k in ('cluster', 'title', 'goal', 'acceptance', 'size')}, ensure_ascii=False, indent=1)}\n```\n"
+                             for b in batch)) if batch else ""

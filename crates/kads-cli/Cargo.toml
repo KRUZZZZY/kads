@@ -1,0 +1,38 @@
+[package]
+name = "kads-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "KADS CLI: command-line entry point for kads"
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "kads"
+path = "src/main.rs"
+
+[dependencies]
+kads-core.workspace = true
+kads-store.workspace = true
+kads-quota.workspace = true
+kads-dispatch.workspace = true
+kads-ui.workspace = true
+kads-adapters.workspace = true
+kads-stages.workspace = true
+kads-train.workspace = true
+kads-job.workspace = true
+kads-mcp.workspace = true
+libc.workspace = true
+clap.workspace = true
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+chrono.workspace = true
+rusqlite.workspace = true
+sha2.workspace = true
+toml.workspace = true
+toml_edit.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

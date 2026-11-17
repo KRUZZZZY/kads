@@ -1,0 +1,12 @@
+# LEGACY PROMPT qwen.qa_brief_qwen_steps_red_proof (verbatim copy)
+# source: qwen/qwenfix.py:2801-2804
+# builder: qa_brief_qwen() qwen/qwenfix.py:2799-2804 (re.sub replacement for step 3)
+# dynamic inputs (python names, as they appear as {placeholders} in the body): proof['proof_dir']
+# output goes to: inserted into qwen.qa_brief_qwen_steps_fix in place of text from '3. RED PROOF:' up to '4.'
+# receiver: Qwen reviewer
+# composition: applied with re.sub(r'3\. RED PROOF:.*?\n4\.', ..., flags=re.S) only when rec negctl proof_base is set and workflow_evidence.valid_proof() holds
+# ---- verbatim body follows ----
+            steps = re.sub(r"3\. RED PROOF:.*?\n4\.",
+                           "3. Inspect the content-bound negative-control evidence in " + proof["proof_dir"] +
+                           "; do not repeat that reversal unless you identify a specific problem with its validity.\n4.",
+                           steps, flags=re.S)

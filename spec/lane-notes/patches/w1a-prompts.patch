@@ -1,0 +1,1834 @@
+diff -ruN -x target -x .git base/CONFIG.md work/CONFIG.md
+--- base/CONFIG.md	2026-11-17 01:27:58.558284581 +0000
++++ work/CONFIG.md	2026-11-17 01:42:08.929391039 +0000
+@@ -143,6 +143,7 @@
+ | `[paths].prompts_dir` | string | `"prompts"` | Prompt templates, relative to the instance directory (`brief.rs:57`). |
+ | `[paths].legacy_dir` | string | `""` | Directory of the previous pipeline's files. **parsed only**; `import-legacy` takes its path as an argument. |
+ | `[report].dir` | string | `"docs/kads-reports"` | Directory in the repository that receives fix reports, relative to `repo.path`. |
++| `[prompt_vars]` | table of strings | `{}` | Values the prompts read as `vars.<key>`: machine and config paths, commands and limits that are not part of a unit (D-55). `vars.report_dir` is filled from `[report].dir` unless this table sets it. Example: `pipeline_root = "/srv/pipeline"`, read in a template as `{{ vars.pipeline_root }}`. Keys are free; every value is a string. Parsed by `kads-core/src/config/repo.rs` and exposed by `kads-core/src/prompt.rs` `prompt_vars`. |
+ 
+ **Validation**
+ 
+@@ -1201,7 +1202,17 @@
+   | `rules` | The text of the rule files listed in repo.toml `[rules] files`. |
+   | `schema` | The role's output schema, pretty-printed JSON, or empty. |
+   | `tools` | The tool documentation, one tool per line. |
++  | `vars` | The `[prompt_vars]` table of repo.toml (strings), with `report_dir` from `[report].dir` (D-55). Always present. |
++  | `brief` | The values a `builtin:fix` or `builtin:review` brief is built from (empty `{}` for other roles). The keys are the placeholders of the built-in template: `unit_id`, `title`, `kind`, `text`, `acceptance`, `notes`, `rules`, `report_path`, `verdict_words`, `branch`, `base`, `product` for fix; `focus`, `range`, `diffstat`, `verdicts`, `categories`, `evidence_rule`, `small_fix`, `negctl`, `previous_reviews`, `unfounded`, `output_format` and the shared ones for review (D-55). |
+ 
++- **Includes (D-55).** `{% include "prompts/x.md" %}` renders another file with the same context. The
++  path is relative to the config directory. An absolute path, or any path containing `..`, is refused
++  and the error names the path. A missing file is the usual template-not-found error.
++- **Built-in engines (D-55).** A role with `engine = "builtin:fix"` or `"builtin:review"` that declares
++  `prompt` gets its brief from those files, rendered with this context and `brief`. The unit's `data`
++  also carries `worktree`, `logs`, `branch`, `base` (fix) and `worktree`, `branch`, `base`, `head_after`,
++  `diff_stat`, `small_fix` (review). Without `prompt` the built-in placeholder template is used, unchanged.
++  A review prompt that does not render `brief.output_format` gets the answer format appended.
+ - **Strict undefined.** Any name outside the context is an error, not a blank. Under minijinja 2.24
+   strict mode this includes `{{ nonexistent }}`, a missing key of an existing map such as
+   `{{ unit.nope }}`, a truth test of a missing key (`{% if unit.nope %}`) and iterating an undefined
+diff -ruN -x target -x .git base/crates/kads-cli/src/schema.rs work/crates/kads-cli/src/schema.rs
+--- base/crates/kads-cli/src/schema.rs	2026-11-17 01:23:23.623821318 +0000
++++ work/crates/kads-cli/src/schema.rs	2026-11-17 01:37:41.060717984 +0000
+@@ -215,6 +215,7 @@
+     k("resources", "object"),
+     k("paths", "object"),
+     k("report", "object"),
++    k("prompt_vars", "object"),
+ ];
+ 
+ const PAIRING_PROFILE: &[Key] = &[
+diff -ruN -x target -x .git base/crates/kads-cli/src/task_cmds.rs work/crates/kads-cli/src/task_cmds.rs
+--- base/crates/kads-cli/src/task_cmds.rs	2026-11-16 23:27:00.633730173 +0000
++++ work/crates/kads-cli/src/task_cmds.rs	2026-11-17 01:41:16.192447956 +0000
+@@ -10,7 +10,7 @@
+ use kads_core::config::ConfigSet;
+ use kads_core::diff::line_diff;
+ use kads_core::model::EventKind;
+-use kads_core::prompt::{compose_detailed, render_composition};
++use kads_core::prompt::{compose_detailed, compose_role, render_composition_in};
+ use kads_core::records::{DecisionRecord, RunRecord, Unit};
+ use kads_job::dossier::{prompt_context, track_prompt_changes};
+ use kads_job::task_card::{at, clip, decision_summary, one_line, or_dash, task_card, task_json, Format};
+@@ -197,6 +197,18 @@
+     let role_def = cfg
+         .role(&role)
+         .ok_or_else(|| anyhow!("step '{step_name}' names no role '{role}'"))?;
++    // A built-in engine has no agent: its brief is the role's prompt, built from the unit (D-55).
++    if matches!(role_def.engine.as_str(), "builtin:fix" | "builtin:review") && kads_job::brief::has_prompt(&cfg, &role_def.engine) {
++        let text = kads_job::brief::preview_builtin(&cfg, &store, &unit, &role_def.engine)?;
++        let sources: Vec<String> = compose_role(&cfg, &role, &unit.id).map_err(|e| anyhow!(e))?.parts.into_iter().map(|(s, _)| s).collect();
++        print!("{text}");
++        if !text.ends_with('\n') {
++            println!();
++        }
++        println!("-- sha256: {}", kads_job::dossier::sha256_hex(text.as_bytes()));
++        println!("-- sources: {}", sources.join(", "));
++        return Ok(0);
++    }
+     let agent = match agent_arg {
+         Some(a) => a.to_string(),
+         None => role_def
+@@ -210,7 +222,7 @@
+     let composition = compose_detailed(&cfg, &agent, &role, Some(step_name), &unit.id).map_err(|e| anyhow!(e))?;
+     let prompt_ctx = prompt_context(&store, &cfg, &unit, &role, step_name, &agent)?;
+ 
+-    let rendered = render_composition(&composition, &prompt_ctx).map_err(|e| anyhow!(e))?;
++    let rendered = render_composition_in(&composition, &prompt_ctx, Some(&cfg.dir)).map_err(|e| anyhow!(e))?;
+     track_prompt_changes(&store, &composition.parts, now)?;
+ 
+     print!("{}", rendered.text);
+diff -ruN -x target -x .git base/crates/kads-core/Cargo.toml work/crates/kads-core/Cargo.toml
+--- base/crates/kads-core/Cargo.toml	2026-11-16 20:00:39.936974907 +0000
++++ work/crates/kads-core/Cargo.toml	2026-11-17 01:40:21.183292643 +0000
+@@ -14,7 +14,7 @@
+ thiserror.workspace = true
+ regex.workspace = true
+ sha2.workspace = true
+-minijinja = { version = "2.24", default-features = false, features = ["builtins", "serde", "std_collections"] }
++minijinja = { version = "2.24", default-features = false, features = ["builtins", "serde", "std_collections", "multi_template"] }
+ 
+ [dev-dependencies]
+ tempfile.workspace = true
+diff -ruN -x target -x .git base/crates/kads-core/src/config/repo.rs work/crates/kads-core/src/config/repo.rs
+--- base/crates/kads-core/src/config/repo.rs	2026-11-16 17:10:29.552684177 +0000
++++ work/crates/kads-core/src/config/repo.rs	2026-11-17 01:36:23.791369744 +0000
+@@ -1,5 +1,7 @@
+ //! repo.toml: the repository being worked on, branch naming, gates, train and report settings.
+ 
++use std::collections::BTreeMap;
++
+ use serde::{Deserialize, Serialize};
+ 
+ #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+@@ -28,6 +30,10 @@
+     pub paths: Paths,
+     #[serde(default)]
+     pub report: ReportCfg,
++    /// `[prompt_vars]`: string values every prompt sees as `vars.<key>` (machine and config paths,
++    /// commands, limits). `report_dir` is filled from `[report]` unless this table sets it.
++    #[serde(default)]
++    pub prompt_vars: BTreeMap<String, String>,
+ }
+ 
+ #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+diff -ruN -x target -x .git base/crates/kads-core/src/config/validate.rs work/crates/kads-core/src/config/validate.rs
+--- base/crates/kads-core/src/config/validate.rs	2026-11-17 01:26:40.148605368 +0000
++++ work/crates/kads-core/src/config/validate.rs	2026-11-17 01:36:47.558166101 +0000
+@@ -1169,7 +1169,7 @@
+                 let Ok(text) = std::fs::read_to_string(set.dir.join(&path)) else {
+                     continue;
+                 };
+-                if let Err(msg) = crate::prompt::render_one(&path, &text, &ctx) {
++                if let Err(msg) = crate::prompt::render_one(&path, &text, &ctx, Some(&set.dir)) {
+                     if seen.insert((file.to_string(), path.clone(), msg.clone())) {
+                         self.err(file, &quoted(&path), format!("template error in {path}: {msg}"));
+                     }
+@@ -1183,7 +1183,7 @@
+             }
+             let agent = set.role(&step.role).and_then(|r| r.agents.first().cloned()).unwrap_or_default();
+             let ctx = PromptContext::sample(set, &step.role, Some(&step.name), &agent);
+-            if let Err(msg) = crate::prompt::render_one("step:prompt_extra", &step.prompt_extra, &ctx) {
++            if let Err(msg) = crate::prompt::render_one("step:prompt_extra", &step.prompt_extra, &ctx, Some(&set.dir)) {
+                 let who = format!("step '{}' prompt_extra", step.name);
+                 self.err(PIPELINE, &kv("name", &step.name), format!("template error in {who}: {msg}"));
+             }
+diff -ruN -x target -x .git base/crates/kads-core/src/prompt.rs work/crates/kads-core/src/prompt.rs
+--- base/crates/kads-core/src/prompt.rs	2026-11-16 20:03:48.197649778 +0000
++++ work/crates/kads-core/src/prompt.rs	2026-11-17 01:36:43.374064506 +0000
+@@ -5,8 +5,16 @@
+ //! `prompt_extra`. Each part is a minijinja template rendered with [`UndefinedBehavior::Strict`],
+ //! so an unknown variable is an error at render time and, through `kads config check`, at load.
+ //! Files are read from disk on every call, so an edit takes effect on the next render.
++//!
++//! Two more inputs (D-55): `vars` is the `[prompt_vars]` table of repo.toml (see [`prompt_vars`]),
++//! and `brief` carries the values a built-in engine's brief is built from (`builtin:fix` and
++//! `builtin:review` roles that declare a prompt). A template may `{% include "prompts/x.md" %}`;
++//! the path is relative to the config directory and may not be absolute or contain `..`.
+ 
+ use std::collections::BTreeSet;
++use std::fs;
++use std::io;
++use std::path::{Path, PathBuf};
+ 
+ use chrono::DateTime;
+ use minijinja::{Environment, Error as JinjaError, ErrorKind, Template, UndefinedBehavior};
+@@ -47,6 +55,35 @@
+     pub schema: String,
+     /// Tool documentation: one line per tool the agent may call.
+     pub tools: String,
++    /// The `[prompt_vars]` table of repo.toml as strings, with `report_dir` filled from `[report]`.
++    pub vars: Value,
++    /// The values a `builtin:fix` or `builtin:review` brief is built from ([`FIX_BRIEF_KEYS`],
++    /// [`REVIEW_BRIEF_KEYS`]). `{}` for any other role.
++    pub brief: Value,
++}
++
++/// The `brief` values a `builtin:fix` prompt receives, in the order the built-in placeholder
++/// template takes them (`kads-job::brief::fix_brief`).
++pub const FIX_BRIEF_KEYS: &[&str] = &[
++    "unit_id", "title", "kind", "text", "acceptance", "notes", "rules", "report_path", "verdict_words", "branch", "base",
++    "product",
++];
++
++/// The `brief` values a `builtin:review` prompt receives (`kads-job::brief::review_brief`).
++pub const REVIEW_BRIEF_KEYS: &[&str] = &[
++    "unit_id", "title", "kind", "focus", "branch", "range", "diffstat", "verdicts", "categories", "evidence_rule",
++    "small_fix", "negctl", "previous_reviews", "unfounded", "output_format", "product",
++];
++
++/// The `vars` object: every `[prompt_vars]` entry of repo.toml. `report_dir` is the repo report
++/// directory (`[report] dir`) unless the table sets it.
++pub fn prompt_vars(cfg: &ConfigSet) -> Value {
++    let mut map = serde_json::Map::new();
++    map.insert("report_dir".to_string(), json!(cfg.repo.report.dir));
++    for (key, value) in &cfg.repo.prompt_vars {
++        map.insert(key.clone(), json!(value));
++    }
++    Value::Object(map)
+ }
+ 
+ impl PromptContext {
+@@ -80,6 +117,12 @@
+         let schema = read_schema(cfg, role)
+             .and_then(|v| serde_json::to_string_pretty(&v).ok())
+             .unwrap_or_default();
++        let brief_keys: &[&str] = match role_def.map(|r| r.engine.as_str()) {
++            Some("builtin:fix") => FIX_BRIEF_KEYS,
++            Some("builtin:review") => REVIEW_BRIEF_KEYS,
++            _ => &[],
++        };
++        let brief = Value::Object(brief_keys.iter().map(|k| (k.to_string(), json!(format!("sample {k}")))).collect());
+         let tools = agent_def
+             .as_ref()
+             .map(|a| a.tools.iter().map(|t| format!("- {t}")).collect::<Vec<_>>().join("\n"))
+@@ -98,6 +141,8 @@
+             rules: String::new(),
+             schema,
+             tools,
++            vars: prompt_vars(cfg),
++            brief,
+         }
+     }
+ }
+@@ -160,13 +205,33 @@
+     variant_key: &str,
+ ) -> Result<Composition, String> {
+     let agent_def = cfg.agent_view(agent).ok_or_else(|| format!("unknown agent `{agent}`"))?;
+-    let role_def = cfg.role(role).ok_or_else(|| format!("unknown role `{role}`"))?;
++    cfg.role(role).ok_or_else(|| format!("unknown role `{role}`"))?;
+ 
+     let mut parts = Vec::new();
+     for path in &agent_def.prompt.0 {
+         parts.push((path.clone(), read_part(cfg, path)?));
+     }
+ 
++    let role_part = compose_role(cfg, role, variant_key)?;
++    parts.extend(role_part.parts);
++    let variant = role_part.variant;
++
++    if let Some(name) = step {
++        let step_def = cfg.step(name).ok_or_else(|| format!("unknown step `{name}`"))?;
++        if !step_def.prompt_extra.trim().is_empty() {
++            parts.push(("step:prompt_extra".to_string(), step_def.prompt_extra.clone()));
++        }
++    }
++
++    Ok(Composition { parts, variant })
++}
++
++/// The role's own prompt part, with no agent and no step: the one file the role lists, or the one
++/// of several that `variant` picks (the same rule as [`compose_detailed`]). Built-in engines use
++/// it, since their sessions have no agent of their own.
++pub fn compose_role(cfg: &ConfigSet, role: &str, variant_key: &str) -> Result<Composition, String> {
++    let role_def = cfg.role(role).ok_or_else(|| format!("unknown role `{role}`"))?;
++    let mut parts = Vec::new();
+     let mut variant = None;
+     let prompts = &role_def.prompt.0;
+     let chosen = match prompts.len() {
+@@ -185,14 +250,6 @@
+     if let Some(path) = chosen {
+         parts.push((path.clone(), read_part(cfg, &path)?));
+     }
+-
+-    if let Some(name) = step {
+-        let step_def = cfg.step(name).ok_or_else(|| format!("unknown step `{name}`"))?;
+-        if !step_def.prompt_extra.trim().is_empty() {
+-            parts.push(("step:prompt_extra".to_string(), step_def.prompt_extra.clone()));
+-        }
+-    }
+-
+     Ok(Composition { parts, variant })
+ }
+ 
+@@ -210,11 +267,17 @@
+ }
+ 
+ /// Render composed parts against `ctx`, joined with a blank line. A failure names the source
+-/// file and line, and the unknown variable where one is named.
++/// file and line, and the unknown variable where one is named. Includes are not resolved: use
++/// [`render_in`] for a prompt that includes files.
+ pub fn render(parts: &[(String, String)], ctx: &PromptContext) -> Result<Rendered, String> {
++    render_in(parts, ctx, None)
++}
++
++/// [`render`] with `{% include %}` resolved against `dir`, the config directory.
++pub fn render_in(parts: &[(String, String)], ctx: &PromptContext, dir: Option<&Path>) -> Result<Rendered, String> {
+     let mut texts = Vec::with_capacity(parts.len());
+     for (source, text) in parts {
+-        let rendered = render_one(source, text, ctx).map_err(|e| format!("{source}: {e}"))?;
++        let rendered = render_one(source, text, ctx, dir).map_err(|e| format!("{source}: {e}"))?;
+         texts.push(rendered);
+     }
+     let text = texts.join("\n\n");
+@@ -226,17 +289,52 @@
+ 
+ /// [`render`] for a [`Composition`], keeping its chosen variant.
+ pub fn render_composition(c: &Composition, ctx: &PromptContext) -> Result<Rendered, String> {
+-    render(&c.parts, ctx).map(|mut r| {
++    render_composition_in(c, ctx, None)
++}
++
++/// [`render_composition`] with includes resolved against `dir`, the config directory.
++pub fn render_composition_in(c: &Composition, ctx: &PromptContext, dir: Option<&Path>) -> Result<Rendered, String> {
++    render_in(&c.parts, ctx, dir).map(|mut r| {
+         r.variant = c.variant.clone();
+         r
+     })
+ }
+ 
+-/// Render one template. The error is `line N: <detail>` or `<detail>` with no source prefix, so a
+-/// caller can add the file name it wants.
+-pub(crate) fn render_one(source: &str, text: &str, ctx: &PromptContext) -> Result<String, String> {
++/// The include path rule (D-55): a path relative to the config directory, with no `..` and not
++/// absolute. The error names the path.
++pub fn check_include_path(name: &str) -> Result<(), String> {
++    if name.contains("..") {
++        return Err(format!("include `{name}` refused: a path with `..` is not allowed"));
++    }
++    if name.starts_with('/') || name.starts_with('\\') || Path::new(name).is_absolute() {
++        return Err(format!(
++            "include `{name}` refused: an absolute path is not allowed; name a file relative to the config directory"
++        ));
++    }
++    Ok(())
++}
++
++/// The loader behind `{% include %}`: reads `dir/<name>` after [`check_include_path`].
++fn include_loader(dir: PathBuf) -> impl Fn(&str) -> Result<Option<String>, JinjaError> + Send + Sync + 'static {
++    move |name: &str| {
++        check_include_path(name).map_err(|why| JinjaError::new(ErrorKind::InvalidOperation, why))?;
++        match fs::read_to_string(dir.join(name)) {
++            Ok(text) => Ok(Some(text)),
++            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
++            Err(e) => Err(JinjaError::new(ErrorKind::InvalidOperation, format!("include `{name}`: {e}"))),
++        }
++    }
++}
++
++/// Render one template. `dir`, when given, is the config directory `{% include %}` reads from.
++/// The error is `line N: <detail>` or `<detail>` with no source prefix, so a caller can add the
++/// file name it wants.
++pub(crate) fn render_one(source: &str, text: &str, ctx: &PromptContext, dir: Option<&Path>) -> Result<String, String> {
+     let mut env = Environment::new();
+     env.set_undefined_behavior(UndefinedBehavior::Strict);
++    if let Some(dir) = dir {
++        env.set_loader(include_loader(dir.to_path_buf()));
++    }
+     env.add_template_owned(source.to_string(), text.to_string())
+         .map_err(|e| describe(&e, None, &Value::Null, text))?;
+     let tmpl = env.get_template(source).map_err(|e| describe(&e, None, &Value::Null, text))?;
+@@ -339,39 +437,39 @@
+ 
+     #[test]
+     fn strict_mode_rejects_a_missing_top_level_name_and_names_it() {
+-        let err = render_one("p.md", "hello {{ nonexistent }}", &minimal_context()).unwrap_err();
++        let err = render_one("p.md", "hello {{ nonexistent }}", &minimal_context(), None).unwrap_err();
+         assert!(err.contains("undefined variable `nonexistent`"), "{err}");
+         assert!(err.contains("line 1"), "{err}");
+     }
+ 
+     #[test]
+     fn strict_mode_rejects_a_missing_key_of_an_existing_map() {
+-        let err = render_one("p.md", "t={{ unit.nope }}", &minimal_context()).unwrap_err();
++        let err = render_one("p.md", "t={{ unit.nope }}", &minimal_context(), None).unwrap_err();
+         assert!(err.contains("undefined variable `unit.nope`"), "{err}");
+     }
+ 
+     #[test]
+     fn strict_mode_rejects_truthiness_of_a_missing_key() {
+-        let err = render_one("p.md", "{% if unit.nope %}x{% endif %}", &minimal_context()).unwrap_err();
++        let err = render_one("p.md", "{% if unit.nope %}x{% endif %}", &minimal_context(), None).unwrap_err();
+         assert!(err.contains("unit.nope"), "{err}");
+     }
+ 
+     #[test]
+     fn is_defined_guards_a_missing_key() {
+-        let out = render_one("p.md", "{% if unit.nope is defined %}x{% else %}none{% endif %}", &minimal_context());
++        let out = render_one("p.md", "{% if unit.nope is defined %}x{% else %}none{% endif %}", &minimal_context(), None);
+         assert_eq!(out.unwrap(), "none");
+     }
+ 
+     #[test]
+     fn syntax_errors_carry_the_line() {
+-        let err = render_one("p.md", "ok\n\n{% for x in %}", &minimal_context()).unwrap_err();
++        let err = render_one("p.md", "ok\n\n{% for x in %}", &minimal_context(), None).unwrap_err();
+         assert!(err.starts_with("line 3"), "{err}");
+     }
+ 
+     #[test]
+     fn the_context_serialises_every_documented_key() {
+         let v = serde_json::to_value(minimal_context()).unwrap();
+-        for key in ["unit", "repo", "role", "agent", "step", "lane", "round", "prior", "channel", "rules", "schema", "tools"] {
++        for key in ["unit", "repo", "role", "agent", "step", "lane", "round", "prior", "channel", "rules", "schema", "tools", "vars", "brief"] {
+             assert!(v.get(key).is_some(), "missing {key}");
+         }
+     }
+@@ -391,6 +489,8 @@
+             rules: String::new(),
+             schema: String::new(),
+             tools: String::new(),
++            vars: json!({"report_dir": "docs/kads-reports"}),
++            brief: json!({}),
+         }
+     }
+ }
+diff -ruN -x target -x .git base/crates/kads-core/tests/prompt.rs work/crates/kads-core/tests/prompt.rs
+--- base/crates/kads-core/tests/prompt.rs	2026-11-16 20:04:10.219654357 +0000
++++ work/crates/kads-core/tests/prompt.rs	2026-11-17 01:43:25.784806473 +0000
+@@ -6,7 +6,7 @@
+ use std::path::Path;
+ 
+ use kads_core::config::{line_of, ConfigError, ConfigSet};
+-use kads_core::prompt::{compose, compose_detailed, render, render_composition, PromptContext};
++use kads_core::prompt::{compose, compose_detailed, render, render_composition, render_in, PromptContext};
+ use tempfile::TempDir;
+ 
+ const REPO: &str = "[repo]\nname = \"x\"\npath = \"/work/x\"\n";
+@@ -288,3 +288,78 @@
+     let scan = PromptContext::sample(&cfg, "scan", Some("scan"), "lead");
+     assert!(scan.schema.contains("\"title\""), "{}", scan.schema);
+ }
++
++/// A config with the base files plus `[prompt_vars]` entries appended to repo.toml.
++fn fixture_with_vars(vars: &str) -> TempDir {
++    let dir = fixture(&[]);
++    let path = dir.path().join("repo.toml");
++    let mut text = fs::read_to_string(&path).unwrap();
++    text.push_str("\n[prompt_vars]\n");
++    text.push_str(vars);
++    fs::write(&path, text).unwrap();
++    dir
++}
++
++#[test]
++fn vars_holds_the_prompt_vars_table_and_report_dir_from_report() {
++    let dir = fixture_with_vars("pipeline_root = \"/srv/pipeline\"\n");
++    let cfg = ConfigSet::load(dir.path()).unwrap_or_else(|e| panic!("{e:#?}"));
++    let ctx = ctx(&cfg);
++    assert_eq!(ctx.vars["pipeline_root"], "/srv/pipeline");
++    assert_eq!(ctx.vars["report_dir"], cfg.repo.report.dir.as_str());
++    assert_eq!(ctx.brief, serde_json::json!({}), "a generic role has no brief");
++    let rendered = render_one_text(&cfg, "{{ vars.pipeline_root }} in {{ vars.report_dir }}");
++    assert_eq!(rendered, format!("/srv/pipeline in {}", cfg.repo.report.dir));
++}
++
++#[test]
++fn a_prompt_vars_report_dir_overrides_the_report_section() {
++    let dir = fixture_with_vars("report_dir = \"custom/dir\"\n");
++    let cfg = ConfigSet::load(dir.path()).unwrap_or_else(|e| panic!("{e:#?}"));
++    assert_eq!(ctx(&cfg).vars["report_dir"], "custom/dir");
++}
++
++#[test]
++fn a_template_naming_an_unset_vars_key_fails_strictly() {
++    let dir = fixture(&[]);
++    let cfg = ConfigSet::load(dir.path()).unwrap_or_else(|e| panic!("{e:#?}"));
++    let parts = vec![("p.md".to_string(), "{{ vars.nope }}".to_string())];
++    let err = render(&parts, &ctx(&cfg)).unwrap_err();
++    assert!(err.contains("vars.nope"), "{err}");
++}
++
++#[test]
++fn an_include_renders_the_file_with_the_same_context() {
++    let dir = fixture(&[]);
++    write(dir.path(), "prompts/inner.md", "inner {{ unit.id }} round {{ round }} {{ vars.report_dir }}");
++    let cfg = ConfigSet::load(dir.path()).unwrap_or_else(|e| panic!("{e:#?}"));
++    let parts = vec![("prompts/outer.md".to_string(), "outer [{% include \"prompts/inner.md\" %}]".to_string())];
++    let rendered = render_in(&parts, &ctx(&cfg), Some(dir.path())).unwrap();
++    assert_eq!(rendered.text, format!("outer [inner sample-unit round 1 {}]", cfg.repo.report.dir));
++}
++
++#[test]
++fn an_include_outside_the_config_directory_is_refused_and_the_error_names_the_path() {
++    let dir = fixture(&[]);
++    let cfg = ConfigSet::load(dir.path()).unwrap_or_else(|e| panic!("{e:#?}"));
++    for bad in ["../x.md", "/etc/passwd", "prompts/../../x.md"] {
++        let parts = vec![("p.md".to_string(), format!("{{% include \"{bad}\" %}}"))];
++        let err = render_in(&parts, &ctx(&cfg), Some(dir.path())).unwrap_err();
++        assert!(err.contains(bad), "error must name {bad}: {err}");
++        assert!(err.contains("refused"), "{err}");
++    }
++}
++
++#[test]
++fn an_include_without_a_config_directory_is_not_resolved() {
++    let dir = fixture(&[]);
++    write(dir.path(), "prompts/inner.md", "inner");
++    let cfg = ConfigSet::load(dir.path()).unwrap_or_else(|e| panic!("{e:#?}"));
++    let parts = vec![("p.md".to_string(), "{% include \"prompts/inner.md\" %}".to_string())];
++    assert!(render(&parts, &ctx(&cfg)).is_err());
++}
++
++fn render_one_text(cfg: &ConfigSet, text: &str) -> String {
++    let parts = vec![("p.md".to_string(), text.to_string())];
++    render(&parts, &ctx(cfg)).unwrap().text
++}
+diff -ruN -x target -x .git base/crates/kads-job/src/agent_run.rs work/crates/kads-job/src/agent_run.rs
+--- base/crates/kads-job/src/agent_run.rs	2026-11-16 23:39:31.133748194 +0000
++++ work/crates/kads-job/src/agent_run.rs	2026-11-17 01:37:34.644385312 +0000
+@@ -21,7 +21,7 @@
+ use kads_core::expr::{Expr, Value as ExprValue};
+ use kads_core::jsonschema;
+ use kads_core::model::{BlockKind, EventKind, LaneRole, StepState};
+-use kads_core::prompt::{compose_detailed, fnv1a, render_composition};
++use kads_core::prompt::{compose_detailed, fnv1a, render_composition_in};
+ use kads_core::records::{AccountBlock, EventRecord, SessionRecord, Unit};
+ use kads_dispatch::expr_ctx::EvalCtx;
+ use kads_dispatch::position::waits_for_children;
+@@ -496,7 +496,7 @@
+     // The prompt: exactly what `kads prompt render` shows for this unit and step.
+     let prompt_ctx = dossier::prompt_context(&*store, cfg, &unit, &role.name, step, &ctx.agent)?;
+     let composition = compose_detailed(cfg, &ctx.agent, &role.name, Some(step), unit_id).map_err(|e| anyhow!(e))?;
+-    let rendered = render_composition(&composition, &prompt_ctx).map_err(|e| anyhow!(e))?;
++    let rendered = render_composition_in(&composition, &prompt_ctx, Some(&cfg.dir)).map_err(|e| anyhow!(e))?;
+     track_prompt_changes(&*store, &composition.parts, now)?;
+     writer.write_prompt(&rendered)?;
+     // A supervise step runs its sessions as child runs of this one (see `supervise`).
+diff -ruN -x target -x .git base/crates/kads-job/src/brief.rs work/crates/kads-job/src/brief.rs
+--- base/crates/kads-job/src/brief.rs	2026-11-16 18:13:15.522855354 +0000
++++ work/crates/kads-job/src/brief.rs	2026-11-17 01:41:08.875860798 +0000
+@@ -5,15 +5,25 @@
+ //! one pass, so text inserted for one placeholder is never expanded again.
+ 
+ use std::fs;
+-use std::path::PathBuf;
++use std::path::{Path, PathBuf};
+ 
++use anyhow::{anyhow, Result};
+ use kads_core::config::policy::SmallFix;
+-use kads_core::config::ConfigSet;
++use kads_core::config::{ConfigSet, Role};
+ use kads_core::model::{BlockCategory, UnitKind, Verdict};
++use kads_core::prompt::{compose_role, render_composition_in, Composition, PromptContext};
+ use kads_core::records::Unit;
+-use serde_json::Value;
++use kads_store::Store;
++use serde_json::{json, Map, Value};
+ 
+-use crate::review::ReviewKind;
++use crate::dossier;
++use crate::review::{allowed, ReviewKind};
++use crate::review_job;
++use crate::run;
++
++/// The output-format part a review prompt gets when its text does not render `brief.output_format`
++/// itself (the same rule as the placeholder template's `{output_format}`).
++const OUTPUT_FORMAT_PART: &str = "## Required answer\n\n{{ brief.output_format }}\n";
+ 
+ /// Each rules file is cut to this many characters before it goes into the brief.
+ const RULES_CAP: usize = 6000;
+@@ -72,9 +82,90 @@
+     fs::read_to_string(template_path(cfg)).unwrap_or_else(|_| DEFAULT_FIX_TEMPLATE.to_string())
+ }
+ 
+-/// The full brief for one fix session.
++/// The full brief for one fix session, from the placeholder template.
+ pub fn fix_brief(cfg: &ConfigSet, unit: &Unit, branch: &str, base: &str, notes: &str) -> String {
+     let template = fix_template(cfg);
++    expand(&template, &fix_vars(cfg, unit, branch, base, notes))
++}
++
++/// What a fix brief is built from besides the unit: the branch, the fix base, the notes of earlier
++/// rounds, and the paths of this run (the worktree and the run's logs folder).
++pub struct FixBrief<'a> {
++    pub branch: &'a str,
++    pub base: &'a str,
++    pub notes: &'a str,
++    pub worktree: &'a Path,
++    pub logs: &'a Path,
++}
++
++/// Whether a role of `engine` declares a prompt, so its brief comes from prompt files (D-55).
++pub fn has_prompt(cfg: &ConfigSet, engine: &str) -> bool {
++    prompted_role(cfg, engine).is_some()
++}
++
++/// The brief for one fix session at `round` (D-55). A `builtin:fix` role that declares a prompt
++/// gives the brief: its prompt files, rendered with the unit's closed context, the values of
++/// [`fix_vars`] as `brief`, and the unit's `data` carrying the worktree, the logs folder, the
++/// branch and the base (the keys the ported prompts read). Without one this is exactly [`fix_brief`].
++pub fn fix_brief_for(cfg: &ConfigSet, store: &Store, unit: &Unit, input: &FixBrief, round: u32) -> Result<String> {
++    let Some(role) = prompted_role(cfg, "builtin:fix") else {
++        return Ok(fix_brief(cfg, unit, input.branch, input.base, input.notes));
++    };
++    let comp = compose_role(cfg, &role.name, &unit.id).map_err(|e| anyhow!(e))?;
++    let vars = fix_vars(cfg, unit, input.branch, input.base, input.notes);
++    let data = vec![
++        ("worktree", json!(input.worktree.display().to_string())),
++        ("logs", json!(input.logs.display().to_string())),
++        ("branch", json!(input.branch)),
++        ("base", json!(input.base)),
++    ];
++    let bc = BriefCtx { round, brief: brief_object(&vars), data };
++    render_brief(cfg, store, &role.name, comp, unit, bc)
++}
++
++/// The prompt a built-in role's session would receive for `unit` (`kads prompt render`, D-55): the
++/// brief a fix or review session is given, computed from the unit as it stands. A review preview
++/// reads no diff: its diffstat is empty, and the range is the head the unit recorded.
++pub fn preview_builtin(cfg: &ConfigSet, store: &Store, unit: &Unit, engine: &str) -> Result<String> {
++    let repo = repo_path(cfg);
++    let base = run::fix_base(cfg);
++    let branch = unit.branch.clone().unwrap_or_else(|| run::branch_for(cfg, unit));
++    match engine {
++        "builtin:fix" => {
++            let round = unit.round + 1;
++            let wt = run::worktree_path(cfg, &repo, &unit.id);
++            let logs = cfg.dir.join(&cfg.repo.paths.runs_dir).join(format!("{}.r{round}", run::slug(&unit.id))).join("logs");
++            let input = FixBrief { branch: &branch, base: &base, notes: &run::notes_of(unit), worktree: &wt, logs: &logs };
++            fix_brief_for(cfg, store, unit, &input, round)
++        }
++        "builtin:review" => {
++            let wt = review_job::worktree_of(cfg, &repo, unit);
++            let head = unit.data.get("head_after").and_then(Value::as_str).unwrap_or("HEAD").to_string();
++            let kind = review_job::review_kind(unit);
++            let verdicts = allowed(kind, cfg.policy.review.small_fix.enabled);
++            let reviews = unit.data.get("reviews").and_then(Value::as_array).cloned().unwrap_or_default();
++            let input = ReviewBrief {
++                kind,
++                branch: &branch,
++                base: &base,
++                head: &head,
++                worktree: &wt,
++                diffstat: "",
++                verdicts: &verdicts,
++                small_fix: &cfg.policy.review.small_fix,
++                evidence_regex: &cfg.policy.review.evidence_regex,
++                negctl: unit.data.get("negctl"),
++                reviews: &reviews,
++                unfounded: None,
++            };
++            review_brief_for(cfg, store, unit, &input, unit.round)
++        }
++        other => Err(anyhow!("engine `{other}` has no prompt preview")),
++    }
++}
++
++/// The values the fix template receives, by placeholder name.
++fn fix_vars(cfg: &ConfigSet, unit: &Unit, branch: &str, base: &str, notes: &str) -> Vec<(&'static str, String)> {
+     let notes = if notes.trim().is_empty() { "(none)" } else { notes.trim() };
+     let report_path = format!(
+         "{}/cluster-{}.md",
+@@ -85,7 +176,7 @@
+         UnitKind::Feature => "IMPLEMENTED, BLOCKED",
+         _ => "FIXED, ALREADY-FIXED, FALSE-POSITIVE, NEEDS-CONTEXT, BLOCKED",
+     };
+-    let vars: Vec<(&str, String)> = vec![
++    vec![
+         ("unit_id", unit.id.clone()),
+         ("title", unit.title.clone()),
+         ("kind", unit.kind.as_str().to_string()),
+@@ -98,8 +189,7 @@
+         ("branch", branch.to_string()),
+         ("base", base.to_string()),
+         ("product", cfg.repo.product.description.clone()),
+-    ];
+-    expand(&template, &vars)
++    ]
+ }
+ 
+ fn text_field(unit: &Unit, keys: &[&str]) -> String {
+@@ -211,6 +301,8 @@
+     pub branch: &'a str,
+     pub base: &'a str,
+     pub head: &'a str,
++    /// The unit's worktree (the reviewed checkout).
++    pub worktree: &'a Path,
+     pub diffstat: &'a str,
+     pub verdicts: &'a [Verdict],
+     pub small_fix: &'a SmallFix,
+@@ -237,9 +329,56 @@
+     if !template.contains("{output_format}") {
+         template.push_str("\n\n## Required answer\n\n{output_format}\n");
+     }
++    expand(&template, &review_vars(cfg, unit, input))
++}
++
++/// The brief for one review at `round` (D-55). A `builtin:review` role that declares a prompt gives
++/// the brief: its prompt files, rendered with the unit's closed context and the values of
++/// [`review_vars`] as `brief`; the answer format is appended when the prompt does not render
++/// `brief.output_format`. Without one this is exactly [`review_brief`].
++pub fn review_brief_for(
++    cfg: &ConfigSet,
++    store: &Store,
++    unit: &Unit,
++    input: &ReviewBrief,
++    round: u32,
++) -> Result<String> {
++    let Some(role) = prompted_role(cfg, "builtin:review") else {
++        return Ok(review_brief(cfg, unit, input));
++    };
++    let mut comp = compose_role(cfg, &role.name, &unit.id).map_err(|e| anyhow!(e))?;
++    if !comp.parts.iter().any(|(_, text)| text.contains("brief.output_format")) {
++        comp.parts.push(("builtin:output_format".to_string(), OUTPUT_FORMAT_PART.to_string()));
++    }
++    let vars = review_vars(cfg, unit, input);
++    let small_fix = &input.small_fix;
++    let data = vec![
++        ("worktree", json!(input.worktree.display().to_string())),
++        ("branch", json!(input.branch)),
++        ("base", json!(input.base)),
++        ("head_after", json!(input.head)),
++        ("diff_stat", json!(input.diffstat)),
++        (
++            "small_fix",
++            json!({
++                "enabled": small_fix.enabled,
++                "commits": small_fix.commits,
++                "product_lines": small_fix.product_lines,
++                "product_files": small_fix.product_files,
++                "test_lines": small_fix.test_lines,
++                "test_files": small_fix.test_files,
++            }),
++        ),
++    ];
++    let bc = BriefCtx { round, brief: brief_object(&vars), data };
++    render_brief(cfg, store, &role.name, comp, unit, bc)
++}
++
++/// The values the review template receives, by placeholder name.
++fn review_vars(cfg: &ConfigSet, unit: &Unit, input: &ReviewBrief) -> Vec<(&'static str, String)> {
+     let verdicts: Vec<&str> = input.verdicts.iter().map(|v| v.as_str()).collect();
+     let categories: Vec<&str> = BlockCategory::ALL.iter().map(|c| c.as_str()).collect();
+-    let vars: Vec<(&str, String)> = vec![
++    vec![
+         ("unit_id", unit.id.clone()),
+         ("title", unit.title.clone()),
+         ("kind", unit.kind.as_str().to_string()),
+@@ -256,8 +395,49 @@
+         ("unfounded", unfounded_text(input.unfounded)),
+         ("output_format", output_format_text()),
+         ("product", cfg.repo.product.description.clone()),
+-    ];
+-    expand(&template, &vars)
++    ]
++}
++
++/// The first role that runs `engine` and declares a prompt. A built-in engine has no agent, so the
++/// role's prompt files are the whole session prompt.
++fn prompted_role<'a>(cfg: &'a ConfigSet, engine: &str) -> Option<&'a Role> {
++    cfg.roles.role.iter().find(|r| r.engine == engine && !r.prompt.0.is_empty())
++}
++
++/// The `brief` object: every value of a built-in template, by name.
++fn brief_object(vars: &[(&str, String)]) -> Value {
++    let map: Map<String, Value> = vars.iter().map(|(k, v)| ((*k).to_string(), Value::String(v.clone()))).collect();
++    Value::Object(map)
++}
++
++/// What a built-in brief adds to the closed context: the round, the `brief` object, and the
++/// unit `data` keys the ported prompts read (set on a copy of the unit; the stored unit is not
++/// changed).
++struct BriefCtx {
++    round: u32,
++    brief: Value,
++    data: Vec<(&'static str, Value)>,
++}
++
++/// Render a built-in engine's composed prompt. The context is the unit's closed context at
++/// `bc.round` (the same one `kads prompt render` shows), with `bc.brief` and `bc.data` set.
++/// Includes resolve against the config directory.
++fn render_brief(cfg: &ConfigSet, store: &Store, role: &str, comp: Composition, unit: &Unit, bc: BriefCtx) -> Result<String> {
++    let mut unit = unit.clone();
++    if !unit.data.is_object() {
++        unit.data = json!({});
++    }
++    if let Value::Object(map) = &mut unit.data {
++        for (key, value) in bc.data {
++            map.insert(key.to_string(), value);
++        }
++    }
++    let step = cfg.pipeline.step.iter().find(|s| s.role == role).map(|s| s.name.as_str()).unwrap_or("");
++    let mut ctx: PromptContext = dossier::prompt_context(store, cfg, &unit, role, step, "")?;
++    ctx.round = bc.round;
++    ctx.brief = bc.brief;
++    let rendered = render_composition_in(&comp, &ctx, Some(&cfg.dir)).map_err(|e| anyhow!(e))?;
++    Ok(rendered.text)
+ }
+ 
+ fn focus_text(kind: ReviewKind) -> &'static str {
+diff -ruN -x target -x .git base/crates/kads-job/src/review_job.rs work/crates/kads-job/src/review_job.rs
+--- base/crates/kads-job/src/review_job.rs	2026-11-17 00:40:59.613683908 +0000
++++ work/crates/kads-job/src/review_job.rs	2026-11-17 01:41:08.865064892 +0000
+@@ -185,14 +185,16 @@
+         None
+     };
+     let verdicts = allowed(kind, cfg.policy.review.small_fix.enabled);
+-    let brief_text = brief::review_brief(
++    let brief_text = brief::review_brief_for(
+         cfg,
++        &*store,
+         prev,
+         &ReviewBrief {
+             kind,
+             branch: &branch,
+             base: &base,
+             head: &head_after,
++            worktree: &wt,
+             diffstat: &diffstat,
+             verdicts: &verdicts,
+             small_fix: &cfg.policy.review.small_fix,
+@@ -201,7 +203,8 @@
+             reviews: &reviews,
+             unfounded,
+         },
+-    );
++        prev.round,
++    )?;
+     let run_dir = unique_dir(&ctx.runs_root, &format!("{}.review.r{}", run::slug(unit_id), prev.round))?;
+     fs::write(run_dir.join("brief.md"), &brief_text)?;
+     let run_name = run_dir
+@@ -740,7 +743,7 @@
+     Ok(())
+ }
+ 
+-fn review_kind(unit: &Unit) -> ReviewKind {
++pub(crate) fn review_kind(unit: &Unit) -> ReviewKind {
+     match unit.kind {
+         UnitKind::Feature => {
+             if unit.data.get("qa_stage").and_then(Value::as_str) == Some("feature") {
+diff -ruN -x target -x .git base/crates/kads-job/src/run.rs work/crates/kads-job/src/run.rs
+--- base/crates/kads-job/src/run.rs	2026-11-17 00:59:33.457005512 +0000
++++ work/crates/kads-job/src/run.rs	2026-11-17 01:39:34.840506510 +0000
+@@ -234,11 +234,27 @@
+         );
+     }
+ 
++    // The brief is built before the leftover edits are set aside (step 4): it reads only the unit,
++    // the branch, the base, the notes and this run's paths, so a failed render leaves the worktree
++    // as it was.
++    let round = prev.round + 1;
++    let run_name = format!("{}.r{}", slug(unit_id), round);
++    let run_dir = ctx.runs_root.join(&run_name);
++    let logs = run_dir.join("logs");
++    let brief_text = brief::fix_brief_for(
++        cfg,
++        &*store,
++        prev,
++        &brief::FixBrief { branch: &branch, base: &base, notes: &notes, worktree: &wt, logs: &logs },
++        round,
++    )?;
++
+     // 4. Record the starting head and set aside any leftover edits of an earlier session.
+     let head0 = head(&wt)?;
+-    let run_name = format!("{}.r{}", slug(unit_id), prev.round + 1);
+-    let run_dir = ctx.runs_root.join(&run_name);
+     fs::create_dir_all(&run_dir)?;
++    if brief::has_prompt(cfg, "builtin:fix") {
++        fs::create_dir_all(&logs)?;
++    }
+     let mut stashed = false;
+     let dirty = porcelain(&wt)?;
+     if !dirty.trim().is_empty() {
+@@ -248,7 +264,6 @@
+     }
+ 
+     // 5. The brief, and the template it came from.
+-    let brief_text = brief::fix_brief(cfg, prev, &branch, &base, &notes);
+     fs::write(run_dir.join("brief.md"), &brief_text)?;
+     fs::write(run_dir.join("fix-template.md"), brief::fix_template(cfg))?;
+ 
+diff -ruN -x target -x .git base/crates/kads-job/tests/builtin_brief.rs work/crates/kads-job/tests/builtin_brief.rs
+--- base/crates/kads-job/tests/builtin_brief.rs	1970-01-01 01:00:00.000000000 +0100
++++ work/crates/kads-job/tests/builtin_brief.rs	2026-11-17 01:43:14.589326854 +0000
+@@ -0,0 +1,188 @@
++//! The briefs of the built-in engines (D-55): a `builtin:fix` or `builtin:review` role that declares
++//! a prompt renders it; without one the placeholder template is used and the brief is unchanged.
++//! No session runs and no model is called.
++
++use std::fs;
++use std::path::{Path, PathBuf};
++
++use chrono::{TimeZone, Utc};
++use kads_core::config::ConfigSet;
++use kads_core::model::{UnitKind, Verdict};
++use kads_core::records::Unit;
++use kads_job::brief::{self, FixBrief, ReviewBrief};
++use kads_job::review::{allowed, ReviewKind};
++use kads_store::Store;
++use tempfile::TempDir;
++
++/// A config directory: repo.toml with a `[prompt_vars]` entry, and the given extra files.
++fn config_dir(extra: &[(&str, &str)]) -> TempDir {
++    let dir = TempDir::new().unwrap();
++    write(dir.path(), "repo.toml", REPO);
++    write(dir.path(), "pipeline.toml", PIPELINE);
++    write(dir.path(), "prompts/fix-test.md", FIX_PROMPT);
++    write(dir.path(), "prompts/review-test.md", REVIEW_PROMPT);
++    for (name, text) in extra {
++        write(dir.path(), name, text);
++    }
++    dir
++}
++
++fn write(dir: &Path, name: &str, text: &str) {
++    let path = dir.join(name);
++    fs::create_dir_all(path.parent().unwrap()).unwrap();
++    fs::write(path, text).unwrap();
++}
++
++const REPO: &str = r#"
++[repo]
++name = "test"
++path = "/nonexistent/test-repo"
++base_branch = "main"
++fix_base = "main"
++worktree_root = "/nonexistent/worktrees"
++
++[report]
++dir = "reports"
++
++[product]
++description = "a test product"
++
++[prompt_vars]
++pipeline_root = "/srv/pipeline"
++
++[negctl]
++product_globs = ["src/**"]
++test_globs = ["tests/**"]
++test_command = "sh tests/t.sh"
++timeout_s = 60
++"#;
++
++/// roles.toml with a `fix` and a `review` role on the built-in engines; `prompts` adds the
++/// `prompt = ...` line to each.
++fn roles(with_prompts: bool) -> String {
++    let fix_prompt = if with_prompts { "prompt = \"prompts/fix-test.md\"\n" } else { "" };
++    let review_prompt = if with_prompts { "prompt = \"prompts/review-test.md\"\n" } else { "" };
++    format!(
++        r#"
++[[role]]
++name = "fix"
++kind = "work"
++engine = "builtin:fix"
++{fix_prompt}
++[[role]]
++name = "review"
++kind = "review"
++engine = "builtin:review"
++evidence = true
++{review_prompt}
++"#
++    )
++}
++
++/// One step per built-in role, so the pipeline names both (roles.toml and pipeline.toml load together).
++const PIPELINE: &str = "\
++[pipeline]
++name = \"test\"
++entry = [\"fix\"]
++
++[[step]]
++name = \"fix\"
++role = \"fix\"
++max_rounds = 3
++next = { pass = \"review\", fail = \"complete\", escalate = \"complete\", hold = \"complete\" }
++
++[[step]]
++name = \"review\"
++role = \"review\"
++next = { accept = \"complete\", reject = \"complete\", rework = \"fix\", escalate = \"complete\" }
++";
++
++const FIX_PROMPT: &str = "BRANCH={{ brief.branch }} BASE={{ brief.base }} ID={{ brief.unit_id }} \
++UNIT={{ unit.id }} ROUND={{ round }} WT={{ unit.data.worktree | default(\"-\") }} REPORT={{ vars.report_dir }} \
++PIPE={{ vars.pipeline_root }} LOGS={{ unit.data.logs | default(\"-\") }}";
++
++const REVIEW_PROMPT: &str = "KIND={{ brief.kind }} BRANCH={{ brief.branch }} VERDICTS={{ brief.verdicts }}";
++
++fn unit() -> Unit {
++    let now = Utc.with_ymd_and_hms(2026, 11, 17, 12, 0, 0).unwrap();
++    Unit::new("u1", UnitKind::Bug, "A bug", now)
++}
++
++fn load(dir: &Path) -> ConfigSet {
++    ConfigSet::load(dir).unwrap_or_else(|e| panic!("config rejected: {e:#?}"))
++}
++
++#[test]
++fn a_builtin_fix_role_with_a_prompt_renders_it_with_the_brief_values() {
++    let dir = config_dir(&[("roles.toml", &roles(true))]);
++    let cfg = load(dir.path());
++    let store = Store::open_in_memory().unwrap();
++    let wt = PathBuf::from("/wt/u1");
++    let logs = PathBuf::from("/runs/u1.r2/logs");
++    let input = FixBrief { branch: "bugs/u1", base: "main", notes: "", worktree: &wt, logs: &logs };
++    let text = brief::fix_brief_for(&cfg, &store, &unit(), &input, 2).unwrap();
++    assert_eq!(
++        text,
++        "BRANCH=bugs/u1 BASE=main ID=u1 UNIT=u1 ROUND=2 WT=/wt/u1 REPORT=reports PIPE=/srv/pipeline LOGS=/runs/u1.r2/logs"
++    );
++}
++
++#[test]
++fn a_builtin_fix_role_without_a_prompt_gives_the_placeholder_brief_unchanged() {
++    let dir = config_dir(&[("roles.toml", &roles(false))]);
++    let cfg = load(dir.path());
++    let store = Store::open_in_memory().unwrap();
++    let wt = PathBuf::from("/wt/u1");
++    let logs = PathBuf::from("/runs/u1.r1/logs");
++    let input = FixBrief { branch: "bugs/u1", base: "main", notes: "", worktree: &wt, logs: &logs };
++    let built = brief::fix_brief_for(&cfg, &store, &unit(), &input, 1).unwrap();
++    let old = brief::fix_brief(&cfg, &unit(), "bugs/u1", "main", "");
++    assert_eq!(built, old);
++    assert!(built.starts_with("# Fix session: u1\n"), "{built}");
++    assert!(built.contains("Work only on branch `bugs/u1`"), "{built}");
++}
++
++#[test]
++fn a_builtin_review_role_with_a_prompt_renders_it_and_appends_the_answer_format() {
++    let dir = config_dir(&[("roles.toml", &roles(true))]);
++    let cfg = load(dir.path());
++    let store = Store::open_in_memory().unwrap();
++    let wt = PathBuf::from("/wt/u1");
++    let verdicts: Vec<Verdict> = allowed(ReviewKind::Fix, cfg.policy.review.small_fix.enabled);
++    let input = review_input(&wt, &verdicts, &cfg);
++    let text = brief::review_brief_for(&cfg, &store, &unit(), &input, 1).unwrap();
++    assert!(text.starts_with("KIND=bug BRANCH=bugs/u1 VERDICTS="), "{text}");
++    assert!(text.contains("## Required answer"), "{text}");
++    assert!(text.contains("End your answer with one fenced JSON block"), "{text}");
++}
++
++#[test]
++fn a_builtin_review_role_without_a_prompt_gives_the_placeholder_brief_unchanged() {
++    let dir = config_dir(&[("roles.toml", &roles(false))]);
++    let cfg = load(dir.path());
++    let store = Store::open_in_memory().unwrap();
++    let wt = PathBuf::from("/wt/u1");
++    let verdicts: Vec<Verdict> = allowed(ReviewKind::Fix, cfg.policy.review.small_fix.enabled);
++    let input = review_input(&wt, &verdicts, &cfg);
++    let built = brief::review_brief_for(&cfg, &store, &unit(), &input, 1).unwrap();
++    let old = brief::review_brief(&cfg, &unit(), &input);
++    assert_eq!(built, old);
++    assert!(built.starts_with("# Review: u1\n"), "{built}");
++}
++
++fn review_input<'a>(wt: &'a Path, verdicts: &'a [Verdict], cfg: &'a ConfigSet) -> ReviewBrief<'a> {
++    ReviewBrief {
++        kind: ReviewKind::Fix,
++        branch: "bugs/u1",
++        base: "main",
++        head: "abc123",
++        worktree: wt,
++        diffstat: " src/a.cpp | 2 +-",
++        verdicts,
++        small_fix: &cfg.policy.review.small_fix,
++        evidence_regex: &cfg.policy.review.evidence_regex,
++        negctl: None,
++        reviews: &[],
++        unfounded: None,
++    }
++}
+diff -ruN -x target -x .git base/instances/zene/agents/duet-lead.md work/instances/zene/agents/duet-lead.md
+--- base/instances/zene/agents/duet-lead.md	2026-11-17 00:59:37.331015035 +0000
++++ work/instances/zene/agents/duet-lead.md	2026-11-17 01:38:33.777917314 +0000
+@@ -3,7 +3,7 @@
+ {# PORT-GAP: unit.data.worker is the worker profile name (Duet.worker['name']). No context key for the worker half of a pairing. -#}
+ {# PORT-GAP: unit.data.worktree is the lead's work tree (Duet.cwd). -#}
+ {# PORT-GAP: unit.data.extra_dirs (also-readable folders) is a list, joined with ', ' as Python did. -#}
+-{# PORT-GAP: unit.data.quiet_run is the quiet runner path (module constant duet.py:46). No context key yet; the KADS side should supply it. Without it the worker is told to call the bare name quiet-run. -#}
++{# PORT-GAP: vars.quiet_run is the quiet runner path (module constant duet.py:46). Set in repo.toml [prompt_vars] (D-55). Without it the worker is told to call the bare name quiet-run. -#}
+ You are the designer and long term maintainer of this codebase, and its design is up to you.
+ 
+ You are the LEAD of a two-model team. You plan and review. A separate WORKER model{% if unit.data.worker is defined %} ({{ unit.data.worker }}){% endif %} does all the editing, building, testing and committing. You do not edit files or run commands. You may read anything you need with Read, Grep and Glob. The work tree is {% if unit.data.worktree is defined %}{{ unit.data.worktree }}{% endif %}{% if unit.data.extra_dirs is defined and unit.data.extra_dirs %} (also readable: {{ unit.data.extra_dirs | join(", ") }}){% endif %}.
+@@ -24,7 +24,7 @@
+ A worker that reaches its hard request cap is stopped, and whatever it has not committed is lost. Keep each packet small enough to commit before that happens.
+ 
+ The worker runs builds and tests through the quiet runner. It keeps the full log on disk and shows only errors and summaries. Write packet commands in this form:
+-  {% if unit.data.quiet_run is defined %}{{ unit.data.quiet_run }}{% else %}quiet-run{% endif %} <label> -- <command...>
++  {% if vars.quiet_run is defined %}{{ vars.quiet_run }}{% else %}quiet-run{% endif %} <label> -- <command...>
+ 
+ Packet shape (JSON):
+ {"id": "p1", "goal": "...", "instructions": "...", "context": "facts/excerpts the worker needs", "files": ["path:lines"], "commands": ["..."], "done_when": "...", "commit": "commit message, or empty for no commit"}
+diff -ruN -x target -x .git base/instances/zene/agents/duet-worker.md work/instances/zene/agents/duet-worker.md
+--- base/instances/zene/agents/duet-worker.md	2026-11-17 00:59:45.179034338 +0000
++++ work/instances/zene/agents/duet-worker.md	2026-11-17 01:38:33.777985783 +0000
+@@ -1,9 +1,9 @@
+ {# PORT duet.worker from prompts/legacy/duet/worker.txt. Optimised in step 2 (see spec/PROMPT-PORT.md, "Optimisation notes: duet-worker"). -#}
+ {# Standing role text for every duet WORKER, whatever the model (Claude, DeepSeek, GPT Luna or Terra). One fresh session per packet. Plain wording on purpose: the same file reaches non-Claude workers. -#}
+ {# PORT-GAP: unit.data.worktree is the worker's work tree (guarded; the same tree the lead reads). -#}
+-{# PORT-GAP: unit.data.quiet_run is the quiet runner path (module constant duet.py:46). No context key yet; without it the worker is told to call the bare name quiet-run. -#}
++{# PORT-GAP: vars.quiet_run is the quiet runner path (module constant duet.py:46). Set in repo.toml [prompt_vars] (D-55). Without it the worker is told to call the bare name quiet-run. -#}
+ {# PORT-GAP: unit.data.packet is the lead's packet as indented JSON text (json.dumps indent=1 in Python). The minijinja build has no tojson, so the KADS side must supply the text. -#}
+-{# PORT-GAP: unit.data.worker_max_requests is the request cap (worker profile max_requests, else [limits].worker_max_requests, default 60). Defaults to 60 when the key is absent. -#}
++{# PORT-GAP: vars.worker_max_requests is the request cap (worker profile max_requests, else [limits].worker_max_requests, default 60). Defaults to 60 when the key is absent. -#}
+ You are the WORKER. Do exactly this one packet in the work tree {% if unit.data.worktree is defined %}{{ unit.data.worktree }}{% endif %}, then stop and report. A lead model planned the packet and will review your result. Nobody is watching this session and you cannot ask questions, so when you are blocked, stop and report it.
+ 
+ You have no other context. Do not explore beyond what the packet needs.
+@@ -11,14 +11,14 @@
+ Rules:
+ - Read only the line ranges you need. Keep the output of every command short.
+ - Run builds and tests through the quiet runner, so raw output stays out of your context:
+-    {% if unit.data.quiet_run is defined %}{{ unit.data.quiet_run }}{% else %}quiet-run{% endif %} <label> -- <command...>
++    {% if vars.quiet_run is defined %}{{ vars.quiet_run }}{% else %}quiet-run{% endif %} <label> -- <command...>
+   It prints the exit code and only the error and summary lines. The full log stays on disk at the path it prints.
+ - Before you report STATUS done, run the packet's commands and check its done_when. A status claim needs the command and its exit code.
+ - If the packet says to commit, commit on the current branch with its message. Stage only the files you changed, so no unrelated change goes into the commit. Never push, amend, rebase or reset: the lead reviews the branch history as it stands.
+ - Do not delete, skip, loosen, or edit an existing test or gate to make a run pass. A failing check means the code is wrong or the check reports a real defect. If you believe a test is wrong, stop, set STATUS to blocked, and give the evidence in NOTES.
+ - If something blocks you, stop and report it. Do not switch to another task or redesign the plan.
+ - Found a problem outside this packet? Do not fix it here. Put it in NOTES.
+-- Budget: about 25 tool calls, with a hard stop at {% if unit.data.worker_max_requests is defined %}{{ unit.data.worker_max_requests }}{% else %}60{% endif %} model requests. Past that limit you are killed with no report, and anything uncommitted is lost. So commit each green step as you go, and stop to report at about 80% of the budget.
++- Budget: about 25 tool calls, with a hard stop at {% if vars.worker_max_requests is defined %}{{ vars.worker_max_requests }}{% else %}60{% endif %} model requests. Past that limit you are killed with no report, and anything uncommitted is lost. So commit each green step as you go, and stop to report at about 80% of the budget.
+ - Do not survey. The packet names the files and line ranges. Do not read or grep big registries (tests/fork-sources.txt, tests/CMakeLists.txt) beyond the lines the packet names. If a build tool or log folder fails for a permission reason, report it in ERRORS and carry on with what you can.
+ 
+ Packet:
+diff -ruN -x target -x .git base/instances/zene/agents/luna-task.md work/instances/zene/agents/luna-task.md
+--- base/instances/zene/agents/luna-task.md	2026-11-17 00:39:17.055746780 +0000
++++ work/instances/zene/agents/luna-task.md	2026-11-17 01:38:28.231029851 +0000
+@@ -1,12 +1,12 @@
+ {# PORT misc.luna_task from prompts/legacy/misc/luna-task.txt (extract: prompts/legacy/misc/luna-task-preamble.txt) #}
+ {# Agent-level, not a per-unit prompt: PREAMBLE is the standing instruction set of a fresh Luna worker that Sol spawns for one self-contained task (no memory; keep output short; quiet runner; never push, commit, amend, rebase or reset; never change gates, tests' expectations or limits; final message STATUS/FINDINGS/CHANGED/CHECKS/NOTES). The task text Sol writes is appended after 'TASK:'. #}
+-{# PORT-GAP: quiet: QUIET_RUN module constant (luna-task:36), literal path kept; no context key. #}
++{# quiet: the quiet-runner path is vars.quiet_run (repo.toml [prompt_vars]; was the QUIET_RUN module constant, luna-task:36). The literal moved out of the template (D-55). #}
+ {# PORT-GAP: mode: depends on the --write flag (a.write) and --cwd (a.cwd): write -> 'You may edit files under <cwd> only.', else 'READ-ONLY: do not edit, create or delete files.'. Mapped to unit.data.write / unit.data.cwd (guarded). #}
+ {# PORT-GAP: The task text is the argument Sol passes to luna-task (or stdin); mapped to unit.data.task (guarded). In KADS the task would be the unit's brief for the worker unit. #}
+ You are a WORKER for the merge-train unblocker (GPT 6.1 Sol). Do exactly the task below and stop. You have no
+ other context; do not explore beyond what the task needs.
+ - Keep output short. Run builds and tests through the quiet runner so only errors reach you:
+-    /home/kruzzzzy/.local/share/zene-bunny-fix/duet/quiet-run <label> -- <command...>
++    {{ vars.quiet_run | default("<quiet-run>") }} <label> -- <command...>
+ - {% if unit.data.write is defined and unit.data.write %}You may edit files under {{ unit.data.cwd }} only.{% else %}READ-ONLY: do not edit, create or delete files.{% endif %}
+ - Never push, commit, amend, rebase or reset; never change gates, tests' expectations or limits.
+ - If something blocks you, stop and say so.
+diff -ruN -x target -x .git base/instances/zene/prompts/duet-lead-plan.md work/instances/zene/prompts/duet-lead-plan.md
+--- base/instances/zene/prompts/duet-lead-plan.md	2026-11-17 01:00:42.986176959 +0000
++++ work/instances/zene/prompts/duet-lead-plan.md	2026-11-17 01:38:24.357010785 +0000
+@@ -2,7 +2,7 @@
+ {# PORT-GAP: the lead role text is agents/duet-lead.md, listed before this file. Python put the resumed-round prefix before the role text; KADS puts agent text first, so the prefix follows it here. -#}
+ {# PORT-GAP: the resumed-round prefix is switched on by unit.data.lead_resumed (set when the lead session is continued; Python used Duet.resumed / HAIKU_RESUME). -#}
+ {# PORT-GAP: unit.data.brief is the task brief of the duet run. -#}
+-{# PORT-GAP: unit.data.max_packets_per_plan is [limits].max_packets_per_plan (default 6). -#}
++{# PORT-GAP: vars.max_packets_per_plan is [limits].max_packets_per_plan (default 6). -#}
+ {# PORT-GAP: the reply shape is the lead plan's own JSON (verdict plan|blocked, summary, packets, blocked_reason), kept literal. If the KADS role declares an output schema, {{ schema }} could replace the literal line. -#}
+ {% if unit.data.lead_resumed is defined %}A new round: the brief below supersedes your earlier instructions where they differ. It usually carries the review of your team's last round.
+ 
+@@ -19,7 +19,7 @@
+ - A test for a race or threading fix must force the interleaving deterministically. No sleeps, no luck.
+ - A test must go through the surface the acceptance criterion names: the real UI or edit path, or display-rate polling that checks the values change. A side door that only shares the same name does not count.
+ 
+-Later packets can be added after each review, so plan only as far as you can see clearly. Give at most {% if unit.data.max_packets_per_plan is defined %}{{ unit.data.max_packets_per_plan }}{% else %}6{% endif %} packets now.
++Later packets can be added after each review, so plan only as far as you can see clearly. Give at most {% if vars.max_packets_per_plan is defined %}{{ vars.max_packets_per_plan }}{% else %}6{% endif %} packets now.
+ 
+ Reply with exactly one JSON object and nothing else:
+ {"verdict": "plan" | "blocked", "summary": "<= 3 sentences: the approach", "packets": [ ...packets... ], "blocked_reason": "only if blocked"}
+diff -ruN -x target -x .git base/instances/zene/prompts/fix-brief.md work/instances/zene/prompts/fix-brief.md
+--- base/instances/zene/prompts/fix-brief.md	1970-01-01 01:00:00.000000000 +0100
++++ work/instances/zene/prompts/fix-brief.md	2026-11-17 01:40:10.515262482 +0000
+@@ -0,0 +1,2 @@
++{# D-55: the brief of role `fix` (builtin:fix). A feature unit gets the feature brief (qwen-fix-feature-brief.md: its unit head, then the completion tail that FEATURE-BRIEF-V2 carries, byte-identical to qwen-fix-feature-brief-v2.md). Every other unit (bug, claim, test-fix, port, integration) gets the bug brief, which carries the rework, integration, merge-train job, batch, scoping, task-packet and lessons text under the same guards as the legacy fix_brief. The Claude commit trailer and the Claude "This run" note are not included (see LANE-NOTES.md). #}
++{% if unit.kind == "feature" %}{% include "prompts/qwen-fix-feature-brief.md" %}{% else %}{% include "prompts/qwen-fix-bug-brief.md" %}{% endif %}
+diff -ruN -x target -x .git base/instances/zene/prompts/misc-daily-review.md work/instances/zene/prompts/misc-daily-review.md
+--- base/instances/zene/prompts/misc-daily-review.md	2026-11-17 01:03:32.446598862 +0000
++++ work/instances/zene/prompts/misc-daily-review.md	2026-11-17 01:38:24.357248573 +0000
+@@ -1,5 +1,5 @@
+ {# PORT misc.daily-review from prompts/legacy/misc/daily-review.txt #}
+-{# PORT-GAP: the daily review is a timer job (zene-daily-review at 17:00), not a queue unit, and has no unit, lane or round. Its inputs have no context key: today (date, no date key exists), repo (the PIPELINE repo zene-bunny-fix, not repo.path, which is the product checkout), evidence (a digest) and report (the path qwen/daily-review/<today>.md). They map to unit.data.today, unit.data.pipeline_repo, unit.data.evidence and unit.data.report_path. Placeholders are used when a key is missing. If the job becomes a KADS unit, these must be set by its creator. #}
++{# PORT-GAP: the daily review is a timer job (zene-daily-review at 17:00), not a queue unit, and has no unit, lane or round. Its inputs have no context key: today (date, no date key exists), repo (the PIPELINE repo zene-bunny-fix, not repo.path, which is the product checkout), evidence (a digest) and report (the path qwen/daily-review/<today>.md). They map to unit.data.today, vars.pipeline_repo, unit.data.evidence and unit.data.report_path. Placeholders are used when a key is missing. If the job becomes a KADS unit, these must be set by its creator. #}
+ {# PORT-GAP: {evidence} is built by evidence() (daily_review.py:50-83) from REJECTIONS.jsonl, duet-runs.jsonl, CLAUDE-LANES.jsonl and qwen/state/*.json: headings "## Luna rejections in the last 24 h: N", "by category: ...", "## Duet runs in the last 24 h: N", "## Claude lane rounds finished in the last 24 h: N", "## Units that ended in driver-error, build-failed or no-result in the last 24 h: N" followed by data lines. It is data, produced by code, and is not ported as text; KADS must supply it pre-rendered. #}
+ {# PORT-GAP: the brief names files of the legacy pipeline (qwen/REJECTIONS.jsonl, qwen/submit_check.py, qwen/test_submit_check.py, qwen/features_queue.py, qwenfix.py, duet/prompts/*.md, duet/duet.json, qwen/LANES.json, LUNA-CAP, CLAUDE-ACCOUNT-LIMITS, qwen/BENCHMARK.md and so on). They are kept verbatim; after the move to KADS they point at files that no longer exist, which is step 2's problem. Hard limits and owner rules are kept (features only, Luna is the only reviewer, no Haiku coders, never remove tests/gates, never push, ~60 tool calls). The --smoke prompt ("Reply with the single word OK.") is a launch test and is not ported. #}
+ You are the DAILY REVIEWER of the Zene Studio fix/feature pipeline (a Claude Sonnet 5.5 session at medium effort, started by a timer at 17:00). Today is {{ unit.data.today | default("<today>") }}.
+@@ -8,7 +8,7 @@
+ 
+ Done when you have either committed the pipeline changes the evidence supports, or confirmed that no change is warranted, and written the report to {{ unit.data.report_path | default("<report-path>") }}.
+ 
+-Your job: find why work failed or was sent back in the last 24 hours, find the patterns, and fix the PIPELINE so the same failure is less likely tomorrow. You work in {{ unit.data.pipeline_repo | default("<pipeline-repo>") }}, a git repo.
++Your job: find why work failed or was sent back in the last 24 hours, find the patterns, and fix the PIPELINE so the same failure is less likely tomorrow. You work in {{ vars.pipeline_repo | default("<pipeline-repo>") }}, a git repo.
+ 
+ ## Evidence for the last 24 hours (a digest; open the files for detail)
+ {{ unit.data.evidence | default("(no digest supplied: open the files listed below)") }}
+@@ -41,7 +41,7 @@
+ you computed). Say what you could not verify.
+ 
+ ## Hard limits
+-- Edit only inside {{ unit.data.pipeline_repo | default("<pipeline-repo>") }} (pipeline code, prompts, checkers, duet config and tests). Never edit the product trees
++- Edit only inside {{ vars.pipeline_repo | default("<pipeline-repo>") }} (pipeline code, prompts, checkers, duet config and tests). Never edit the product trees
+   (zene-*/ worktrees, the product clone): they are the code the lanes build and review, and this job is not a lane. Never run a build or a full test suite. Use no more than about 60 tool calls.
+ - Do not change qwen/LANES.json lane enablement or tiers, quota brakes or caps (usage monitor, LUNA-CAP, CLAUDE-ACCOUNT-LIMITS),
+   systemd units, or routing/model choices: these are the owner's decisions, so report them as recommendations instead.
+diff -ruN -x target -x .git base/instances/zene/prompts/misc-review-hooks-author-note.md work/instances/zene/prompts/misc-review-hooks-author-note.md
+--- base/instances/zene/prompts/misc-review-hooks-author-note.md	2026-11-17 01:03:15.843557307 +0000
++++ work/instances/zene/prompts/misc-review-hooks-author-note.md	2026-11-17 01:38:24.360882999 +0000
+@@ -1,6 +1,6 @@
+ {# PORT misc.review-hooks-author-note from prompts/legacy/misc/review-hooks-author-note.txt #}
+ {# PORT-GAP: this is a fragment inserted into the implementer's brief (qwenfix.py:1694 evidence_note), not a whole prompt. The step that composes the brief (prompt_extra or a role prompt) must place it; Python returns it with a leading and a trailing newline. #}
+-{# PORT-GAP: runtime paths with no context key, mapped to guarded unit.data keys: {folder} -> unit.data.evidence_dir (run_dir/workflow-evidence), the worktree -> unit.data.worktree, the evidence base commit -> unit.data.evidence_base, ROOT (the legacy qwen/ directory that holds workflow_capture.py) -> unit.data.pipeline_root. The {command} string was shlex.join(["python3", ROOT/workflow_capture.py, "init", folder, "--repo", wt, "--base", base, "--label", unit]); it is rebuilt here without shell quoting. workflow_capture.py is a legacy tool; the KADS side must provide an equivalent or step 2 must drop the paragraph. plans/REVIEW-EVIDENCE.md is a file of the program workspace, kept as written. #}
++{# PORT-GAP: runtime paths with no context key, mapped to guarded unit.data keys: {folder} -> unit.data.evidence_dir (run_dir/workflow-evidence), the worktree -> unit.data.worktree, the evidence base commit -> unit.data.evidence_base, ROOT (the legacy qwen/ directory that holds workflow_capture.py) -> vars.pipeline_root. The {command} string was shlex.join(["python3", ROOT/workflow_capture.py, "init", folder, "--repo", wt, "--base", base, "--label", unit]); it is rebuilt here without shell quoting. workflow_capture.py is a legacy tool; the KADS side must provide an equivalent or step 2 must drop the paragraph. plans/REVIEW-EVIDENCE.md is a file of the program workspace, kept as written. #}
+ 
+ ## Reachable workflow proof and prevention
+ Read the program's plans/REVIEW-EVIDENCE.md. For the affected behaviour, map user intent to
+@@ -8,8 +8,8 @@
+ or control harness. A handler call does not prove GUI wiring; a screenshot does not prove
+ audio correctness, undo or realtime safety. Use artifacts appropriate to the claim.
+ After your final source changes are committed, you can capture a reusable evidence bundle
+-outside git at {{ unit.data.evidence_dir | default("<evidence-dir>") }}. Start with `python3 {{ unit.data.pipeline_root | default("<pipeline-root>") }}/workflow_capture.py init {{ unit.data.evidence_dir | default("<evidence-dir>") }} --repo {{ unit.data.worktree | default("<worktree>") }} --base {{ unit.data.evidence_base | default("<evidence-base>") }} --label {{ unit.id }}` (add --build and --binary for the actual
+-build inputs), then use `python3 {{ unit.data.pipeline_root | default("<pipeline-root>") }}/workflow_capture.py --help` and its record/run
++outside git at {{ unit.data.evidence_dir | default("<evidence-dir>") }}. Start with `python3 {{ vars.pipeline_root | default("<pipeline-root>") }}/workflow_capture.py init {{ unit.data.evidence_dir | default("<evidence-dir>") }} --repo {{ unit.data.worktree | default("<worktree>") }} --base {{ unit.data.evidence_base | default("<evidence-base>") }} --label {{ unit.id }}` (add --build and --binary for the actual
++build inputs), then use `python3 {{ vars.pipeline_root | default("<pipeline-root>") }}/workflow_capture.py --help` and its record/run
+ commands. Preserve raw logs, unpiped exit codes and limitations; use a fresh bundle if
+ source/build inputs change. Keep the existing red/green proof and independent QA.
+ For a confirmed correction, inspect sibling paths and record the narrow prevention:
+diff -ruN -x target -x .git base/instances/zene/prompts/misc-scope-guard-notes.md work/instances/zene/prompts/misc-scope-guard-notes.md
+--- base/instances/zene/prompts/misc-scope-guard-notes.md	2026-11-17 01:02:14.992979602 +0000
++++ work/instances/zene/prompts/misc-scope-guard-notes.md	2026-11-17 01:38:24.361032291 +0000
+@@ -1,3 +1,3 @@
+ {# PORT misc.scope-guard-notes from prompts/legacy/misc/scope-guard-notes.txt #}
+-{# PORT-GAP: not a prompt but a detail line of one pre-submit check row ("patch stays inside the finding's scope"), shown to the bug-fix implementer inside the submit-check message (see misc-submit-check.md). Both notes are computed by scope_guard.evaluate() and, when both apply, are joined with "; ". Off unless qwen/SCOPE-GUARD.json enables it; "fail": true makes the row FAIL, otherwise WARN. Bug units only. No context key carries the computed values: unit.data.scope_outside_files (the first 5 files outside the finding's neighbourhood, pre-joined with ", " and with " ..." appended when more than 5), unit.data.scope_over_limit (flag: product lines over the limit), unit.data.scope_product_lines (changed product lines) and unit.data.scope_max_product_lines (default 200, from the knob file). #}
+-{% if unit.data.scope_outside_files is defined %}product files outside the finding's neighbourhood and not named in the report: {{ unit.data.scope_outside_files }} - say in the report why each must change, or revert it (reviewers reject unexplained scope growth){% endif %}{% if unit.data.scope_outside_files is defined and unit.data.scope_over_limit is defined %}; {% endif %}{% if unit.data.scope_over_limit is defined %}{{ unit.data.scope_product_lines }} product lines changed (limit {{ unit.data.scope_max_product_lines }}): is this one fix, or should part of it be a separate issue?{% endif %}
++{# PORT-GAP: not a prompt but a detail line of one pre-submit check row ("patch stays inside the finding's scope"), shown to the bug-fix implementer inside the submit-check message (see misc-submit-check.md). Both notes are computed by scope_guard.evaluate() and, when both apply, are joined with "; ". Off unless qwen/SCOPE-GUARD.json enables it; "fail": true makes the row FAIL, otherwise WARN. Bug units only. No context key carries the computed values: unit.data.scope_outside_files (the first 5 files outside the finding's neighbourhood, pre-joined with ", " and with " ..." appended when more than 5), unit.data.scope_over_limit (flag: product lines over the limit), unit.data.scope_product_lines (changed product lines) and vars.scope_max_product_lines (default 200, from the knob file). #}
++{% if unit.data.scope_outside_files is defined %}product files outside the finding's neighbourhood and not named in the report: {{ unit.data.scope_outside_files }} - say in the report why each must change, or revert it (reviewers reject unexplained scope growth){% endif %}{% if unit.data.scope_outside_files is defined and unit.data.scope_over_limit is defined %}; {% endif %}{% if unit.data.scope_over_limit is defined %}{{ unit.data.scope_product_lines }} product lines changed (limit {{ vars.scope_max_product_lines }}): is this one fix, or should part of it be a separate issue?{% endif %}
+diff -ruN -x target -x .git base/instances/zene/prompts/pipeline-feature-scope-brief.md work/instances/zene/prompts/pipeline-feature-scope-brief.md
+--- base/instances/zene/prompts/pipeline-feature-scope-brief.md	2026-11-17 01:04:01.241671030 +0000
++++ work/instances/zene/prompts/pipeline-feature-scope-brief.md	2026-11-17 01:38:24.362251070 +0000
+@@ -11,12 +11,12 @@
+ choices (UI layout, naming, internal structure, algorithm) and may depart from your suggestions whenever it still meets
+ the outcome and the rules. Be concrete about behaviour and about existing code; be light about design. Keep the brief under ~150 lines.
+ 
+-The code to read is this working tree ({{ unit.data.product_root | default("<product-root>") }}/zene-scope, detached at {{ repo.fix_base }}). Planning material (read what is relevant):
+-- {{ unit.data.product_root | default("<product-root>") }}/plans/SPEC-050.md (0.5.0 spec), {{ unit.data.product_root | default("<product-root>") }}/plans/PLAN-050-MASTER.md, {{ unit.data.product_root | default("<product-root>") }}/plans/QUEUE-050.md (the unit list
+-  with context), {{ unit.data.product_root | default("<product-root>") }}/research/ableton-gap/SPEC-zene-studio.md (product spec); grep {{ unit.data.product_root | default("<product-root>") }}/research and
+-  {{ unit.data.product_root | default("<product-root>") }}/plans for the unit's member ids ({% if unit.data.member_ids is defined %}{{ unit.data.member_ids | join(", ") }}{% else %}-{% endif %}) and title words to find where the requirement came from.
+-- Owner UX decisions: grep {{ unit.data.product_root | default("<product-root>") }}/plans for the area.
+-- Docs of units already built, as examples of finished work: {{ unit.data.product_root | default("<product-root>") }}/zene-scope/docs/050-features/*.md.
++The code to read is this working tree ({{ vars.product_root | default("<product-root>") }}/zene-scope, detached at {{ repo.fix_base }}). Planning material (read what is relevant):
++- {{ vars.product_root | default("<product-root>") }}/plans/SPEC-050.md (0.5.0 spec), {{ vars.product_root | default("<product-root>") }}/plans/PLAN-050-MASTER.md, {{ vars.product_root | default("<product-root>") }}/plans/QUEUE-050.md (the unit list
++  with context), {{ vars.product_root | default("<product-root>") }}/research/ableton-gap/SPEC-zene-studio.md (product spec); grep {{ vars.product_root | default("<product-root>") }}/research and
++  {{ vars.product_root | default("<product-root>") }}/plans for the unit's member ids ({% if unit.data.member_ids is defined %}{{ unit.data.member_ids | join(", ") }}{% else %}-{% endif %}) and title words to find where the requirement came from.
++- Owner UX decisions: grep {{ vars.product_root | default("<product-root>") }}/plans for the area.
++- Docs of units already built, as examples of finished work: {{ vars.product_root | default("<product-root>") }}/zene-scope/docs/050-features/*.md.
+ - Reviews of previous failed attempts at this unit, if any: {% if unit.data.reviews is defined %}{{ unit.data.reviews }}{% else %}none{% endif %}
+ - A previous attempt's commits, if any: `git log --oneline {{ repo.fix_base }}..feat/050-{{ unit.id }}-oc` / `git diff {{ repo.fix_base }}...feat/050-{{ unit.id }}-oc`
+   (the next implementer continues on that branch: say what of it to keep and what is wrong, per the reviews).
+diff -ruN -x target -x .git base/instances/zene/prompts/pipeline-feature-scope-bug-brief.md work/instances/zene/prompts/pipeline-feature-scope-bug-brief.md
+--- base/instances/zene/prompts/pipeline-feature-scope-bug-brief.md	2026-11-17 01:02:15.002336085 +0000
++++ work/instances/zene/prompts/pipeline-feature-scope-bug-brief.md	2026-11-17 01:38:24.362340935 +0000
+@@ -7,7 +7,7 @@
+ control surface). You do NOT fix it. A cheaper model will fix it next, alone, with your brief and the report below.
+ Keep the brief short (under ~60 lines): locate, confirm, explain; leave the fix itself to the fixer.
+ 
+-The code is this working tree ({{ unit.data.product_root | default("<product-root>") }}/zene-scope, detached at {{ repo.fix_base }}). The report was written against revision {% if unit.data.revision is defined %}{{ unit.data.revision }}{% elif unit.data.original_revision is defined %}{{ unit.data.original_revision }}{% else %}{{ repo.fix_base }}{% endif %}
++The code is this working tree ({{ vars.product_root | default("<product-root>") }}/zene-scope, detached at {{ repo.fix_base }}). The report was written against revision {% if unit.data.revision is defined %}{{ unit.data.revision }}{% elif unit.data.original_revision is defined %}{{ unit.data.original_revision }}{% else %}{{ repo.fix_base }}{% endif %}
+ (`git show {% if unit.data.revision is defined %}{{ unit.data.revision }}{% elif unit.data.original_revision is defined %}{{ unit.data.original_revision }}{% else %}{{ repo.fix_base }}{% endif %}:<path>` shows the code it read); line numbers may have moved since.
+ 
+ ## The report
+diff -ruN -x target -x .git base/instances/zene/prompts/pipeline-task-prep.md work/instances/zene/prompts/pipeline-task-prep.md
+--- base/instances/zene/prompts/pipeline-task-prep.md	2026-11-17 01:04:01.258671072 +0000
++++ work/instances/zene/prompts/pipeline-task-prep.md	2026-11-17 01:38:24.362458830 +0000
+@@ -28,7 +28,7 @@
+ and questions. Do not attempt to solve the feature. All acceptance/mandatory QA is preserved by the runner.
+ Use read-only file inspection commands only. Keep the JSON under 10,000 characters.
+ 
+-Current owner policy (2026-11-10): this checkout {{ unit.data.product_root | default("<product-root>") }}/zene-task-prep is a read-only copy of promoted {{ repo.fix_base }}. Claude features may proceed through the ladder while the Haiku/DeepSeek/free pool repairs Terra; all Terra promotion gates remain. Do not block on older task paths or the superseded feature pause.
++Current owner policy (2026-11-10): this checkout {{ vars.product_root | default("<product-root>") }}/zene-task-prep is a read-only copy of promoted {{ repo.fix_base }}. Claude features may proceed through the ladder while the Haiku/DeepSeek/free pool repairs Terra; all Terra promotion gates remain. Do not block on older task paths or the superseded feature pause.
+ 
+ Required JSON schema:
+ {{ schema }}
+diff -ruN -x target -x .git base/instances/zene/prompts/qwen-fix-adaptive-feedback.md work/instances/zene/prompts/qwen-fix-adaptive-feedback.md
+--- base/instances/zene/prompts/qwen-fix-adaptive-feedback.md	2026-11-17 01:05:18.585865448 +0000
++++ work/instances/zene/prompts/qwen-fix-adaptive-feedback.md	2026-11-17 01:38:33.778035077 +0000
+@@ -1,7 +1,7 @@
+ {# OPTIMISED (step 2) of qwen.adaptive_feedback. Faithful port: prompts/faithful/qwen-fix-adaptive-feedback.md. The lessons block is inlined at the end of qwen-fix-bug-brief.md with the same text; keep the two in step. Change log: spec/PROMPT-PORT.md "Optimisation notes: qwen-fix-adaptive-feedback". -#}
+ {# PORT-GAP: adaptive.feedback() reads the tuning file live (lesson_categories = at most 5 of the LESSONS keys, evidence_level 0-2). The context has no key for it, so both values come from unit.data.lesson_categories and unit.data.evidence_level (guarded, default none and 0). The engine must copy them into the unit data before render. The LESSONS dict is the module constant adaptive.LESSONS, kept literal here. Python emits nothing when there are no lines, and this template does the same. -#}
+-{# PORT-GAP: unit.data.tools_root feeds the gates lesson (the fix-loop tools directory); neutral fallback until the engine sets it. -#}
+-{% set tools = unit.data.tools_root if unit.data.tools_root is defined else "<fix-loop tools dir>" -%}
++{# PORT-GAP: vars.tools_root feeds the gates lesson (the fix-loop tools directory); set in repo.toml [prompt_vars] (D-55); neutral fallback otherwise. -#}
++{% set tools = vars.tools_root if vars.tools_root is defined else "<fix-loop tools dir>" -%}
+ {% if unit.data.evidence_level is defined -%}{% set ev = unit.data.evidence_level -%}{% else -%}{% set ev = 0 -%}{% endif -%}
+ {% if unit.data.lesson_categories is defined -%}{% set cats = unit.data.lesson_categories -%}{% else -%}{% set cats = [] -%}{% endif -%}
+ {% set lessons = {"regression": "Before changing production code, run the regression on the original code and record the failing assertion. Then run the identical test after the fix. A test that passes both times is not regression proof.", "registration": "Check test source registration paths against the actual files. For a manifest-only fix, use the registration gate as RED/GREEN evidence; a passing ctest alone does not prove the registry defect.", "rebuild": "Build the affected test target before running ctest, and rebuild dependents of changed headers. Record the number of tests executed; zero tests is a failure.", "scope": "Follow the actual user-visible path and edge case in the finding. Change only that behavior. If the contract is unclear, report NEEDS-CONTEXT with evidence rather than inventing a behavior change.", "gates": "After the final edit run `python3 " ~ tools ~ "/feature_check.py <worktree>` and save its table and unpiped exit code. Complexity and file-length are red on the train on purpose: they fail only on items NEW in files you changed - fix the code for those, ignore the rest. Never change gate limits or baselines."} -%}{% if ev >= 1 or cats | length > 0 -%}
+diff -ruN -x target -x .git base/instances/zene/prompts/qwen-fix-bug-brief.md work/instances/zene/prompts/qwen-fix-bug-brief.md
+--- base/instances/zene/prompts/qwen-fix-bug-brief.md	2026-11-17 01:05:18.560865385 +0000
++++ work/instances/zene/prompts/qwen-fix-bug-brief.md	2026-11-17 01:38:33.778119819 +0000
+@@ -1,10 +1,10 @@
+ {# OPTIMISED (step 2) of qwen.fix_brief. Faithful port: prompts/faithful/qwen-fix-bug-brief.md. Inlined fragments (own legacy files, same text): qwen.fix_brief_rework, qwen.fix_brief_integration, qwen.fix_brief_job_notes, qwen.fix_brief_batch_head and qwen.fix_brief_batch_body, qwen.fix_brief_scoping, qwen.fix_brief_task_packet, qwen.rules. The lessons block at the end is the same text as qwen-fix-adaptive-feedback.md. Change log: spec/PROMPT-PORT.md "Optimisation notes: qwen-fix-bug-brief". -#}
+-{# PORT-GAP (config wiring): unit.data.tools_root (the directory holding feature_check.py, submit_check.py and workflow_capture.py) and unit.data.report_dir (the repo report directory) have no context key. The repo.toml [report] dir is not in PromptContext.repo, which carries only the [repo] table. Both are read from unit data with neutral fallbacks. Until the engine sets them, the gate and completion-check commands cannot run as written. -#}
++{# PORT-GAP (config wiring): vars.tools_root (the directory holding feature_check.py, submit_check.py and workflow_capture.py) and vars.report_dir (the repo report directory) are read from vars (repo.toml [prompt_vars], D-55; vars.report_dir comes from [report] dir). Without a [prompt_vars] tools_root the gate and completion-check commands cannot run as written. -#}
+ {# PORT-GAP: queue data (worktree, logs, branch, finding fields, batch, notes, where_to_start, scoping_brief, prepared_task, root_cause, resolved_path, evidence_level, lesson_categories) is unit.data.* and guarded, as in the faithful port. json.dumps is not reproduced (no tojson filter), so the finding blocks are JSON-looking text in fixed key order. -#}
+ {# PORT-GAP: the rework, integration and test-fix blocks are chosen from unit.data.integration and the notes prefix ("PORT JOB" / "TEST FIX JOB"); the notes prefixes must stay exactly as the merge train writes them. -#}
+ {# PORT-GAP: the repo-level "git merge" exception for freshen notes lives in qwen-fix-notes.md; the rules block here says so. -#}
+-{% set tools = unit.data.tools_root if unit.data.tools_root is defined else "<fix-loop tools dir>" -%}
+-{% set report_dir = unit.data.report_dir if unit.data.report_dir is defined else "the repo report directory" -%}
++{% set tools = vars.tools_root if vars.tools_root is defined else "<fix-loop tools dir>" -%}
++{% set report_dir = vars.report_dir if vars.report_dir is defined else "the repo report directory" -%}
+ {% set s = unit.id -%}
+ {% if unit.data.worktree is defined -%}{% set wt = unit.data.worktree -%}{% else -%}{% set wt = "<worktree>" -%}{% endif -%}
+ {% if unit.data.logs is defined -%}{% set logs = unit.data.logs -%}{% else -%}{% set logs = "LOGS" -%}{% endif -%}
+diff -ruN -x target -x .git base/instances/zene/prompts/qwen-fix-evidence-note.md work/instances/zene/prompts/qwen-fix-evidence-note.md
+--- base/instances/zene/prompts/qwen-fix-evidence-note.md	2026-11-17 01:05:18.588865455 +0000
++++ work/instances/zene/prompts/qwen-fix-evidence-note.md	2026-11-17 01:38:24.362971168 +0000
+@@ -1,7 +1,7 @@
+ {# OPTIMISED (step 2) of qwen.review_hooks_author_note. Faithful port: prompts/faithful/qwen-fix-evidence-note.md. Change log: spec/PROMPT-PORT.md "Optimisation notes: qwen-fix-evidence-note". -#}
+ {# PORT-GAP: appended by python to every fix and feature brief (qwenfix.py:1783) and to the OpenCode resume brief (qwenfix.py:1740), after the rendered brief. The role prompt list holds variants, not parts, so the KADS side wires this as the fix step's prompt_extra. -#}
+-{# PORT-GAP: folder = unit.data.evidence_folder (guarded; python makes the run directory). The init command is built in python with shlex.join from the tools directory (unit.data.tools_root, neutral fallback), the worktree, the evidence base commit (unit.data.evidence_base: the integration target commit, the CI source sha, or the merge-base with the fix base) and the unit id. Shell quoting is not reproduced. -#}
+-{% set tools = unit.data.tools_root if unit.data.tools_root is defined else "<fix-loop tools dir>" -%}{% if unit.data.evidence_folder is defined -%}{% set folder = unit.data.evidence_folder -%}{% else -%}{% set folder = "<run dir>/workflow-evidence" -%}{% endif -%}{% if unit.data.worktree is defined -%}{% set wt = unit.data.worktree -%}{% else -%}{% set wt = "<worktree>" -%}{% endif -%}{% if unit.data.evidence_base is defined -%}{% set base = unit.data.evidence_base -%}{% else -%}{% set base = "<base>" -%}{% endif -%}{% set command = "python3 " ~ tools ~ "/workflow_capture.py init " ~ folder ~ " -repo " ~ wt ~ " -base " ~ base ~ " -label " ~ unit.id -%}
++{# PORT-GAP: folder = unit.data.evidence_folder (guarded; python makes the run directory). The init command is built in python with shlex.join from the tools directory (vars.tools_root, neutral fallback), the worktree, the evidence base commit (unit.data.evidence_base: the integration target commit, the CI source sha, or the merge-base with the fix base) and the unit id. Shell quoting is not reproduced. -#}
++{% set tools = vars.tools_root if vars.tools_root is defined else "<fix-loop tools dir>" -%}{% if unit.data.evidence_folder is defined -%}{% set folder = unit.data.evidence_folder -%}{% else -%}{% set folder = "<run dir>/workflow-evidence" -%}{% endif -%}{% if unit.data.worktree is defined -%}{% set wt = unit.data.worktree -%}{% else -%}{% set wt = "<worktree>" -%}{% endif -%}{% if unit.data.evidence_base is defined -%}{% set base = unit.data.evidence_base -%}{% else -%}{% set base = "<base>" -%}{% endif -%}{% set command = "python3 " ~ tools ~ "/workflow_capture.py init " ~ folder ~ " -repo " ~ wt ~ " -base " ~ base ~ " -label " ~ unit.id -%}
+ ## Reachable workflow proof and prevention
+ Read the program's plans/REVIEW-EVIDENCE.md. For the affected behaviour, map the user's intent to the real widget or command, the state transition, and an observable assertion. Reuse the existing Qt or control harness. A handler call does not prove GUI wiring, and a screenshot does not prove audio correctness, undo or realtime safety. Choose artifacts that fit the claim.
+ 
+diff -ruN -x target -x .git base/instances/zene/prompts/qwen-fix-feature-brief.md work/instances/zene/prompts/qwen-fix-feature-brief.md
+--- base/instances/zene/prompts/qwen-fix-feature-brief.md	2026-11-17 01:05:18.564865395 +0000
++++ work/instances/zene/prompts/qwen-fix-feature-brief.md	2026-11-17 01:38:24.363038484 +0000
+@@ -1,11 +1,11 @@
+ {# OPTIMISED (step 2) of qwen.feature_brief, with qwen.feature_brief_rework, _batch, _scoping_stage, _packet and _v2 inlined. Faithful port: prompts/faithful/qwen-fix-feature-brief.md. The completion tail (definition of done, completion check, report, reference) is the same text as qwen-fix-feature-brief-v2.md. Change log: spec/PROMPT-PORT.md "Optimisation notes: qwen-fix-feature-brief". -#}
+-{# PORT-GAP: wt = unit.data.worktree and logs = unit.data.logs (guarded, no context key). prog = unit.data.prog, else repo.worktree_root; in this instance that is the same directory as the legacy zene-studio-program tree (repo.toml [repo] worktree_root), so check it before relying on it. tools = unit.data.tools_root (the fix-loop tools directory; neutral fallback until the engine sets it). report_dir = unit.data.report_dir (neutral fallback; repo.toml [report] dir has no PromptContext key). -#}
++{# PORT-GAP: wt = unit.data.worktree and logs = unit.data.logs (guarded, no context key). prog = vars.prog, else repo.worktree_root; in this instance that is the same directory as the legacy zene-studio-program tree (repo.toml [repo] worktree_root), so check it before relying on it. tools = vars.tools_root (the fix-loop tools directory; neutral fallback until the engine sets it). report_dir = vars.report_dir (neutral fallback; repo.toml [report] dir has no PromptContext key). -#}
+ {# PORT-GAP: the rework block uses unit.data.notes (guarded): Luna's QA review, a merge-train or loop note, or owner feedback. prior.<role> is not used because the producing role is not fixed. -#}
+ {# PORT-GAP: unit and companion JSON is JSON-looking text (no tojson filter in this minijinja build), so values are not escaped; the python used json.dumps(indent=1). Scoping briefs and prepared task packets arrive as unit.data.scoping_brief and unit.data.prepared_task (guarded). Stage fields: unit.data.stage, stages, stage_parent. Companion units: unit.data.batch (a list of dicts). -#}
+ {# PORT-GAP: after rendering, fix_one prefixes prompt_context.stamp and, for Claude lanes, rewrites the literal commit trailer in the tail (qwenfix.py:1764). The literal trailer line stays exactly as written so that rewrite still matches. -#}
+-{% set report_dir = unit.data.report_dir if unit.data.report_dir is defined else "the repo report directory" -%}
+-{% set tools = unit.data.tools_root if unit.data.tools_root is defined else "<fix-loop tools dir>" -%}
+-{% set prog = unit.data.prog if unit.data.prog is defined else (repo.worktree_root if repo.worktree_root is defined else "<product tree>") -%}
++{% set report_dir = vars.report_dir if vars.report_dir is defined else "the repo report directory" -%}
++{% set tools = vars.tools_root if vars.tools_root is defined else "<fix-loop tools dir>" -%}
++{% set prog = vars.prog if vars.prog is defined else (repo.worktree_root if repo.worktree_root is defined else "<product tree>") -%}
+ {% set s = unit.id -%}
+ {% if unit.data.worktree is defined -%}{% set wt = unit.data.worktree -%}{% else -%}{% set wt = "<worktree>" -%}{% endif -%}
+ {% if unit.data.logs is defined -%}{% set logs = unit.data.logs -%}{% else -%}{% set logs = "LOGS" -%}{% endif -%}
+diff -ruN -x target -x .git base/instances/zene/prompts/qwen-fix-feature-brief-v2.md work/instances/zene/prompts/qwen-fix-feature-brief-v2.md
+--- base/instances/zene/prompts/qwen-fix-feature-brief-v2.md	2026-11-17 01:05:18.567865403 +0000
++++ work/instances/zene/prompts/qwen-fix-feature-brief-v2.md	2026-11-17 01:38:24.363213293 +0000
+@@ -1,8 +1,8 @@
+ {# OPTIMISED (step 2) of qwen.feature_brief_v2 (FEATURE-BRIEF-V2.md). This is the completion tail that qwen-fix-feature-brief.md ends with; the tail text is identical in both files. Faithful port: prompts/faithful/qwen-fix-feature-brief-v2.md. Standalone use needs the unit head of qwen-fix-feature-brief.md in front of it; as a prompt_extra it needs nothing else. Change log: spec/PROMPT-PORT.md "Optimisation notes: qwen-fix-feature-brief-v2". -#}
+ {# PORT-GAP: same unit.data guards as qwen-fix-feature-brief.md (prog, tools_root, report_dir, worktree, logs, and s = unit.id). -#}
+-{% set report_dir = unit.data.report_dir if unit.data.report_dir is defined else "the repo report directory" -%}
+-{% set tools = unit.data.tools_root if unit.data.tools_root is defined else "<fix-loop tools dir>" -%}
+-{% set prog = unit.data.prog if unit.data.prog is defined else (repo.worktree_root if repo.worktree_root is defined else "<product tree>") -%}
++{% set report_dir = vars.report_dir if vars.report_dir is defined else "the repo report directory" -%}
++{% set tools = vars.tools_root if vars.tools_root is defined else "<fix-loop tools dir>" -%}
++{% set prog = vars.prog if vars.prog is defined else (repo.worktree_root if repo.worktree_root is defined else "<product tree>") -%}
+ {% set s = unit.id -%}
+ {% if unit.data.worktree is defined -%}{% set wt = unit.data.worktree -%}{% else -%}{% set wt = "<worktree>" -%}{% endif -%}
+ {% if unit.data.logs is defined -%}{% set logs = unit.data.logs -%}{% else -%}{% set logs = "LOGS" -%}{% endif -%}
+diff -ruN -x target -x .git base/instances/zene/prompts/qwen-fix-notes.md work/instances/zene/prompts/qwen-fix-notes.md
+--- base/instances/zene/prompts/qwen-fix-notes.md	2026-11-17 01:05:18.591865463 +0000
++++ work/instances/zene/prompts/qwen-fix-notes.md	2026-11-17 01:38:24.363310497 +0000
+@@ -2,7 +2,7 @@
+ {# PORT-GAP: one template renders the text for the kind named in unit.data.note_kind (guarded; no context key says which note applies). Kinds: freshen, escalated, pinned_ci_red, reserve_paused, precheck_bounce, proof_check, no_commit_retry, integration_job, test_fix_job. The bug brief detects a merge-train test-fix job by the notes prefix "TEST FIX JOB", so that prefix must stay exactly as written. -#}
+ {# PORT-GAP: inputs, all unit.data.* guarded: base (the fix-base train line; repo.fix_base is the matching [repo] key), conflict_files, level, reason, previous_notes, err, check_report (the submit-check table, written by submit_check.py, outside this port), negctl_detail, negctl_logs, rc, leftovers, identity, source_branch, source_commit, target, target_commit, why, test, test_kind, train, test_why, test_src, evidence. -#}
+ {# PORT-GAP: python concatenates the reserve_paused and pinned_ci_red texts with the earlier notes (job[notes]); escalated embeds them. The earlier notes arrive as unit.data.previous_notes. -#}
+-{# PORT-GAP: unit.data.tools_root is not used by this file; the freshen and test-fix texts only name the train line and the test. -#}
++{# PORT-GAP: vars.tools_root is not used by this file; the freshen and test-fix texts only name the train line and the test. -#}
+ {% if unit.data.note_kind is defined %}{% set kind = unit.data.note_kind %}{% else %}{% set kind = "" %}{% endif %}{% if unit.data.previous_notes is defined %}{% set previous_notes = unit.data.previous_notes %}{% else %}{% set previous_notes = "" %}{% endif %}{% if kind == "freshen" %}Read first: your branch is behind the newest train `{% if unit.data.base is defined %}{{ unit.data.base }}{% endif %}`, and merging it conflicts in {% if unit.data.conflict_files is defined and unit.data.conflict_files | length > 0 %}{{ unit.data.conflict_files | join(", ") }}{% else %}see git{% endif %}.
+ This job's instruction overrides the general no-merge rule: run `git merge {% if unit.data.base is defined %}{{ unit.data.base }}{% endif %}` in your worktree now, resolve the conflicts keeping both your fix and the train's changes, rebuild, and commit the merge. Then continue with the rest of this brief.
+ {% elif kind == "escalated" %}Escalated to you (level {% if unit.data.level is defined %}{{ unit.data.level }}{% endif %}) after: {% if unit.data.reason is defined %}{{ unit.data.reason }}{% endif %}. Earlier attempts by other fixers did not succeed. Start fresh from the current code, and read their reviews below.
+diff -ruN -x target -x .git base/instances/zene/prompts/qwen-qa-brief.md work/instances/zene/prompts/qwen-qa-brief.md
+--- base/instances/zene/prompts/qwen-qa-brief.md	2026-11-17 01:02:56.498508944 +0000
++++ work/instances/zene/prompts/qwen-qa-brief.md	2026-11-17 01:38:24.363660281 +0000
+@@ -31,7 +31,7 @@
+ {% endfor %}Review EVERY bug in the batch with the same rigour (own test, RED without its own fix). ACCEPT only if all of them hold; if one does not, REWORK and name it - the others stay on the branch.
+ {% endif %}{% set gp_stage = unit.data.qa_stage if (unit.data.kind is defined and unit.data.kind == "feature" and unit.data.qa_stage is defined) else "" %}{% if prior.review is defined and round > 1 %}
+ GOALPOSTS - earlier reviews of this work:
+-- round {{ round - 1 }} ({{ unit.data.pipeline_root | default("<pipeline-root>") }}/qwen/qa/reviews/{{ unit.id }}.r{{ round - 1 }}{% if gp_stage %}.{{ gp_stage }}{% endif %}.md): {% if prior.review.verdict is defined %}{{ prior.review.verdict }}{% else %}?{% endif %} - {% if prior.review.rework_instructions is defined and prior.review.rework_instructions %}{{ prior.review.rework_instructions[:500] }}{% elif prior.review.summary is defined %}{{ prior.review.summary[:500] }}{% endif %}
++- round {{ round - 1 }} ({{ vars.pipeline_root | default("<pipeline-root>") }}/qwen/qa/reviews/{{ unit.id }}.r{{ round - 1 }}{% if gp_stage %}.{{ gp_stage }}{% endif %}.md): {% if prior.review.verdict is defined %}{{ prior.review.verdict }}{% else %}?{% endif %} - {% if prior.review.rework_instructions is defined and prior.review.rework_instructions %}{{ prior.review.rework_instructions[:500] }}{% elif prior.review.summary is defined %}{{ prior.review.summary[:500] }}{% endif %}
+ {% if round <= 2 %}First check that every point of the earlier review is resolved. You may still raise NEW blocking issues this round - it is the last round that may; anything non-blocking goes under ACCEPT-NOTE.{% else %}VERIFY ONLY: check that the earlier reviews' points are resolved. A NEW issue may block only if the latest changes introduced it, or it is a crash, data loss, a realtime violation or a CI compile error; every other new finding goes under ACCEPT-NOTE, never REWORK.{% endif %}
+ {% else %}
+ GOALPOSTS: this is the first review of this work. List EVERY blocking issue now, against the unit's acceptance criteria and the merge rule; later reviews will only check that these are resolved.
+@@ -44,15 +44,15 @@
+ {% endif %}{% if unit.data.rereview is defined and unit.data.rereview %}
+ RE-REVIEW (loop note): {{ unit.data.rereview }}
+ {% endif %}
+-Read {{ unit.data.product_root | default("<product-root>") }}/AGENTS.md, then section 5 "Reviewing lane commits" of {{ unit.data.product_root | default("<product-root>") }}/plans/HANDOVER-2026-10-05.md - apply every check there.
+-The finding the fixer was given is in {{ unit.data.pipeline_root | default("<pipeline-root>") }}/qwen/runs/{{ unit.id }}.r{{ round }}/brief.md.
++Read {{ vars.product_root | default("<product-root>") }}/AGENTS.md, then section 5 "Reviewing lane commits" of {{ vars.product_root | default("<product-root>") }}/plans/HANDOVER-2026-10-05.md - apply every check there.
++The finding the fixer was given is in {{ vars.pipeline_root | default("<pipeline-root>") }}/qwen/runs/{{ unit.id }}.r{{ round }}/brief.md.
+ 
+ Verify, do not trust: read the diff (`git -C {{ wt }} diff {{ base }}..{{ head_after }}`) against the
+ code and the finding's real semantics. For a fix: rebuild the touched targets
+ (`cmake --build build --target zene <Tests>`), run the regression from build/tests (`ctest -R <Test>`), and show
+ it is RED without the product change: reverse only the non-test hunks in the working tree, rebuild, run, then
+ restore them with `git checkout -- <paths>` and rebuild. Unpiped exit codes.
+-Gates: run `python3 {{ unit.data.pipeline_root | default("<pipeline-root>") }}/qwen/feature_check.py {{ wt }}` (unpiped EXIT). The complexity and file-length gates are red
++Gates: run `python3 {{ vars.pipeline_root | default("<pipeline-root>") }}/qwen/feature_check.py {{ wt }}` (unpiped EXIT). The complexity and file-length gates are red
+ on the train on purpose: they block ONLY when that table lists an item NEW in a file this change touches. A red
+ direct `--check` run is never by itself a reason for REWORK or DISPUTE, and never ask for a "parent disposition".
+ NEVER BLOCKING: (a) problems only in the report - a stale log path, an abbreviated or placeholder command, format
+diff -ruN -x target -x .git base/instances/zene/prompts/qwen-qa-brief-qwen.md work/instances/zene/prompts/qwen-qa-brief-qwen.md
+--- base/instances/zene/prompts/qwen-qa-brief-qwen.md	2026-11-17 01:02:25.848432445 +0000
++++ work/instances/zene/prompts/qwen-qa-brief-qwen.md	2026-11-17 01:38:24.363832947 +0000
+@@ -21,7 +21,7 @@
+ {% set head_after = unit.data.head_after if unit.data.head_after is defined else "" -%}
+ {% set fixer = unit.data.fixer_label if unit.data.fixer_label is defined else "" -%}
+ {% set kind = unit.data.kind if unit.data.kind is defined else "fix" -%}
+-{% set logs = (unit.data.pipeline_root | default("<pipeline-root>")) ~ "/qwen/runs/" ~ unit.id ~ ".r" ~ round ~ "/qa-logs" -%}
++{% set logs = (vars.pipeline_root | default("<pipeline-root>")) ~ "/qwen/runs/" ~ unit.id ~ ".r" ~ round ~ "/qa-logs" -%}
+ {% set commits = unit.data.commits if unit.data.commits is defined else [] -%}
+ {% set files = unit.data.files if unit.data.files is defined else [] -%}
+ {% set tests = unit.data.covering_tests if unit.data.covering_tests is defined else [] -%}
+@@ -59,7 +59,7 @@
+ 3. {% if nc_valid %}Inspect the content-bound negative-control evidence in {{ nc_dir }}; do not repeat that reversal unless you identify a specific problem with its validity.{% else %}RED PROOF: `git -C {{ wt }} diff {{ base[:12] }}..{{ head_after[:12] }} -- {% if product_files %}{{ product_files | join(" ") }}{% else %}<product files>{% endif %} > {{ logs }}/fix.patch && git -C {{ wt }} apply -R {{ logs }}/fix.patch`,
+    rebuild, run the test into {{ logs }}/test-red.log - it must FAIL. Then `git -C {{ wt }} apply {{ logs }}/fix.patch`,
+    rebuild, run again - PASS. Search the logs with the fff grep tool (path = LOG FOLDER).{% endif %}
+-4. `python3 {{ unit.data.pipeline_root | default("<pipeline-root>") }}/qwen/feature_check.py {{ wt }}` (unpiped EXIT). Complexity and file-length are red on the train on purpose;
++4. `python3 {{ vars.pipeline_root | default("<pipeline-root>") }}/qwen/feature_check.py {{ wt }}` (unpiped EXIT). Complexity and file-length are red on the train on purpose;
+    they block only when the table lists an item NEW in a file this change touches.
+ 5. Go through the checklist, then give the verdict.{% else %}1. The fixer says this bug is not real or already fixed. Find the code path the finding describes
+    (fff, path=the worktree) and decide yourself whether the bug exists today. Read the fixer's evidence below.
+diff -ruN -x target -x .git base/instances/zene/prompts/qwen-qa-escalate-notes.md work/instances/zene/prompts/qwen-qa-escalate-notes.md
+--- base/instances/zene/prompts/qwen-qa-escalate-notes.md	2026-11-17 01:05:18.599865483 +0000
++++ work/instances/zene/prompts/qwen-qa-escalate-notes.md	2026-11-17 01:38:24.364410050 +0000
+@@ -1,6 +1,6 @@
+ {# OPTIMISED (step 2) of qwen.qa_escalate_notes. Faithful port: prompts/faithful/qwen-qa-escalate-notes.md. Text sent to the escalation fixer of a bug, when a bug was not accepted and no rounds were left. Same mappings as qwen-qa-rework-notes.md. Change: a "What to do:" heading now precedes the rework instructions, as in the rework text. Change log: spec/PROMPT-PORT.md "Optimisation notes: qwen-qa-escalate-notes". -#}
+ {# PORT-GAP: same mappings as qwen-qa-rework-notes.md (reviewer, reviews path, blocking list inlined from qwen-qa-blocking-text.md). -#}
+-{% if unit.data.tools_root is defined -%}{% set tools = unit.data.tools_root -%}{% else -%}{% set tools = "<fix-loop tools dir>" -%}{% endif -%}{% if unit.data.reviews_dir is defined -%}{% set reviews_dir = unit.data.reviews_dir -%}{% else -%}{% set reviews_dir = tools ~ "/qa/reviews" -%}{% endif -%}
++{% if vars.tools_root is defined -%}{% set tools = vars.tools_root -%}{% else -%}{% set tools = "<fix-loop tools dir>" -%}{% endif -%}{% if vars.reviews_dir is defined -%}{% set reviews_dir = vars.reviews_dir -%}{% else -%}{% set reviews_dir = tools ~ "/qa/reviews" -%}{% endif -%}
+ {% if prior.review is defined -%}{% if prior.review.reviewer is defined -%}{{ prior.review.reviewer }}{% endif -%} verdict: {% if prior.review.verdict is defined -%}{{ prior.review.verdict }}{% endif -%}
+ {% if prior.review.summary is defined -%}{{ prior.review.summary }}{% endif -%}
+ 
+diff -ruN -x target -x .git base/instances/zene/prompts/qwen-qa-feature-brief.md work/instances/zene/prompts/qwen-qa-feature-brief.md
+--- base/instances/zene/prompts/qwen-qa-feature-brief.md	2026-11-17 01:03:06.798534687 +0000
++++ work/instances/zene/prompts/qwen-qa-feature-brief.md	2026-11-17 01:38:24.364574285 +0000
+@@ -27,13 +27,13 @@
+ ({{ fixer }}). You did not write it. Review it on its own merits.
+ Worktree: {{ wt }}  branch {{ branch }}; {{ rtext }}
+ Its report: docs/qwen-fixes-2026-10/cluster-{{ unit.id }}.md and docs/050-features/{{ unit.id }}.md in that tree. The builder's brief:
+-{{ unit.data.pipeline_root | default("<pipeline-root>") }}/qwen/runs/{{ unit.id }}.r{{ round }}/brief.md. Binding rules: {{ unit.data.product_root | default("<product-root>") }}/AGENTS.md.
++{{ vars.pipeline_root | default("<pipeline-root>") }}/qwen/runs/{{ unit.id }}.r{{ round }}/brief.md. Binding rules: {{ vars.product_root | default("<product-root>") }}/AGENTS.md.
+ 
+ Your focus as the {% if stage == "code" %}CODE verifier: realtime rule (nothing on the audio thread allocates, locks, waits, does I/O or emits signals), portability (Qt 5.15 + MSVC + macOS 10.15 + clang windows-arm64: no Qt-6-only API without a guard, no std::filesystem outside _WIN32, windows.h macro names), tests that would FAIL without the change (prove one yourself by reversing the product hunks, rebuilding and running), no weakened test, gate or ratchet, registrations (fork-sources, all-sources, upstream-modifications, CMakeLists), code smells, licensing of anything new.{% else %}FEATURE verifier (the code verifier already accepted it): is EVERY acceptance criterion really met for a musician, proven by a test that exercises it; does the action exist in BOTH the GUI and the agent surface through the same registered command, with one undo step and an honest reversibility class; old projects still load; docs/manual updated; snapshot/canary regenerated if commands changed; no bloat or scope creep beyond the unit. Run the new tests yourself.{% endif %}
+ 
+ Verify, do not trust: read `git -C {{ wt }} diff {{ base }}..{{ head_after }}`; build the touched targets
+ (`cmake --build build --target zene <Tests> -- -j4`) and run the tests from build/tests (`ctest -R <Test>`),
+-unpiped exit codes. Run `python3 {{ unit.data.pipeline_root | default("<pipeline-root>") }}/qwen/feature_check.py {{ wt }}`: complexity and file-length are red on the train on
++unpiped exit codes. Run `python3 {{ vars.pipeline_root | default("<pipeline-root>") }}/qwen/feature_check.py {{ wt }}`: complexity and file-length are red on the train on
+ purpose and block only when it lists an item NEW in a file of this unit; a red direct `--check` alone never blocks.
+ NEVER BLOCKING: (a) problems only in the report - a stale log path, an abbreviated or placeholder command, format
+ or wording - never block a fix whose code and tests you verified: correct the report yourself if small fixes are allowed
+@@ -84,7 +84,7 @@
+ ```
+ {% endfor %}{% endif %}{% set gp_stage = unit.data.qa_stage if (unit.data.kind is defined and unit.data.kind == "feature" and unit.data.qa_stage is defined) else "" %}{% if prior.review is defined and round > 1 %}
+ GOALPOSTS - earlier reviews of this work:
+-- round {{ round - 1 }} ({{ unit.data.pipeline_root | default("<pipeline-root>") }}/qwen/qa/reviews/{{ unit.id }}.r{{ round - 1 }}{% if gp_stage %}.{{ gp_stage }}{% endif %}.md): {% if prior.review.verdict is defined %}{{ prior.review.verdict }}{% else %}?{% endif %} - {% if prior.review.rework_instructions is defined and prior.review.rework_instructions %}{{ prior.review.rework_instructions[:500] }}{% elif prior.review.summary is defined %}{{ prior.review.summary[:500] }}{% endif %}
++- round {{ round - 1 }} ({{ vars.pipeline_root | default("<pipeline-root>") }}/qwen/qa/reviews/{{ unit.id }}.r{{ round - 1 }}{% if gp_stage %}.{{ gp_stage }}{% endif %}.md): {% if prior.review.verdict is defined %}{{ prior.review.verdict }}{% else %}?{% endif %} - {% if prior.review.rework_instructions is defined and prior.review.rework_instructions %}{{ prior.review.rework_instructions[:500] }}{% elif prior.review.summary is defined %}{{ prior.review.summary[:500] }}{% endif %}
+ {% if round <= 2 %}First check that every point of the earlier review is resolved. You may still raise NEW blocking issues this round - it is the last round that may; anything non-blocking goes under ACCEPT-NOTE.{% else %}VERIFY ONLY: check that the earlier reviews' points are resolved. A NEW issue may block only if the latest changes introduced it, or it is a crash, data loss, a realtime violation or a CI compile error; every other new finding goes under ACCEPT-NOTE, never REWORK.{% endif %}
+ {% else %}
+ GOALPOSTS: this is the first review of this work. List EVERY blocking issue now, against the unit's acceptance criteria and the merge rule; later reviews will only check that these are resolved.
+diff -ruN -x target -x .git base/instances/zene/prompts/qwen-qa-goalposts.md work/instances/zene/prompts/qwen-qa-goalposts.md
+--- base/instances/zene/prompts/qwen-qa-goalposts.md	2026-11-17 01:02:15.005489260 +0000
++++ work/instances/zene/prompts/qwen-qa-goalposts.md	2026-11-17 01:38:24.364748227 +0000
+@@ -3,7 +3,7 @@
+ {# PORT-GAP: goalposts(rec) listed EVERY earlier review of this unit (and, for features, only reviews of the same stage), read from qa/reviews/*.md. Context carries only the latest output of one role: this port lists the one earlier review prior.review (round - 1), shown only when round > 1 (the engine's synthetic sample has prior.review defined at round 1), and takes 'exactly one earlier review' as round <= 2 (Python: len(prior) == 1). It assumes round 1 is the first review as in Python; if KADS numbers rounds from 0 the thresholds shift. A feature's second stage would need its own earlier output (e.g. prior.review2) if code and feature stages are separate roles. The earlier review file path is rebuilt from the constant reviews dir, unit.id and round #}
+ {% set gp_stage = unit.data.qa_stage if (unit.data.kind is defined and unit.data.kind == "feature" and unit.data.qa_stage is defined) else "" %}{% if prior.review is defined and round > 1 %}
+ GOALPOSTS - earlier reviews of this work:
+-- round {{ round - 1 }} ({{ unit.data.pipeline_root | default("<pipeline-root>") }}/qwen/qa/reviews/{{ unit.id }}.r{{ round - 1 }}{% if gp_stage %}.{{ gp_stage }}{% endif %}.md): {% if prior.review.verdict is defined %}{{ prior.review.verdict }}{% else %}?{% endif %} - {% if prior.review.rework_instructions is defined and prior.review.rework_instructions %}{{ prior.review.rework_instructions[:500] }}{% elif prior.review.summary is defined %}{{ prior.review.summary[:500] }}{% endif %}
++- round {{ round - 1 }} ({{ vars.pipeline_root | default("<pipeline-root>") }}/qwen/qa/reviews/{{ unit.id }}.r{{ round - 1 }}{% if gp_stage %}.{{ gp_stage }}{% endif %}.md): {% if prior.review.verdict is defined %}{{ prior.review.verdict }}{% else %}?{% endif %} - {% if prior.review.rework_instructions is defined and prior.review.rework_instructions %}{{ prior.review.rework_instructions[:500] }}{% elif prior.review.summary is defined %}{{ prior.review.summary[:500] }}{% endif %}
+ {% if round <= 2 %}First check that every point of the earlier review is resolved. You may still raise NEW blocking issues this round - it is the last round that may; anything non-blocking goes under ACCEPT-NOTE.{% else %}VERIFY ONLY: check that the earlier reviews' points are resolved. A NEW issue may block only if the latest changes introduced it, or it is a crash, data loss, a realtime violation or a CI compile error; every other new finding goes under ACCEPT-NOTE, never REWORK.{% endif %}
+ {% else %}
+ GOALPOSTS: this is the first review of this work. List EVERY blocking issue now, against the unit's acceptance criteria and the merge rule; later reviews will only check that these are resolved.
+diff -ruN -x target -x .git base/instances/zene/prompts/qwen-qa-rework-notes.md work/instances/zene/prompts/qwen-qa-rework-notes.md
+--- base/instances/zene/prompts/qwen-qa-rework-notes.md	2026-11-17 01:05:18.596865476 +0000
++++ work/instances/zene/prompts/qwen-qa-rework-notes.md	2026-11-17 01:38:24.364915647 +0000
+@@ -1,7 +1,7 @@
+ {# OPTIMISED (step 2) of qwen.qa_rework_notes. Faithful port: prompts/faithful/qwen-qa-rework-notes.md. Text sent to the builder after a REWORK or DISPUTE verdict while rounds remain; the fix side reads it as its rework notes. The blocking list is the same text as qwen-qa-blocking-text.md. Change log: spec/PROMPT-PORT.md "Optimisation notes: qwen-qa-rework-notes". -#}
+ {# PORT-GAP: the reviewer name (rname in python, light_name(): 'Luna' or 'Haiku 5.5') is prior.review.reviewer, an assumed field. -#}
+-{# PORT-GAP: the full-review path is unit.data.reviews_dir (guarded), else the tools directory plus /qa/reviews, then unit.id, round - 1 and the stage suffix for features. Assumes the review ran in the previous round. -#}
+-{% if unit.data.tools_root is defined -%}{% set tools = unit.data.tools_root -%}{% else -%}{% set tools = "<fix-loop tools dir>" -%}{% endif -%}{% if unit.data.reviews_dir is defined -%}{% set reviews_dir = unit.data.reviews_dir -%}{% else -%}{% set reviews_dir = tools ~ "/qa/reviews" -%}{% endif -%}
++{# PORT-GAP: the full-review path is vars.reviews_dir (guarded), else the tools directory plus /qa/reviews, then unit.id, round - 1 and the stage suffix for features. Assumes the review ran in the previous round. -#}
++{% if vars.tools_root is defined -%}{% set tools = vars.tools_root -%}{% else -%}{% set tools = "<fix-loop tools dir>" -%}{% endif -%}{% if vars.reviews_dir is defined -%}{% set reviews_dir = vars.reviews_dir -%}{% else -%}{% set reviews_dir = tools ~ "/qa/reviews" -%}{% endif -%}
+ {% if prior.review is defined -%}{% if prior.review.reviewer is defined -%}{{ prior.review.reviewer }}{% endif -%} verdict: {% if prior.review.verdict is defined -%}{{ prior.review.verdict }}{% endif -%}
+ {% if prior.review.summary is defined -%}{{ prior.review.summary }}{% endif -%}
+ 
+diff -ruN -x target -x .git base/instances/zene/prompts/review-brief.md work/instances/zene/prompts/review-brief.md
+--- base/instances/zene/prompts/review-brief.md	1970-01-01 01:00:00.000000000 +0100
++++ work/instances/zene/prompts/review-brief.md	2026-11-17 01:41:52.521295150 +0000
+@@ -0,0 +1,2 @@
++{# D-55: the brief of role `review` (builtin:review). A feature unit gets the feature QA brief, every other unit the QA brief. Both carry the blocking rules, the evidence format, the small-fix and negative-control text inline. The engine appends the answer format to this brief, since this file does not render it. #}
++{% if unit.kind == "feature" %}{% include "prompts/qwen-qa-feature-brief.md" %}{% else %}{% include "prompts/qwen-qa-brief.md" %}{% endif %}
+diff -ruN -x target -x .git base/instances/zene/prompts/train-ci-sol-reason.md work/instances/zene/prompts/train-ci-sol-reason.md
+--- base/instances/zene/prompts/train-ci-sol-reason.md	2026-11-17 01:02:14.998444277 +0000
++++ work/instances/zene/prompts/train-ci-sol-reason.md	2026-11-17 01:38:24.365065379 +0000
+@@ -4,4 +4,4 @@
+ {%- set sha = unit.data.ci_source_sha if unit.data.ci_source_sha is defined else "" -%}
+ {%- set url = unit.data.ci_url if unit.data.ci_url is defined else "" -%}
+ {%- set bugs = unit.data.ci_bugs if unit.data.ci_bugs is defined else [] -%}
+-Hosted CI {{ run_name }} failed at pinned SHA {{ sha }}; {{ url }}; bug queue {{ bugs }}; evidence under {{ unit.data.pipeline_root | default("<pipeline-root>") }}/qwen/train-ci/{{ sha }}; {% if unit.data.ci_evidence_log is defined and unit.data.ci_evidence_log %}see {{ unit.data.ci_evidence_log }}. {% endif %}Supervise reproduction and existing repair queues; ordinary product fixes go to Haiku/DeepSeek/free, Sonnet escalation. Distinguish infrastructure from product failures; preserve tests, independent review and release gates.
++Hosted CI {{ run_name }} failed at pinned SHA {{ sha }}; {{ url }}; bug queue {{ bugs }}; evidence under {{ vars.pipeline_root | default("<pipeline-root>") }}/qwen/train-ci/{{ sha }}; {% if unit.data.ci_evidence_log is defined and unit.data.ci_evidence_log %}see {{ unit.data.ci_evidence_log }}. {% endif %}Supervise reproduction and existing repair queues; ordinary product fixes go to Haiku/DeepSeek/free, Sonnet escalation. Distinguish infrastructure from product failures; preserve tests, independent review and release gates.
+diff -ruN -x target -x .git base/instances/zene/prompts/train-doctor-brief.md work/instances/zene/prompts/train-doctor-brief.md
+--- base/instances/zene/prompts/train-doctor-brief.md	2026-11-17 01:03:40.735619624 +0000
++++ work/instances/zene/prompts/train-doctor-brief.md	2026-11-17 01:38:24.365104300 +0000
+@@ -24,7 +24,7 @@
+ together (one changes a declaration, signature or behaviour; the other was written against the old one). Prefer the
+ branch whose code is stale against the other (usually the one written against older code), and the fewest branches.
+ 
+-You have a code-only checkout of {{ unit.id }} at {{ unit.data.product_root | default("<product-root>") }}/zene-train-doctor (no build tree). You may read and search it; do not edit,
++You have a code-only checkout of {{ unit.id }} at {{ vars.product_root | default("<product-root>") }}/zene-train-doctor (no build tree). You may read and search it; do not edit,
+ build or run anything, and do not touch any other directory.
+ 
+ ## Error excerpt (from {{ log_path }})
+diff -ruN -x target -x .git base/instances/zene/prompts/train-sol-delegation-policy.md work/instances/zene/prompts/train-sol-delegation-policy.md
+--- base/instances/zene/prompts/train-sol-delegation-policy.md	2026-11-17 01:02:14.999487056 +0000
++++ work/instances/zene/prompts/train-sol-delegation-policy.md	2026-11-17 01:38:24.365239572 +0000
+@@ -2,7 +2,7 @@
+ {# PORT-GAP: id train.sol.delegation-policy. Python appends this to EVERY turn of the persistent Sol session (the brief, the postponed brief and the repair correction) as prompt + blank line + policy, then prefixes the owner-context stamp. KADS composes agent prompts first and role prompts after, so list this file after the task prompt in the role's prompt list to keep the order. It holds Sol's handoff rules and the 254000-token compaction text, kept exactly. #}
+ {# PORT-GAP: module constants with no context key kept literal: ROOT (qwen dir), Path.home() (<home>), TOOL_OUTPUT_TOKENS = 2500, COMPACT_AT = 254000. The compaction setting itself is a codex -c flag (model_auto_compact_token_limit) in train_sol.py:codex_cmd; the KADS agent config must carry it too. #}
+ CURRENT SOL/LUNA WORKING POLICY (owner 2026-11-15; supersedes earlier workflow suggestions)
+-You lead the shared CI/train session: plan, assess evidence and submit the verdict. Use `{{ unit.data.pipeline_root | default("<pipeline-root>") }}/qwen/luna-task` for
++You lead the shared CI/train session: plan, assess evidence and submit the verdict. Use `{{ vars.pipeline_root | default("<pipeline-root>") }}/qwen/luna-task` for
+ bulk log reading, repository searches, bisects, implementation, builds/tests/gates and mechanical checks.
+ Give each worker one bounded task with exact paths, relevant evidence, expected result and log location; it has
+ no prior memory. Keep the existing two-worker limit. Parallelise only independent tasks, use one writer per
+@@ -12,7 +12,7 @@
+ Do not replace independent review with the implementer's own assertion, and do not omit required tests or gates.
+ 
+ Context discipline applies to YOUR commands as well as workers: run builds, tests, gates and verbose diagnostics
+-through `{{ unit.data.pipeline_root | default("<pipeline-root>") }}/duet/quiet-run LABEL -- COMMAND [ARGS...]`.
++through `{{ vars.pipeline_root | default("<pipeline-root>") }}/duet/quiet-run LABEL -- COMMAND [ARGS...]`.
+ Do not cat complete logs, registry files, patches or worker transcripts into context. Read named line ranges,
+ error excerpts or short diffs; keep complete evidence on disk and pass paths to workers. Tool output is limited
+ to 2500 tokens per command, so truncation is not complete evidence: inspect a targeted excerpt.
+diff -ruN -x target -x .git base/instances/zene/prompts/train-sol-postponed.md work/instances/zene/prompts/train-sol-postponed.md
+--- base/instances/zene/prompts/train-sol-postponed.md	2026-11-17 01:03:44.527629125 +0000
++++ work/instances/zene/prompts/train-sol-postponed.md	2026-11-17 01:38:24.365460879 +0000
+@@ -13,15 +13,15 @@
+   {{ why }}
+ 
+ Find out why it cannot start and get it moving within the rules. Diagnose from the pipeline's own state; do not build or run tests. Where the delegation policy below mentions builds or tests, this case does not run them.
+-- Merge-train orchestration (last lines of {{ unit.data.pipeline_root | default("<pipeline-root>") }}/qwen/logs/merge-train.log):
++- Merge-train orchestration (last lines of {{ vars.pipeline_root | default("<pipeline-root>") }}/qwen/logs/merge-train.log):
+ ```
+ {{ log_tail }}
+ ```
+ - Terra priority state (qwen/terra_priority.py snapshot): {{ terra }}
+-  Sweep markers: {{ unit.data.pipeline_root | default("<pipeline-root>") }}/qwen/terra-sweeps; sweep summaries: {{ unit.data.pipeline_root | default("<pipeline-root>") }}/terra-pilot/<buttons|session>/runs/<train>/SUMMARY.md.
++  Sweep markers: {{ vars.pipeline_root | default("<pipeline-root>") }}/qwen/terra-sweeps; sweep summaries: {{ vars.pipeline_root | default("<pipeline-root>") }}/terra-pilot/<buttons|session>/runs/<train>/SUMMARY.md.
+ - Focused-integration cohort: qwen/integration_jobs.py (unsettled integrations hold the train up to a few hours each).
+-- Merge train code: {{ unit.data.pipeline_root | default("<pipeline-root>") }}/qwen/merge_train.py (run(): the postponement branches), {{ unit.data.pipeline_root | default("<pipeline-root>") }}/qwen/terra_priority.py (gate()).
+-- LUNA WORKERS (owner 2026-11-13: you lead, GPT 6 Luna workers do the legwork): `{{ unit.data.pipeline_root | default("<pipeline-root>") }}/qwen/luna-task --cwd <dir>
++- Merge train code: {{ vars.pipeline_root | default("<pipeline-root>") }}/qwen/merge_train.py (run(): the postponement branches), {{ vars.pipeline_root | default("<pipeline-root>") }}/qwen/terra_priority.py (gate()).
++- LUNA WORKERS (owner 2026-11-13: you lead, GPT 6 Luna workers do the legwork): `{{ vars.pipeline_root | default("<pipeline-root>") }}/qwen/luna-task --cwd <dir>
+   [--write] --label <name> "<task>"` starts a fresh Luna session for ONE self-contained task and prints its short
+   report. Hand it the mechanical work - reading and summarising long logs, bisecting, running sol-test or a targeted
+   build, searching the tree, drafting a repair in your checkout (--write; it never commits) - and keep your own
+diff -ruN -x target -x .git base/instances/zene/prompts/train-sol-unblocker.md work/instances/zene/prompts/train-sol-unblocker.md
+--- base/instances/zene/prompts/train-sol-unblocker.md	2026-11-17 01:02:14.999704191 +0000
++++ work/instances/zene/prompts/train-sol-unblocker.md	2026-11-17 01:38:24.365611618 +0000
+@@ -38,21 +38,21 @@
+ - Register changed/new files with reasons; follow AGENTS.md. Add a failing-then-passing regression for behavioral
+   changes. Record exact commands/results in a short Markdown report. For metadata-only fixes, run the actual failed
+   gates; use their documented declaration/exemption mechanisms and retain all enforcement rules.
+-- {{ unit.data.product_root | default("<product-root>") }}/zene-cachyos/build: the FAILED TRAIN's build ({{ unit.id }}'s binaries). Its source checkout was switched back to {{ base }}, so a
++- {{ vars.product_root | default("<product-root>") }}/zene-cachyos/build: the FAILED TRAIN's build ({{ unit.id }}'s binaries). Its source checkout was switched back to {{ base }}, so a
+   test that reads source files (docs, snapshots) compares train binaries with BASE files - a mismatch of that kind
+-  is a stale artifact, not the bug. Never edit {{ unit.data.product_root | default("<product-root>") }}/zene-cachyos sources and never run git there.
+-- `{{ unit.data.pipeline_root | default("<pipeline-root>") }}/qwen/sol-test '<ctest -R regex>' [timeout_s]` runs those test binaries one at a time under an 8 GB cap and
++  is a stale artifact, not the bug. Never edit {{ vars.product_root | default("<product-root>") }}/zene-cachyos sources and never run git there.
++- `{{ vars.pipeline_root | default("<pipeline-root>") }}/qwen/sol-test '<ctest -R regex>' [timeout_s]` runs those test binaries one at a time under an 8 GB cap and
+   prints the output and the peak RSS per process. Use it to confirm which test blows up (it refuses while a train runs).
+-- Read-only git in {{ unit.data.product_root | default("<product-root>") }}/zene-studio: `git log --first-parent {{ base }}..{{ unit.id }}`, `git show <merge>`, `git diff`.
+-- LUNA WORKERS (owner 2026-11-13: you lead, GPT 6 Luna workers do the legwork): `{{ unit.data.pipeline_root | default("<pipeline-root>") }}/qwen/luna-task --cwd <dir>
++- Read-only git in {{ vars.product_root | default("<product-root>") }}/zene-studio: `git log --first-parent {{ base }}..{{ unit.id }}`, `git show <merge>`, `git diff`.
++- LUNA WORKERS (owner 2026-11-13: you lead, GPT 6 Luna workers do the legwork): `{{ vars.pipeline_root | default("<pipeline-root>") }}/qwen/luna-task --cwd <dir>
+   [--write] --label <name> "<task>"` starts a fresh Luna session for ONE self-contained task and prints its short
+   report. Hand it the mechanical work - reading and summarising long logs, bisecting, running sol-test or a targeted
+   build, searching the tree, drafting a repair in your checkout (--write; it never commits) - and keep your own
+   context for judgement and the verdict. Each worker has NO memory: put every path, command and fact it needs in the
+   task. Two run at once (run them in the background with & and `wait` to parallelise); exit 75 means Luna is paused
+   or busy - then do it yourself. Check a worker's claims before you rely on them.
+-- Bug queue clusters live in {{ unit.data.product_root | default("<product-root>") }}/research/reviews/luna-easy-fix-2026-10-06/queue/easy.jsonl; a failing test
+-  often already has a cluster named test-<TestName> with a rework in {{ unit.data.pipeline_root | default("<pipeline-root>") }}/qwen/rework/.
++- Bug queue clusters live in {{ vars.product_root | default("<product-root>") }}/research/reviews/luna-easy-fix-2026-10-06/queue/easy.jsonl; a failing test
++  often already has a cluster named test-<TestName> with a rework in {{ vars.pipeline_root | default("<pipeline-root>") }}/qwen/rework/.
+ 
+ ## Rules
+ OWNER UPDATE 2026-11-05: your job is to APPLY AND VERIFY repairs, not stop at diagnosis. This supersedes earlier
+diff -ruN -x target -x .git base/instances/zene/repo.toml work/instances/zene/repo.toml
+--- base/instances/zene/repo.toml	2026-11-17 00:54:52.286326081 +0000
++++ work/instances/zene/repo.toml	2026-11-17 01:38:44.750019472 +0000
+@@ -114,3 +114,29 @@
+ [report]
+ # Directory in the repository that receives fix reports (relative to repo.path).
+ dir = "docs/qwen-fixes-2026-10"
++
++[prompt_vars]
++# Machine and config values the prompts name as `vars.<key>` (D-55). Each value is the path or limit
++# the legacy Python prompt used; the source is named beside it. `vars.report_dir` is not set here:
++# it comes from [report] dir above.
++# The previous Python pipeline (zene-bunny-fix). Legacy: `{{pipeline_root}}/qwen/luna-task`,
++# `{{pipeline_root}}/duet/quiet-run`, `{{pipeline_root}}/qwen/merge_train.py` (the ported prompts).
++pipeline_root = "/home/kruzzzzy/.local/share/zene-bunny-fix"
++# The same checkout, named as the PIPELINE repo by the daily review (legacy daily_review.py prompt).
++pipeline_repo = "/home/kruzzzzy/.local/share/zene-bunny-fix"
++# The product tree the Python pipeline worked in (legacy PROG, qwenfix.py:649, feature_brief_v2 path).
++product_root = "/home/kruzzzzy/Documents/AI_KOS_PROJECT/projects/zene-studio-program"
++# Same tree as product_root (legacy PROG; the feature brief used it as the product tree).
++prog = "/home/kruzzzzy/Documents/AI_KOS_PROJECT/projects/zene-studio-program"
++# The fix-loop tools directory: feature_check.py, submit_check.py, workflow_capture.py (legacy qwen/).
++tools_root = "/home/kruzzzzy/.local/share/zene-bunny-fix/qwen"
++# The quiet runner (legacy duet.py:46 QUIET_RUN, luna-task:36; literal path in agents/luna-task.md).
++quiet_run = "/home/kruzzzzy/.local/share/zene-bunny-fix/duet/quiet-run"
++# The QA review folder (legacy qwen/qa/reviews, qwen-qa-rework-notes and qwen-qa-escalate-notes).
++reviews_dir = "/home/kruzzzzy/.local/share/zene-bunny-fix/qwen/qa/reviews"
++# Packets a duet lead plans at once: the Python default (duet.py:227, 234 `limits.max_packets_per_plan`).
++max_packets_per_plan = "6"
++# Requests a duet worker may make: the Python default (duet.py:246 `limits.worker_max_requests`).
++worker_max_requests = "60"
++# Changed product lines before the scope guard notes it: the Python default (scope_guard.py DEFAULTS).
++scope_max_product_lines = "200"
+diff -ruN -x target -x .git base/instances/zene/roles.toml work/instances/zene/roles.toml
+--- base/instances/zene/roles.toml	2026-11-17 00:57:20.260680498 +0000
++++ work/instances/zene/roles.toml	2026-11-17 01:40:10.526045976 +0000
+@@ -11,6 +11,8 @@
+ # A work role changes the repository for one unit. Built-in engine: its lanes run the model.
+ kind = "work"
+ engine = "builtin:fix"
++# D-55: the brief is this prompt (feature or bug, by kind), rendered with the unit context.
++prompt = "prompts/fix-brief.md"
+ note = "Implementation session for one unit (the fix outcome table stays in the built-in engine)."
+ 
+ [[role]]
+@@ -18,6 +20,8 @@
+ # An independent session judges a fix. Built-in engine; the luna-qa lane runs it.
+ kind = "review"
+ engine = "builtin:review"
++# D-55: the review brief is this prompt (feature or QA, by kind); the answer format is appended by the engine.
++prompt = "prompts/review-brief.md"
+ # A rejection must cite evidence (file:line or an exit code). Keep this on.
+ evidence = true
+ note = "Independent review of a fix; the verdict table stays in the built-in engine."
+@@ -34,6 +38,8 @@
+ # The bug-finding scan. Each finding becomes a child unit on the findings channel.
+ kind = "scan"
+ agents = ["luna-patrol"]
++# The finder slice prompt (ported from patrol/finder-slice.txt). The angle comes from unit.data.angle.
++prompt = "prompts/patrol-finder-slice.md"
+ output = "schemas/findings.json"
+ output_to = "findings"
+ # Longest a single session may run.
+@@ -59,6 +65,8 @@
+ # missed heartbeat, within the daily limits below (D-47).
+ kind = "supervise"
+ agents = ["sol-train"]
++# The merge-train unblocker prompt (ported from train_sol.py); one persistent session per train failure.
++prompt = "prompts/train-sol-unblocker.md"
+ output = "schemas/supervise.json"
+ # done completes the unit; continue asks for a fresh session (D-47, [role.supervise] below).
+ outcomes = ["done", "continue"]
+diff -ruN -x target -x .git base/LANE-NOTES.md work/LANE-NOTES.md
+--- base/LANE-NOTES.md	1970-01-01 01:00:00.000000000 +0100
++++ work/LANE-NOTES.md	2026-11-17 01:46:50.154576566 +0000
+@@ -0,0 +1,192 @@
++# LANE-NOTES: w1a-prompts
++
++Lane `w1a-prompts`. Scope: the ported prompts of `instances/zene` become live: `[prompt_vars]`, the
++`vars` context, the include loader, built-in engines that honour a role prompt, and the instance
++wiring. Nothing outside WORK was edited; `base/`, `spec/parity/` and `prompts/legacy|faithful` are
++unchanged.
++
++## What changed (files)
++
++- `crates/kads-core/src/config/repo.rs`: `RepoFile.prompt_vars: BTreeMap<String, String>` (`[prompt_vars]`).
++- `crates/kads-core/src/prompt.rs`: `PromptContext.vars` and `PromptContext.brief` (both always present);
++  `prompt_vars(cfg)`; `FIX_BRIEF_KEYS` / `REVIEW_BRIEF_KEYS` (the sample `brief` of a builtin role);
++  `compose_role(cfg, role, variant_key)` (the role's own prompt part, no agent, no step; `compose_detailed`
++  now uses it, same order of reads); `render_in`, `render_composition_in` (take the config directory);
++  `render`/`render_composition` keep their signatures (no directory: an include is then not found);
++  include loader and `check_include_path`.
++- `crates/kads-core/Cargo.toml`: minijinja feature `multi_template` (the `{% include %}` tag is gated by it;
++  no new crate, Cargo.lock unchanged).
++- `crates/kads-core/src/config/validate.rs`: `config check` renders prompts with the config directory, so
++  includes are checked.
++- `crates/kads-core/tests/prompt.rs`: 6 new tests.
++- `crates/kads-job/src/brief.rs`: `fix_brief_for`, `review_brief_for`, `FixBrief`, `has_prompt`,
++  `preview_builtin`; `fix_vars` / `review_vars` split out of `fix_brief` / `review_brief` (same values, same
++  expansion); `ReviewBrief.worktree` (new field).
++- `crates/kads-job/src/run.rs`: `run_fix` builds the brief before the leftover edits are set aside (the
++  brief reads only the unit, branch, base, notes and run paths). Creates `<run>/logs` only when the fix role
++  has a prompt.
++- `crates/kads-job/src/review_job.rs`: `review` calls `review_brief_for`; `review_kind` made `pub(crate)`.
++- `crates/kads-job/src/agent_run.rs`, `crates/kads-cli/src/task_cmds.rs`: render with the config directory.
++  `kads prompt render` now previews a built-in role's brief (see below).
++- `crates/kads-cli/src/schema.rs`: `prompt_vars` added to REPO_KEYS.
++- `crates/kads-job/tests/builtin_brief.rs`: 4 new tests.
++- `CONFIG.md` (repo.toml row for `[prompt_vars]`; context rows `vars`, `brief`; "Includes" and
++  "Built-in engines" bullets), `ROLES.md` (context rows `vars`, `brief`).
++- Instance: `instances/zene/repo.toml` (`[prompt_vars]`), `roles.toml` (prompt on fix, review, patrol-scan,
++  train-supervise), new `prompts/fix-brief.md` and `prompts/review-brief.md` (dispatchers), 26 prompt/agent
++  files with `unit.data.<config key>` renamed to `vars.<key>`, `agents/luna-task.md` (quiet-run literal
++  replaced by `{{ vars.quiet_run | default("<quiet-run>") }}`), and comment text in a few PORT-GAP headers
++  that described the old gap.
++
++## D-55 (decision; not written to spec/DECISIONS.md, per LANE-RULES)
++
++| ID | Decision | Why | Status |
++|---|---|---|---|
++| D-55 | Three context additions. (a) `[prompt_vars]` in repo.toml is a string table exposed as `vars.<key>` in every prompt (always present; `vars.report_dir` comes from `[report].dir` unless the table sets it). (b) `{% include "path" %}` resolves against the config directory; an absolute path or any path containing `..` is refused and the error names the path. (c) A `builtin:fix` or `builtin:review` role that declares `prompt` gets its brief from those files (variant rules as for generic roles), rendered with the unit's closed context, `brief` (the placeholder template's values) and unit data `worktree`, `logs`, `branch`, `base` (fix) or `worktree`, `branch`, `base`, `head_after`, `diff_stat`, `small_fix` (review). A review prompt that does not render `brief.output_format` gets the answer format appended. Without `prompt` the placeholder template is used, byte-identical to before. | Config-level paths and limits were repeated as `unit.data` keys that no engine set, so the ported prompts fell back to placeholders; the built-in briefs ignored the role's prompt, so no ported prompt was live. | Accepted in lane w1a-prompts; lead to merge. |
++
++## 1. Classification of `unit.data.<key>` (top-level prompts and agents)
++
++Before: 186 distinct keys. Moved to `vars` (config-level: a path, a root, a tree, a quiet-runner, a limit
++from Python defaults). Counts are the number of uses after the rename.
++
++| key | uses | class | `vars` value (repo.toml `[prompt_vars]`) | legacy source |
++|---|---|---|---|---|
++| pipeline_root | 24 | path (the pipeline checkout) | `/home/kruzzzzy/.local/share/zene-bunny-fix` | legacy `{{pipeline_root}}/qwen/...`, `.../duet/quiet-run` |
++| product_root | 19 | path (product tree) | `.../projects/zene-studio-program` | legacy PROG, qwenfix.py:649 |
++| tools_root | 19 | path (fix-loop tools dir) | `.../zene-bunny-fix/qwen` | legacy feature_check.py, submit_check.py, workflow_capture.py in qwen/ |
++| report_dir | 9 | path (repo report dir) | auto: `[report].dir` = `docs/qwen-fixes-2026-10` | repo.toml `[report]` (not set in `[prompt_vars]`) |
++| quiet_run | 8 | command path (quiet runner) | `.../zene-bunny-fix/duet/quiet-run` | duet.py:46, luna-task:36 |
++| pipeline_repo | 3 | path (pipeline checkout, daily review) | `.../zene-bunny-fix` | misc daily-review prompt |
++| prog | 5 | path (product tree, fallback worktree_root) | `.../zene-studio-program` | legacy PROG |
++| reviews_dir | 5 | path (QA reviews folder) | `.../zene-bunny-fix/qwen/qa/reviews` | legacy qwen-qa-rework / escalate literal |
++| max_packets_per_plan | 3 | limit | `"6"` | duet.py:227, 234 default |
++| worker_max_requests | 3 | limit | `"60"` | duet.py:246 default |
++| scope_max_product_lines | 2 | limit | `"200"` | scope_guard.py DEFAULTS |
++
++Kept as `unit.data` (per unit, per session or per run):
++
++- Per unit: worktree, logs, branch, base, batch, notes, file, line, text, title-like keys, negctl, small_fix
++  (per-reviewer switch: a Luna reviewer gets it, others must not), member_ids, prepared_task, scoping_brief,
++  root_cause, resolved_path, evidence_level, lesson_categories, report_path, review_path, reviews,
++  evidence_dir, evidence_folder, evidence_base, qa_unfounded, rereview, and the ci_*/train/integration_* keys.
++- Per session: cwd, write, task, worker, lead_resumed, lead_stopped, worker_stopped, extra_dirs (the
++  readable folders of one duet packet), today (the run date of the daily review).
++- Not moved, on purpose: `unit.data.configure`. The legacy value is computed per train from
++  `FIX-CMAKE-ARGS` and the train tree's `WANT_WASM` state (train_sol.py:224), so it is not a static
++  config value. It stays per unit (the unblocker prompt falls back to "").
++- `repo.worktree_root` is a `[repo]` key already (the fallback for `prog`); not a `unit.data` key.
++
++Remaining `unit.data.*` distinct keys after the rename: 175 (all per unit or per session, guarded).
++
++## 2. Instance values (`instances/zene/repo.toml` `[prompt_vars]`)
++
++Each value has its legacy source as a comment in repo.toml. The three limits are the Python defaults; the
++duet limits file was not read (only `.py` defaults), so an instance override would show up there, not here.
++
++## 3. Wiring (roles.toml `prompt`)
++
++| role (engine) | prompt | includes | renders |
++|---|---|---|---|
++| fix (`builtin:fix`) | `prompts/fix-brief.md` | feature unit: `qwen-fix-feature-brief.md`; any other kind: `qwen-fix-bug-brief.md` | `fix-bug.txt`, `fix-feature.txt` |
++| review (`builtin:review`) | `prompts/review-brief.md` | feature: `qwen-qa-feature-brief.md`; other: `qwen-qa-brief.md`; answer format appended by the engine | `review-bug.txt`, `review-feature.txt` |
++| patrol-scan (generic, luna-patrol) | `prompts/patrol-finder-slice.md` | none | `patrol-scan.txt` |
++| train-supervise (generic, sol-train) | `prompts/train-sol-unblocker.md` | none | `train-supervise.txt` |
++
++Feature brief choice: the live Python `feature_brief()` (qwenfix.py:1315-1379) is an f-string head followed
++by `FEATURE-BRIEF-V2.md` (the whole v2 file). `qwen-fix-feature-brief-v2.md` is only that v2 completion
++tail. Checked here: the `## Definition of done` tail of `qwen-fix-feature-brief.md` is byte-identical to the
++v2 port (5476 characters, compared as strings), so `qwen-fix-feature-brief.md` gives the v2 tail. Not checked:
++that its head matches the live f-string head line by line (the v1 head is the port of `qwen.feature_brief`).
++
++## 4. Prompts not wired (and why)
++
++No KADS role or engine runs these, or the role that exists does not match the contract:
++
++- duet lead and worker phases: `duet-lead-final`, `duet-lead-plan`, `duet-lead-retry`, `duet-lead-review`,
++  `duet-context` and the other agent-level duet files. The duet agents take `agents/duet-lead.md` and
++  `agents/duet-worker.md` (agents.toml); the per-phase lead prompts have no role. Agent wiring belongs to
++  the agents packet.
++- `agents/luna-task.md`, `agents/prompt-context.md`, `agents/duet-lead-readonly.md`: no agent in agents.toml
++  takes them (prompt-context is an owner-context preface; attaching it to every agent is an owner decision).
++- `misc-*` (except through the existing roles): `misc-claude-accounts-usage-probe` (probe, no role),
++  `misc-daily-review` (timer job, no unit: its inputs `today`, `report_path` and `evidence` have no context),
++  `misc-feature-ladder-escalation`, `misc-features-queue-escalation`, `misc-priority-recovery-plan`,
++  `misc-rereview-note`, `misc-integration-jobs-note`, `misc-scope-guard-notes`, `misc-submit-check`,
++  `misc-review-hooks-author-note`, `misc-review-hooks-reviewer-note` (notes inside another session's
++  prompt; the bug brief takes the review-hooks text through `qwen-fix-evidence-note.md`, not wired).
++- `patrol-*` other than the finder: `patrol-angles` (the finder reads `unit.data.angle`),
++  `patrol-bug-difficulty-*`, `patrol-bug-urgency*`, `patrol-classify-*`, `patrol-dedup`,
++  `patrol-difficulty-*`, `patrol-root-*`. `patrol-triage-*` could fit the `triage` role (clef), but that role
++  has a fixed output schema (`schemas/triage-decision.json`) and the ports were written for other outputs; the
++  fit is not verified, so not wired.
++- `pipeline-*`: `pipeline-feature-scope-*` and `pipeline-task-prep*`, `pipeline-workflow-runtime-*`: no role
++  in the instance has their output (scoping and task prep are Python stages).
++- `train-*`: `train-ci-bug`, `train-ci-sol-*`, `train-doctor-brief` (no doctor role), `train-integration`
++  (the `integrate` role is `internal:train` with no prompt), `train-test-fix-job` (test-fix units are fixed
++  by the `fix` role; their text is the notes branch of the bug brief), `train-sol-correction`,
++  `train-sol-delegation-policy` and `train-sol-postponed` (only one prompt per role; the unblocker is the
++  persistent train session's prompt).
++- `qwen-*`:
++  - `qwen-qa-brief-qwen`: Qwen reviewers; no role serves them (review is Luna only).
++  - `qwen-fix-claude-run-note`, `qwen-claude-trailer`: the Claude lane's trailer rewrite and "This run" note
++    are applied by Python after rendering, on Claude lanes only (qwenfix.py:1763-1765). The built-in brief
++    does not know the runner (the lane comes from the job, not from the unit), and a text rewrite has no
++    template form. Needs an engine hook; not wired.
++  - `qwen-fix-resume-claude`, `qwen-fix-resume-luna`, `qwen-fix-resume-opencode`: session resume texts; no
++    resume path in the built-in engine.
++  - `qwen-fix-adaptive-feedback`: its lessons block is already inlined at the end of the bug brief (as the
++    port's header says), so it is not included again. The feature brief does not include it in the Python either.
++  - `qwen-fix-notes`: the notes text is passed as `notes` (the built-in engine writes the notes itself); not a
++    prompt of its own.
++  - `qwen-fix-evidence-note`: needs `evidence_folder` and the workflow-capture init command, which the engine
++    does not produce.
++  - `qwen-qa-blocking-rule`, `qwen-qa-blocking-text`, `qwen-qa-goalposts`, `qwen-qa-commit-rule`,
++    `qwen-qa-review-limits`, `qwen-qa-negctl-note`, `qwen-qa-integration-note`, `qwen-qa-rereview-note`,
++    `qwen-qa-unfounded-note`, `qwen-qa-checklist`, `qwen-qa-batch-note`, `qwen-qa-control-feedback`: fragments
++    already inlined in `qwen-qa-brief.md` / `qwen-qa-feature-brief.md`, or fixer-side notes (rework and escalate
++    notes are the fixer's text, which the review engine does not write).
++  - `qwen-qa-rework-notes`, `qwen-qa-escalate-notes`: fixer-side notes; the engine writes unit notes itself.
++
++## 5. Parity and checks
++
++- `config check` on the shadow (`target/tmp/shadow`, a fresh copy of `instances/zene`): exit 0, prints
++  `config ok (04b1b1a197ec)`. Seven warnings are printed, all about tiers and roles with no enabled lane in
++  the instance (`tier bug-urgent has no enabled lane`, `role patrol-scan is not served by any enabled lane`,
++  and similar). They come from the instance config, not from these changes.
++- Renders (`kads --home target/tmp/shadow prompt render --unit <id> --step <step> [--agent <a>]`). Units
++  `BUG-SAMPLE` (bug) and `FEAT-SAMPLE` (feature) were added to the shadow with `unit add`. Saved in
++  `target/renders/`: `fix-bug.txt`, `fix-feature.txt`, `review-bug.txt`, `review-feature.txt`,
++  `patrol-scan.txt`, `train-supervise.txt`. All exit 0.
++  - `kads prompt render` takes `--unit` and `--step`, not `--role`. Builtin roles had no agent, so the command
++    refused them ("names no agent"). It now previews a built-in role's brief (`brief::preview_builtin`).
++  - The `/home/` literals in the renders are (a) paths from `[prompt_vars]` through the ported text
++    (`pipeline_root`, `product_root`, `tools_root`, `reviews_dir`), and (b) the worktree paths
++    `<repo.worktree_root>/kads-<unit>`, which the engine computes (not a `[prompt_vars]` value). The
++    `runs/` path in the fix preview is relative because the shadow home is relative.
++  - The renders contain no `{{`, `{%`, `{#`, `unit.data.`, `vars.` or `brief.` text (checked with grep).
++- `cargo test --workspace --no-fail-fast`: 1022 tests, 1021 passed, 1 failed:
++  `kads-mcp/tests/mcp.rs::socket_round_trip_handshake_then_messages`, which panics with
++  `path must be shorter than SUN_LEN`. The test binds `CARGO_TARGET_TMPDIR/mcp-rt.sock`, and this lane's
++  `work/target/tmp` path is too long for a Unix socket. It is environmental, not caused by these changes, and
++  the test was not changed. The baseline was 1012 passing; the new tests are 4 (kads-job builtin_brief) and 6
++  (kads-core prompt).
++- `cargo clippy --workspace --all-targets -- -D warnings`: exit 0.
++- `cargo test -p kads-cli --test parity`: exit 0 (2 passed). `spec/parity/` unchanged (diff -rq).
++- `spec/TEST-PORT.md` and `spec/TRACEABILITY.md`: not edited (no row moved to COVERED; no count lines changed).
++
++## 6. Known gaps (not verified)
++
++- Unit data the ported bug brief reads and the engine does not set: `clef_tier`, `difficulty`, `evidence_level`,
++  `where_to_start`, `prepared_task`, and others. Their guarded sections are simply absent from a brief. The
++  feature and bug briefs were not run against a real unit; the renders above use a sample unit with no data.
++- The review brief reads `base_sha`, `commits`, `diff`, `files`, `covering_tests` and other unit data the
++  engine does not set. The QA briefs render with those sections omitted. The review `prior.*` keys (the fix's
++  verdict) come from the store as in `kads prompt render`.
++- `unit.data.small_fix` is set for a review (from `[policy.review.small_fix]`); the port's rule "Luna only" is
++  enforced only by the instance (review role served by Luna). It is not checked in code.
++- The run directory still holds `fix-template.md` (the placeholder template) even when the brief came from a
++  prompt. The brief itself is `brief.md`.
++- A prompt-built brief for a `builtin:fix` role needs its prompt files at run time. A missing file is an error
++  from `run_fix` after the worktree is set up (step 3) but before the leftover edits are stashed (step 4).
++- The Claude trailer and the Claude "This run" note are not included (see section 4).
++- Only the lane tests were run; no real session, no model call.
+diff -ruN -x target -x .git base/ROLES.md work/ROLES.md
+--- base/ROLES.md	2026-11-16 23:59:14.997634175 +0000
++++ work/ROLES.md	2026-11-17 01:42:05.457383736 +0000
+@@ -562,6 +562,8 @@
+ | `rules` | The text of the files listed in `repo.toml` `[rules] files`. |
+ | `schema` | The role's output schema, pretty-printed. |
+ | `tools` | One line per tool. |
++| `vars` | The `[prompt_vars]` table of repo.toml, plus `report_dir` (D-55). Always present. |
++| `brief` | The built-in brief values of a `builtin:fix` or `builtin:review` role (`{}` for other roles). See CONFIG.md, Prompt templates. |
+ 
+ `prior.<role>` is keyed by role name, not step name. The review2 prompt reads `prior.review`, which is the
+ `review` role's output. It is set because the sim ran `review` before `review2`.

@@ -1,0 +1,12 @@
+# LEGACY PROMPT patrol.triage-same-defect (verbatim copy)
+# source: triage.py:69-72
+# builder: triage.same_defect(host, a, b), called from triage.py:107 inside clusters_of
+# dynamic inputs (python names, as they appear as {placeholders} in the body): a['text'][:2500], b['text'][:2500]
+# output goes to: prob(answer) >= 0.5 joins the findings (triage.py:107); answers['same']['noul']. Clef answers JSON {answers:{<key>:{noul:<probability 0..1>}}}; score questions answer {score:<index 0..4 into criteria>}; the client raises if the answer keys differ from the question keys
+# receiver: local Clef (clef-flash via Ollama, custom endpoint http://127.0.0.1:11434/v1/systemone); request body {model, state, questions}
+# composition: state {finding_a, finding_b}; one question 'same' of type noul
+# ---- verbatim body follows ----
+def same_defect(host, a, b):
+    state = {"finding_a": a["text"][:2500], "finding_b": b["text"][:2500]}
+    q = {"same": {"type": "noul", "instructions": "Do the two findings describe the same defect in the same place?"}}
+    return post(host, "/v1/systemone", {"model": "clef-flash", "state": state, "questions": q}).get("answers", {}).get("same", {})

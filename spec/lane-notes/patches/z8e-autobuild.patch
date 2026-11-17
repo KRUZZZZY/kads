@@ -1,0 +1,2070 @@
+diff -ruN -x target -x .git base/CONFIG.md work/CONFIG.md
+--- base/CONFIG.md	2026-11-17 02:24:08.100024941 +0000
++++ work/CONFIG.md	2026-11-17 02:38:33.850920407 +0000
+@@ -64,8 +64,9 @@
+ - **Clock times** are `HH:MM`, 24-hour.
+ - **Days** are `Mon-Fri`, `Sat,Sun`, `Mon-Wed,Fri`, or `daily`. `*`, the empty string and `daily`
+   all mean every day (`timeutil.rs:63`).
+-- **Time zones** are `UTC` (the default), `local`, or a fixed offset `+HH:MM` / `-HH:MM`. Named zones
+-  such as `Europe/London` are not supported (D-07).
++- **Time zones** are `UTC` (the default), `local`, or a fixed offset `+HH:MM` / `-HH:MM`. `Europe/London`
++  is the one named zone: its UK summer-time rule (EU rule since 1996, hard-coded, not read from a tz
++  database) is in `kads-core/src/timeutil.rs`. Other named zones are not supported (D-07, D-66).
+ - **Timestamps** are RFC 3339 with an offset. **Dates** are `YYYY-MM-DD`.
+ - **Enumerations** are exact lowercase strings unless shown otherwise.
+ - **Table notation.** `[name]` is a table. `[[name]]` is an array of tables, and its keys are written
+@@ -226,6 +227,43 @@
+ bar_jobs = 8
+ ```
+ 
++### `[build_pool]` (D-66)
++
++The build-slot pool: the parallelism each build session gets, and how many builds run at once. Values
++are the Python pool's (`bunny/jobserver.py`). Absent table: no build gate, no pool, no build environment.
++
++| Key | Type | Default | Meaning |
++|---|---|---|---|
++| `[build_pool].tokens` | u32 | `4` | Extra make jobs the builds share. Under memory pressure the target is `tokens` minus one per `reserve_gb_per_token` of shortfall below `min_free_gb`. |
++| `[build_pool].max_builds` | u32 | `2` | Builds that may run at once. A build is a fix-role session, a review session on a lane whose `flags` include `build`, or the merge train. The `build_pool` dispatch gate refuses a build that would exceed it. |
++| `[build_pool].max_jobs` | u32 | `6` | Total jobs across the pool (`max_builds` plus `tokens`). The fixed per-build parallelism is `max_jobs / max_builds`. |
++| `[build_pool].min_free_gb` | f64 | `4.0` | Free memory the pool keeps. |
++| `[build_pool].reserve_gb_per_token` | f64 | `1.0` | Memory one token is worth under pressure. Must be above zero. |
++| `[build_pool].nice` | u32 | `10` | Parsed only (see the appendix). |
++
++Each build session is started with `MAKEFLAGS=-j<n>` and `CMAKE_BUILD_PARALLEL_LEVEL=<n>`, where `n` is one
++job plus the tokens it borrows from the pool. A value the session already has wins. The pool is updated each
++supervisor cycle and lends nothing until it is ready, which is the first cycle with no build running.
++
++Validation: `max_builds >= 1`; `max_jobs >= max_builds`; `tokens <= max_jobs - max_builds`; `min_free_gb` is
++finite and not negative; `reserve_gb_per_token > 0`; `nice` is 0 to 19. Python clamped out-of-range values
++silently; KADS refuses them.
++
++Not ported: the make FIFO jobserver and the command shims (TRACEABILITY F-041). The merge train's bar still
++takes its parallelism from `[train].bar_jobs`, not from the pool.
++
++**Example**
++
++```toml
++[build_pool]
++tokens = 4
++max_builds = 2
++max_jobs = 6
++min_free_gb = 4.0
++reserve_gb_per_token = 1.0
++nice = 10
++```
++
+ ---
+ 
+ ## lanes.toml
+@@ -256,7 +294,7 @@
+ | `[[lane]]`.needs.ram_gb | f64 | `3.0` | RAM, in GB, a session on this lane needs (gate `ram_floor`). |
+ | `[[lane]]`.needs.disk_gb | f64 | `0.0` | Disk, in GB, a session on this lane needs (gate `disk_floor`). |
+ | `[[lane]]`.when | expression | `""` | Condition that must be true for the lane to run. Empty is always true. Grammar in **Condition expressions**. |
+-| `[[lane]]`.flags | [string] | `[]` | Free labels. Read in expressions as `lane.<flag>` and matched by policy scopes (D-13). The example uses `difficulty_ladder` and `terra_downtime`. |
++| `[[lane]]`.flags | [string] | `[]` | Free labels. Read in expressions as `lane.<flag>` and matched by policy scopes (D-13). The example uses `difficulty_ladder` and `terra_downtime`. A review lane flagged `build` counts against `[build_pool].max_builds` (D-66). |
+ | `[[lane]]`.max_pct | f64 | unset | Takes only units whose difficulty `pct` is at or below this value. Unit `pct` defaults to 0.5. Must be within 0..=1. Also admits untiered units (D-17). |
+ | `[[lane]]`.urgent_only | bool | `false` | Takes only units marked urgent. |
+ | `[[lane]]`.max_new_units | u32 | unset | Most new units this lane may start. Once reached, the lane takes no new unit, but rework it already holds is still allowed (gate `max_open`, D-13). |
+@@ -863,11 +901,27 @@
+ | `[quiet_hours].to` | `HH:MM` | **required** (when the table is set) | End of the quiet window. At or before `from` the window crosses midnight. |
+ | `[quiet_hours].tz` | string | `"local"` | `local`, `UTC` or `+HH:MM`, as for the job times. |
+ | `[quiet_hours].urgent` | [string] | `["stall"]` | Notice categories sent at once during the window. The others are queued per target and sent together, one message per target, when the window ends (`supervisor.rs`, `route_notice` and `flush_quiet`). Each must be a category name (see `[notify.targets].events`). |
++| `[[pause_window]]`.name | string | **required** | Window name, unique. It names the window in the refusal and in the skipped line. |
++| `[[pause_window]]`.start | `HH:MM` | **required** | Local start of the window. |
++| `[[pause_window]]`.end | `HH:MM` | **required** | Local end, exclusive. At or before `start` the window crosses midnight. Equal to `start` is refused. |
++| `[[pause_window]]`.tz | string | `"local"` | `local`, `UTC`, `+HH:MM` or `Europe/London` (see Conventions). |
++| `[[pause_window]]`.date | `YYYY-MM-DD` | unset | One-off: the window starts on this local date and nowhere else. Do not set it with `days`. |
++| `[[pause_window]]`.days | string | `""` | Recurring days, as for `[[job]]`.days. Used when `date` is unset. |
++| `[[pause_window]]`.stops | [string] | **required** | What the window stops while it is active: `dispatch` (every lane is refused with gate `pause_window`), `train` (the `train` jobs report skipped), `ci` (the `ci` jobs report skipped), or `schedule:<job name>` (that job reports skipped). Nothing already running is stopped. |
++| `[[pause_window]]`.enabled | bool | `true` | `false` keeps the window in the file but inert. |
++| `[[pause_window]]`.note | string | `""` | Owner note, shown in the explanation of a refused lane. |
++
++A skipped job uses up its due time and reports `skipped: pause window '<name>' until <time>` in the
++supervisor log, so it does not run late when the window ends. The dispatch refusal is explained by
++`kads why` and clears at the window's end. An enabled window whose `date` has passed is a warning.
+ 
+ **Validation**
+ 
+ - Job names are unique.
+ - `[quiet_hours]`: `from` and `to` are `HH:MM`, `tz` parses, and every `urgent` entry is a notice category.
++- `[[pause_window]]`: names unique; `start`, `end` and `tz` parse and `start` differs from `end`; at most one of
++  `date` or `days`; `stops` is not empty and each stop is `dispatch`, `train`, `ci`, or `schedule:<name>` of a
++  defined `[[job]]`.
+ - Exactly one of `every` or `at` must be set.
+ - `every` must parse as a duration. `at` must be `HH:MM`. `days` must parse.
+ - `task` must be one of the names above, or `stage:<name>` naming a stage that exists.
+@@ -1337,6 +1391,7 @@
+ - `[review]`: `platform_note`; `[ci]`: `trigger_pattern`
+ - `[[stage]]`: `needs.gpu`
+ - `[[job]]`: `jitter_s`
++- `[build_pool]`: `nice` (parsed and bounded to 0 to 19; KADS does not wrap sessions in `nice`)
+ - `[reliability]`: `external_usage_pct`, `session_lost_after` (both read by the self-recovery sweep and usage check, D-46)
+ 
+ `kads doctor` lists the keys above that the live config sets away from their default, in one
+diff -ruN -x target -x .git base/crates/kads-cli/src/dispatch_cmds.rs work/crates/kads-cli/src/dispatch_cmds.rs
+--- base/crates/kads-cli/src/dispatch_cmds.rs	2026-11-17 01:59:23.730171607 +0000
++++ work/crates/kads-cli/src/dispatch_cmds.rs	2026-11-17 02:36:03.868076601 +0000
+@@ -56,8 +56,20 @@
+ 
+ /// The world at `now`, and the plan a tick would make on it. Reads only.
+ pub(crate) fn tick(set: &ConfigSet, store: &Store, now: DateTime<Utc>) -> Result<(World, Plan)> {
++    tick_with(set, store, now, 0)
++}
++
++/// `tick`, with the merge trains the supervisor has running (D-66). The store records a train only
++/// when it finishes, so only the supervisor knows about a running one.
++pub(crate) fn tick_with(
++    set: &ConfigSet,
++    store: &Store,
++    now: DateTime<Utc>,
++    build_trains: usize,
++) -> Result<(World, Plan)> {
+     // The Terra sweep gate (D-57) reaches dispatch as a signal set by the shared world loader (D-60).
+-    let w = kads_train::sweep::dispatch_world(set, store, now, kads_ui::live_resources(set))?;
++    let mut w = kads_train::sweep::dispatch_world(set, store, now, kads_ui::live_resources(set))?;
++    w.build_trains = build_trains;
+     let plan = evaluate(set, &w);
+     Ok((w, plan))
+ }
+diff -ruN -x target -x .git base/crates/kads-cli/src/runners.rs work/crates/kads-cli/src/runners.rs
+--- base/crates/kads-cli/src/runners.rs	2026-11-17 02:19:27.868694191 +0000
++++ work/crates/kads-cli/src/runners.rs	2026-11-17 02:36:03.867515826 +0000
+@@ -235,3 +235,30 @@
+     }
+     PathBuf::from(path)
+ }
++
++/// Adds the build environment (`MAKEFLAGS`, `CMAKE_BUILD_PARALLEL_LEVEL`) to a build session's request
++/// (D-66). A value the request already holds wins, as in [`ProfileRunner`].
++pub struct BuildEnvRunner {
++    inner: Box<dyn SessionRunner>,
++    env: BTreeMap<String, String>,
++}
++
++impl BuildEnvRunner {
++    pub fn new(inner: Box<dyn SessionRunner>, env: BTreeMap<String, String>) -> Self {
++        BuildEnvRunner { inner, env }
++    }
++}
++
++impl SessionRunner for BuildEnvRunner {
++    fn run(&self, req: &SessionRequest, cancel: &CancelToken) -> Result<SessionResult, AdapterError> {
++        let mut shaped = req.clone();
++        for (key, value) in &self.env {
++            shaped.env.entry(key.clone()).or_insert_with(|| value.clone());
++        }
++        self.inner.run(&shaped, cancel)
++    }
++
++    fn name(&self) -> String {
++        self.inner.name()
++    }
++}
+diff -ruN -x target -x .git base/crates/kads-cli/src/schema.rs work/crates/kads-cli/src/schema.rs
+--- base/crates/kads-cli/src/schema.rs	2026-11-17 02:07:15.340080123 +0000
++++ work/crates/kads-cli/src/schema.rs	2026-11-17 02:38:30.484084475 +0000
+@@ -223,6 +223,7 @@
+ 
+ const REPO_KEYS: &[Key] = &[
+     k("repo", "object"),
++    k("build_pool", "object"),
+     k("branches", "object"),
+     k("commands", "object"),
+     k("gate", "object[]"),
+@@ -314,7 +315,7 @@
+     kt("sweep_gate", "object", SWEEP_GATE),
+ ];
+ const STAGES_KEYS: &[Key] = &[k("stage", "object[]")];
+-const SCHEDULE_KEYS: &[Key] = &[k("job", "object[]"), k("quiet_hours", "object")];
++const SCHEDULE_KEYS: &[Key] = &[k("job", "object[]"), k("quiet_hours", "object"), k("pause_window", "object[]")];
+ const AGENTS_KEYS: &[Key] = &[kt("agent", "object[]", AGENT)];
+ const ROLES_KEYS: &[Key] = &[kt("role", "object[]", ROLE)];
+ const PIPELINE_KEYS: &[Key] = &[
+diff -ruN -x target -x .git base/crates/kads-cli/src/supervisor.rs work/crates/kads-cli/src/supervisor.rs
+--- base/crates/kads-cli/src/supervisor.rs	2026-11-17 02:24:08.101387008 +0000
++++ work/crates/kads-cli/src/supervisor.rs	2026-11-17 02:36:24.764701362 +0000
+@@ -18,13 +18,15 @@
+ use anyhow::{anyhow, bail, Context, Result};
+ use chrono::{DateTime, Utc};
+ use kads_adapters::{CancelToken, Caps};
++use kads_core::buildpool::{build_env, fallback_jobs, token_target, TokenPool};
+ use kads_core::config::policy::NOTIFY_CATEGORIES;
+ use kads_core::config::watch::{ConfigWatcher, WatchOutcome};
+-use kads_core::config::{from_sources, parse_file, ConfigError, ConfigSet, JobCfg, RepoFile, RoleKind};
++use kads_core::config::{active_pause, from_sources, parse_file, ConfigError, ConfigSet, JobCfg, PauseTarget, RepoFile, RoleKind};
+ use kads_core::diff::sources_diff;
+ use kads_core::model::{EventKind, LaneRole};
+ use kads_core::records::{EventRecord, Rest};
+-use kads_core::timeutil::{parse_duration, TimeWindow};
++use kads_core::timeutil::{fmt_local, parse_duration, TimeWindow};
++use kads_dispatch::position::session_builds;
+ use kads_dispatch::world::World;
+ use kads_dispatch::Start;
+ use kads_job::agent_run::{generic_role, run_step, select_agent, StepJob};
+@@ -32,7 +34,7 @@
+ use kads_job::diagnose::{run_diagnostic, DiagnoseJob};
+ use kads_job::review_job::{run_review, ReviewJob};
+ use kads_job::run::{run_fix, FixJob, SessionRunner};
+-use kads_quota::resources::free_disk_gb;
++use kads_quota::resources::{available_ram_gb, free_disk_gb};
+ use kads_quota::{admit, apply_sample, build_probes, clear_limits, QuotaView};
+ use kads_stages::{default_registry, digest, due, job_when, run_stage};
+ use kads_store::{EventFilter, Store};
+@@ -40,10 +42,10 @@
+ use serde_json::{json, Value};
+ 
+ use crate::ctx::{format_errors, Ctx};
+-use crate::dispatch_cmds::{parse_now, tick};
++use crate::dispatch_cmds::{parse_now, tick_with};
+ use crate::doctor::{self, Severity};
+ use crate::reliability;
+-use crate::runners::{account_spec, build_agent_runner, build_runner};
++use crate::runners::{account_spec, build_agent_runner, build_runner, BuildEnvRunner};
+ 
+ /// Pid file, inside the state directory.
+ pub const PID_FILE: &str = "kads.pid";
+@@ -132,6 +134,10 @@
+ struct Running {
+     kind: &'static str,
+     handle: JoinHandle<()>,
++    /// Pool tokens this thread borrowed; returned when it is reaped (D-66).
++    tokens: u32,
++    /// True for a merge train or a session that builds: it counts against `max_builds` (D-66).
++    builds: bool,
+ }
+ 
+ /// The loop's state. The config is read through `watcher`; `live` is the last config that
+@@ -144,6 +150,8 @@
+     last_rejected: Option<String>,
+     stop_requested: bool,
+     running: Vec<Running>,
++    /// The build-slot token pool (D-66). Lends nothing while `[build_pool]` is absent.
++    build_pool: TokenPool,
+ }
+ 
+ /// Run the supervisor until `kads stop`, a signal, or (with `once`) one cycle and its sessions.
+@@ -161,6 +169,7 @@
+         last_rejected: None,
+         stop_requested: false,
+         running: Vec::new(),
++        build_pool: TokenPool::new(),
+     };
+     let started = clock(now_override);
+     match rejected {
+@@ -363,6 +372,16 @@
+             if !due(&when, last, now) {
+                 continue;
+             }
++            // A pause window that stops this job uses up its due time and reports it skipped (D-66).
++            if let Some(p) = active_pause(&set.schedule, now, PauseTarget::Job(job)) {
++                set_job_last_run(store, &job.name, now)?;
++                note(
++                    store,
++                    now,
++                    format!("job '{}': skipped: pause window '{}' until {}", job.name, p.name, fmt_local(p.until)),
++                );
++                continue;
++            }
+             set_job_last_run(store, &job.name, now)?;
+             if matches!(job.task.as_str(), "dispatch" | "review") {
+                 dispatch_due = true;
+@@ -373,6 +392,7 @@
+                 Err(e) => note(store, now, format!("job '{}' failed: {e:#}", job.name)),
+             }
+         }
++        self.update_build_pool(store, &set)?;
+         if dispatch_due && !self.stop_requested {
+             self.dispatch(ctx, store, &set, now)?;
+         }
+@@ -499,7 +519,24 @@
+                 let paced = kads_quota::pace::step_paces(store, set, now)?;
+                 Ok(if paced.is_empty() { probed } else { format!("{probed}; {}", paced.join("; ")) })
+             }
+-            "train" => Ok(self.start_train(ctx, set, now)),
++            "train" => {
++                // The merge train is a build: it waits for a free build slot (D-66).
++                if let Some(pool) = &set.repo.build_pool {
++                    let sessions = store
++                        .running_sessions()?
++                        .iter()
++                        .filter(|s| session_builds(set, &s.lane, s.role))
++                        .count();
++                    let used = sessions + self.trains_building();
++                    if used >= pool.max_builds as usize {
++                        return Ok(format!(
++                            "skipped: build pool full ({used} of {} build slots in use)",
++                            pool.max_builds
++                        ));
++                    }
++                }
++                Ok(self.start_train(ctx, set, now))
++            }
+             "train-watch" => Ok(kads_train::watch::tick(store, set, now)?),
+             "autopilot" => autopilot(store, set, now),
+             "digest" => digest_job(store, set, last, now),
+@@ -550,7 +587,7 @@
+             };
+             note(&store, Utc::now(), summary);
+         });
+-        self.running.push(Running { kind: "train", handle });
++        self.running.push(Running { kind: "train", handle, tokens: 0, builds: true });
+         "started".to_string()
+     }
+ 
+@@ -559,7 +596,7 @@
+     /// `note_dispatch` and no thread. Otherwise each start gets a Dispatch event, a
+     /// `note_dispatch`, and a thread.
+     fn dispatch(&mut self, ctx: &Ctx, store: &mut Store, set: &Arc<ConfigSet>, now: DateTime<Utc>) -> Result<()> {
+-        let (world, plan) = tick(set, store, now)?;
++        let (world, plan) = tick_with(set, store, now, self.trains_building())?;
+         store.record_tick(now, &plan.results)?;
+         let runs_root = ctx.home.join(&set.repo.paths.state_dir).join(&set.repo.paths.runs_dir);
+         let db = ctx.db_path(set);
+@@ -578,13 +615,20 @@
+                 }
+                 .map(|built| (built, None))
+             };
+-            let (built, pick) = match picked {
++            let (mut built, pick) = match picked {
+                 Ok(picked) => picked,
+                 Err(e) => {
+                     cannot_start(store, set, &start.lane, &e, now)?;
+                     continue;
+                 }
+             };
++            // A build session gets its make parallelism from the pool: one job plus the tokens it borrows (D-66).
++            let builds = set.repo.build_pool.is_some() && session_builds(set, &start.lane, start.role);
++            let mut tokens = 0;
++            if let (true, Some(pool)) = (builds, &set.repo.build_pool) {
++                tokens = self.build_pool.borrow(fallback_jobs(pool).saturating_sub(1));
++                built.0 = Box::new(BuildEnvRunner::new(built.0, build_env(1 + tokens)));
++            }
+             let via = if start.via_failover { " (via failover)" } else { "" };
+             let mut event = EventRecord::new(
+                 EventKind::Dispatch,
+@@ -610,16 +654,37 @@
+             store.append_event(&event)?;
+             store.note_dispatch(&start.lane, now)?;
+             let handle = spawn_session(Arc::clone(set), db.clone(), runs_root.clone(), start, built, pick, now);
+-            self.running.push(Running { kind: "session", handle });
++            self.running.push(Running { kind: "session", handle, tokens, builds });
+         }
+         Ok(())
+     }
+ 
+-    /// Drop the handles of finished threads.
++    /// Merge trains running in this process (D-66).
++    fn trains_building(&self) -> usize {
++        self.running.iter().filter(|r| r.kind == "train" && !r.handle.is_finished()).count()
++    }
++
++    /// The pool's token budget for this cycle (D-66): the target for the memory now free, applied
++    /// while no build runs. A build in flight keeps its tokens, so none are refilled under it.
++    fn update_build_pool(&mut self, store: &Store, set: &ConfigSet) -> Result<()> {
++        let Some(cfg) = &set.repo.build_pool else {
++            return Ok(());
++        };
++        self.reap();
++        // Unknown free memory counts as none: the pool then lends nothing extra (fail closed).
++        let mem = available_ram_gb().unwrap_or(0.0);
++        let stored = store.running_sessions()?.iter().any(|s| session_builds(set, &s.lane, s.role));
++        let idle = !stored && !self.running.iter().any(|r| r.builds);
++        self.build_pool.update(token_target(cfg, mem), idle);
++        Ok(())
++    }
++
++    /// Drop the handles of finished threads, and give their tokens back to the pool (D-66).
+     fn reap(&mut self) {
+         let mut keep = Vec::with_capacity(self.running.len());
+         for running in self.running.drain(..) {
+             if running.handle.is_finished() {
++                self.build_pool.give_back(running.tokens);
+                 if running.handle.join().is_err() {
+                     eprintln!("kads: a {} thread panicked", running.kind);
+                 }
+diff -ruN -x target -x .git base/crates/kads-core/src/buildpool.rs work/crates/kads-core/src/buildpool.rs
+--- base/crates/kads-core/src/buildpool.rs	1970-01-01 01:00:00.000000000 +0100
++++ work/crates/kads-core/src/buildpool.rs	2026-11-17 02:32:17.857009551 +0000
+@@ -0,0 +1,125 @@
++//! The build-slot pool (D-66): the pure token arithmetic of the Python `bunny/jobserver.py`.
++//!
++//! A build runs with one implicit job plus any tokens it borrows from the pool. The pool holds the
++//! tokens that no running build holds, so `in_pool` plays the part of the make FIFO. Under memory
++//! pressure the pool retires tokens as they come back, and it grows back only while no build runs.
++//! After a restart, tokens left by builds that predate the pool are drained until the pool is idle.
++//!
++//! This is a model. KADS does not create a make FIFO and does not run make, so nothing outside
++//! this process draws from the pool. The FIFO jobserver itself stays external (TRACEABILITY F-041).
++
++use std::collections::BTreeMap;
++
++use crate::config::BuildPoolCfg;
++
++/// Tokens the pool should hold given the memory available now (the Python `target` formula):
++/// `tokens` minus one token per `reserve_gb_per_token` of shortfall below `min_free_gb`.
++pub fn token_target(cfg: &BuildPoolCfg, mem_available_gb: f64) -> u32 {
++    let short = (cfg.min_free_gb - mem_available_gb).max(0.0);
++    let retire = (short / cfg.reserve_gb_per_token).ceil() as u32;
++    cfg.tokens.saturating_sub(retire)
++}
++
++/// Jobs per build when the pool is not used: `max_jobs / max_builds`, never below one. This is the
++/// Python no-server fallback (build_guard.py), so `max_jobs` 6 and `max_builds` 2 give 3.
++pub fn fallback_jobs(cfg: &BuildPoolCfg) -> u32 {
++    (cfg.max_jobs / cfg.max_builds.max(1)).max(1)
++}
++
++/// The make environment a build session gets for `jobs` parallel jobs.
++pub fn build_env(jobs: u32) -> BTreeMap<String, String> {
++    BTreeMap::from([
++        ("MAKEFLAGS".to_string(), format!("-j{jobs}")),
++        ("CMAKE_BUILD_PARALLEL_LEVEL".to_string(), jobs.to_string()),
++    ])
++}
++
++/// The token pool. `budget` is the number of tokens the pool currently owns (in the pool or on
++/// loan); `in_pool` is how many are free to lend now.
++#[derive(Debug, Clone, PartialEq, Eq)]
++pub struct TokenPool {
++    in_pool: u32,
++    budget: u32,
++    ready: bool,
++}
++
++impl Default for TokenPool {
++    fn default() -> Self {
++        Self::new()
++    }
++}
++
++impl TokenPool {
++    /// An empty pool that is not ready. It becomes ready at the first idle update.
++    pub fn new() -> Self {
++        TokenPool { in_pool: 0, budget: 0, ready: false }
++    }
++
++    /// A pool that starts with `surplus` tokens left by builds from before a restart. Not ready.
++    pub fn with_legacy(surplus: u32) -> Self {
++        TokenPool { in_pool: surplus, budget: 0, ready: false }
++    }
++
++    /// One pass of the Python `TokenPool.update`. `idle` means no build is running.
++    pub fn update(&mut self, target: u32, idle: bool) {
++        if idle {
++            // Every token is back. Drop whatever is there and seed the target.
++            self.in_pool = target;
++            self.budget = target;
++            self.ready = true;
++        } else if !self.ready {
++            // Builds from before the restart may hold any number of tokens. Drain what is returned.
++            self.in_pool = 0;
++        } else if target < self.budget {
++            // Pressure: retire returning tokens, never more than the excess.
++            let retire = self.in_pool.min(self.budget - target);
++            self.in_pool -= retire;
++            self.budget -= retire;
++        }
++    }
++
++    /// Lend up to `want` tokens to a build. Nothing is lent until the pool is ready.
++    pub fn borrow(&mut self, want: u32) -> u32 {
++        if !self.ready {
++            return 0;
++        }
++        let lent = self.in_pool.min(want);
++        self.in_pool -= lent;
++        lent
++    }
++
++    /// A build hands `n` tokens back. They are only counted again; `update` decides whether they stay.
++    pub fn give_back(&mut self, n: u32) {
++        self.in_pool += n;
++    }
++
++    /// Tokens free to lend now.
++    pub fn available(&self) -> u32 {
++        self.in_pool
++    }
++
++    /// Tokens the pool owns, lent or free.
++    pub fn budget(&self) -> u32 {
++        self.budget
++    }
++
++    pub fn is_ready(&self) -> bool {
++        self.ready
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn target_retires_one_token_per_gb_of_shortfall() {
++        let cfg = BuildPoolCfg::default();
++        assert_eq!(token_target(&cfg, 10.0), 4);
++        assert_eq!(token_target(&cfg, 3.0), 3);
++        assert_eq!(token_target(&cfg, 0.5), 0);
++        assert_eq!(fallback_jobs(&cfg), 3);
++        assert_eq!(build_env(3)["MAKEFLAGS"], "-j3");
++        assert_eq!(build_env(3)["CMAKE_BUILD_PARALLEL_LEVEL"], "3");
++    }
++}
+diff -ruN -x target -x .git base/crates/kads-core/src/config/mod.rs work/crates/kads-core/src/config/mod.rs
+--- base/crates/kads-core/src/config/mod.rs	2026-11-17 01:45:54.766230123 +0000
++++ work/crates/kads-core/src/config/mod.rs	2026-11-17 02:32:09.147155103 +0000
+@@ -35,10 +35,10 @@
+ pub use policy::{ActionsCfg, NotifyTarget, Policy, PolicyFile, Scope, NOTIFY_CATEGORIES};
+ pub use providers::{BlockWindow, ModelCfg, Price, Provider, ProvidersFile};
+ pub use quotas::QuotasFile;
+-pub use repo::RepoFile;
++pub use repo::{BuildPoolCfg, RepoFile};
+ pub use roles::{OnInvalid, Role, RoleKind, RoleNeeds, RolesFile, Select, SuperviseCfg};
+ pub use sandboxes::{Sandbox, SandboxesFile};
+-pub use schedule::{JobCfg, QuietHours, ScheduleFile};
++pub use schedule::{active_pause, ActivePause, JobCfg, PauseTarget, PauseWindow, QuietHours, ScheduleFile};
+ pub use stages::{StageCfg, StageNeeds, StagesFile};
+ pub use tiers::{Ladders, Tier, TiersFile};
+ 
+diff -ruN -x target -x .git base/crates/kads-core/src/config/repo.rs work/crates/kads-core/src/config/repo.rs
+--- base/crates/kads-core/src/config/repo.rs	2026-11-17 02:24:08.102274295 +0000
++++ work/crates/kads-core/src/config/repo.rs	2026-11-17 02:32:09.142315330 +0000
+@@ -34,6 +34,10 @@
+     /// queue refuses every repair; nothing else changes.
+     #[serde(default)]
+     pub repair: RepairCfg,
++    /// `[build_pool]`: the build-slot pool (D-66). Absent means no build gate, no pool and no build
++    /// environment; every build session runs as before.
++    #[serde(default)]
++    pub build_pool: Option<BuildPoolCfg>,
+     /// `[prompt_vars]`: string values every prompt sees as `vars.<key>` (machine and config paths,
+     /// commands, limits). `report_dir` is filled from `[report]` unless this table sets it.
+     #[serde(default)]
+@@ -414,6 +418,33 @@
+     pub trees_dir: String,
+ }
+ 
++/// `[build_pool]` (D-66): the build slots that fix and review-with-build sessions and the merge
++/// train share, and the make parallelism each build is given. Values follow the Python build pool
++/// (bunny/jobserver.py). Unlike the Python clamps, a value out of range is a validation error.
++#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
++#[serde(deny_unknown_fields, default)]
++pub struct BuildPoolCfg {
++    /// Extra make jobs shared by the running builds (the Python `tokens`).
++    pub tokens: u32,
++    /// Builds that may run at once (1 or more). A build is a fix-role session, a review session on
++    /// a lane with the `build` flag, or the merge train.
++    pub max_builds: u32,
++    /// Total jobs across the pool: `max_builds` plus `tokens`.
++    pub max_jobs: u32,
++    /// Free memory the pool keeps; below it, tokens retire at `reserve_gb_per_token` each.
++    pub min_free_gb: f64,
++    /// Memory that one token is worth under pressure (must be above zero).
++    pub reserve_gb_per_token: f64,
++    /// Niceness of build work. Parsed only: KADS does not wrap sessions in `nice`.
++    pub nice: u32,
++}
++
++impl Default for BuildPoolCfg {
++    fn default() -> Self {
++        BuildPoolCfg { tokens: 4, max_builds: 2, max_jobs: 6, min_free_gb: 4.0, reserve_gb_per_token: 1.0, nice: 10 }
++    }
++}
++
+ impl Default for RepairCfg {
+     fn default() -> Self {
+         RepairCfg {
+diff -ruN -x target -x .git base/crates/kads-core/src/config/schedule.rs work/crates/kads-core/src/config/schedule.rs
+--- base/crates/kads-core/src/config/schedule.rs	2026-11-16 23:00:59.866362339 +0000
++++ work/crates/kads-core/src/config/schedule.rs	2026-11-17 02:32:09.142534854 +0000
+@@ -9,6 +9,86 @@
+     /// `[quiet_hours]`: a daily window in which only the `urgent` notification categories are sent
+     /// at once; the rest wait and are sent together when the window ends (DESIGN-ROLES §10.5).
+     pub quiet_hours: Option<QuietHours>,
++    /// `[[pause_window]]`: owner-requested pauses of dispatch, the merge train, CI or named jobs (D-66).
++    #[serde(default)]
++    pub pause_window: Vec<PauseWindow>,
++}
++
++/// `[[pause_window]]` (D-66). One window, either on one date (`date`) or on `days`. While it is
++/// active, each thing in `stops` is refused or reported skipped. Nothing already running is stopped.
++#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
++#[serde(deny_unknown_fields)]
++pub struct PauseWindow {
++    pub name: String,
++    /// Local start time, `HH:MM`.
++    pub start: String,
++    /// Local end time, `HH:MM`. At or before `start` crosses midnight.
++    pub end: String,
++    /// `local` (the default), `UTC`, `+HH:MM`, or `Europe/London` (the only named zone; see D-66).
++    #[serde(default = "local_zone")]
++    pub tz: String,
++    /// One-off: the local date `YYYY-MM-DD` on which the window starts. Mutually exclusive with `days`.
++    #[serde(default)]
++    pub date: Option<String>,
++    /// Recurring: `Mon-Fri`, `Sat,Sun` and so on. Empty or `daily` means every day. Used without `date`.
++    #[serde(default)]
++    pub days: String,
++    /// What the window stops: `dispatch`, `train`, `ci`, or `schedule:<job name>`.
++    #[serde(default)]
++    pub stops: Vec<String>,
++    /// False keeps the window in the file but inert (the expired 2026-11-12 example is false).
++    #[serde(default = "yes")]
++    pub enabled: bool,
++    /// Owner note, shown in the explanation and in the job's skipped line.
++    #[serde(default)]
++    pub note: String,
++}
++
++/// What a pause can stop: the dispatch tick, or one scheduled job.
++#[derive(Debug, Clone, Copy)]
++pub enum PauseTarget<'a> {
++    Dispatch,
++    Job(&'a JobCfg),
++}
++
++/// An active pause: the window's name, when it ends, and the stop that matched.
++#[derive(Debug, Clone, PartialEq)]
++pub struct ActivePause {
++    pub name: String,
++    pub until: chrono::DateTime<chrono::Utc>,
++    pub stop: String,
++    pub note: String,
++}
++
++impl PauseWindow {
++    /// The time window this pause covers, or the reason it is malformed.
++    pub fn window(&self) -> Result<crate::timeutil::TimeWindow, String> {
++        match &self.date {
++            Some(d) => crate::timeutil::TimeWindow::once(d, &self.start, &self.end, &self.tz),
++            None => crate::timeutil::TimeWindow::parse(&self.days, &self.start, &self.end, &self.tz),
++        }
++    }
++
++    /// The stop in `stops` that applies to `target`, if any.
++    pub fn stop_for(&self, target: PauseTarget<'_>) -> Option<&str> {
++        self.stops.iter().map(String::as_str).find(|s| match target {
++            PauseTarget::Dispatch => *s == "dispatch",
++            PauseTarget::Job(job) => match *s {
++                "train" => job.task == "train",
++                "ci" => job.task == "ci",
++                other => other.strip_prefix("schedule:") == Some(job.name.as_str()),
++            },
++        })
++    }
++}
++
++/// The first enabled pause window active at `now` that stops `target`. Windows are read in file order.
++pub fn active_pause(f: &ScheduleFile, now: chrono::DateTime<chrono::Utc>, target: PauseTarget<'_>) -> Option<ActivePause> {
++    f.pause_window.iter().filter(|p| p.enabled).find_map(|p| {
++        let stop = p.stop_for(target)?;
++        let until = p.window().ok()?.active_until(now)?;
++        Some(ActivePause { name: p.name.clone(), until, stop: stop.to_string(), note: p.note.clone() })
++    })
+ }
+ 
+ /// `[quiet_hours]`. Times are `HH:MM`; `to` at or before `from` crosses midnight.
+diff -ruN -x target -x .git base/crates/kads-core/src/config/validate.rs work/crates/kads-core/src/config/validate.rs
+--- base/crates/kads-core/src/config/validate.rs	2026-11-17 02:24:08.102894553 +0000
++++ work/crates/kads-core/src/config/validate.rs	2026-11-17 02:32:37.533409282 +0000
+@@ -195,6 +195,7 @@
+ pub fn validate(set: &ConfigSet) -> Result<Vec<String>, Vec<ConfigError>> {
+     let mut c = Checker { set, errs: Vec::new(), warnings: Vec::new() };
+     c.repo();
++    c.build_pool();
+     c.providers();
+     c.accounts();
+     c.quotas();
+@@ -208,6 +209,7 @@
+     c.ranking();
+     c.notices();
+     c.schedule();
++    c.pause_windows();
+     c.agents();
+     c.roles();
+     c.pipeline();
+@@ -997,6 +999,98 @@
+             }
+         }
+     }
++
++    /// `[build_pool]` (D-66): the pool's bounds. Absent table: nothing to check.
++    fn build_pool(&mut self) {
++        let Some(b) = &self.set.repo.build_pool else {
++            return;
++        };
++        let n = lit("[build_pool]");
++        if b.max_builds == 0 {
++            self.err(REPO, &n, "build_pool.max_builds must be at least 1");
++        }
++        if b.max_jobs < b.max_builds {
++            self.err(REPO, &n, format!("build_pool.max_jobs ({}) must be at least max_builds ({})", b.max_jobs, b.max_builds));
++        }
++        let room = b.max_jobs.saturating_sub(b.max_builds);
++        if b.tokens > room {
++            self.err(REPO, &n, format!("build_pool.tokens ({}) must not exceed max_jobs - max_builds ({room})", b.tokens));
++        }
++        if !(b.min_free_gb.is_finite() && b.min_free_gb >= 0.0) {
++            self.err(REPO, &n, "build_pool.min_free_gb must be a finite number of 0 or more");
++        }
++        if !(b.reserve_gb_per_token.is_finite() && b.reserve_gb_per_token > 0.0) {
++            self.err(REPO, &n, "build_pool.reserve_gb_per_token must be above zero");
++        }
++        if b.nice > 19 {
++            self.err(REPO, &n, format!("build_pool.nice ({}) must be 0 to 19", b.nice));
++        }
++    }
++
++    /// `[[pause_window]]` (D-66): names unique, times and zone parse, one of `date` or `days`, and
++    /// every stop names something that exists. An enabled window whose date has passed is a warning.
++    fn pause_windows(&mut self) {
++        let set = self.set;
++        let f = &set.schedule;
++        self.unique(SCHEDULE, "pause_window name", "name", f.pause_window.iter().map(|p| p.name.as_str()));
++        let today = Utc::now().date_naive();
++        for p in &f.pause_window {
++            let n = kv("name", &p.name);
++            let who = format!("pause_window '{}'", p.name);
++            if p.name.trim().is_empty() {
++                self.err(SCHEDULE, &n, "pause_window: name must not be empty");
++            }
++            let from = parse_hhmm(&p.start);
++            if let Err(e) = &from {
++                self.err(SCHEDULE, &kv("start", &p.start), format!("{who}: start: {e}"));
++            }
++            let to = parse_hhmm(&p.end);
++            if let Err(e) = &to {
++                self.err(SCHEDULE, &kv("end", &p.end), format!("{who}: end: {e}"));
++            }
++            if let (Ok(a), Ok(b)) = (&from, &to) {
++                if a == b {
++                    self.err(SCHEDULE, &n, format!("{who}: start and end are equal"));
++                }
++            }
++            if let Err(e) = parse_zone(&p.tz) {
++                self.err(SCHEDULE, &kv("tz", &p.tz), format!("{who}: tz: {e}"));
++            }
++            match &p.date {
++                Some(d) => {
++                    if !p.days.trim().is_empty() {
++                        self.err(SCHEDULE, &n, format!("{who}: sets both date and days; choose one"));
++                    }
++                    match NaiveDate::parse_from_str(d, "%Y-%m-%d") {
++                        Err(e) => self.err(SCHEDULE, &kv("date", d), format!("{who}: date '{d}' is not YYYY-MM-DD: {e}")),
++                        Ok(date) if p.enabled && date < today => self.warn(format!("pause_window {} expired on {d}", p.name)),
++                        Ok(_) => {}
++                    }
++                }
++                None => {
++                    if let Err(e) = parse_days(&p.days) {
++                        self.err(SCHEDULE, &kv("days", &p.days), format!("{who}: days: {e}"));
++                    }
++                }
++            }
++            if p.stops.is_empty() {
++                self.err(SCHEDULE, &n, format!("{who}: stops must name at least one of dispatch, train, ci, schedule:<job>"));
++            }
++            for s in &p.stops {
++                let known = match s.as_str() {
++                    "dispatch" | "train" | "ci" => true,
++                    other => other.strip_prefix("schedule:").is_some_and(|job| f.job.iter().any(|j| j.name == job)),
++                };
++                if !known {
++                    self.err(
++                        SCHEDULE,
++                        &kv("stops", s),
++                        format!("{who}: stop '{s}' is not dispatch, train, ci or schedule:<name of a [[job]]>"),
++                    );
++                }
++            }
++        }
++    }
+ 
+     /// A runner names exactly one of a pairing or a model, and both must exist.
+     fn check_runner(&mut self, file: &str, needles: &[String], who: &str, runner: &Runner) {
+diff -ruN -x target -x .git base/crates/kads-core/src/lib.rs work/crates/kads-core/src/lib.rs
+--- base/crates/kads-core/src/lib.rs	2026-11-16 20:02:31.466799221 +0000
++++ work/crates/kads-core/src/lib.rs	2026-11-17 02:32:20.522830339 +0000
+@@ -1,5 +1,6 @@
+ //! KADS core: shared types, config, policy expressions.
+ 
++pub mod buildpool;
+ pub mod config;
+ pub mod diff;
+ pub mod expr;
+diff -ruN -x target -x .git base/crates/kads-core/src/timeutil.rs work/crates/kads-core/src/timeutil.rs
+--- base/crates/kads-core/src/timeutil.rs	2026-11-16 17:09:04.274490235 +0000
++++ work/crates/kads-core/src/timeutil.rs	2026-11-17 02:31:55.530335871 +0000
+@@ -1,7 +1,7 @@
+ //! Durations ("15s", "10m", "3h", "2d"), day specs ("Mon-Fri", "Sat,Sun"), time windows that may
+ //! cross midnight, and the small set of time zones the config accepts ("UTC", "local", "+01:00").
+ 
+-use chrono::{DateTime, Datelike, Duration, FixedOffset, Local, NaiveTime, Offset, TimeZone, Utc, Weekday};
++use chrono::{DateTime, Datelike, Duration, FixedOffset, Local, NaiveDate, NaiveTime, Offset, TimeZone, Utc, Weekday};
+ 
+ pub fn parse_duration(s: &str) -> Result<Duration, String> {
+     let t = s.trim();
+@@ -88,12 +88,39 @@
+     NaiveTime::parse_from_str(s.trim(), "%H:%M").map_err(|_| format!("bad time '{s}' (use HH:MM)"))
+ }
+ 
+-/// A configured zone. Named zones beyond UTC/local are a deliberate non-goal (DECISIONS D-07).
++/// A configured zone. Named zones are a deliberate non-goal (DECISIONS D-07) except one: `Europe/London`
++/// (D-66), whose rule is hard-coded below rather than read from a tz database.
+ #[derive(Debug, Clone, Copy, PartialEq)]
+ pub enum Zone {
+     Utc,
+     Local,
+     Fixed(FixedOffset),
++    London,
++}
++
++/// The last Sunday of a month, as a date.
++fn last_sunday(year: i32, month: u32) -> NaiveDate {
++    let mut day = NaiveDate::from_ymd_opt(year, month + 1, 1)
++        .unwrap_or_else(|| NaiveDate::from_ymd_opt(year + 1, 1, 1).unwrap())
++        .pred_opt()
++        .unwrap();
++    while day.weekday() != Weekday::Sun {
++        day = day.pred_opt().unwrap();
++    }
++    day
++}
++
++/// The UK clock (EU rule, in force since 1996): British Summer Time runs from 01:00 UTC on the last
++/// Sunday of March to 01:00 UTC on the last Sunday of October. Returns the UTC offset in seconds.
++pub fn london_offset_secs(t: DateTime<Utc>) -> i32 {
++    let y = t.year();
++    let start = last_sunday(y, 3).and_hms_opt(1, 0, 0).unwrap().and_utc();
++    let end = last_sunday(y, 10).and_hms_opt(1, 0, 0).unwrap().and_utc();
++    if t >= start && t < end {
++        3600
++    } else {
++        0
++    }
+ }
+ 
+ pub fn parse_zone(s: &str) -> Result<Zone, String> {
+@@ -104,10 +131,13 @@
+     if t.eq_ignore_ascii_case("local") {
+         return Ok(Zone::Local);
+     }
++    if t.eq_ignore_ascii_case("Europe/London") {
++        return Ok(Zone::London);
++    }
+     let sign = match t.chars().next() {
+         Some('+') => 1,
+         Some('-') => -1,
+-        _ => return Err(format!("unsupported time zone '{s}' (use UTC, local or +HH:MM)")),
++        _ => return Err(format!("unsupported time zone '{s}' (use UTC, local, Europe/London or +HH:MM)")),
+     };
+     let hm = parse_hhmm(&t[1..])?;
+     let secs = sign * (hm.format("%H").to_string().parse::<i32>().unwrap() * 3600
+@@ -121,6 +151,7 @@
+             Zone::Utc => FixedOffset::east_opt(0).unwrap(),
+             Zone::Local => Local.offset_from_utc_datetime(&t.naive_utc()).fix(),
+             Zone::Fixed(o) => *o,
++            Zone::London => FixedOffset::east_opt(london_offset_secs(t)).unwrap(),
+         }
+     }
+ }
+@@ -133,11 +164,26 @@
+     pub from: NaiveTime,
+     pub to: NaiveTime,
+     pub zone: Zone,
++    /// A one-off window: only the occurrence that starts on this local date counts (D-66).
++    pub on: Option<NaiveDate>,
+ }
+ 
+ impl TimeWindow {
+     pub fn parse(days: &str, from: &str, to: &str, tz: &str) -> Result<TimeWindow, String> {
+-        Ok(TimeWindow { days: parse_days(days)?, from: parse_hhmm(from)?, to: parse_hhmm(to)?, zone: parse_zone(tz)? })
++        Ok(TimeWindow {
++            days: parse_days(days)?,
++            from: parse_hhmm(from)?,
++            to: parse_hhmm(to)?,
++            zone: parse_zone(tz)?,
++            on: None,
++        })
++    }
++
++    /// A window that happens once: it starts on local date `on` and nowhere else.
++    pub fn once(on: &str, from: &str, to: &str, tz: &str) -> Result<TimeWindow, String> {
++        let date = NaiveDate::parse_from_str(on.trim(), "%Y-%m-%d")
++            .map_err(|e| format!("bad date '{on}' (use YYYY-MM-DD): {e}"))?;
++        Ok(TimeWindow { on: Some(date), ..TimeWindow::parse("*", from, to, tz)? })
+     }
+ 
+     /// If `t` is inside the window, the end of that occurrence.
+@@ -150,6 +196,9 @@
+             if self.days & (1 << day.weekday().num_days_from_monday()) == 0 {
+                 continue;
+             }
++            if self.on.is_some_and(|on| on != day) {
++                continue;
++            }
+             let start = off.from_local_datetime(&day.and_time(self.from)).single()?;
+             let mut end_day = day;
+             if self.to <= self.from {
+diff -ruN -x target -x .git base/crates/kads-core/tests/build_pool.rs work/crates/kads-core/tests/build_pool.rs
+--- base/crates/kads-core/tests/build_pool.rs	1970-01-01 01:00:00.000000000 +0100
++++ work/crates/kads-core/tests/build_pool.rs	2026-11-17 02:33:06.682333159 +0000
+@@ -0,0 +1,107 @@
++//! The build-slot pool (D-66). The three TokenTests are ported from `bunny/test_build_limits.py`
++//! with the same inputs. The Python FIFO is replaced by the counter in `TokenPool`; the make FIFO
++//! and the real recursive-make tests stay external (TRACEABILITY F-041).
++
++use kads_core::buildpool::{build_env, fallback_jobs, token_target, TokenPool};
++use kads_core::config::{from_sources, BuildPoolCfg, ConfigError, ConfigSet};
++use std::collections::BTreeMap;
++use std::path::Path;
++
++fn load(build_pool: &str) -> Result<ConfigSet, Vec<ConfigError>> {
++    let mut sources = BTreeMap::new();
++    sources.insert(
++        "repo.toml".to_string(),
++        format!("[repo]\nname = \"t\"\npath = \"/tmp/t\"\n{build_pool}"),
++    );
++    from_sources(Path::new("."), &sources)
++}
++
++#[test]
++fn test_borrowing_never_causes_refill() {
++    let mut pool = TokenPool::new();
++    pool.update(4, true);
++    assert_eq!(pool.borrow(4), 4);
++    for _ in 0..50 {
++        pool.update(4, false);
++    }
++    assert_eq!(pool.available(), 0);
++    pool.give_back(4);
++    assert_eq!(pool.available(), 4);
++}
++
++#[test]
++fn test_pressure_retires_returning_tokens_and_waits_until_idle_to_grow() {
++    let mut pool = TokenPool::new();
++    pool.update(4, true);
++    pool.borrow(4);
++    pool.update(1, false);
++    assert_eq!(pool.budget(), 4);
++    pool.give_back(4);
++    pool.update(1, false);
++    assert_eq!(pool.available(), 1);
++    pool.update(4, false);
++    assert_eq!(pool.available(), 1);
++    pool.update(4, true);
++    assert_eq!(pool.available(), 4);
++}
++
++#[test]
++fn test_restart_drains_legacy_surplus_until_idle() {
++    let mut pool = TokenPool::with_legacy(25);
++    pool.update(4, false);
++    assert!(!pool.is_ready());
++    assert_eq!(pool.available(), 0);
++    pool.give_back(3); // old jobs return more tokens later
++    pool.update(4, false);
++    assert_eq!(pool.available(), 0);
++    pool.update(4, true);
++    assert!(pool.is_ready());
++    assert_eq!(pool.available(), 4);
++}
++
++#[test]
++fn a_pool_that_is_not_ready_lends_nothing() {
++    let mut pool = TokenPool::with_legacy(3);
++    assert_eq!(pool.borrow(2), 0);
++    assert_eq!(pool.available(), 3);
++}
++
++#[test]
++fn the_default_pool_gives_each_build_three_jobs_under_no_pressure() {
++    let cfg = BuildPoolCfg::default();
++    assert_eq!(token_target(&cfg, 49.0), 4);
++    assert_eq!(fallback_jobs(&cfg), 3);
++    assert_eq!(build_env(3)["MAKEFLAGS"], "-j3");
++    assert_eq!(build_env(3)["CMAKE_BUILD_PARALLEL_LEVEL"], "3");
++}
++
++#[test]
++fn absent_build_pool_table_is_none_and_loads() {
++    let set = load("").expect("config without [build_pool] loads");
++    assert!(set.repo.build_pool.is_none());
++}
++
++#[test]
++fn build_pool_table_loads_with_its_values() {
++    let set = load("[build_pool]\ntokens = 4\nmax_builds = 2\nmax_jobs = 6\nmin_free_gb = 4.0\nreserve_gb_per_token = 1.0\nnice = 10\n")
++        .expect("valid build_pool loads");
++    assert_eq!(set.repo.build_pool, Some(BuildPoolCfg::default()));
++}
++
++#[test]
++fn build_pool_bounds_are_validation_errors() {
++    for (table, needle) in [
++        ("max_builds = 0", "max_builds must be at least 1"),
++        ("max_builds = 3\nmax_jobs = 2", "max_jobs (2) must be at least max_builds (3)"),
++        ("tokens = 5", "tokens (5) must not exceed max_jobs - max_builds (4)"),
++        ("reserve_gb_per_token = 0.0", "reserve_gb_per_token must be above zero"),
++        ("nice = 20", "nice (20) must be 0 to 19"),
++    ] {
++        let errs = load(&format!("[build_pool]\n{table}\n")).expect_err("bad bound must be refused");
++        assert!(
++            errs.iter().any(|e| e.message.contains(needle)),
++            "expected '{needle}' in {:?}",
++            errs.iter().map(|e| e.message.clone()).collect::<Vec<_>>()
++        );
++    }
++}
+diff -ruN -x target -x .git base/crates/kads-core/tests/pause_windows.rs work/crates/kads-core/tests/pause_windows.rs
+--- base/crates/kads-core/tests/pause_windows.rs	1970-01-01 01:00:00.000000000 +0100
++++ work/crates/kads-core/tests/pause_windows.rs	2026-11-17 02:33:18.942870320 +0000
+@@ -0,0 +1,183 @@
++//! `[[pause_window]]` (D-66): inside and outside the window, the Europe/London boundary, a one-off
++//! date, recurring days, the stop filter, and the validation rules.
++
++use chrono::{TimeZone, Utc};
++use kads_core::config::{active_pause, PauseTarget, ScheduleFile};
++use kads_core::timeutil::{london_offset_secs, parse_zone, TimeWindow, Zone};
++
++const PAUSE: &str = r#"
++[[job]]
++name = "merge-train"
++task = "train"
++every = "1h"
++
++[[job]]
++name = "nightly-ci"
++task = "ci"
++at = "03:00"
++
++[[job]]
++name = "digest"
++task = "digest"
++at = "09:00"
++
++[[pause_window]]
++name = "owner-evening"
++start = "19:00"
++end = "21:00"
++tz = "Europe/London"
++date = "2026-11-12"
++stops = ["dispatch", "train", "ci"]
++note = "owner asked for a pause"
++"#;
++
++fn schedule(text: &str) -> ScheduleFile {
++    toml::from_str(text).expect("schedule parses")
++}
++
++fn job<'a>(f: &'a ScheduleFile, name: &str) -> &'a kads_core::config::JobCfg {
++    f.job.iter().find(|j| j.name == name).expect("job exists")
++}
++
++#[test]
++fn inside_and_outside_the_one_off_window() {
++    let f = schedule(PAUSE);
++    // 2026-11-12 is after the clocks went back, so London is UTC here.
++    let before = Utc.with_ymd_and_hms(2026, 11, 12, 18, 59, 0).unwrap();
++    assert!(active_pause(&f, before, PauseTarget::Dispatch).is_none());
++    let inside = Utc.with_ymd_and_hms(2026, 11, 12, 19, 0, 0).unwrap();
++    let hit = active_pause(&f, inside, PauseTarget::Dispatch).expect("active at 19:00");
++    assert_eq!(hit.name, "owner-evening");
++    assert_eq!(hit.until, Utc.with_ymd_and_hms(2026, 11, 12, 21, 0, 0).unwrap());
++    assert_eq!(hit.note, "owner asked for a pause");
++    let end = Utc.with_ymd_and_hms(2026, 11, 12, 21, 0, 0).unwrap();
++    assert!(active_pause(&f, end, PauseTarget::Dispatch).is_none(), "the end is exclusive");
++}
++
++#[test]
++fn a_one_off_date_does_not_repeat_on_another_day() {
++    let f = schedule(PAUSE);
++    let next_day = Utc.with_ymd_and_hms(2026, 11, 13, 19, 30, 0).unwrap();
++    assert!(active_pause(&f, next_day, PauseTarget::Dispatch).is_none());
++}
++
++#[test]
++fn europe_london_follows_summer_time_and_the_boundary_is_exact() {
++    // 2026: BST starts 01:00 UTC on Sun 29 March and ends 01:00 UTC on Sun 25 October.
++    let start = Utc.with_ymd_and_hms(2026, 3, 29, 1, 0, 0).unwrap();
++    assert_eq!(london_offset_secs(start), 3600);
++    assert_eq!(london_offset_secs(start - chrono::Duration::seconds(1)), 0);
++    let end = Utc.with_ymd_and_hms(2026, 10, 25, 1, 0, 0).unwrap();
++    assert_eq!(london_offset_secs(end), 0);
++    assert_eq!(london_offset_secs(end - chrono::Duration::seconds(1)), 3600);
++    // Midsummer: a 19:00-21:00 London window is 18:00-20:00 UTC.
++    let w = TimeWindow::once("2026-07-01", "19:00", "21:00", "Europe/London").unwrap();
++    assert!(w.active_until(Utc.with_ymd_and_hms(2026, 7, 1, 17, 59, 0).unwrap()).is_none());
++    assert!(w.active_until(Utc.with_ymd_and_hms(2026, 7, 1, 18, 0, 0).unwrap()).is_some());
++    // The same wall clock in UTC is two hours later.
++    let utc = TimeWindow::once("2026-07-01", "19:00", "21:00", "UTC").unwrap();
++    assert!(utc.active_until(Utc.with_ymd_and_hms(2026, 7, 1, 18, 0, 0).unwrap()).is_none());
++    assert_eq!(parse_zone("europe/london").unwrap(), Zone::London);
++    assert!(parse_zone("America/New_York").is_err());
++}
++
++#[test]
++fn recurring_days_skip_the_weekend() {
++    let f = schedule(
++        r#"
++[[pause_window]]
++name = "weekday-mornings"
++start = "09:00"
++end = "10:00"
++tz = "Europe/London"
++days = "Mon-Fri"
++stops = ["dispatch"]
++"#,
++    );
++    // 2026-11-14 is a Saturday, 2026-11-16 a Monday (GMT, so London is UTC).
++    assert!(active_pause(&f, Utc.with_ymd_and_hms(2026, 11, 14, 9, 30, 0).unwrap(), PauseTarget::Dispatch).is_none());
++    assert!(active_pause(&f, Utc.with_ymd_and_hms(2026, 11, 16, 9, 30, 0).unwrap(), PauseTarget::Dispatch).is_some());
++}
++
++#[test]
++fn the_stops_choose_what_is_paused() {
++    let f = schedule(PAUSE);
++    let t = Utc.with_ymd_and_hms(2026, 11, 12, 19, 30, 0).unwrap();
++    assert!(active_pause(&f, t, PauseTarget::Job(job(&f, "merge-train"))).is_some(), "train stopped");
++    assert!(active_pause(&f, t, PauseTarget::Job(job(&f, "nightly-ci"))).is_some(), "ci stopped");
++    assert!(active_pause(&f, t, PauseTarget::Job(job(&f, "digest"))).is_none(), "digest not listed");
++    let only_job = schedule(&PAUSE.replace(r#"stops = ["dispatch", "train", "ci"]"#, r#"stops = ["schedule:digest"]"#));
++    assert!(active_pause(&only_job, t, PauseTarget::Dispatch).is_none());
++    assert!(active_pause(&only_job, t, PauseTarget::Job(job(&only_job, "digest"))).is_some());
++    assert!(active_pause(&only_job, t, PauseTarget::Job(job(&only_job, "merge-train"))).is_none());
++}
++
++#[test]
++fn a_disabled_window_is_inert_even_inside_its_time() {
++    let f = schedule(&PAUSE.replace("note = \"owner asked for a pause\"", "enabled = false"));
++    let t = Utc.with_ymd_and_hms(2026, 11, 12, 19, 30, 0).unwrap();
++    assert!(active_pause(&f, t, PauseTarget::Dispatch).is_none());
++}
++
++mod validation {
++    use kads_core::config::{from_sources, ConfigError, ConfigSet};
++    use std::collections::BTreeMap;
++    use std::path::Path;
++
++    fn load(schedule: &str) -> Result<ConfigSet, Vec<ConfigError>> {
++        let mut sources = BTreeMap::new();
++        sources.insert("repo.toml".to_string(), "[repo]\nname = \"t\"\npath = \"/tmp/t\"\n".to_string());
++        sources.insert("schedule.toml".to_string(), schedule.to_string());
++        from_sources(Path::new("."), &sources)
++    }
++
++    fn refused(schedule: &str, needle: &str) {
++        let errs = load(schedule).expect_err("must be refused");
++        assert!(
++            errs.iter().any(|e| e.message.contains(needle)),
++            "expected '{needle}' in {:?}",
++            errs.iter().map(|e| e.message.clone()).collect::<Vec<_>>()
++        );
++    }
++
++    #[test]
++    fn date_and_days_together_are_refused() {
++        refused(
++            "[[pause_window]]\nname = \"w\"\nstart = \"19:00\"\nend = \"21:00\"\ndate = \"2026-11-12\"\ndays = \"Mon\"\nstops = [\"dispatch\"]\n",
++            "sets both date and days",
++        );
++    }
++
++    #[test]
++    fn unknown_stops_and_missing_jobs_are_refused() {
++        refused(
++            "[[pause_window]]\nname = \"w\"\nstart = \"19:00\"\nend = \"21:00\"\nstops = [\"deploy\"]\n",
++            "stop 'deploy' is not dispatch",
++        );
++        refused(
++            "[[pause_window]]\nname = \"w\"\nstart = \"19:00\"\nend = \"21:00\"\nstops = [\"schedule:ghost\"]\n",
++            "stop 'schedule:ghost'",
++        );
++        refused("[[pause_window]]\nname = \"w\"\nstart = \"19:00\"\nend = \"21:00\"\nstops = []\n", "stops must name");
++    }
++
++    #[test]
++    fn bad_times_zone_and_equal_ends_are_refused() {
++        refused("[[pause_window]]\nname = \"w\"\nstart = \"25:00\"\nend = \"21:00\"\nstops = [\"dispatch\"]\n", "start: bad time");
++        refused(
++            "[[pause_window]]\nname = \"w\"\nstart = \"19:00\"\nend = \"21:00\"\ntz = \"Mars/Olympus\"\nstops = [\"dispatch\"]\n",
++            "tz: unsupported time zone",
++        );
++        refused("[[pause_window]]\nname = \"w\"\nstart = \"19:00\"\nend = \"19:00\"\nstops = [\"dispatch\"]\n", "start and end are equal");
++    }
++
++    #[test]
++    fn an_expired_enabled_window_warns_and_a_disabled_one_does_not() {
++        let expired = "[[pause_window]]\nname = \"old\"\nstart = \"19:00\"\nend = \"21:00\"\ntz = \"Europe/London\"\ndate = \"2026-11-12\"\nstops = [\"dispatch\"]\n";
++        let set = load(expired).expect("an expired window still loads");
++        assert!(set.warnings.iter().any(|w| w.contains("pause_window old expired on 2026-11-12")));
++        let disabled = format!("{expired}enabled = false\n");
++        let set = load(&disabled).expect("disabled window loads");
++        assert!(!set.warnings.iter().any(|w| w.contains("pause_window")));
++    }
++}
+diff -ruN -x target -x .git base/crates/kads-dispatch/src/engine.rs work/crates/kads-dispatch/src/engine.rs
+--- base/crates/kads-dispatch/src/engine.rs	2026-11-17 01:49:02.076894616 +0000
++++ work/crates/kads-dispatch/src/engine.rs	2026-11-17 02:33:36.642453926 +0000
+@@ -9,6 +9,7 @@
+ use kads_core::config::lanes::Lane;
+ use kads_core::config::policy::{Policy, SweepGateCfg, SWEEP_EXCLUSIVE_SIGNAL};
+ use kads_core::config::roles::RoleKind;
++use kads_core::config::{active_pause, PauseTarget};
+ use kads_core::config::{ConfigSet, SessionAccount};
+ use kads_core::expr::Expr;
+ use kads_core::model::{LaneKind, LaneRole, PacketVerdict, UnitStatus};
+@@ -25,18 +26,20 @@
+ use crate::rank::{self, Keyed, Spec};
+ use crate::position::{
+     counts_as_review, counts_as_work, held_in_review_like, is_review_kind_lane, is_work_kind_lane, lane_role,
+-    position, waiting_at_kind, waiting_at_served_review, waiting_at_served_step,
++    position, session_builds, waiting_at_kind, waiting_at_served_review, waiting_at_served_step,
+ };
+ use crate::world::World;
+ 
+ /// Gate order. The first gate that fails is the one recorded for the lane.
+ pub const GATES: &[&str] = &[
+     "enabled",
++    "pause_window",
+     "policy_hold",
+     "sweep_gate",
+     "slot_group",
+     "max_open",
+     "global_cap",
++    "build_pool",
+     "review_backlog",
+     "account_available",
+     "account_brake",
+@@ -315,11 +318,13 @@
+ fn run_gate(gate: &str, ctx: &Ctx<'_>) -> GateOutcome {
+     match gate {
+         "enabled" => gate_enabled(ctx),
++        "pause_window" => gate_pause_window(ctx),
+         "policy_hold" => gate_policy_hold(ctx),
+         "sweep_gate" => gate_sweep(ctx),
+         "slot_group" => gate_slot_group(ctx),
+         "max_open" => gate_max_open(ctx),
+         "global_cap" => gate_global_cap(ctx),
++        "build_pool" => gate_build_pool(ctx),
+         "review_backlog" => gate_review_backlog(ctx),
+         "account_available" => gate_account_available(ctx),
+         "account_brake" => gate_account_brake(ctx),
+@@ -351,6 +356,42 @@
+     ))
+ }
+ 
++/// `[[pause_window]]` (D-66): an active window that stops dispatch refuses every lane until it ends.
++fn gate_pause_window(ctx: &Ctx<'_>) -> GateOutcome {
++    match active_pause(&ctx.cfg.schedule, ctx.w.now, PauseTarget::Dispatch) {
++        None => Ok(()),
++        Some(p) => Err(block_until(
++            format!("pause window '{}' stops dispatch until {}", p.name, fmt_local(p.until)),
++            p.until,
++            json!({ "window": p.name, "until": p.until, "note": p.note }),
++            format!("schedule.toml [[pause_window]] '{}'", p.name),
++        )),
++    }
++}
++
++/// `[build_pool]` (D-66): a session that builds waits while `max_builds` builds (running, planned
++/// this tick, or merge trains) are already in use. Absent table: no limit.
++fn gate_build_pool(ctx: &Ctx<'_>) -> GateOutcome {
++    let Some(pool) = &ctx.cfg.repo.build_pool else {
++        return Ok(());
++    };
++    let role = lane_role(ctx.cfg, ctx.lane);
++    if !session_builds(ctx.cfg, &ctx.lane.name, role) {
++        return Ok(());
++    }
++    let sessions = count_sessions(ctx, |lane, r| session_builds(ctx.cfg, lane, r));
++    let used = sessions + ctx.w.build_trains;
++    let max = pool.max_builds as usize;
++    if used >= max {
++        return Err(block(
++            format!("build pool: {used} of {max} build slots in use (running builds and the merge train)"),
++            json!({ "builds_in_use": used, "max_builds": max, "build_trains": ctx.w.build_trains }),
++            "repo.toml [build_pool] max_builds",
++        ));
++    }
++    Ok(())
++}
++
+ fn gate_policy_hold(ctx: &Ctx<'_>) -> GateOutcome {
+     let lane = ctx.lane;
+     if lane.kind == LaneKind::Feature && !ctx.cfg.policy.global.features_on {
+diff -ruN -x target -x .git base/crates/kads-dispatch/src/explain.rs work/crates/kads-dispatch/src/explain.rs
+--- base/crates/kads-dispatch/src/explain.rs	2026-11-17 01:49:02.078419538 +0000
++++ work/crates/kads-dispatch/src/explain.rs	2026-11-17 02:33:33.848028084 +0000
+@@ -64,6 +64,7 @@
+         "sweep_gate" => "when the Terra findings have accepted fixes and the sweeps complete (the Terra gate clears)",
+         "queue_has_work_for_tiers" => "when a unit matching the lane's kind and tiers becomes ready",
+         "claim_conflict" => "next tick",
++        "build_pool" => "when a running build or the merge train finishes",
+         _ => "when the blocking condition changes",
+     };
+     text.to_string()
+diff -ruN -x target -x .git base/crates/kads-dispatch/src/position.rs work/crates/kads-dispatch/src/position.rs
+--- base/crates/kads-dispatch/src/position.rs	2026-11-16 21:09:42.923335058 +0000
++++ work/crates/kads-dispatch/src/position.rs	2026-11-17 02:33:33.840346889 +0000
+@@ -111,6 +111,18 @@
+ 
+ /// The legacy `LaneRole` a lane runs as: `Fix` for a work-kind lane, `Review` for a review-kind
+ /// lane, and the lane's own `role` key for any other lane (scan, decide, integrate, ...).
++/// Whether a session on this lane builds (D-66): a fix-role session, or a review on a lane whose
++/// `flags` include `build`. A lane no longer in the config falls back to the role it recorded.
++pub fn session_builds(cfg: &ConfigSet, lane_name: &str, recorded: LaneRole) -> bool {
++    match cfg.lane(lane_name) {
++        Some(lane) => {
++            is_work_kind_lane(cfg, lane)
++                || (is_review_kind_lane(cfg, lane) && lane.flags.iter().any(|f| f == "build"))
++        }
++        None => recorded == LaneRole::Fix,
++    }
++}
++
+ pub fn lane_role(cfg: &ConfigSet, lane: &Lane) -> LaneRole {
+     if is_work_kind_lane(cfg, lane) {
+         LaneRole::Fix
+diff -ruN -x target -x .git base/crates/kads-dispatch/src/world.rs work/crates/kads-dispatch/src/world.rs
+--- base/crates/kads-dispatch/src/world.rs	2026-11-16 17:27:38.908392573 +0000
++++ work/crates/kads-dispatch/src/world.rs	2026-11-17 02:33:33.840537208 +0000
+@@ -30,6 +30,9 @@
+     pub signals: BTreeMap<String, bool>,
+     pub resources: Resources,
+     pub lane_runtime: LaneRuntime,
++    /// Merge trains running in the supervisor's process now (D-66). The store records a train only
++    /// when it finishes, so the supervisor passes this in; `World::load` leaves it at zero.
++    pub build_trains: usize,
+ }
+ 
+ impl World {
+@@ -40,7 +43,7 @@
+         let rests = store.rests()?;
+         let signals = load_signals(store)?;
+         let lane_runtime = load_lane_runtime(store)?;
+-        Ok(World { now, units, running, quota, rests, signals, resources, lane_runtime })
++        Ok(World { now, units, running, quota, rests, signals, resources, lane_runtime, build_trains: 0 })
+     }
+ }
+ 
+diff -ruN -x target -x .git base/crates/kads-dispatch/tests/accounts.rs work/crates/kads-dispatch/tests/accounts.rs
+--- base/crates/kads-dispatch/tests/accounts.rs	2026-11-17 01:45:54.770990062 +0000
++++ work/crates/kads-dispatch/tests/accounts.rs	2026-11-17 02:33:39.547308561 +0000
+@@ -135,6 +135,7 @@
+         signals: BTreeMap::new(),
+         resources: Resources { ram_avail_gb: Some(64.0), disk_free_gb: Some(500.0), gaming: false },
+         lane_runtime: BTreeMap::new(),
++        build_trains: 0,
+     }
+ }
+ 
+diff -ruN -x target -x .git base/crates/kads-dispatch/tests/build_pause.rs work/crates/kads-dispatch/tests/build_pause.rs
+--- base/crates/kads-dispatch/tests/build_pause.rs	1970-01-01 01:00:00.000000000 +0100
++++ work/crates/kads-dispatch/tests/build_pause.rs	2026-11-17 02:34:23.376753462 +0000
+@@ -0,0 +1,167 @@
++//! The `pause_window` gate and the `build_pool` gate (D-66). Fixtures follow `gates.rs`.
++
++use std::collections::BTreeMap;
++use std::path::Path;
++
++use chrono::{DateTime, Duration, TimeZone, Utc};
++use kads_core::config::{from_sources, ConfigSet};
++use kads_core::model::{LaneRole, UnitKind, UnitStatus, WindowKind};
++use kads_core::records::{GateResult, QuotaSample, SessionRecord, Unit};
++use kads_dispatch::clears_text_at;
++use kads_dispatch::engine::{evaluate, Plan};
++use kads_dispatch::world::{Resources, World};
++use kads_quota::QuotaView;
++
++const ACCOUNTS: &str = "[[account]]\nname = \"work\"\nprovider = \"anthropic\"\n";
++const QUOTAS: &str = "[[window]]\naccount = \"work\"\nwindow = \"five_hour\"\nbrake_pct = 40.0\n";
++const PROVIDERS: &str = "[[provider]]\nname = \"anthropic\"\nadapter = \"claude\"\n\n[[model]]\nid = \"claude-a\"\nprovider = \"anthropic\"\nfamily = \"anthropic\"\n";
++
++fn now() -> DateTime<Utc> {
++    // 2026-11-16 12:00 UTC, a Monday.
++    Utc.with_ymd_and_hms(2026, 11, 16, 12, 0, 0).unwrap()
++}
++
++fn config(repo_extra: &str, lanes: &str, schedule: &str) -> ConfigSet {
++    let mut sources = BTreeMap::new();
++    sources.insert("repo.toml".to_string(), format!("[repo]\nname = \"x\"\npath = \"x\"\n{repo_extra}"));
++    sources.insert("providers.toml".to_string(), PROVIDERS.to_string());
++    sources.insert("accounts.toml".to_string(), ACCOUNTS.to_string());
++    sources.insert("quotas.toml".to_string(), QUOTAS.to_string());
++    sources.insert("lanes.toml".to_string(), lanes.to_string());
++    sources.insert("schedule.toml".to_string(), schedule.to_string());
++    from_sources(Path::new("."), &sources).unwrap_or_else(|e| panic!("config rejected: {e:?}"))
++}
++
++fn lane(name: &str, extra: &str) -> String {
++    format!("[[lane]]\nname = \"{name}\"\nrole = \"fix\"\nkind = \"any\"\nrunner = {{ model = \"claude-a\" }}\naccount = \"work\"\n{extra}\n")
++}
++
++fn unit(id: &str) -> Unit {
++    let mut u = Unit::new(id, UnitKind::Feature, format!("title {id}"), now());
++    u.status = UnitStatus::Queued;
++    u
++}
++
++fn world(units: Vec<Unit>, running: Vec<SessionRecord>, build_trains: usize) -> World {
++    world_at(now(), units, running, build_trains)
++}
++
++fn world_at(at: DateTime<Utc>, units: Vec<Unit>, running: Vec<SessionRecord>, build_trains: usize) -> World {
++    let sample = QuotaSample {
++        account: "work".to_string(),
++        window: WindowKind::FiveHour,
++        used_pct: 10.0,
++        resets_at: Some(at + Duration::hours(5)),
++        observed_at: at,
++        source: "test".to_string(),
++    };
++    World {
++        now: at,
++        units,
++        running,
++        quota: QuotaView { samples: vec![sample], ..Default::default() },
++        rests: Vec::new(),
++        signals: BTreeMap::new(),
++        resources: Resources { ram_avail_gb: Some(64.0), disk_free_gb: Some(500.0), gaming: false },
++        lane_runtime: BTreeMap::new(),
++        build_trains,
++    }
++}
++
++fn result<'a>(plan: &'a Plan, lane: &str) -> &'a GateResult {
++    plan.results.iter().find(|r| r.lane == lane).expect("lane result")
++}
++
++fn running_fix(id: i64, unit: &str) -> SessionRecord {
++    SessionRecord {
++        id,
++        unit: unit.to_string(),
++        lane: "elsewhere".to_string(),
++        role: LaneRole::Fix,
++        purpose: "implementation".to_string(),
++        account: Some("work".to_string()),
++        model: "claude-a".to_string(),
++        adapter: "claude".to_string(),
++        started: now() - Duration::minutes(10),
++        finished: None,
++        state: "running".to_string(),
++        rc: None,
++        run_dir: None,
++        cost_usd: None,
++        input_tokens: None,
++        output_tokens: None,
++        pid: None,
++        detail: String::new(),
++    }
++}
++
++const NOON_PAUSE: &str = "[[pause_window]]\nname = \"midday\"\nstart = \"11:00\"\nend = \"13:00\"\ntz = \"UTC\"\nstops = [\"dispatch\"]\nnote = \"owner asked\"\n";
++
++#[test]
++fn an_active_pause_refuses_every_lane_and_names_its_end() {
++    let cfg = config("", &lane("A", ""), NOON_PAUSE);
++    let w = world(vec![unit("U1")], Vec::new(), 0);
++    let plan = evaluate(&cfg, &w);
++    assert!(plan.starts.is_empty());
++    let r = result(&plan, "A");
++    assert!(!r.passed);
++    assert_eq!(r.gate, "pause_window");
++    assert!(r.reason.contains("pause window 'midday' stops dispatch until"), "{}", r.reason);
++    assert_eq!(r.until, Some(Utc.with_ymd_and_hms(2026, 11, 16, 13, 0, 0).unwrap()));
++    assert_eq!(r.evidence["note"], "owner asked");
++    assert!(clears_text_at(r, now()).starts_with("clears at"), "{}", clears_text_at(r, now()));
++}
++
++#[test]
++fn outside_the_pause_the_lane_starts_as_before() {
++    let cfg = config("", &lane("A", ""), NOON_PAUSE);
++    let at = Utc.with_ymd_and_hms(2026, 11, 16, 13, 0, 0).unwrap();
++    let plan = evaluate(&cfg, &world_at(at, vec![unit("U1")], Vec::new(), 0));
++    assert_eq!(plan.starts.len(), 1, "{:?}", plan.starts);
++}
++
++#[test]
++fn no_pause_table_and_no_build_pool_change_nothing() {
++    let cfg = config("", &format!("{}{}", lane("A", ""), lane("B", "")), "");
++    let w = world(vec![unit("U1"), unit("U2")], Vec::new(), 0);
++    let plan = evaluate(&cfg, &w);
++    assert_eq!(plan.starts.len(), 2, "{:?}", plan.starts);
++    assert!(plan.results.iter().all(|r| r.gate != "pause_window" && r.gate != "build_pool"));
++}
++
++#[test]
++fn the_build_pool_admits_max_builds_and_refuses_the_next() {
++    let pool = "\n[build_pool]\ntokens = 1\nmax_builds = 1\nmax_jobs = 2\n";
++    let cfg = config(pool, &format!("{}{}", lane("A", "priority = 10\n"), lane("B", "priority = 20\n")), "");
++    let plan = evaluate(&cfg, &world(vec![unit("U1"), unit("U2")], Vec::new(), 0));
++    assert_eq!(plan.starts.len(), 1, "{:?}", plan.starts);
++    assert_eq!(plan.starts[0].lane, "A");
++    let b = result(&plan, "B");
++    assert_eq!(b.gate, "build_pool");
++    assert!(b.reason.contains("build pool: 1 of 1 build slots in use"), "{}", b.reason);
++    assert_eq!(b.fix_hint, "repo.toml [build_pool] max_builds");
++}
++
++#[test]
++fn a_running_build_or_a_merge_train_takes_the_slot() {
++    let pool = "\n[build_pool]\ntokens = 1\nmax_builds = 1\nmax_jobs = 2\n";
++    let cfg = config(pool, &lane("A", ""), "");
++    let running = evaluate(&cfg, &world(vec![unit("U1")], vec![running_fix(1, "X1")], 0));
++    assert_eq!(result(&running, "A").gate, "build_pool");
++    let train = evaluate(&cfg, &world(vec![unit("U1")], Vec::new(), 1));
++    let r = result(&train, "A");
++    assert_eq!(r.gate, "build_pool");
++    assert!(r.reason.contains("the merge train"), "{}", r.reason);
++    assert_eq!(r.evidence["build_trains"], 1);
++}
++
++#[test]
++fn a_running_review_session_takes_no_build_slot() {
++    // A review session on a lane that is not flagged `build` does not count against max_builds.
++    let pool = "\n[build_pool]\ntokens = 1\nmax_builds = 1\nmax_jobs = 2\n";
++    let cfg = config(pool, &lane("A", ""), "");
++    let mut review = running_fix(1, "X1");
++    review.role = LaneRole::Review;
++    let plan = evaluate(&cfg, &world(vec![unit("U1")], vec![review], 0));
++    assert_eq!(plan.starts.len(), 1, "{:?}", plan.starts);
++}
+diff -ruN -x target -x .git base/crates/kads-dispatch/tests/engine.rs work/crates/kads-dispatch/tests/engine.rs
+--- base/crates/kads-dispatch/tests/engine.rs	2026-11-17 00:56:34.205569350 +0000
++++ work/crates/kads-dispatch/tests/engine.rs	2026-11-17 02:33:39.539765347 +0000
+@@ -81,6 +81,7 @@
+         signals: BTreeMap::new(),
+         resources: Resources { ram_avail_gb: Some(64.0), disk_free_gb: Some(500.0), gaming: false },
+         lane_runtime,
++        build_trains: 0,
+     }
+ }
+ 
+diff -ruN -x target -x .git base/crates/kads-dispatch/tests/explain.rs work/crates/kads-dispatch/tests/explain.rs
+--- base/crates/kads-dispatch/tests/explain.rs	2026-11-16 20:14:04.688116931 +0000
++++ work/crates/kads-dispatch/tests/explain.rs	2026-11-17 02:33:52.832405874 +0000
+@@ -69,6 +69,7 @@
+         signals: BTreeMap::new(),
+         resources: Resources { ram_avail_gb: Some(64.0), disk_free_gb: Some(500.0), gaming: false },
+         lane_runtime: BTreeMap::new(),
++        build_trains: 0,
+     }
+ }
+ 
+diff -ruN -x target -x .git base/crates/kads-dispatch/tests/gates.rs work/crates/kads-dispatch/tests/gates.rs
+--- base/crates/kads-dispatch/tests/gates.rs	2026-11-17 00:56:43.300654297 +0000
++++ work/crates/kads-dispatch/tests/gates.rs	2026-11-17 02:33:52.823452290 +0000
+@@ -129,6 +129,7 @@
+         signals: BTreeMap::new(),
+         resources: Resources { ram_avail_gb: Some(64.0), disk_free_gb: Some(500.0), gaming: false },
+         lane_runtime: BTreeMap::new(),
++        build_trains: 0,
+     }
+ }
+ 
+diff -ruN -x target -x .git base/crates/kads-dispatch/tests/pace.rs work/crates/kads-dispatch/tests/pace.rs
+--- base/crates/kads-dispatch/tests/pace.rs	2026-11-17 01:26:31.866872115 +0000
++++ work/crates/kads-dispatch/tests/pace.rs	2026-11-17 02:33:52.818925042 +0000
+@@ -93,6 +93,7 @@
+         signals: BTreeMap::new(),
+         resources: Resources { ram_avail_gb: Some(64.0), disk_free_gb: Some(500.0), gaming: false },
+         lane_runtime: BTreeMap::new(),
++        build_trains: 0,
+     }
+ }
+ 
+diff -ruN -x target -x .git base/crates/kads-dispatch/tests/ranking.rs work/crates/kads-dispatch/tests/ranking.rs
+--- base/crates/kads-dispatch/tests/ranking.rs	2026-11-17 00:48:19.230691241 +0000
++++ work/crates/kads-dispatch/tests/ranking.rs	2026-11-17 02:33:52.826168672 +0000
+@@ -78,6 +78,7 @@
+         signals: BTreeMap::new(),
+         resources: Resources { ram_avail_gb: Some(64.0), disk_free_gb: Some(500.0), gaming: false },
+         lane_runtime: BTreeMap::new(),
++        build_trains: 0,
+     }
+ }
+ 
+diff -ruN -x target -x .git base/crates/kads-dispatch/tests/steps.rs work/crates/kads-dispatch/tests/steps.rs
+--- base/crates/kads-dispatch/tests/steps.rs	2026-11-16 21:06:51.646558785 +0000
++++ work/crates/kads-dispatch/tests/steps.rs	2026-11-17 02:33:49.899398822 +0000
+@@ -136,6 +136,7 @@
+         signals: BTreeMap::new(),
+         resources: Resources { ram_avail_gb: Some(64.0), disk_free_gb: Some(500.0), gaming: false },
+         lane_runtime: BTreeMap::new(),
++        build_trains: 0,
+     }
+ }
+ 
+diff -ruN -x target -x .git base/crates/kads-dispatch/tests/sweep_gate.rs work/crates/kads-dispatch/tests/sweep_gate.rs
+--- base/crates/kads-dispatch/tests/sweep_gate.rs	2026-11-17 01:59:23.732066063 +0000
++++ work/crates/kads-dispatch/tests/sweep_gate.rs	2026-11-17 02:33:49.901025350 +0000
+@@ -115,6 +115,7 @@
+         signals,
+         resources: Resources { ram_avail_gb: Some(64.0), disk_free_gb: Some(500.0), gaming: false },
+         lane_runtime: BTreeMap::new(),
++        build_trains: 0,
+     }
+ }
+ 
+diff -ruN -x target -x .git base/crates/kads-job/src/ledger.rs work/crates/kads-job/src/ledger.rs
+--- base/crates/kads-job/src/ledger.rs	2026-11-17 00:40:19.348364522 +0000
++++ work/crates/kads-job/src/ledger.rs	2026-11-17 02:34:43.159042835 +0000
+@@ -397,6 +397,34 @@
+     Ok(true)
+ }
+ 
++/// The stamp a build-blocked unit is released on (D-66; PY issue_ledger.build_stamp). With a tree
++/// whose HEAD resolves, the stamp is that HEAD plus `build/CMakeCache.txt`: a new commit or a
++/// changed cache changes it, and a new fix base does not. Without one it is the fix-base SHA, as
++/// before, so a unit blocked with no tree keeps the base-move revive.
++pub fn build_stamp(tree: Option<&std::path::Path>, base: Option<&str>) -> Option<String> {
++    let Some(tree) = tree else {
++        return base.map(str::to_string);
++    };
++    let Some(head) = git_head(tree) else {
++        return base.map(str::to_string);
++    };
++    let cache = std::fs::read_to_string(tree.join("build/CMakeCache.txt")).unwrap_or_else(|_| "missing".to_string());
++    let mut hasher = <sha2::Sha256 as sha2::Digest>::new();
++    sha2::Digest::update(&mut hasher, format!("{head}\n{cache}").as_bytes());
++    let digest = sha2::Digest::finalize(hasher);
++    let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
++    Some(format!("tree:{hex}"))
++}
++
++fn git_head(tree: &std::path::Path) -> Option<String> {
++    let out = std::process::Command::new("git").arg("-C").arg(tree).args(["rev-parse", "HEAD"]).output().ok()?;
++    if !out.status.success() {
++        return None;
++    }
++    let head = String::from_utf8_lossy(&out.stdout).trim().to_string();
++    (!head.is_empty()).then_some(head)
++}
++
+ /// Release a build-blocked unit once the build stamp it was blocked on has changed.
+ pub fn release_if_stamp_changed(
+     store: &mut Store,
+diff -ruN -x target -x .git base/crates/kads-job/src/run.rs work/crates/kads-job/src/run.rs
+--- base/crates/kads-job/src/run.rs	2026-11-17 02:19:27.877255020 +0000
++++ work/crates/kads-job/src/run.rs	2026-11-17 02:34:43.159233797 +0000
+@@ -213,11 +213,16 @@
+         Err(_) => ensure_worktree(&repo, &wt, &branch, &base),
+     };
+     if let Err(e) = made {
+-        let stamp = git(&repo, &["rev-parse", base.as_str()])
++        let base_sha = git(&repo, &["rev-parse", base.as_str()])
+             .ok()
+             .map(|s| s.trim().to_string());
++        let stamp = ledger::build_stamp(Some(wt.as_path()), base_sha.as_deref());
+         let reason = format!("worktree failed: {e:#}");
+         ledger::hold_synced(store, cfg, unit_id, UnitStatus::BlockedBuild, &reason, stamp.as_deref(), now)?;
++        // The tree the stamp reads, so the autopilot can tell when its inputs change (D-66).
++        let mut blocked = reload(store, unit_id)?;
++        set_data(&mut blocked, "blocked_tree", json!(wt.display().to_string()));
++        store.upsert_unit(&blocked)?;
+         return Ok(FixOutcome::Held {
+             status: UnitStatus::BlockedBuild,
+             reason,
+diff -ruN -x target -x .git base/crates/kads-train/src/autopilot.rs work/crates/kads-train/src/autopilot.rs
+--- base/crates/kads-train/src/autopilot.rs	2026-11-17 02:05:29.371432452 +0000
++++ work/crates/kads-train/src/autopilot.rs	2026-11-17 02:34:43.159843231 +0000
+@@ -14,7 +14,9 @@
+ use kads_core::model::{EventKind, UnitStatus};
+ use kads_core::records::{EventRecord, Unit};
+ use crate::train::last_oom_train_id;
++use kads_job::ledger::build_stamp;
+ use kads_store::Store;
++use std::path::PathBuf;
+ use serde::Serialize;
+ use serde_json::{json, Value};
+ 
+@@ -86,8 +88,11 @@
+     Ok(report)
+ }
+ 
+-/// F-036: a build-blocked unit with no commits of its own goes back to the queue when the fix
+-/// base has moved since it was blocked, up to `max_auto_revives` times.
++/// F-036: a build-blocked unit with no commits of its own goes back to the queue when its build
++/// inputs have changed since it was blocked, up to `max_auto_revives` times. The inputs are its
++/// recorded tree's HEAD and build cache (D-66, PY issue_ledger.build_stamp), so a new fix base
++/// alone does not release a unit whose tree is known. A unit with no tree is released on a base
++/// move, as before.
+ fn revive_blocked_builds(
+     store: &mut Store,
+     cfg: &ConfigSet,
+@@ -113,12 +118,14 @@
+             report.skipped.push(format!("{id}: revive budget spent ({used}/{max})"));
+             continue;
+         }
+-        let Some(base) = base.as_deref() else {
++        let tree = unit.data.get("blocked_tree").and_then(Value::as_str).map(PathBuf::from);
++        let Some(current) = build_stamp(tree.as_deref(), base.as_deref()) else {
+             report.skipped.push(format!("{id}: fix base unknown"));
+             continue;
+         };
+-        if blocked_stamp(&unit) == Some(base) {
+-            report.skipped.push(format!("{id}: fix base unchanged"));
++        if blocked_stamp(&unit) == Some(current.as_str()) {
++            let why = if current.starts_with("tree:") { "build inputs unchanged" } else { "fix base unchanged" };
++            report.skipped.push(format!("{id}: {why}"));
+             continue;
+         }
+         let n = used + 1;
+diff -ruN -x target -x .git base/crates/kads-train/tests/autopilot.rs work/crates/kads-train/tests/autopilot.rs
+--- base/crates/kads-train/tests/autopilot.rs	2026-11-17 02:05:29.373133919 +0000
++++ work/crates/kads-train/tests/autopilot.rs	2026-11-17 02:35:02.422650273 +0000
+@@ -7,7 +7,7 @@
+ use kads_core::config::ConfigSet;
+ use kads_core::model::{EventKind, LaneRole, UnitKind, UnitStatus};
+ use kads_core::records::{SessionRecord, Unit};
+-use kads_job::ledger::hold;
++use kads_job::ledger::{build_stamp, hold};
+ use kads_store::{EventFilter, Store};
+ use kads_train::{run_autopilot, AutopilotReport, OOM_REASON};
+ use serde_json::json;
+@@ -338,3 +338,95 @@
+     assert_eq!(notes.len(), r.alerts.len());
+     assert!(notes.iter().all(|e| e.actor == "autopilot" && e.data["severity"] == json!("pipeline")));
+ }
++
++// ----- D-66: a blocked build is released by its build inputs, not by a new fix base ----------
++
++/// A tree with one commit, as the blocked unit's worktree would be.
++fn tree_with_commit() -> tempfile::TempDir {
++    let dir = tempfile::tempdir().unwrap();
++    let git = |args: &[&str]| {
++        let ok = std::process::Command::new("git")
++            .arg("-C")
++            .arg(dir.path())
++            .args(args)
++            .status()
++            .unwrap()
++            .success();
++        assert!(ok, "git {args:?} failed");
++    };
++    git(&["init", "-q"]);
++    git(&["config", "user.email", "test@example.invalid"]);
++    git(&["config", "user.name", "Test"]);
++    std::fs::create_dir_all(dir.path().join("src")).unwrap();
++    std::fs::write(dir.path().join("src/a.cpp"), "int a = 1;\n").unwrap();
++    git(&["add", "."]);
++    git(&["commit", "-qm", "base"]);
++    dir
++}
++
++fn commit_source(dir: &Path, body: &str) {
++    std::fs::write(dir.join("src/a.cpp"), body).unwrap();
++    for args in [&["add", "."][..], &["commit", "-qm", "new implementation"][..]] {
++        let ok = std::process::Command::new("git").arg("-C").arg(dir).args(args).status().unwrap().success();
++        assert!(ok);
++    }
++}
++
++/// Holds `id` as blocked on the build stamp of `tree` at base `base1`, and records the tree.
++fn block_on_tree(store: &mut Store, id: &str, tree: &Path) {
++    let stamp = build_stamp(Some(tree), Some("base1")).unwrap();
++    hold(store, id, UnitStatus::BlockedBuild, "missing target", Some(&stamp), t0()).unwrap();
++    let mut unit = store.get_unit(id).unwrap().unwrap();
++    unit.data["blocked_tree"] = json!(tree.display().to_string());
++    store.upsert_unit(&unit).unwrap();
++}
++
++#[test]
++fn a_new_fix_base_alone_does_not_release_a_build_blocked_on_its_tree() {
++    // PY test_build_failure_waits_for_actual_changed_inputs.
++    let tree = tree_with_commit();
++    let mut store = Store::open_in_memory().unwrap();
++    let cfg = cfg();
++    put(&store, "Q-T", UnitStatus::Queued, "", t0());
++    block_on_tree(&mut store, "Q-T", tree.path());
++
++    let r = run(&mut store, &cfg, t0() + Duration::hours(1), "unrelated-new-train", false);
++    assert!(r.revived.is_empty(), "{:?}", r.revived);
++    assert_eq!(status_of(&store, "Q-T"), UnitStatus::BlockedBuild);
++    assert!(r.skipped.contains(&"Q-T: build inputs unchanged".to_string()), "{:?}", r.skipped);
++
++    // A build cache appearing is a real input change.
++    std::fs::create_dir_all(tree.path().join("build")).unwrap();
++    std::fs::write(tree.path().join("build/CMakeCache.txt"), "WANT_WASM=ON\n").unwrap();
++    let r = run(&mut store, &cfg, t0() + Duration::hours(2), "unrelated-new-train", false);
++    assert_eq!(r.revived, vec!["Q-T".to_string()], "{:?}", r.skipped);
++    assert_eq!(status_of(&store, "Q-T"), UnitStatus::Queued);
++}
++
++#[test]
++fn a_source_commit_releases_a_build_blocked_unit_and_no_change_does_not() {
++    // PY test_source_change_unblocks_while_no_change_does_not, for the build-blocked kind.
++    let tree = tree_with_commit();
++    let mut store = Store::open_in_memory().unwrap();
++    let cfg = cfg();
++    put(&store, "Q-S", UnitStatus::Queued, "", t0());
++    block_on_tree(&mut store, "Q-S", tree.path());
++
++    let r = run(&mut store, &cfg, t0() + Duration::hours(1), "base1", false);
++    assert!(r.revived.is_empty(), "{:?}", r.revived);
++    assert_eq!(status_of(&store, "Q-S"), UnitStatus::BlockedBuild);
++
++    commit_source(tree.path(), "int a = 2;\n");
++    let r = run(&mut store, &cfg, t0() + Duration::hours(2), "base1", false);
++    assert_eq!(r.revived, vec!["Q-S".to_string()], "{:?}", r.skipped);
++}
++
++#[test]
++fn a_unit_with_no_tree_keeps_the_base_move_revive() {
++    let mut store = Store::open_in_memory().unwrap();
++    let cfg = cfg();
++    put(&store, "Q-N", UnitStatus::Queued, "", t0());
++    hold(&mut store, "Q-N", UnitStatus::BlockedBuild, "worktree failed", Some("base1"), t0()).unwrap();
++    let r = run(&mut store, &cfg, t0() + Duration::hours(1), "base2", false);
++    assert_eq!(r.revived, vec!["Q-N".to_string()]);
++}
+diff -ruN -x target -x .git base/crates/kads-ui/tests/vm.rs work/crates/kads-ui/tests/vm.rs
+--- base/crates/kads-ui/tests/vm.rs	2026-11-16 23:41:40.260750623 +0000
++++ work/crates/kads-ui/tests/vm.rs	2026-11-17 02:36:46.125063769 +0000
+@@ -201,6 +201,7 @@
+         signals: Default::default(),
+         resources: Resources { ram_avail_gb: Some(12.5), disk_free_gb: Some(180.0), gaming: false },
+         lane_runtime: Default::default(),
++        build_trains: 0,
+     };
+     let plan = evaluate(&cfg, &world);
+     (cfg, store, world, plan)
+@@ -384,6 +385,7 @@
+         signals: Default::default(),
+         resources: Resources { ram_avail_gb: Some(12.5), disk_free_gb: Some(180.0), gaming: false },
+         lane_runtime: Default::default(),
++        build_trains: 0,
+     };
+     let plan = evaluate(cfg, &world);
+     build(cfg, store, &world, &plan, now())
+diff -ruN -x target -x .git base/instances/zene/repo.toml work/instances/zene/repo.toml
+--- base/instances/zene/repo.toml	2026-11-17 02:24:08.111090063 +0000
++++ work/instances/zene/repo.toml	2026-11-17 02:38:37.527295567 +0000
+@@ -203,3 +203,15 @@
+ worker_max_requests = "60"
+ # Changed product lines before the scope guard notes it: the Python default (scope_guard.py DEFAULTS).
+ scope_max_product_lines = "200"
++
++[build_pool]
++# D-66: the build-slot pool, with the Python pool's values (bunny/jobserver.py DEFAULT). Under this
++# table a fix-role session is a build, so at most max_builds fix sessions and merge trains run at once,
++# below the global max_concurrent of 5 in policy.toml. Each build gets MAKEFLAGS=-j<n>. The make FIFO
++# is not ported (F-041).
++tokens = 4
++max_builds = 2
++max_jobs = 6
++min_free_gb = 4.0
++reserve_gb_per_token = 1.0
++nice = 10
+diff -ruN -x target -x .git base/instances/zene/schedule.toml work/instances/zene/schedule.toml
+--- base/instances/zene/schedule.toml	2026-11-17 02:24:08.111963931 +0000
++++ work/instances/zene/schedule.toml	2026-11-17 02:38:37.527478314 +0000
+@@ -68,3 +68,16 @@
+ # Runs the benchmark stage from stages.toml at 06:00.
+ task = "stage:benchmark"
+ at = "06:00"
++
++# Owner pause, 2026-11-12 19:00-21:00 London (verification/autobuilder-evening-pause-20261112). That
++# script stopped timers and masked services for the window. It is expired and kept disabled as the
++# example of the mechanism. Enable it only with a new date.
++[[pause_window]]
++name = "owner-evening-2026-11-12"
++start = "19:00"
++end = "21:00"
++tz = "Europe/London"
++date = "2026-11-12"
++stops = ["dispatch", "train", "ci"]
++enabled = false
++note = "Owner-requested autobuilder pause, 2026-11-12 19:00-21:00 London. Expired."
+diff -ruN -x target -x .git base/LANE-NOTES.md work/LANE-NOTES.md
+--- base/LANE-NOTES.md	1970-01-01 01:00:00.000000000 +0100
++++ work/LANE-NOTES.md	2026-11-17 02:41:02.042432109 +0000
+@@ -0,0 +1,129 @@
++# Lane z8e-autobuild: notes for the lead
++
++Packet: the owner's "autobuild" (the automatic build and bar machinery), ported as three pieces: the
++build-slot pool, pause windows, and build-blocked revive by changed inputs. Decision D-66 below.
++
++## Interpretation of "autobuild" (D-66)
++
++Read as the brief's list (a)-(c) and the 2026-11-12 pause window:
++
++- (a) The build-slot pool (`PY/bunny/jobserver.py`, `build_guard.py`): ported as a model plus config,
++  gate and per-build environment. The make FIFO and the shims are external and stay so.
++- (b) The hourly autopilot and (c) BAR-JOBS: already ported (`autopilot.rs`, `train.bar_jobs`). Not touched
++  beyond the revive rule in (3) below.
++- The pause window: `verification/autobuilder-evening-pause-20261112/pause_window.py` was read. It does
++  NOT stop services. It runs `systemctl --user mask --runtime` on the listed services, stops the listed
++  timers, and touches the `STOP-FIX`, `STOP-QA` and `STOP-TASK-PIPELINE` flags, so running jobs drain. It
++  resumes at 21:00 by unmasking and removing the flags. The brief said "stops services/timers incl. CI";
++  the script's real behaviour is recorded here, and the KADS mechanism follows the brief's `stops` list.
++- The window is 2026-11-12, expired (today is 2026-11-17). It is in the instance as a disabled example.
++
++## Decision D-66
++
++| ID | Decision | Why | Status |
++|---|---|---|---|
++| D-66 | (1) `[build_pool]` in repo.toml (`BuildPoolCfg`): tokens, max_builds, max_jobs, min_free_gb, reserve_gb_per_token, nice; absent = no change. Validation refuses out-of-range values; Python clamped them. (2) A build is a fix-role session, a review session on a lane flagged `build`, or the merge train. The `build_pool` dispatch gate refuses a build when `max_builds` builds are running, planned this tick, or a merge train is running (`World.build_trains`, set by the supervisor). (3) Each build session gets `MAKEFLAGS=-j<n>` and `CMAKE_BUILD_PARALLEL_LEVEL=<n>`, n = 1 + tokens borrowed from the pool; the pool's target falls with free memory (PY formula). The merge train's bar still uses `train.bar_jobs`. (4) `[[pause_window]]` in schedule.toml: name, start, end, tz (UTC, local, +HH:MM, Europe/London), one-off `date` or `days`, `stops` (dispatch, train, ci, schedule:<job>), `enabled`, `note`. An active window that stops dispatch refuses every lane with gate `pause_window` (explain text names the window and its end). A stopped job or train reports `skipped` and uses up its due time. Nothing running is stopped. (5) `Europe/London` is the one named zone: the UK rule (EU since 1996) is hard-coded in `timeutil.rs`, an exception to D-07. (6) Blocked-build revive: a unit with a recorded `blocked_tree` is released when its tree's HEAD or `build/CMakeCache.txt` changes, not on a fix-base move (PY `issue_ledger.build_stamp`). A unit with no tree keeps the base-move revive. (7) Notify backends are not added (owner decision: Telegram needs secrets). | Owner's packet, "autobuild" as read above. KADS has no make FIFO, so the pool is a model with a fixed per-build `-j` and a dispatch gate; this is the honest part of the port. | proposed (lead to confirm) |
++
++## Results
++
++Baseline, before any edit (`cargo test --workspace --no-fail-fast`, `target/w-baseline-test.out`):
++1164 passed, 15 failed (1179 in total). The brief's "1179 passing" counts the failures too. The 15 were
++4 `kads-cli` doctor tests and 11 `kads-train` handoff tests, failing with `instance rejected: unknown field
++duet_prompts` and similar. They passed on every later run, including after the edits, and I did not find the
++cause. The kads-mcp socket test passed in that baseline run.
++
++Final (after all edits, `target/w-test-final.out`): 1206 passed, 1 failed. The one failure is the known
++lane-only `kads-mcp socket_round_trip_handshake_then_messages`, which I did not try to fix. Net +28 tests.
++
++| Command | Exit |
++|---|---|
++| `cargo test --workspace --no-fail-fast` | 101 (only the known socket test) |
++| `cargo clippy --workspace --all-targets -- -D warnings` | 0 |
++| `cargo test -p kads-cli --test parity` | 0 (spec/parity not modified) |
++| shadow: `kads --home <copy of instances/zene> config check` | 0, prints `config ok (de089e49527e)` |
++
++`rustfmt --check` fails on the untouched baseline too (for example kads-adapters/src/adapter.rs), so no
++formatting pass was done.
++
++## Tests added
++
++- `crates/kads-core/tests/build_pool.rs`: the three ported TokenTests (same inputs as Python), a not-ready pool
++  lends nothing, the default values, absent table loads, valid table loads, bounds are validation errors.
++- `crates/kads-core/tests/pause_windows.rs`: inside and outside the one-off window, a one-off date does not
++  repeat, Europe/London BST boundary and the UTC contrast, recurring days, the stop filter, a disabled window
++  is inert, validation (date and days, stops, bad times and zone, equal ends, expired warning).
++- `crates/kads-core/src/buildpool.rs` (unit): target formula, fallback jobs, env values.
++- `crates/kads-core/src/timeutil.rs`: no new inline tests (the zone is covered by pause_windows.rs).
++- `crates/kads-dispatch/tests/build_pause.rs`: pause refuses with the window name and end; outside it starts;
++  no table changes nothing; the pool admits max_builds and refuses the next; a running build or a merge train
++  takes the slot; a running review session takes no slot.
++- `crates/kads-train/tests/autopilot.rs`: `a_new_fix_base_alone_does_not_release_a_build_blocked_on_its_tree`
++  (PY test_build_failure_waits_for_actual_changed_inputs), `a_source_commit_releases_a_build_blocked_unit_and_no_change_does_not`
++  (PY test_source_change_unblocks_while_no_change_does_not, build-blocked kind), `a_unit_with_no_tree_keeps_the_base_move_revive`.
++
++Fixture-only edits (no assertion changed): `build_trains: 0` added to the World literals in
++kads-dispatch/tests (accounts, engine, explain, gates, pace, ranking, steps, sweep_gate) and kads-ui/tests/vm.rs
++(2 literals). The World struct gained the field.
++
++## Files changed (under WORK)
++
++- kads-core: `src/buildpool.rs` (new), `src/lib.rs`, `src/timeutil.rs`, `src/config/repo.rs`, `src/config/schedule.rs`,
++  `src/config/validate.rs`, `src/config/mod.rs`, `tests/build_pool.rs` (new), `tests/pause_windows.rs` (new)
++- kads-dispatch: `src/engine.rs` (GATES: `pause_window` after `enabled`, `build_pool` after `global_cap`; two gates),
++  `src/position.rs` (`session_builds`), `src/explain.rs` (clears text), `src/world.rs` (`build_trains`), tests as above
++- kads-job: `src/ledger.rs` (`build_stamp`, `git_head`), `src/run.rs` (hold stamp from the tree; `blocked_tree`)
++- kads-train: `src/autopilot.rs` (revive by build stamp), `tests/autopilot.rs` (3 tests)
++- kads-cli: `src/supervisor.rs` (pool state, `update_build_pool`, pause skips, train admission, env on build
++  sessions, reap returns tokens), `src/runners.rs` (`BuildEnvRunner`), `src/dispatch_cmds.rs` (`tick_with`),
++  `src/schema.rs` (keys `build_pool`, `pause_window`)
++- `CONFIG.md`: `[build_pool]` section, `[[pause_window]]` rows and validation, Europe/London note, `build` flag, `nice` in the parsed-only appendix
++- `instances/zene/repo.toml`: `[build_pool]` with the Python values. `instances/zene/schedule.toml`: the disabled 2026-11-12 `[[pause_window]]`
++- `spec/TEST-PORT.md`: 9 table rows changed (see below). `spec/TRACEABILITY.md`: F-041 to PARTIAL; F-036 evidence and notes.
++- `LANE-NOTES.md` (new, this file)
++
++## TEST-PORT rows
++
++Changed, table rows only:
++- COVERED (4): `test_build_failure_waits_for_actual_changed_inputs`; `TokenTests` x3 (the model; the FIFO is external).
++- NOT-APPLICABLE (5, marked "EXTERNAL" in the reason): the five `RealBuildTests`. The legend has no EXTERNAL class,
++  so I used NOT-APPLICABLE with the prefix. The lead may prefer a new class.
++- GAP kept (1): `test_source_change_unblocks_while_no_change_does_not`. Its build-blocked kind is covered by a new
++  test, but the Python test is about a blocked-diagnostic, which KADS releases on a timer (F-037).
++- test_notify rows: unchanged, GAP (Telegram and webhook are an owner decision, and the secrets are needed).
++
++Summary counts were not touched, per the rules. Deltas for group D (build limits and workflow), if the lead
++wants them recorded: COVERED +4, NOT-APPLICABLE +5, GAP -9. Totals: COVERED 85 to 89, NOT-APPLICABLE 80 to 85,
++GAP 241 to 232. The bullet list of "[GAP] ... -> missing" lines near TEST-PORT.md:1122-1162 was not changed, so
++it is stale for these 9 rows.
++
++## Deviations and risks (please read)
++
++1. LIVE INSTANCE THROTTLE. `instances/zene/repo.toml` now has `[build_pool]`. Under the brief's rule, every fix
++   session is a build, so the gate caps fix sessions at `max_builds` = 2. The instance's global `max_concurrent`
++   is 5 (`policy.toml`). Live concurrency would fall from 5 to 2. If the Python slots gated only the make runs
++   (`build_guard`), this is wrong. Recommend the lead confirm the rule or comment the table out before merge.
++2. The pool is a model. KADS has no make FIFO, so tokens are never drawn by an external make. The per-build `-j`
++   is fixed from the pool. The FIFO and the jobserver stay external (F-041 PARTIAL).
++3. Blocked-build stamp: KADS blocks a build only when a worktree cannot be made. The stamp is the tree HEAD plus
++   the CMakeCache only when `blocked_tree` exists and has a HEAD; otherwise it is the base SHA as before. Edge case:
++   a worktree-failed hold on a stale directory that has a HEAD now releases on tree change, not on base move.
++   Units blocked before this change have no `blocked_tree`, so they behave as before.
++4. `World.build_trains` is set only by the supervisor's dispatch (`tick_with`). `kads why` and the UI call `tick`
++   with 0, so they do not show a running train as a held build slot. The store records a train only on finish.
++5. The merge-train bar takes its parallelism from `[train].bar_jobs`, not from the pool. `nice` is parsed only.
++6. `reap` (which now returns borrowed tokens) runs in `run()` after each cycle, and in `update_build_pool`. I did not
++   change that structure, so `running` is pruned only there.
++7. Not directly tested: the supervisor wiring (`update_build_pool`, `BuildEnvRunner`, the job pause skip, and the
++   train pool-full skip). These are covered only indirectly by the gate and model tests. Listed as a gap in the
++   TRACEABILITY F-041 row.
++8. CONFIG.md's time-zone line changed: Europe/London is now accepted (only that named zone). Quiet-hours `tz`
++   accepts it too, as a side effect (`parse_zone`).
++9. An enabled one-off pause window whose date has passed gives a validation warning. The instance's example is
++   disabled, so no warning.
++
++## Not done
++
++- No Telegram, webhook or ntfy backends (owner decision; the test_notify rows stay GAP).
++- No commits, no push, no network, no real model calls, nothing run from zene-bunny-fix, and no read of the
++  sb-config or token files. The product tree was not touched.
++- Shadow runs only: `kads config check` on a copy. No `kads run`.
+diff -ruN -x target -x .git base/spec/TEST-PORT.md work/spec/TEST-PORT.md
+--- base/spec/TEST-PORT.md	2026-11-17 02:24:08.112951947 +0000
++++ work/spec/TEST-PORT.md	2026-11-17 02:39:23.552210827 +0000
+@@ -952,8 +952,8 @@
+ | test_ports_share_identity_and_checkpoint_budget | `-port` aliases map to one issue id; port work shares the checkpoint budget; a diagnostic plan is approved once and a repeated plan is refused | COVERED | kads-job/tests/ledger.rs::port_aliases_share_one_ledger + ::checkpoint_cycle_and_diagnostic_budget + kads-core/src/records.rs::issue_ids. Caveat: records.rs:130-136 strips only ONE `-port\d*` suffix, so the doubled `new-p12-34-port-port` of the Python test would map to `new-p12-34-port`; KADS cannot create a doubled suffix (kads-train/src/port.rs:17-21 builds the id from issue_id) but a legacy imported id could carry one (unverified) |
+ | test_global_budget_cannot_reset_by_port_model_or_checkpoint | 8 counted sessions across aliases/kinds exhaust the issue and the unit is held as exhausted | COVERED | kads-job/tests/ledger.rs::eight_counted_sessions_exhaust_regardless_of_kind + kads-job/tests/run_fix.rs::exhausted_budget_holds_the_unit_before_any_session (status Exhausted) |
+ | test_quota_cancelled_attempts_do_not_consume_budget | cancelled (quota/limit) sessions never count; the gate still runs | COVERED | kads-job/tests/ledger.rs::cancelled_sessions_never_count |
+-| test_build_failure_waits_for_actual_changed_inputs | a blocked-build unit stays blocked when only an unrelated new train lands; it is released only when real build inputs (CMakeCache, config) change | GAP | KADS stamps the block with the fix-base SHA (kads-job/src/run.rs:214-218) and kads-train/src/autopilot.rs:117 REVIVES it when the base moves, the opposite of the Python rule; no checkout/config/dependency stamp. TRACEABILITY F-121 is PARTIAL (areas/07 F-121: "a newer train alone does not retry it"). grep: stamp, blocked_stamp, CMakeCache, release_if_stamp_changed |
+-| test_source_change_unblocks_while_no_change_does_not | a blocked unit becomes runnable only after a new source commit in its tree | GAP | Same missing input stamp: release keys on fix-base SHA only (autopilot.rs:95-135, ledger.rs:371-390), not on the unit worktree content. grep: runnable, blocked_stamp, revive_blocked_builds |
++| test_build_failure_waits_for_actual_changed_inputs | a blocked-build unit stays blocked when only an unrelated new train lands; it is released only when real build inputs (CMakeCache, config) change | COVERED | kads-train/tests/autopilot.rs::a_new_fix_base_alone_does_not_release_a_build_blocked_on_its_tree (D-66). The stamp is kads-job/src/ledger.rs::build_stamp: the unit tree's HEAD and build/CMakeCache.txt, read from the tree recorded in `blocked_tree`. Not ported: the Python FIX-CMAKE-ARGS file and toolchain stat paths, which are machine paths. A unit with no tree keeps the base-move revive (kads-train/tests/autopilot.rs::a_unit_with_no_tree_keeps_the_base_move_revive). |
++| test_source_change_unblocks_while_no_change_does_not | a blocked unit becomes runnable only after a new source commit in its tree | GAP | The build-blocked kind is covered: kads-train/tests/autopilot.rs::a_source_commit_releases_a_build_blocked_unit_and_no_change_does_not (D-66). The Python test uses a blocked-diagnostic unit, and KADS releases a diagnostic block on a timer (F-037, kads-train/src/autopilot.rs retry_blocked_diagnostics), not on a source change. That half stays GAP. |
+ | test_canonical_claim_prevents_two_aliases_running | a claim on the canonical issue stops its `-port` alias from running at the same time | PORT | KADS claims per unit id (kads-store claim_unit); the original goes `port-pending`, mapped `hold:held` (kads-core/src/config/classic.toml:68, kads-train/src/port.rs:88), so it is not dispatchable while its port unit exists. Propose kads-dispatch/tests/engine.rs::a_port_pending_original_is_not_taken_while_its_port_unit_runs |
+ | test_selector_skips_blocked_job_and_does_other_work | a blocked-build job is skipped and the next queued job is chosen | PORT | blocked-build maps to `hold:held` (classic.toml:60) and class_of only picks units waiting at a served step (kads-dispatch/src/engine.rs:1038-1052, position.rs:24). Propose kads-dispatch/tests/engine.rs::a_blocked_build_unit_is_skipped_and_the_next_queued_unit_starts |
+ | test_build_block_preserves_job_and_round | a build/tree-prep failure writes blocked-build, keeps the round, and records no implementation session | PORT | kads-job/src/run.rs:205-224 (one retry of ensure_worktree, then ledger::hold BlockedBuild with the base stamp, before any ledger::start). F-120/F-121 are PARTIAL with no test. Propose kads-job/tests/run_fix.rs::a_worktree_failure_holds_blocked_build_keeps_the_round_and_counts_no_session |
+@@ -1042,14 +1042,14 @@
+ 
+ | Python test | Behaviour | Class | Rust test / reason |
+ |---|---|---|---|
+-| TokenTests::test_borrowing_never_causes_refill | borrowed tokens are never refilled by repeated updates | GAP | F-041 DEFERRED; spec/CUTOVER.md:401. grep: jobserver, TokenPool, MAKEFLAGS, build_guard, jobs |
+-| TokenTests::test_pressure_retires_returning_tokens_and_waits_until_idle_to_grow | under pressure returning tokens are retired; the pool grows only when idle | GAP | F-041 DEFERRED |
+-| TokenTests::test_restart_drains_legacy_surplus_until_idle | a restart drains an over-full legacy pool until idle | GAP | F-041 DEFERRED |
+-| RealBuildTests::test_recursive_builds_share_six_jobs_and_two_admissions | three recursive make builds share 6 jobs and at most 2 root admissions, low priority | GAP | F-041 DEFERRED. KADS only has RAM/disk floors at session start (kads-quota/src/resources.rs:16-24, 107; kads-dispatch/tests/gates.rs::ram_floor_counts_planned_starts, ::disk_floor_covers_need) which are a different control |
+-| RealBuildTests::test_recursive_builds_stay_bounded_without_jobserver | without a server the shim still bounds recursive builds | GAP | F-041 DEFERRED |
+-| RealBuildTests::test_cmake_shim_preserves_target_and_overrides_parallel_environment | the cmake shim keeps `--target` and overrides --parallel/-j and CMAKE_BUILD_PARALLEL_LEVEL with a jobserver MAKEFLAGS | GAP | F-041 DEFERRED. grep: cmake, shim, CMAKE_BUILD_PARALLEL_LEVEL |
+-| RealBuildTests::test_shared_make_pool_works_inside_claude_write_jail | the shared make pool and FIFO work inside the Claude write jail | GAP | F-041 DEFERRED (the jail itself is the haiku-exec backend, D-41, which delegates to the wrapper). grep: jail, build-pool.lock, make-jobserver.fifo |
+-| RealBuildTests::test_no_server_fallback_overrides_excessive_parallelism | with no server, build_guard forces MAKEFLAGS=-j3 and CMAKE_BUILD_PARALLEL_LEVEL=3 | GAP | F-041 DEFERRED. grep: build_guard, -j3 |
++| TokenTests::test_borrowing_never_causes_refill | borrowed tokens are never refilled by repeated updates | COVERED | kads-core/tests/build_pool.rs::test_borrowing_never_causes_refill (D-66). Same inputs; the model's counter stands in for the make FIFO, which stays external (F-041 PARTIAL). |
++| TokenTests::test_pressure_retires_returning_tokens_and_waits_until_idle_to_grow | under pressure returning tokens are retired; the pool grows only when idle | COVERED | kads-core/tests/build_pool.rs::test_pressure_retires_returning_tokens_and_waits_until_idle_to_grow (D-66). Model, as above. |
++| TokenTests::test_restart_drains_legacy_surplus_until_idle | a restart drains an over-full legacy pool until idle | COVERED | kads-core/tests/build_pool.rs::test_restart_drains_legacy_surplus_until_idle (D-66). Model, as above. |
++| RealBuildTests::test_recursive_builds_share_six_jobs_and_two_admissions | three recursive make builds share 6 jobs and at most 2 root admissions, low priority | NOT-APPLICABLE | EXTERNAL: the machine make and cmake shims and the make FIFO run outside KADS (Claude write jail). KADS does not run make. Kept out of KADS by decision (D-66, F-041 PARTIAL). KADS-side admission is the `build_pool` gate (kads-dispatch/tests/build_pause.rs::the_build_pool_admits_max_builds_and_refuses_the_next). |
++| RealBuildTests::test_recursive_builds_stay_bounded_without_jobserver | without a server the shim still bounds recursive builds | NOT-APPLICABLE | EXTERNAL: the machine make and cmake shims and the make FIFO run outside KADS (Claude write jail). KADS does not run make. Kept out of KADS by decision (D-66, F-041 PARTIAL). |
++| RealBuildTests::test_cmake_shim_preserves_target_and_overrides_parallel_environment | the cmake shim keeps `--target` and overrides --parallel/-j and CMAKE_BUILD_PARALLEL_LEVEL with a jobserver MAKEFLAGS | NOT-APPLICABLE | EXTERNAL: the machine make and cmake shims and the make FIFO run outside KADS (Claude write jail). KADS does not run make. Kept out of KADS by decision (D-66, F-041 PARTIAL). |
++| RealBuildTests::test_shared_make_pool_works_inside_claude_write_jail | the shared make pool and FIFO work inside the Claude write jail | NOT-APPLICABLE | EXTERNAL: the machine make and cmake shims and the make FIFO run outside KADS (Claude write jail). KADS does not run make. Kept out of KADS by decision (D-66, F-041 PARTIAL). |
++| RealBuildTests::test_no_server_fallback_overrides_excessive_parallelism | with no server, build_guard forces MAKEFLAGS=-j3 and CMAKE_BUILD_PARALLEL_LEVEL=3 | NOT-APPLICABLE | EXTERNAL: the machine make and cmake shims and the make FIFO run outside KADS (Claude write jail). KADS does not run make. Kept out of KADS by decision (D-66, F-041 PARTIAL). The values are asserted on the KADS side, not the shim: kads-core/tests/build_pool.rs::the_default_pool_gives_each_build_three_jobs_under_no_pressure. |
+ 
+ ## duet/eval/tasks/intervals/repo/test_intervals.py
+ Priority area: other:duet-eval-fixture
+diff -ruN -x target -x .git base/spec/TRACEABILITY.md work/spec/TRACEABILITY.md
+--- base/spec/TRACEABILITY.md	2026-11-17 01:28:16.082260727 +0000
++++ work/spec/TRACEABILITY.md	2026-11-17 02:39:35.742245757 +0000
+@@ -63,12 +63,12 @@
+ | F-033 | Held-issue log | MUST | store holds table; job/ledger.rs (hold) | job/tests/ledger.rs::hold_sets_status_and_writes_one_holds_row; stages/tests/metrics.rs::digest_lists_held_units_and_flags_a_fix_stall | DONE | Held state lives in the holds table and the digest. The `issues/held.log` file is not written; the store replaces it. |
+ | F-034 | Pipeline stall alert | MUST | train/autopilot.rs (stall_alerts, 2 h window at line 24) | train/tests/autopilot.rs::stall_alerts_fire_and_repeat_at_most_once_a_day; train/tests/autopilot.rs::recent_session_and_recent_promotion_raise_no_stall_alert | DONE | Alert repeats at most once per 24 h (train_alert_without_any_promotion_is_measured_from_the_oldest_unit). |
+ | F-035 | Autopilot timer | MUST | train/autopilot.rs; examples/zene/schedule.toml (autopilot, every 1h) | train/tests/autopilot.rs::off_switch_does_nothing; train/tests/autopilot.rs::each_run_logs_a_supervisor_event_and_each_alert_a_notify_event; cli/tests/ops.rs::autopilot_run_prints_a_report_against_a_temp_repo | DONE | Off switch is kv `autopilot.off` (replaces AUTOPILOT-OFF). Runs no model. |
+-| F-036 | Auto-recover blocked-build | MUST | train/autopilot.rs | train/tests/autopilot.rs::revives_when_base_moved_and_no_own_commits; train/tests/autopilot.rs::units_with_own_commits_are_left_alone; train/tests/autopilot.rs::revive_budget_of_two_is_respected; train/tests/autopilot.rs::same_base_is_not_revived | DONE | |
++| F-036 | Auto-recover blocked-build | MUST | train/autopilot.rs; job/ledger.rs (build_stamp) | train/tests/autopilot.rs::revives_when_base_moved_and_no_own_commits; train/tests/autopilot.rs::units_with_own_commits_are_left_alone; train/tests/autopilot.rs::revive_budget_of_two_is_respected; train/tests/autopilot.rs::same_base_is_not_revived; train/tests/autopilot.rs::a_new_fix_base_alone_does_not_release_a_build_blocked_on_its_tree; train/tests/autopilot.rs::a_source_commit_releases_a_build_blocked_unit_and_no_change_does_not; train/tests/autopilot.rs::a_unit_with_no_tree_keeps_the_base_move_revive | DONE | D-66: a unit with a recorded tree is released by its tree's HEAD and build cache, not by a new fix base. Units with no tree keep the base-move revive. |
+ | F-037 | Auto-retry blocked-diagnostic | MUST | train/autopilot.rs | train/tests/autopilot.rs::diagnostic_retry_once_after_six_hours_and_keeps_real_verdicts | DONE | |
+ | F-038 | OOM-adaptive build parallelism | MUST | train/autopilot.rs; core repo.rs (bar_jobs_floor = 2) | train/tests/autopilot.rs::oom_halves_bar_jobs_to_the_floor_and_alerts | DONE | Halves down to the floor. The reference's 8 to 4 to 2 path is configured in the repo file, not hard-coded. |
+ | F-039 | Service supervision and timers | SHOULD | cli/supervisor.rs; stages/schedule.rs; examples/zene/schedule.toml | stages/tests/stages.rs::job_schedules; cli/tests/supervisor.rs::live_loop_stops_on_kads_stop_and_on_sigterm | DONE | The rewrite supervises its own tasks (allowed by the row). No systemd units; quota-probe, train, autopilot and digest are scheduled jobs. |
+ | F-040 | Memory governor | MUST | quota/resources.rs; disp/engine.rs (ram_floor gate) | quota/tests/quota.rs::gaming_check_and_ram_floor; disp/tests/gates.rs::ram_floor_counts_planned_starts | DONE | Floors 6 GB and 12 GB while gaming (core repo.rs:237-238). Per-service memory caps (systemd MemoryHigh) are not built. |
+-| F-041 | Build-slot jobserver and command shims | MUST | none | none | DEFERRED | Not built. Needs a build-slot pool design. Not in DESIGN section 12. Waits for an owner decision on the build-slot policy. |
++| F-041 | Build-slot jobserver and command shims | MUST | kads-core/src/buildpool.rs (token pool, target, fallback jobs, build env); kads-dispatch/src/engine.rs (gate_build_pool, session_builds in position.rs); kads-cli/src/supervisor.rs (update_build_pool, dispatch) and runners.rs (BuildEnvRunner) | kads-core/tests/build_pool.rs::test_borrowing_never_causes_refill; ::test_pressure_retires_returning_tokens_and_waits_until_idle_to_grow; ::test_restart_drains_legacy_surplus_until_idle; ::build_pool_bounds_are_validation_errors; kads-dispatch/tests/build_pause.rs::the_build_pool_admits_max_builds_and_refuses_the_next; ::a_running_build_or_a_merge_train_takes_the_slot | PARTIAL | D-66. Done: the token-pool model (ported, same inputs as the Python TokenTests), `[build_pool]` config with validation, the `build_pool` dispatch gate, the merge train as a build, and per-build `MAKEFLAGS=-j<n>` and `CMAKE_BUILD_PARALLEL_LEVEL=<n>` on build sessions. Missing: the make FIFO jobserver and the command shims (machine level, external to KADS; the RealBuildTests stay external); the merge-train bar still takes its parallelism from `[train].bar_jobs`; `nice` is parsed only; the supervisor wiring (`update_build_pool`, `BuildEnvRunner`) has no direct test. |
+ | F-042 | Disk check before builds | SHOULD | disp/engine.rs (disk_floor gate); core repo.rs (disk_floor_gb 40); train/train.rs (disk_free_gb) | disp/tests/gates.rs::disk_floor_covers_need; job/tests/sandbox_run.rs::the_disk_floor_holds_the_unit_before_a_worktree_is_made | PARTIAL | The disk floor gates session starts (disp/engine.rs) and, since R6, holds a unit before a fresh or detached worktree is made (sandbox_run.rs). Targeted builds, shared compiler cache and stripped test binaries are not implemented. |
+ | F-043 | Tolerant network settings | SHOULD | core/config/providers.rs `env` map; adapt/adapter.rs (spec.env passed to child) | none | PARTIAL | Provider env is passed to the child, so timeout or DNS variables can be set in providers.toml. No IPv4-first DNS workaround. No test. |
+ | F-044 | Crash-safe process kill | MUST | job/checks.rs (sh, kill_group); adapt/adapter.rs | adapt/tests/runner.rs::quiet_timeout_stalls_and_leaves_no_process_group_behind; stages/tests/stages.rs::timeout_kills_the_process_tree | DONE | Kills only its own child's process group. No name- or pattern-based kill exists. |

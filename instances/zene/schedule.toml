@@ -1,0 +1,83 @@
+# Zene instance, translated from the live Python knobs on 2026-11-17; source: examples/zene/schedule.toml (no knob file; the Python timers were systemd units, and the cadence is kept from the classic translation)
+# schedule.toml: recurring and one-off jobs. Each [[job]] runs a named task.
+
+[[job]]
+name = "dispatch"
+# Hands ready units to free lanes.
+task = "dispatch"
+every = "15s"
+
+[[job]]
+name = "review"
+# Picks up units waiting for review.
+task = "review"
+every = "15s"
+
+[[job]]
+name = "quota-probe"
+# Reads the usage probes in quotas.toml so admission uses fresh numbers.
+task = "quota-probe"
+every = "10m"
+
+[[job]]
+name = "merge-train"
+# Cuts and runs a merge train (see [train] in repo.toml).
+task = "train"
+every = "3h"
+
+[[job]]
+name = "autopilot"
+# Self-recovery and housekeeping pass.
+task = "autopilot"
+every = "1h"
+
+[[job]]
+name = "train-watch"
+# Alerts for a running, postponed or repeatedly refused train, and the postponed hand-off (see
+# [train.watch] in repo.toml; absent there, this job does nothing).
+task = "train-watch"
+every = "5m"
+
+[[job]]
+name = "digest"
+# Daily digest at 09:00 (host local clock; schedule times are not UTC).
+task = "digest"
+at = "09:00"
+
+[[job]]
+name = "doctor"
+# Health check of the queue.
+task = "doctor"
+every = "1h"
+
+[[job]]
+name = "backup"
+# Backs up the queue state.
+task = "backup"
+every = "6h"
+
+[[job]]
+name = "ci-watch"
+task = "ci"
+every = "5m"
+# Off: owner stop 2026-10-29. CI watching also needs [ci].enabled, which is off.
+enabled = false
+
+[[job]]
+name = "benchmark"
+# Runs the benchmark stage from stages.toml at 06:00.
+task = "stage:benchmark"
+at = "06:00"
+
+# Owner pause, 2026-11-12 19:00-21:00 London (verification/autobuilder-evening-pause-20261112). That
+# script stopped timers and masked services for the window. It is expired and kept disabled as the
+# example of the mechanism. Enable it only with a new date.
+[[pause_window]]
+name = "owner-evening-2026-11-12"
+start = "19:00"
+end = "21:00"
+tz = "Europe/London"
+date = "2026-11-12"
+stops = ["dispatch", "train", "ci"]
+enabled = false
+note = "Owner-requested autobuilder pause, 2026-11-12 19:00-21:00 London. Expired."

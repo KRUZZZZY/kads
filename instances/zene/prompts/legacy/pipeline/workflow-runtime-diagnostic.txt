@@ -1,0 +1,23 @@
+# LEGACY PROMPT pipeline.workflow-runtime-diagnostic (verbatim copy)
+# source: workflow_runtime.py:157-171 (first line carries the code prefix prompt = prompt_context.stamp(f''' )
+# builder: diagnose(job, driver) in workflow_runtime.py:136, called from run() at workflow_runtime.py:227
+# dynamic inputs (python names, as they appear as {placeholders} in the body): identity, item.get('title'), json.dumps(item.get('batch') or [])[:6000], json.dumps(records, default=str)[:18000], str(job.get('notes') or '')[:7000], json.dumps(data.get('checkpoints', []), default=str)[:5000]
+# output goes to: fenced JSON block, last valid one taken by parse_plan() (workflow_runtime.py:125-133) then L.approve(item, plan); plan.md under diagnostics/<issue>/<ns>/; failure or no plan -> L.block 'blocked-diagnostic'
+# receiver: gpt-6-luna at model_reasoning_effort max via 'codex exec -s read-only --ephemeral' in the issue worktree (workflow_runtime.py:175-177), 1200 s timeout (182) timeout
+# composition: single f-string; prompt_context.stamp() (prompt_context.py:6-11) prepends the OWNER_CONTEXT line plus '.' and a blank line unless already present; stored as brief.md. {{ and }} in the f-string are literal braces in the output
+# ---- verbatim body follows ----
+    prompt = prompt_context.stamp(f'''Diagnose why this issue needs repeated attempts. Read-only: do not edit, commit, build, or run tests.
+Issue {identity}: {item.get('title')}. Read only relevant functions, the existing tests and recorded evidence.
+Companion issues in this shared task: {json.dumps(item.get('batch') or [])[:6000]}
+Find the common cause of ALL evidenced blockers together. Check whether the necessary test target/dependency exists.
+The next implementer needs one complete test matrix (ordinary, failure/exhaustion, realtime and portability paths),
+not successive local patches. Unrelated defects become separate tasks. Preserve already-correct work.
+Previous attempts: {json.dumps(records, default=str)[:18000]}
+Latest feedback: {str(job.get('notes') or '')[:7000]}
+Previous diagnostic plans: {json.dumps(data.get('checkpoints', []), default=str)[:5000]}
+End with fenced JSON:
+{{"decision":"retry|blocked|split", "root_cause":"file:line evidence and the actual cause",
+"changed_plan":"concrete changed approach, not just try again", "why_different":"what changes compared with earlier attempts",
+"tests":["specific target/scenario, expected failure before and success after"], "blockers":["capabilities unavailable"]}}
+Use retry only for an actionable changed plan with an available test capability. A missing build dependency is blocked.
+''')

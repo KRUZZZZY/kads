@@ -1,0 +1,10 @@
+# LEGACY PROMPT qwen.fix_brief_scoping (verbatim copy)
+# source: qwenfix.py:1406-1407
+# builder: fix_brief() bug-brief scoping (qwenfix.py:1404-1407): file research/reviews/bug-briefs/<slug>.md written by feature_scope.py (read-only Luna)
+# dynamic inputs (python names, as they appear as {placeholders} in the body): bug_brief.read_text()
+# output goes to: the model reads it; no parser
+# receiver: fix-loop builder session (Qwen via mcode, OpenCode free models, Claude lane via haiku-exec, or Luna), one fresh session per fix round (bug units)
+# composition: included as {scoping} only when the brief file exists; replaced by qwen.fix_brief_task_packet when item[task_packet] is set
+# ---- verbatim body follows ----
+    scoping = (f"\n## Scoping brief (a reviewer located this bug in the current code for you; verify before relying on it)\n"
+               f"{bug_brief.read_text()}\n" if bug_brief.exists() else "")

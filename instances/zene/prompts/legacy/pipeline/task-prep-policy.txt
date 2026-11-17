@@ -1,0 +1,9 @@
+# LEGACY PROMPT pipeline.task-prep-policy (verbatim copy)
+# source: task_pipeline.py:157
+# builder: policy f-string in prepare() at task_pipeline.py:157
+# dynamic inputs (python names, as they appear as {placeholders} in the body): TREE, base
+# output goes to: same as task-prep-prompt
+# receiver: gpt-6-luna (preparation role)
+# composition: inserted straight after PROMPT in the task-prep-prompt assembly (starts and ends with a newline in the Python string)
+# ---- verbatim body follows ----
+    policy = f"\nCurrent owner policy (2026-11-10): this checkout {TREE} is a read-only copy of promoted {base}. Claude features may proceed through the ladder while the Haiku/DeepSeek/free pool repairs Terra; all Terra promotion gates remain. Do not block on older task paths or the superseded feature pause.\n"

@@ -1,0 +1,15 @@
+# LEGACY PROMPT pipeline.task-prep-mandatory-qa (verbatim copy)
+# source: task_pipeline.py:25-31 (module constant QA, a list of 7 strings)
+# builder: QA (task_pipeline.py:25)
+# dynamic inputs (python names, as they appear as {placeholders} in the body): none
+# output goes to: sent as json.dumps(QA) after 'Mandatory QA:' and stored verbatim in the packet as mandatory_qa (task_pipeline.py:113)
+# receiver: gpt-6-luna (preparation role); later every implementer/reviewer that reads the packet
+# composition: json.dumps(QA) in the task-prep-prompt assembly and packet['mandatory_qa']; the file shows the Python list source
+# ---- verbatim body follows ----
+QA = ["Prove every acceptance criterion through its user-visible GUI/agent path.",
+      "Build the affected targets and run tests from build/tests; zero tests is an error.",
+      "For changed behavior, deterministic regression fails without the fix and passes with it.",
+      "Exercise ordinary, boundary, invalid-input and failure paths; document supported portability paths.",
+      "Preserve save/load, undo, compatibility and real-time contracts; no audio-thread allocation or locking.",
+      "Run unchanged quality gates, register source files and retain exact commands, logs and exit codes.",
+      "Independent QA verifies the evidence; never weaken assertions, tolerances, tests or gates."]

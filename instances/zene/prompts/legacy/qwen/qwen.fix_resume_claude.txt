@@ -1,0 +1,11 @@
+# LEGACY PROMPT qwen.fix_resume_claude (verbatim copy)
+# source: qwenfix.py:1769-1771
+# builder: fix_one() brief for a resumed Claude lane session (qwenfix.py:1768-1773)
+# dynamic inputs (python names, as they appear as {placeholders} in the body): rnd, job[notes]
+# output goes to: the same final report as before
+# receiver: Claude lane session, resumed (same session id and model)
+# composition: REPLACES the whole brief (the earlier brief += run note is overwritten) when job[resume] is a claude session with the same model
+# ---- verbatim body follows ----
+            brief = (f"## The review of your work (round {rnd - 1}) asked for changes\nYour commits are on the branch. "
+                     f"Address every point below on top of them, then rebuild, rerun the targeted tests and the gates, "
+                     f"commit, update the report and finish with the same final report as before.\n\n{job.get('notes') or ''}\n")

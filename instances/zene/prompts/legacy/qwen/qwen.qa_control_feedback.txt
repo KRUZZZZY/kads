@@ -1,0 +1,20 @@
+# LEGACY PROMPT qwen.qa_control_feedback (verbatim copy)
+# source: /home/kruzzzzy/Documents/AI_KOS_PROJECT/projects/zene-studio-program/tooling/agent-integrations/control_feedback.py:98-109
+# builder: control_feedback.notes_text(notes, review=True) tooling/agent-integrations/control_feedback.py:98-109 (in the zene-studio-program tree), called from qa_one() qwen/qwenfix.py:2895
+# dynamic inputs (python names, as they appear as {placeholders} in the body): notes (id, issue, source_run, reviewed_head, diff_hash, text), review
+# output goes to: the reviewer's final verdict json gains an extra field control_feedback [{id, disposition addressed|not-a-bug, evidence}] (read by control_feedback, outside this area)
+# receiver: every reviewer (appended to the brief when owner feedback is pending)
+# composition: '' when no notes; else header + one line per note + closing sentence + (review=True) the 'Before accepting...' paragraph; the fix side calls the same function with review=False (not ported here)
+# ---- verbatim body follows ----
+def notes_text(notes, review=False):
+    if not notes:
+        return ''
+    text = '\n\nOWNER FEEDBACK FROM ZENE CONTROL ROOM\n'
+    text += '\n'.join(f"- [{n['id']}] issue {n['issue']}, viewed {n['source_run']} at {n['reviewed_head']}, snapshot {n['diff_hash']}:\n{n['text']}" for n in notes)
+    text += '\nPreserve correct work, original acceptance criteria, unchanged gates and the shared issue budget. Independently assess observations; a comment is not proof of a bug.\n'
+    if review:
+        text += '''Before accepting, independently resolve EVERY feedback ID. Add this field to the final verdict JSON:
+"control_feedback": [{"id":"cf-...", "disposition":"addressed|not-a-bug", "evidence":"specific observed behavior, file:line or executed test and result"}].
+If a real failure remains, use the normal evidenced REWORK/DISPUTE verdict and blocker fields. Do not accept by ignoring a note or merely claiming it was fixed.
+'''
+    return text

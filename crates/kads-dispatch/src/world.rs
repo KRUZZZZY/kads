@@ -1,0 +1,81 @@
+//! The state one dispatch tick reads. `World::load` assembles it from the store; tests build it
+//! by hand, so the gates never touch SQLite directly.
+
+use std::collections::BTreeMap;
+
+use chrono::{DateTime, Utc};
+use kads_core::records::{Rest, SessionRecord, Unit};
+use kads_quota::QuotaView;
+use kads_store::{Result, Store, StoreError};
+
+/// Host resources sampled for the tick. Gaming mode lowers the RAM floor.
+/// lane -> (last dispatch, units started), as stored in `lanes_runtime`.
+pub type LaneRuntime = BTreeMap<String, (Option<DateTime<Utc>>, u32)>;
+
+#[derive(Debug, Clone, Default)]
+pub struct Resources {
+    pub ram_avail_gb: Option<f64>,
+    pub disk_free_gb: Option<f64>,
+    pub gaming: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct World {
+    pub now: DateTime<Utc>,
+    pub units: Vec<Unit>,
+    pub running: Vec<SessionRecord>,
+    pub quota: QuotaView,
+    pub rests: Vec<Rest>,
+    /// `signal.<name>` kv keys; the value "true" or "1" means on.
+    pub signals: BTreeMap<String, bool>,
+    pub resources: Resources,
+    pub lane_runtime: LaneRuntime,
+    /// Merge trains running in the supervisor's process now (D-66). The store records a train only
+    /// when it finishes, so the supervisor passes this in; `World::load` leaves it at zero.
+    pub build_trains: usize,
+}
+
+impl World {
+    pub fn load(store: &Store, now: DateTime<Utc>, resources: Resources) -> Result<World> {
+        let units = store.list_units()?;
+        let running = store.running_sessions()?;
+        let quota = QuotaView::load(store).map_err(|e| StoreError::Other(e.to_string()))?;
+        let rests = store.rests()?;
+        let signals = load_signals(store)?;
+        let lane_runtime = load_lane_runtime(store)?;
+        Ok(World { now, units, running, quota, rests, signals, resources, lane_runtime, build_trains: 0 })
+    }
+}
+
+fn load_signals(store: &Store) -> Result<BTreeMap<String, bool>> {
+    let mut stmt = store.conn().prepare("SELECT key, value FROM kv WHERE key LIKE 'signal.%'")?;
+    let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+    let mut out = BTreeMap::new();
+    for row in rows {
+        let (key, value) = row?;
+        let name = key.strip_prefix("signal.").unwrap_or(&key).to_string();
+        out.insert(name, matches!(value.trim(), "true" | "1"));
+    }
+    Ok(out)
+}
+
+fn load_lane_runtime(store: &Store) -> Result<LaneRuntime> {
+    let mut stmt = store.conn().prepare("SELECT lane, last_dispatch, units_started FROM lanes_runtime")?;
+    let rows = stmt.query_map([], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, i64>(2)?))
+    })?;
+    let mut out = BTreeMap::new();
+    for row in rows {
+        let (lane, last, started) = row?;
+        let last = last.map(|s| parse_ts(&s)).transpose()?;
+        let started = u32::try_from(started).map_err(|e| StoreError::Other(e.to_string()))?;
+        out.insert(lane, (last, started));
+    }
+    Ok(out)
+}
+
+fn parse_ts(s: &str) -> Result<DateTime<Utc>> {
+    DateTime::parse_from_rfc3339(s)
+        .map(|d| d.with_timezone(&Utc))
+        .map_err(|e| StoreError::Other(format!("bad timestamp '{s}': {e}")))
+}

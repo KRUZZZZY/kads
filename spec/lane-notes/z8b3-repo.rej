@@ -1,0 +1,31 @@
+--- instances/zene/repo.toml	2026-11-17 02:07:26.307273982 +0000
++++ instances/zene/repo.toml	2026-11-17 02:32:17.721498090 +0000
+@@ -97,19 +97,15 @@
+ # Per-process memory budget of a train command, in MiB (PY merge_train default 6144). A process over
+ # it is killed and the train fails as a RESOURCE FAILURE. ZENE_TRAIN_PROCESS_RSS_MB overrides it.
+ process_rss_mb = 6144
+-# Display versions of promoted trains (0.4.x). Left commented: the ledger needs a seed, the promoted
+-# train and sha the owner confirms first. Without a seed the first promotion is refused, so do not
+-# enable this block until the seed is verified.
+-# [train.versions]
+-# milestone = [0, 4]
+-# stage = "alpha"
+-# feature_cluster_prefixes = ["Q050-"]
+-# feature_branch_prefixes = ["feat/050-"]
+-# [train.versions.seed]
+-# train = "<promoted train name>"
+-# sha = "<its promoted commit>"
+-# feature_train = 0
+-# revision = 1
++# Display versions of promoted trains (0.4.x). The ledger is seeded from the Python history by
++# `kads import-legacy` (TRAIN-VERSIONS.json: the baseline, then every promoted train), so no
++# [train.versions.seed] is written here. Until that import has run, the first promotion is refused
++# (an empty ledger with no seed), which is the safe failure.
++[train.versions]
++milestone = [0, 4]
++stage = "alpha"
++feature_cluster_prefixes = ["Q050-"]
++feature_branch_prefixes = ["feat/050-"]
+ 
+ [resources]
+ # Free RAM, in GB, that must remain after a new session starts (AUTOSCALE.json ram_floor_gb).

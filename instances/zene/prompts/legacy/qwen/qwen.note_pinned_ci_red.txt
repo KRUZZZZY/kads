@@ -1,0 +1,9 @@
+# LEGACY PROMPT qwen.note_pinned_ci_red (verbatim copy)
+# source: qwenfix.py:1671-1671
+# builder: fix_one() (qwenfix.py:1670-1671), prepended to job[notes] when a pinned CI baseline build failed
+# dynamic inputs (python names, as they appear as {placeholders} in the body): err (build error text), job[notes]
+# output goes to: inlined into {notes}
+# receiver: fix-loop builder session
+# composition: a note: job[notes] = this + previous notes
+# ---- verbatim body follows ----
+        job = {**job, "notes": "PINNED CI BASELINE BUILD IS RED: " + err + ". Reproduce and repair the evidenced compile failure; do not claim the baseline built.\n" + str(job.get("notes") or "")}

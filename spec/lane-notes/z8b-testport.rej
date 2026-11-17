@@ -1,0 +1,45 @@
+--- spec/TEST-PORT.md	2026-11-17 01:49:02.082114559 +0000
++++ spec/TEST-PORT.md	2026-11-17 02:01:10.145366620 +0000
+@@ -900,25 +900,25 @@
+ - [PORT] qwen/test_train_failure_handoff.py::test_failed_dry_run_does_not_queue_repair -> kads-train/train (train.rs:136) -> proposed kads-train/tests/train.rs::a_dry_run_that_errors_never_extends_the_doctor_streak
+ - [GAP] qwen/test_train_failure_handoff.py::test_failure_uses_enabled_sol_handoff -> missing: Sol/supervise handoff on train failure ; grep: note_failure, supervise in kads-train/src
+ - [GAP] qwen/test_train_sol_prompt.py::test_persistent_session_is_authorized_to_edit_build_and_submit_repairs -> missing: repair-authorised supervisor brief with build flags ; grep: repair, targets, WANT_, -j12 in crates
+-- [GAP] qwen/test_train_sol_repairs.py::test_verified_repair_is_preserved_and_queued -> missing: repair queue ; grep: repair, supersede, apply_repairs, cherry-pick in kads-train/src, kads-job/src
+-- [GAP] qwen/test_train_sol_repairs.py::test_next_train_gets_only_repair_not_failed_candidate -> missing: apply-repairs step in the train ; grep: apply_repairs, repair
+-- [GAP] qwen/test_train_sol_repairs.py::test_failed_verification_does_not_queue_and_keeps_work -> missing: verify_repair ; grep: repair
+-- [GAP] qwen/test_train_sol_repairs.py::test_source_change_requires_targeted_ctest -> missing: repair check rules ; grep: repair
+-- [GAP] qwen/test_train_sol_repairs.py::test_zero_test_matches_are_an_error -> missing: --no-tests=error in the focused test command (examples/zene/repo.toml:33 lacks it; train.rs:641-649 judges rc only) ; grep: no-tests, no_tests
+-- [GAP] qwen/test_train_sol_repairs.py::test_command_is_structured_and_cannot_be_shell_text -> missing: structured model-supplied checks ; grep: repair, check_command
+-- [GAP] qwen/test_train_sol_repairs.py::test_existing_declarations_supported_but_gate_rules_not_rewritten -> missing: gate-enforcement guard on repairs ; grep: gate enforcement, protected
+-- [GAP] qwen/test_train_sol_repairs.py::test_conflicting_repair_aborts_cleanly_and_is_retained -> missing: apply-repairs conflict handling ; grep: repair
+-- [GAP] qwen/test_train_sol_repairs.py::test_promoted_repair_is_not_applied_again -> missing: repair status promoted ; grep: repair
+-- [GAP] qwen/test_train_sol_repairs.py::test_wrong_base_does_not_apply_old_repair -> missing: repair base pinning ; grep: repair
+-- [GAP] qwen/test_train_sol_repairs.py::test_repair_after_failed_check_includes_all_corrections -> missing: repair queue ; grep: repair
+-- [GAP] qwen/test_train_sol_repairs.py::test_checkout_preserves_existing_repair_tree -> missing: repair worktrees ; grep: repair, REPAIR_TREES
+-- [GAP] qwen/test_train_sol_repairs.py::test_source_verification_rebuilds_before_running_ctest -> missing: verify_repair build-then-test ; grep: repair, verify_repair
+-- [GAP] qwen/test_train_sol_repairs.py::test_failed_build_does_not_run_stale_test_binary -> missing: verify_repair ; grep: repair
+-- [GAP] qwen/test_train_sol_repairs.py::test_actual_zero_test_ctest_is_rejected -> missing: zero-match ctest rejection (same root as zero_test_matches) ; grep: no-tests
++- [COVERED] qwen/test_train_sol_repairs.py::test_verified_repair_is_preserved_and_queued -> kads-train/tests/repair.rs::verified_repair_is_preserved_and_queued
++- [COVERED] qwen/test_train_sol_repairs.py::test_next_train_gets_only_repair_not_failed_candidate -> kads-train/tests/repair.rs::next_train_gets_only_repair_not_failed_candidate
++- [COVERED] qwen/test_train_sol_repairs.py::test_failed_verification_does_not_queue_and_keeps_work -> kads-train/tests/repair.rs::failed_verification_does_not_queue_and_keeps_work
++- [COVERED] qwen/test_train_sol_repairs.py::test_source_change_requires_targeted_ctest -> kads-train/tests/repair.rs::source_change_requires_targeted_ctest
++- [COVERED] qwen/test_train_sol_repairs.py::test_zero_test_matches_are_an_error -> kads-train/tests/repair.rs::zero_test_matches_are_an_error
++- [COVERED] qwen/test_train_sol_repairs.py::test_command_is_structured_and_cannot_be_shell_text -> kads-train/tests/repair.rs::command_is_structured_and_cannot_be_shell_text
++- [COVERED] qwen/test_train_sol_repairs.py::test_existing_declarations_supported_but_gate_rules_not_rewritten -> kads-train/tests/repair.rs::existing_declarations_supported_but_gate_rules_not_rewritten
++- [COVERED] qwen/test_train_sol_repairs.py::test_conflicting_repair_aborts_cleanly_and_is_retained -> kads-train/tests/repair.rs::conflicting_repair_aborts_cleanly_and_is_retained
++- [COVERED] qwen/test_train_sol_repairs.py::test_promoted_repair_is_not_applied_again -> kads-train/tests/repair.rs::promoted_repair_is_not_applied_again
++- [COVERED] qwen/test_train_sol_repairs.py::test_wrong_base_does_not_apply_old_repair -> kads-train/tests/repair.rs::wrong_base_does_not_apply_old_repair
++- [COVERED] qwen/test_train_sol_repairs.py::test_repair_after_failed_check_includes_all_corrections -> kads-train/tests/repair.rs::repair_after_failed_check_includes_all_corrections
++- [COVERED] qwen/test_train_sol_repairs.py::test_checkout_preserves_existing_repair_tree -> kads-train/tests/repair.rs::checkout_preserves_existing_repair_tree
++- [COVERED] qwen/test_train_sol_repairs.py::test_source_verification_rebuilds_before_running_ctest -> kads-train/tests/repair.rs::source_verification_rebuilds_before_running_ctest
++- [COVERED] qwen/test_train_sol_repairs.py::test_failed_build_does_not_run_stale_test_binary -> kads-train/tests/repair.rs::failed_build_does_not_run_stale_test_binary
++- [COVERED] qwen/test_train_sol_repairs.py::test_actual_zero_test_ctest_is_rejected -> kads-train/tests/repair.rs::actual_zero_test_ctest_is_rejected
+ - [GAP] qwen/test_train_sol_repairs.py::test_handle_commits_verified_model_edits_and_restarts_train -> missing: Sol job handler that commits and queues a repair ; grep: handle, repair
+ - [GAP] qwen/test_train_sol_repairs.py::test_failed_verification_returns_to_same_session_for_correction -> missing: repair correction loop in one session ; grep: repair
+-- [GAP] qwen/test_train_sol_repairs.py::test_conflicting_pending_repair_can_be_replaced_without_deleting_history -> missing: supersession ; grep: supersede
+-- [GAP] qwen/test_train_sol_repairs.py::test_invalid_supersession_never_replaces_existing_repair -> missing: supersession validation ; grep: supersede
++- [COVERED] qwen/test_train_sol_repairs.py::test_conflicting_pending_repair_can_be_replaced_without_deleting_history -> kads-train/tests/repair.rs::conflicting_pending_repair_can_be_replaced_without_deleting_history
++- [COVERED] qwen/test_train_sol_repairs.py::test_invalid_supersession_never_replaces_existing_repair -> kads-train/tests/repair.rs::invalid_supersession_never_replaces_existing_repair
+ - [GAP] qwen/test_train_versions.py::test_repairs_advance_revision_only -> missing: version ledger ; grep: display_version, train_label, feature_items, maintenance, TRAIN-VERSIONS
+ - [GAP] qwen/test_train_versions.py::test_feature_delivery_starts_next_train_and_resets_revision -> missing: version ledger ; grep: same
+ - [GAP] qwen/test_train_versions.py::test_manual_feature_lanes_are_counted -> missing: version ledger ; grep: same

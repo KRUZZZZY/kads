@@ -1,0 +1,22 @@
+# quotas.toml: how the queue learns an account's usage. This example has no probes and no
+# windows, so no account is gated on usage. Add [[probe]] and [[window]] tables to gate one.
+
+[defaults]
+# A usage sample older than this is stale (seconds).
+stale_after_s = 900
+# What a stale sample means when a window does not set its own: assume_ok or assume_limited.
+on_stale = "assume_limited"
+# Usage percentage at which a window counts as limited. A window's own limit_pct overrides it.
+limit_pct = 100.0
+# Minimum seconds between two polls of one probe.
+poll_s = 300
+# Samples older than this are dropped (seconds).
+max_age_s = 600
+
+[reserve]
+# Keep a reserve of usage for later. Off in this example.
+enabled = false
+
+[autoscale]
+# Shrink the number of concurrent fixers as the backlog grows. Off in this example.
+enabled = false

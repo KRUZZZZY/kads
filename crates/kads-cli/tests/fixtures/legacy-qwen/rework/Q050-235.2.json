@@ -1,0 +1,76 @@
+{
+ "item": {
+  "title": "Touch-first workspace layout - stage 2/3: Touch arranger controls",
+  "goal": "Make primary arranger actions reachable by touch in the selected workspace.",
+  "member_ids": [
+   "B-WF-133",
+   "R-accessibility-29"
+  ],
+  "type": "feature",
+  "size": "L",
+  "priority": "P2",
+  "depends_on": [
+   "Q050-235.1"
+  ],
+  "existing_lane": "",
+  "acceptance": [
+   "At a 1024 \u00d7 768 logical-pixel viewport, simulated touch can select and edit arrangement content and reach tool, zoom, and transport actions.",
+   "Named arranger targets meet the touch hit-area minimum without overlap or clipping."
+  ],
+  "why": "The touch workspace is a medium-demand gap across three DAWs; current support is touch density and pinch zoom, without a dedicated layout.",
+  "area": "L14",
+  "ungrouped": false,
+  "score": 15,
+  "sources": [
+   "backlog-050",
+   "research"
+  ],
+  "unverified_members": [],
+  "queue_id": "Q050-235.2",
+  "split_of": "Q050-235",
+  "stage": 2,
+  "stages": 3,
+  "cluster": "Q050-235.2",
+  "kind": "feature",
+  "worktree": "/home/kruzzzzy/Documents/AI_KOS_PROJECT/projects/zene-studio-program/zene-cachyos",
+  "queue_status": "ready",
+  "task_packet": "/home/kruzzzzy/.local/share/zene-bunny-fix/qwen/task-packet-evidence/5f6db3870be0ee05d658a242d71764a7d872427c08859a0a8a4fe33688114016.json",
+  "packet_hash": "5f6db3870be0ee05d658a242d71764a7d872427c08859a0a8a4fe33688114016",
+  "preparation_verdict": "READY",
+  "pct": 0.5536959553695955,
+  "rank": 397,
+  "rank_method": "clef-pairwise-enriched-v1",
+  "tier": "opus-medium",
+  "feature_tier": "opus-medium",
+  "clef_tier": "feature:opus-medium",
+  "difficulty": "opus-medium",
+  "round_base": 0,
+  "escalation_notes": null,
+  "escalated": false,
+  "feature_ladder": true,
+  "work_feature_downtime": true,
+  "terra_downtime_lane": true,
+  "issue_id": "Q050-235.2"
+ },
+ "round": 2,
+ "notes": "Luna verdict: REWORK\nThe submitted touch behavior and target geometry pass the focused tests, and the feature gate passes. Rework is required because the touch-visible arranger tool and zoom controls do not use the same registered command paths available to agents, so the required shared GUI/agent action path is not established.\n\nBlocking failures - the only reasons this came back; fix exactly these:\n- [missing-path] The touch Draw/Knife/Select buttons connect directly to SongEditor slots, while the agent surface uses arrangement.set_tool. The zoom slider changes the model directly, while agents use arrangement.zoom. The new test checks QAction/model state after touch but does not establish that those touch actions invoke the registered commands. (evidence: src/gui/editors/SongEditor.cpp:1021-1023 connects tool actions directly to setEditModeDraw/Knife/Select; src/gui/editors/SongEditor.cpp:1062-1069 binds the slider directly to zoomingModel. The separate registered paths are in src/gui/ControlCommandsArrangerView.cpp:175-214 and :323-336. tests/src/gui/TouchArrangerTest.cpp:369-398 and :409-418 assert UI state only.)\n\nNon-blocking notes (not why it was sent back; act on them only if it is free):\n- Build and all three focused touch tests passed; the provided negative-control evidence was not repeated because the source, test, and build inputs were unchanged.\n- The project-format and serialization code is untouched. The manual and feature record are updated, and feature_check.py reports no new complexity or file-length items.\n\nWhat to do:\nRoute the touch-visible arranger tool controls through the existing arrangement.set_tool command and the zoom control through the existing arrangement.zoom command, keeping the toolbar/model state synchronized when those commands are invoked by either surface. Add focused coverage that exercises the visible touch controls through those registered paths and verifies the resulting state. Keep the target-size, overlap, clipping, and undo assertions intact; rebuild and rerun TouchArrangerTest, TouchLayoutTest, and TouchWorkspaceTest.\n\nFull review: /home/kruzzzzy/.local/share/zene-bunny-fix/qwen/qa/reviews/Q050-235.2.r1.feature.md",
+ "lane": "duet-opus-deepseek",
+ "claude_account": "work",
+ "duet_handoffs": [
+  {
+   "at": "20261115T170808Z",
+   "from_lane": "duet-opus-deepseek",
+   "to_lane": "duet-opus-deepseek",
+   "from_account": "personal",
+   "to_account": "work",
+   "reason": "Owner requested grouped work-account duet lanes",
+   "previous_resume": {
+    "session": "367ce208-b72b-415e-b2e3-431428f236ea",
+    "model": "duet:opus-deepseek",
+    "engine": "claude",
+    "account": "personal",
+    "effort": "medium"
+   }
+  }
+ ]
+}

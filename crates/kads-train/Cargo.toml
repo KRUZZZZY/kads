@@ -1,0 +1,23 @@
+[package]
+name = "kads-train"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "KADS train: merge train, gates, doctor, backup"
+
+[dependencies]
+anyhow.workspace = true
+flate2.workspace = true
+chrono.workspace = true
+kads-adapters.workspace = true
+kads-core.workspace = true
+kads-dispatch.workspace = true
+kads-job.workspace = true
+kads-store.workspace = true
+regex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

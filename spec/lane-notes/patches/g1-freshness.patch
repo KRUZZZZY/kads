@@ -1,0 +1,1115 @@
+diff -ruN -x target -x .git base/CONFIG.md work/CONFIG.md
+--- base/CONFIG.md	2026-11-17 02:29:18.841561378 +0000
++++ work/CONFIG.md	2026-11-17 02:37:51.146126266 +0000
+@@ -167,6 +167,15 @@
+ | `[train.watch].running_alert_h` | f64 | `4.0` | Hours a train may run before a notice says it may be stuck. |
+ | `[train.watch].repeat_blocks` | u32 | `3` | Consecutive refusals of the same reason (train numbers and hashes ignored) before a notice. |
+ | `[train.watch].postponed_alert_h` | f64 | `6.0` | Hours a train may be postponed before a notice, and before the next train is handed off as a `postponed` unit. |
++| `[train.freshness]` | table | (absent) | Conflict forecast of the train (`kads-train/src/forecast.rs`, ported from `qwen/conflict_forecast.py`). Absent, or `enabled` false: no forecast, no reordering, no early train, and a previously merged branch is freshened as before. Read-only git only. |
++| `[train.freshness].enabled` | bool | `false` | Turns the forecast on (the Python `FRESHNESS-GATE.json` `enabled`). A table without it is off. The live Python knob file is absent, so the zene instance does not set this. |
++| `[train.freshness].order` | bool | `true` | Merge the most exposed candidates first (after the cut to `max_merges`; stable for equal exposure). |
++| `[train.freshness].early_train` | bool | `true` | Start a train before `min_candidates`/`max_wait_h` say so, when enough waiting branches are stale. Shown by `kads why --train` as `due: yes, freshness: ...`. |
++| `[train.freshness].min_stale` | u32 | `5` | Stale waiting branches needed for an early train. |
++| `[train.freshness].min_behind` | u32 | `30` | Commits the fix base must have moved past a branch for it to count as behind. |
++| `[train.freshness].min_overlap_files` | u32 | `1` | Files a branch shares with the base's movement needed for it to count as stale. |
++| `[train.freshness].min_wait_h` | f64 | `3.0` | Hours the oldest stale branch must have waited (its commit age) before an early train. |
++| `[train.freshness]` (freshen) | | | With `enabled` on, a branch a train already merged (one of its accepted heads is in the fix base) is not freshened again (`kads-job/src/run.rs`, `merged_by_train`). Python `freshen()` does this always; KADS does it only with the knob, pending the owner decision recorded in TEST-PORT. |
+ | `[resources].ram_floor_gb` | f64 | `6.0` | Free RAM, in GB, that must remain after a new session starts. Used by the `ram_floor` gate. |
+ | `[resources].ram_floor_gaming_gb` | f64 | `12.0` | RAM floor used while a game is running. |
+ | `[resources].gaming_command` | [string] | `[]` | Command whose result says whether a game is running (`kads-ui/src/snapshot.rs:42`). Empty disables the gaming floor. |
+diff -ruN -x target -x .git base/crates/kads-core/src/config/repo.rs work/crates/kads-core/src/config/repo.rs
+--- base/crates/kads-core/src/config/repo.rs	2026-11-17 02:24:08.102274295 +0000
++++ work/crates/kads-core/src/config/repo.rs	2026-11-17 02:33:29.337067998 +0000
+@@ -219,6 +219,45 @@
+     /// (None) keeps them off.
+     #[serde(default)]
+     pub watch: Option<WatchCfg>,
++    /// `[train.freshness]`: the conflict forecast that orders the train's candidates most exposed first
++    /// and starts a train early when enough waiting branches have gone stale (kads-train `forecast`).
++    /// The table absent (None), or `enabled` false, keeps it off (the Python FRESHNESS-GATE.json rule).
++    #[serde(default)]
++    pub freshness: Option<FreshnessCfg>,
++}
++
++/// `[train.freshness]`: thresholds of the conflict forecast (kads-train `forecast`).
++#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
++#[serde(deny_unknown_fields, default)]
++pub struct FreshnessCfg {
++    /// Turns the forecast on. Absent or false: no forecast, no reordering, no early train.
++    pub enabled: bool,
++    /// Reorder the train's candidates, most exposed first (after the cut to `max_merges`).
++    pub order: bool,
++    /// Start a train before the candidate / max-wait rule says so, when enough branches are stale.
++    pub early_train: bool,
++    /// Stale waiting branches needed for an early train.
++    pub min_stale: u32,
++    /// Commits the fix base must have moved past a branch for it to count as behind.
++    pub min_behind: u32,
++    /// Files a branch shares with the base's movement needed for it to count as stale.
++    pub min_overlap_files: u32,
++    /// Hours the oldest stale branch must have waited before an early train.
++    pub min_wait_h: f64,
++}
++
++impl Default for FreshnessCfg {
++    fn default() -> Self {
++        FreshnessCfg {
++            enabled: false,
++            order: true,
++            early_train: true,
++            min_stale: 5,
++            min_behind: 30,
++            min_overlap_files: 1,
++            min_wait_h: 3.0,
++        }
++    }
+ }
+ 
+ /// `[train.handoff]`: the failure handoff to a supervising session (kads-train `handoff`).
+@@ -317,6 +356,7 @@
+             versions: None,
+             handoff: HandoffCfg::default(),
+             watch: None,
++            freshness: None,
+         }
+     }
+ }
+diff -ruN -x target -x .git base/crates/kads-job/src/run.rs work/crates/kads-job/src/run.rs
+--- base/crates/kads-job/src/run.rs	2026-11-17 02:19:27.877255020 +0000
++++ work/crates/kads-job/src/run.rs	2026-11-17 02:35:09.683429018 +0000
+@@ -225,7 +225,10 @@
+     }
+     let mut notes = notes_of(prev);
+     // An integration unit is built on the target it names, so the fix base is not merged into it.
+-    let freshen = prev.kind != UnitKind::Integration;
++    // With `[train.freshness]` on, a branch a train already merged is not freshened again: the base
++    // may hold a revert of its fix (PY freshen(); the rule is part of the freshness knob).
++    let freshen = prev.kind != UnitKind::Integration
++        && !(freshness_skip_on(cfg) && merged_by_train(store, &wt, &branch, &base)?);
+     if freshen && git_as(&wt, &["merge", "--no-edit", base.as_str()]).is_err() {
+         let _ = git(&wt, &["merge", "--abort"]);
+         notes = with_note(
+@@ -822,6 +825,35 @@
+ }
+ 
+ /// `git` with a fixed identity, for commands that may create a commit (a merge).
++/// Whether `[train.freshness]` is enabled. The skip of already merged branches is part of it.
++fn freshness_skip_on(cfg: &ConfigSet) -> bool {
++    cfg.repo.train.freshness.as_ref().is_some_and(|f| f.enabled)
++}
++
++/// Whether a train already merged this branch: one of its accepted heads is an ancestor of the fix
++/// base. A git failure counts as not merged, so the branch is freshened as before.
++fn merged_by_train(store: &Store, wt: &Path, branch: &str, base: &str) -> Result<bool> {
++    let heads: Vec<String> = store
++        .accepted_rows()?
++        .into_iter()
++        .filter(|r| r.branch == branch)
++        .map(|r| r.head)
++        .collect();
++    for head in heads {
++        let ok = std::process::Command::new("git")
++            .args(["merge-base", "--is-ancestor", head.as_str(), base])
++            .current_dir(wt)
++            .stdin(std::process::Stdio::null())
++            .status()
++            .map(|st| st.success())
++            .unwrap_or(false);
++        if ok {
++            return Ok(true);
++        }
++    }
++    Ok(false)
++}
++
+ pub(crate) fn git_as(cwd: &Path, args: &[&str]) -> Result<String> {
+     let mut full = vec![
+         "-c",
+diff -ruN -x target -x .git base/crates/kads-job/tests/run_fix.rs work/crates/kads-job/tests/run_fix.rs
+--- base/crates/kads-job/tests/run_fix.rs	2026-11-17 02:19:27.879440162 +0000
++++ work/crates/kads-job/tests/run_fix.rs	2026-11-17 02:37:06.006159439 +0000
+@@ -11,9 +11,10 @@
+     AccountSpec, AdapterError, Caps, CancelToken, FakeAdapter, FakeStep, Outcome, SessionRequest,
+     SessionResult, StopReason, Usage,
+ };
++use kads_core::config::repo::FreshnessCfg;
+ use kads_core::config::{from_sources, ConfigSet};
+-use kads_core::model::{BlockKind, EventKind, UnitKind, UnitStatus, WindowKind};
+-use kads_core::records::{QuotaSample, Unit};
++use kads_core::model::{BlockKind, EventKind, UnitKind, UnitStatus, Verdict, WindowKind};
++use kads_core::records::{AcceptedRow, QuotaSample, Unit};
+ use kads_job::ledger::{self, DiagnosticPlan, LedgerKind};
+ use kads_quota::admit::{choose_account, QuotaView};
+ use kads_job::run::{run_fix, FixJob, FixOutcome, SessionRunner};
+@@ -760,3 +761,75 @@
+     assert!(!base_in_branch, "the fix base must not be merged into an integration branch");
+     assert!(!briefs_text(&fx).contains("could not be merged"));
+ }
++
++/// A fix the train already merged into `main`, and one more commit on the branch after the merge.
++/// The accepted row names the merged head. Returns the store with that row and the unit.
++fn merged_by_train_fixture(fx: &Fixture) -> Store {
++    git(&fx.repo, &["branch", "bugs/kads-608", "main"]);
++    git(&fx.repo, &["switch", "-q", "bugs/kads-608"]);
++    fs::write(fx.repo.join("src/fix.txt"), "fix\n").unwrap();
++    git(&fx.repo, &["add", "-A"]);
++    git(&fx.repo, &["commit", "-q", "-m", "fix"]);
++    let merged_head = git(&fx.repo, &["rev-parse", "HEAD"]);
++    git(&fx.repo, &["switch", "-q", "main"]);
++    git(&fx.repo, &["merge", "-q", "--no-ff", "-m", "train: merge bugs/kads-608", "bugs/kads-608"]);
++    git(&fx.repo, &["switch", "-q", "bugs/kads-608"]);
++    fs::write(fx.repo.join("src/more.txt"), "more\n").unwrap();
++    git(&fx.repo, &["add", "-A"]);
++    git(&fx.repo, &["commit", "-q", "-m", "more"]);
++    git(&fx.repo, &["switch", "-q", "main"]);
++    let mut unit = unit_of("608", UnitKind::Bug, "bug-easy", 0);
++    unit.branch = Some("bugs/kads-608".to_string());
++    let store = store_with(&[unit]);
++    store
++        .add_accepted(&AcceptedRow {
++            unit: "608".to_string(),
++            branch: "bugs/kads-608".to_string(),
++            head: merged_head,
++            verdict: Verdict::Accept,
++            title: "fix".to_string(),
++            reviewer: "luna".to_string(),
++            kind: UnitKind::Bug,
++            ci: false,
++            at: t0(),
++            batch_of: None,
++        })
++        .unwrap();
++    store
++}
++
++fn is_ancestor(repo: &Path, a: &str, b: &str) -> bool {
++    Command::new("git")
++        .args(["merge-base", "--is-ancestor", a, b])
++        .current_dir(repo)
++        .status()
++        .unwrap()
++        .success()
++}
++
++/// Python test_freshen.py, "previously merged branch skipped" (with `[train.freshness]` on): a branch
++/// a train already merged is not freshened again, so the fix base is not merged into it.
++#[test]
++fn py_freshen_previously_merged_skipped() {
++    let mut fx = fixture();
++    fx.cfg.repo.train.freshness = Some(FreshnessCfg { enabled: true, ..FreshnessCfg::default() });
++    let mut store = merged_by_train_fixture(&fx);
++    let before = git(&fx.repo, &["rev-parse", "bugs/kads-608"]);
++    let runner = FakeAdapter::new(vec![FakeStep::default()]);
++
++    fix(&fx, &mut store, &runner, "608", Some(work_account(&fx, "")));
++    assert_eq!(git(&fx.repo, &["rev-parse", "bugs/kads-608"]), before, "HEAD unchanged: no freshen merge");
++    assert!(!is_ancestor(&fx.repo, "main", "bugs/kads-608"), "the fix base is not merged into the branch");
++    assert!(!briefs_text(&fx).contains("could not be merged"));
++}
++
++/// The same branch with the knob absent: the fix base is merged in as before (absent = no change).
++#[test]
++fn py_freshen_previously_merged_needs_the_knob() {
++    let fx = fixture();
++    let mut store = merged_by_train_fixture(&fx);
++    let runner = FakeAdapter::new(vec![FakeStep::default()]);
++
++    fix(&fx, &mut store, &runner, "608", Some(work_account(&fx, "")));
++    assert!(is_ancestor(&fx.repo, "main", "bugs/kads-608"), "without the knob the base is merged in");
++}
+diff -ruN -x target -x .git base/crates/kads-train/src/forecast.rs work/crates/kads-train/src/forecast.rs
+--- base/crates/kads-train/src/forecast.rs	1970-01-01 01:00:00.000000000 +0100
++++ work/crates/kads-train/src/forecast.rs	2026-11-17 02:40:45.015444651 +0000
+@@ -0,0 +1,235 @@
++//! The conflict forecast and freshness gate of the merge train (ports `qwen/conflict_forecast.py`).
++//!
++//! Read-only git plumbing only: nothing here merges, checks out or writes. For each waiting
++//! candidate it counts the commits the fix base has moved past the candidate's merge base, the
++//! files both that movement and the candidate touched ("hot" overlap), the files it shares with the
++//! other waiting candidates, and its age. The train uses this to start early when enough waiting
++//! branches have gone stale ([`early_due`]) and to merge the most exposed candidates first
++//! ([`order`]). Off unless `[train.freshness]` says `enabled = true` (see [`gate`]). A forecast that
++//! fails never stops a train: the gate adds a note and behaves as if it were off.
++
++use crate::train::{git_rc, GitOut};
++use anyhow::{bail, Result};
++use chrono::{DateTime, Utc};
++use kads_core::config::repo::FreshnessCfg;
++use regex::Regex;
++use std::collections::BTreeSet;
++use std::path::Path;
++use std::sync::OnceLock;
++
++/// Files every branch touches and the train already resolves (union merge driver, regenerated
++/// registries, per-unit reports). Counting them would make every branch "share files" with every
++/// other one. The list is the Python one, unchanged.
++const GENERATED: &str = r"^(tests/(all-sources|fork-sources|upstream-modifications)\.txt|tests/CMakeLists\.txt|README\.md|docs/RELEASE-NOTES[^/]*\.md|docs/KNOWN-LIMITATIONS\.md|docs/qwen-fixes-[^/]*/.*|docs/050-features/.*|tools/mcp-zene-control/zene_control/commands_snapshot\.json)$";
++
++/// A waiting candidate: the unit and branch it belongs to, and the commit the train would merge.
++#[derive(Debug, Clone, PartialEq)]
++pub struct Candidate {
++    pub unit: String,
++    pub branch: String,
++    pub commit: String,
++}
++
++/// What the forecast knows about one candidate.
++#[derive(Debug, Clone, PartialEq)]
++pub struct Forecast {
++    pub unit: String,
++    pub branch: String,
++    pub commit: String,
++    /// Commits the fix base has moved past the candidate's merge base.
++    pub behind: u64,
++    /// Files the base's movement and the candidate both changed, sorted.
++    pub overlap: Vec<String>,
++    /// Files the candidate changed, generated registries left out.
++    pub files: usize,
++    /// Other waiting candidates this one shares a file with.
++    pub shared_with: usize,
++    /// Hours since the candidate's commit time, None when git gave no timestamp.
++    pub age_h: Option<f64>,
++}
++
++fn generated_re() -> &'static Regex {
++    static RE: OnceLock<Regex> = OnceLock::new();
++    RE.get_or_init(|| Regex::new(GENERATED).expect("GENERATED is a valid pattern"))
++}
++
++/// stdout of a git command that must succeed.
++fn git_ok(wt: &Path, args: &[&str]) -> Result<String> {
++    let out: GitOut = git_rc(wt, args)?;
++    if out.rc != 0 {
++        bail!(
++            "git {} failed (rc {}): {}",
++            args.join(" "),
++            out.rc,
++            out.stderr.trim()
++        );
++    }
++    Ok(out.stdout.trim().to_string())
++}
++
++/// The merge base, or None when the two share no history (git rc 1).
++fn merge_base(wt: &Path, base: &str, commit: &str) -> Result<Option<String>> {
++    let out = git_rc(wt, &["merge-base", base, commit])?;
++    match out.rc {
++        0 => Ok(Some(out.stdout.trim().to_string())),
++        1 => Ok(None),
++        rc => bail!(
++            "git merge-base {base} {commit} failed (rc {rc}): {}",
++            out.stderr.trim()
++        ),
++    }
++}
++
++/// Files changed between two commits, generated registries left out.
++fn files_between(wt: &Path, a: &str, b: &str) -> Result<BTreeSet<String>> {
++    let re = generated_re();
++    Ok(git_ok(wt, &["diff", "--name-only", a, b])?
++        .lines()
++        .filter(|f| !f.is_empty() && !re.is_match(f))
++        .map(str::to_string)
++        .collect())
++}
++
++/// Forecast for each candidate, in the same order as `cands`. `now` is the reference for ages.
++pub fn forecast(
++    wt: &Path,
++    base: &str,
++    cands: &[Candidate],
++    now: DateTime<Utc>,
++) -> Result<Vec<Forecast>> {
++    let mut out = Vec::with_capacity(cands.len());
++    let mut mine_by: Vec<BTreeSet<String>> = Vec::with_capacity(cands.len());
++    for c in cands {
++        let mb = merge_base(wt, base, &c.commit)?;
++        let behind = match &mb {
++            Some(mb) => {
++                git_ok(wt, &["rev-list", "--count", &format!("{mb}..{base}")])?.parse::<u64>()?
++            }
++            None => 0,
++        };
++        let hot = match &mb {
++            Some(mb) if behind > 0 => files_between(wt, mb, base)?,
++            _ => BTreeSet::new(),
++        };
++        let mine = match &mb {
++            Some(mb) => files_between(wt, mb, &c.commit)?,
++            None => BTreeSet::new(),
++        };
++        let stamp = git_ok(wt, &["show", "-s", "--format=%ct", &c.commit])
++            .ok()
++            .and_then(|s| s.parse::<i64>().ok());
++        out.push(Forecast {
++            unit: c.unit.clone(),
++            branch: c.branch.clone(),
++            commit: c.commit.clone(),
++            behind,
++            overlap: hot.intersection(&mine).cloned().collect(),
++            files: mine.len(),
++            shared_with: 0,
++            age_h: stamp.map(|t| (now.timestamp() - t) as f64 / 3600.0),
++        });
++        mine_by.push(mine);
++    }
++    for i in 0..out.len() {
++        out[i].shared_with = (0..out.len())
++            .filter(|&j| j != i && !mine_by[i].is_disjoint(&mine_by[j]))
++            .count();
++    }
++    Ok(out)
++}
++
++/// How likely a branch is to conflict: files the head already changed under it, plus the waiting
++/// branches it shares files with.
++pub fn exposure(f: &Forecast) -> usize {
++    f.overlap.len() + f.shared_with
++}
++
++/// Behind the base by the knob's commit count, and touching files the base moved.
++pub fn is_stale(f: &Forecast, cfg: &FreshnessCfg) -> bool {
++    f.behind >= u64::from(cfg.min_behind) && f.overlap.len() >= cfg.min_overlap_files as usize
++}
++
++/// Indices of the forecasts, most exposed first. Equal exposure keeps the incoming (oldest first)
++/// order, because the sort is stable.
++pub fn order(forecasts: &[Forecast]) -> Vec<usize> {
++    let mut idx: Vec<usize> = (0..forecasts.len()).collect();
++    idx.sort_by_key(|&i| std::cmp::Reverse(exposure(&forecasts[i])));
++    idx
++}
++
++/// A one-line reason to start a train now, or None. It needs `min_stale` stale branches, and the
++/// oldest of them must have waited `min_wait_h` hours. The worst branch is the first most-exposed one.
++pub fn early_due(forecasts: &[Forecast], cfg: &FreshnessCfg) -> Option<String> {
++    let stale: Vec<&Forecast> = forecasts.iter().filter(|f| is_stale(f, cfg)).collect();
++    if stale.is_empty() || (stale.len() as u64) < u64::from(cfg.min_stale) {
++        return None;
++    }
++    let waited = stale
++        .iter()
++        .map(|f| f.age_h.unwrap_or(0.0))
++        .fold(f64::MIN, f64::max);
++    if waited < cfg.min_wait_h {
++        return None;
++    }
++    let mut worst = stale[0];
++    for f in &stale[1..] {
++        if exposure(f) > exposure(worst) {
++            worst = f;
++        }
++    }
++    Some(format!(
++        "{} waiting branches are stale (base moved >= {} commits under them and touched their files; worst {}: {} behind, {} hot files)",
++        stale.len(),
++        cfg.min_behind,
++        worst.unit,
++        worst.behind,
++        worst.overlap.len()
++    ))
++}
++
++/// The freshness gate of one train: the config when it is on, and an early-train reason when the
++/// knob asks for one and enough branches are stale. Off (None, None) when the knob is absent or
++/// disabled, or when there are no candidates. A failing forecast adds a note and gives (None, None).
++pub fn gate(
++    wt: &Path,
++    base: &str,
++    cands: &[Candidate],
++    cfg: Option<&FreshnessCfg>,
++    now: DateTime<Utc>,
++    notes: &mut Vec<String>,
++) -> (Option<FreshnessCfg>, Option<String>) {
++    let Some(cfg) = cfg.filter(|c| c.enabled) else {
++        return (None, None);
++    };
++    if cands.is_empty() {
++        return (None, None);
++    }
++    if !cfg.early_train {
++        return (Some(cfg.clone()), None);
++    }
++    match forecast(wt, base, cands, now) {
++        Ok(fcs) => (Some(cfg.clone()), early_due(&fcs, cfg)),
++        Err(e) => {
++            notes.push(format!("freshness gate ignored: {e:#}"));
++            (None, None)
++        }
++    }
++}
++
++/// The candidates' indices in train order, most exposed first. The identity order when the forecast
++/// fails (a note is added).
++pub fn order_indices(
++    wt: &Path,
++    base: &str,
++    cands: &[Candidate],
++    now: DateTime<Utc>,
++    notes: &mut Vec<String>,
++) -> Vec<usize> {
++    match forecast(wt, base, cands, now) {
++        Ok(fcs) => order(&fcs),
++        Err(e) => {
++            notes.push(format!("freshness order ignored: {e:#}"));
++            (0..cands.len()).collect()
++        }
++    }
++}
+diff -ruN -x target -x .git base/crates/kads-train/src/lib.rs work/crates/kads-train/src/lib.rs
+--- base/crates/kads-train/src/lib.rs	2026-11-17 02:28:05.329686382 +0000
++++ work/crates/kads-train/src/lib.rs	2026-11-17 02:34:41.543001394 +0000
+@@ -2,7 +2,7 @@
+ //!
+ //! Autopilot rules (area 05 §4) are in [`autopilot`]. The merge train (area 05 §1, simplified)
+ //! is in [`train`], the gate runner and regression comparison in [`gate`], and the verdict type
+-//! in [`verdict`]. Port jobs are in [`port`],
++//! in [`verdict`]. The conflict forecast and freshness gate are in [`forecast`]. Port jobs are in [`port`],
+ //! the train doctor in [`doctor`], the CI gate and submission in [`ci`], the CI watch in
+ //! [`ci_watch`], accepted CI repairs in [`ci_repair`], and the local backup with its secret scan in
+ //! [`backup`].
+@@ -13,6 +13,7 @@
+ pub mod ci_repair;
+ pub mod ci_watch;
+ pub mod doctor;
++pub mod forecast;
+ pub mod gate;
+ pub mod handoff;
+ pub mod port;
+diff -ruN -x target -x .git base/crates/kads-train/src/train.rs work/crates/kads-train/src/train.rs
+--- base/crates/kads-train/src/train.rs	2026-11-17 02:28:05.329935072 +0000
++++ work/crates/kads-train/src/train.rs	2026-11-17 02:34:58.604483132 +0000
+@@ -28,6 +28,7 @@
+ use kads_core::records::{AcceptedRow, EventRecord, Unit};
+ use kads_job::checks::{git, sh_contained, Contained, RESOURCE_RC, TIMEOUT_RC};
+ use kads_job::glob::any_match;
++use crate::forecast::{self, Candidate};
+ use crate::handoff;
+ use crate::repair;
+ use kads_store::{EventFilter, RepairRecord, Store};
+@@ -209,11 +210,18 @@
+     if total == 0 && pending.is_empty() {
+         return Ok(TrainVerdict::NotDue { reason: "nothing to merge".into() });
+     }
++    // 3b. Freshness gate (`[train.freshness]`, off when absent): an early train when enough waiting
++    // branches have gone stale. A failing forecast is a note, never a refusal.
++    let fresh_cands: Vec<Candidate> = sel.candidates.iter().map(candidate_of).collect();
++    let (fresh, early) = forecast::gate(&wt, &base, &fresh_cands, repo.train.freshness.as_ref(), o.now, &mut w.notes);
++    if let Some(reason) = &early {
++        w.notes.push(format!("freshness: train due early - {reason}"));
++    }
+     let oldest = sel.candidates.iter().map(|c| c.at).min().unwrap_or(o.now);
+     let age_h = hours(o.now - oldest);
+     let min = repo.train.min_candidates as usize;
+     let max_wait = repo.train.max_wait_h;
+-    if !o.force && pending.is_empty() && total < min && age_h < max_wait {
++    if !o.force && pending.is_empty() && total < min && age_h < max_wait && early.is_none() {
+         return Ok(TrainVerdict::NotDue {
+             reason: format!(
+                 "{total} candidates (< min {min}), oldest {age_h:.1}h (< max_wait_h {max_wait:.1})"
+@@ -238,6 +246,18 @@
+         Some(snap) => sweep::select_candidates(snap, &sel.candidates, max_merges, &GitContainment { repo: PathBuf::from(&repo.repo.path) })?,
+         None => sel.candidates.into_iter().take(max_merges).collect(),
+     };
++    // 5b. Freshness order (`order`, on with the knob): the most exposed candidates merge first.
++    let cands: Vec<AcceptedRow> = if fresh.as_ref().is_some_and(|f| f.order) {
++        let fc: Vec<Candidate> = cands.iter().map(candidate_of).collect();
++        let idx = forecast::order_indices(&wt, &base, &fc, o.now, &mut w.notes);
++        if idx.iter().enumerate().any(|(pos, &i)| pos != i) {
++            w.notes.push("freshness: most exposed branches merge first".into());
++        }
++        let mut slots: Vec<Option<AcceptedRow>> = cands.into_iter().map(Some).collect();
++        idx.into_iter().filter_map(|i| slots[i].take()).collect()
++    } else {
++        cands
++    };
+     let mut plan: Vec<Planned> = Vec::new();
+     let mut conflicts: Vec<(AcceptedRow, Vec<String>)> = Vec::new();
+     for row in cands {
+@@ -1202,13 +1222,28 @@
+                     let age_h = hours(now - oldest);
+                     let min = repo.train.min_candidates as usize;
+                     let max_wait = repo.train.max_wait_h;
+-                    if pending.is_empty() && total < min && age_h < max_wait {
++                    let wt = worktree(repo);
++                    let fresh_cands: Vec<Candidate> = sel.candidates.iter().map(candidate_of).collect();
++                    let mut fresh_notes = Vec::new();
++                    let (fresh, early) =
++                        forecast::gate(&wt, &base, &fresh_cands, repo.train.freshness.as_ref(), now, &mut fresh_notes);
++                    out.extend(fresh_notes);
++                    if pending.is_empty() && total < min && age_h < max_wait && early.is_none() {
+                         out.push(format!(
+                             "due: no, {total} candidates (< min {min}), oldest {age_h:.1}h (< max_wait_h {max_wait:.1}); clears: another candidate lands or the oldest waits max_wait_h"
+                         ));
++                    } else if let Some(reason) = early.as_ref().filter(|_| pending.is_empty() && total < min && age_h < max_wait) {
++                        out.push(format!("due: yes, freshness: {reason}"));
+                     } else {
+                         out.push("due: yes".into());
+                     }
++                    if let Some(fc) = &fresh {
++                        out.push(format!(
++                            "freshness: on (order {}, early train {})",
++                            if fc.order { "on" } else { "off" },
++                            if early.is_some() { "due" } else { "no" }
++                        ));
++                    }
+                 }
+             }
+             Err(e) => out.push(format!("candidates: unknown ({e:#})")),
+@@ -1229,6 +1264,11 @@
+     out.join("\n")
+ }
+ 
++/// A candidate row as the conflict forecast sees it: its unit, branch and the head the train merges.
++fn candidate_of(row: &AcceptedRow) -> Candidate {
++    Candidate { unit: row.unit.clone(), branch: row.branch.clone(), commit: row.head.clone() }
++}
++
+ /// Pending repairs (D-58) for a fix base name, or none when the base does not resolve.
+ fn pending_repairs(store: &Store, repo: &RepoFile, base: &str) -> Vec<RepairRecord> {
+     match repair::resolve_base(&worktree(repo), base) {
+diff -ruN -x target -x .git base/crates/kads-train/tests/conflict_forecast.rs work/crates/kads-train/tests/conflict_forecast.rs
+--- base/crates/kads-train/tests/conflict_forecast.rs	1970-01-01 01:00:00.000000000 +0100
++++ work/crates/kads-train/tests/conflict_forecast.rs	2026-11-17 02:40:45.017444656 +0000
+@@ -0,0 +1,212 @@
++//! Python test_conflict_forecast.py, in Rust: the conflict forecast on real temporary git
++//! repositories (the `git` binary), no merge or checkout. Test names are the Python names.
++
++use chrono::{Duration, Utc};
++use kads_core::config::parse_file;
++use kads_core::config::repo::{FreshnessCfg, RepoFile};
++use kads_train::forecast::{self, Candidate};
++use std::fs;
++use std::path::PathBuf;
++use std::process::Command;
++use tempfile::TempDir;
++
++/// The Python Repo helper: a `base` branch with a.cpp, b.cpp and c.cpp, and branches made from it.
++struct Repo {
++    _dir: TempDir,
++    p: PathBuf,
++}
++
++impl Repo {
++    fn new() -> Repo {
++        let dir = TempDir::new().unwrap();
++        let p = dir.path().join("repo");
++        fs::create_dir(&p).unwrap();
++        let r = Repo { _dir: dir, p };
++        r.g(&["init", "-q", "-b", "base"]);
++        r.g(&["config", "user.email", "t@example.invalid"]);
++        r.g(&["config", "user.name", "T"]);
++        r.commit(
++            "init",
++            &[("a.cpp", "a\n"), ("b.cpp", "b\n"), ("c.cpp", "c\n")],
++        );
++        r
++    }
++
++    fn g(&self, args: &[&str]) -> String {
++        let out = Command::new("git")
++            .arg("-C")
++            .arg(&self.p)
++            .args(args)
++            .output()
++            .unwrap();
++        assert!(
++            out.status.success(),
++            "git {args:?}: {}",
++            String::from_utf8_lossy(&out.stderr)
++        );
++        String::from_utf8_lossy(&out.stdout).trim().to_string()
++    }
++
++    fn commit(&self, msg: &str, files: &[(&str, &str)]) -> String {
++        for (name, text) in files {
++            let f = self.p.join(name);
++            fs::create_dir_all(f.parent().unwrap()).unwrap();
++            fs::write(f, text).unwrap();
++        }
++        self.g(&["add", "-A"]);
++        self.g(&["commit", "-q", "-m", msg]);
++        self.g(&["rev-parse", "HEAD"])
++    }
++
++    fn branch(&self, name: &str, files: &[(&str, &str)]) -> Candidate {
++        self.g(&["switch", "-q", "-c", name, "base"]);
++        let sha = self.commit(name, files);
++        self.g(&["switch", "-q", "base"]);
++        Candidate {
++            unit: name.to_string(),
++            branch: name.to_string(),
++            commit: sha,
++        }
++    }
++}
++
++fn fc(r: &Repo, cands: &[Candidate]) -> Vec<forecast::Forecast> {
++    forecast::forecast(&r.p, "base", cands, Utc::now()).unwrap()
++}
++
++#[test]
++fn test_fresh_branch_has_no_overlap() {
++    let r = Repo::new();
++    let a = r.branch("fix-a", &[("a.cpp", "a1\n")]);
++    let f = fc(&r, &[a]).remove(0);
++    assert_eq!(
++        (f.behind, f.overlap, f.shared_with),
++        (0, Vec::<String>::new(), 0)
++    );
++}
++
++#[test]
++fn test_base_moving_under_a_branch_is_seen_only_for_shared_files() {
++    let r = Repo::new();
++    let a = r.branch("fix-a", &[("a.cpp", "a1\n")]);
++    let b = r.branch("fix-b", &[("b.cpp", "b1\n")]);
++    r.commit("other work", &[("a.cpp", "a2\n")]);
++    r.commit("more", &[("c.cpp", "c2\n")]);
++    let f = fc(&r, &[a, b]);
++    assert_eq!(
++        (f[0].behind, f[0].overlap.clone()),
++        (2, vec!["a.cpp".to_string()])
++    );
++    assert_eq!(
++        (f[1].behind, f[1].overlap.clone()),
++        (2, Vec::<String>::new())
++    );
++}
++
++#[test]
++fn test_files_shared_between_waiting_branches() {
++    let r = Repo::new();
++    let a = r.branch("fix-a", &[("a.cpp", "a1\n")]);
++    let a2 = r.branch("fix-a2", &[("a.cpp", "a9\n"), ("b.cpp", "b9\n")]);
++    let c = r.branch("fix-c", &[("c.cpp", "c1\n")]);
++    let f = fc(&r, &[a, a2, c]);
++    assert_eq!(
++        (f[0].shared_with, f[1].shared_with, f[2].shared_with),
++        (1, 1, 0)
++    );
++}
++
++#[test]
++fn test_generated_registries_are_not_counted() {
++    let r = Repo::new();
++    let a = r.branch(
++        "fix-a",
++        &[("a.cpp", "a1\n"), ("tests/all-sources.txt", "a\n")],
++    );
++    let b = r.branch(
++        "fix-b",
++        &[("b.cpp", "b1\n"), ("tests/all-sources.txt", "b\n")],
++    );
++    r.commit("regen", &[("tests/all-sources.txt", "z\n")]);
++    let f = fc(&r, &[a, b]);
++    assert_eq!(
++        (f[0].overlap.clone(), f[0].shared_with, f[1].shared_with),
++        (Vec::<String>::new(), 0, 0)
++    );
++}
++
++#[test]
++fn test_order_puts_exposed_first_and_is_stable() {
++    let r = Repo::new();
++    let mut all: Vec<Candidate> = (0..3)
++        .map(|i| r.branch(&format!("f{i}"), &[(&format!("n{i}.cpp"), "x\n")]))
++        .collect();
++    all.push(r.branch("hot", &[("a.cpp", "hot\n")]));
++    r.commit("base moves", &[("a.cpp", "moved\n")]);
++    let fcs = fc(&r, &all);
++    let labels: Vec<&str> = forecast::order(&fcs)
++        .iter()
++        .map(|&i| all[i].unit.as_str())
++        .collect();
++    assert_eq!(labels, ["hot", "f0", "f1", "f2"]);
++}
++
++#[test]
++fn test_early_due_needs_enough_stale_and_old_enough() {
++    let r = Repo::new();
++    let cands: Vec<Candidate> = (0..3)
++        .map(|i| r.branch(&format!("s{i}"), &[("a.cpp", &format!("v{i}\n"))]))
++        .collect();
++    for i in 0..4 {
++        r.commit(&format!("move {i}"), &[("a.cpp", &format!("m{i}\n"))]);
++    }
++    let cfg = FreshnessCfg {
++        enabled: true,
++        min_stale: 3,
++        min_behind: 4,
++        min_wait_h: 1.0,
++        ..FreshnessCfg::default()
++    };
++    let old = Utc::now() + Duration::hours(5); // pretend it is five hours later
++    let fcs = forecast::forecast(&r.p, "base", &cands, old).unwrap();
++    assert!(forecast::early_due(&fcs, &cfg)
++        .unwrap()
++        .contains("3 waiting branches are stale"));
++    assert!(forecast::early_due(
++        &fcs,
++        &FreshnessCfg {
++            min_stale: 4,
++            ..cfg.clone()
++        }
++    )
++    .is_none());
++    assert!(forecast::early_due(
++        &fcs,
++        &FreshnessCfg {
++            min_behind: 5,
++            ..cfg.clone()
++        }
++    )
++    .is_none());
++    let young = forecast::forecast(&r.p, "base", &cands, Utc::now()).unwrap();
++    assert!(forecast::early_due(&young, &cfg).is_none(), "too young");
++}
++
++#[test]
++fn test_knob_absent_means_off() {
++    let repo = "[repo]\nname = \"zene\"\npath = \"/tmp/zene\"\n";
++    let absent: RepoFile =
++        parse_file("repo.toml", &format!("{repo}[train]\nmin_candidates = 3\n")).unwrap();
++    assert!(absent.train.freshness.is_none());
++    let table_without_enabled: RepoFile = parse_file(
++        "repo.toml",
++        &format!("{repo}[train.freshness]\nmin_stale = 2\n"),
++    )
++    .unwrap();
++    let cfg = table_without_enabled.train.freshness.unwrap();
++    assert!(
++        !cfg.enabled,
++        "a table without enabled is off, as the Python file without enabled is"
++    );
++    assert!(!FreshnessCfg::default().enabled);
++}
+diff -ruN -x target -x .git base/crates/kads-train/tests/merge_train_freshness.rs work/crates/kads-train/tests/merge_train_freshness.rs
+--- base/crates/kads-train/tests/merge_train_freshness.rs	1970-01-01 01:00:00.000000000 +0100
++++ work/crates/kads-train/tests/merge_train_freshness.rs	2026-11-17 02:40:45.018444659 +0000
+@@ -0,0 +1,157 @@
++//! Python test_merge_train_freshness.py, in Rust: the train's freshness gate hooks on a real
++//! temporary git repository. Off without the knob, and a failing forecast never stops the train.
++
++use chrono::{Duration, Utc};
++use kads_core::config::repo::FreshnessCfg;
++use kads_train::forecast::{self, Candidate};
++use std::fs;
++use std::path::PathBuf;
++use std::process::Command;
++use tempfile::TempDir;
++
++/// The same small repository helper as conflict_forecast.rs: `base` with a.cpp, b.cpp and c.cpp.
++struct Repo {
++    _dir: TempDir,
++    p: PathBuf,
++}
++
++impl Repo {
++    fn new() -> Repo {
++        let dir = TempDir::new().unwrap();
++        let p = dir.path().join("repo");
++        fs::create_dir(&p).unwrap();
++        let r = Repo { _dir: dir, p };
++        r.g(&["init", "-q", "-b", "base"]);
++        r.g(&["config", "user.email", "t@example.invalid"]);
++        r.g(&["config", "user.name", "T"]);
++        r.commit(
++            "init",
++            &[("a.cpp", "a\n"), ("b.cpp", "b\n"), ("c.cpp", "c\n")],
++        );
++        r
++    }
++
++    fn g(&self, args: &[&str]) -> String {
++        let out = Command::new("git")
++            .arg("-C")
++            .arg(&self.p)
++            .args(args)
++            .output()
++            .unwrap();
++        assert!(
++            out.status.success(),
++            "git {args:?}: {}",
++            String::from_utf8_lossy(&out.stderr)
++        );
++        String::from_utf8_lossy(&out.stdout).trim().to_string()
++    }
++
++    fn commit(&self, msg: &str, files: &[(&str, &str)]) -> String {
++        for (name, text) in files {
++            let f = self.p.join(name);
++            fs::create_dir_all(f.parent().unwrap()).unwrap();
++            fs::write(f, text).unwrap();
++        }
++        self.g(&["add", "-A"]);
++        self.g(&["commit", "-q", "-m", msg]);
++        self.g(&["rev-parse", "HEAD"])
++    }
++
++    fn branch(&self, name: &str, files: &[(&str, &str)]) -> Candidate {
++        self.g(&["switch", "-q", "-c", name, "base"]);
++        let sha = self.commit(name, files);
++        self.g(&["switch", "-q", "base"]);
++        Candidate {
++            unit: name.to_string(),
++            branch: name.to_string(),
++            commit: sha,
++        }
++    }
++}
++
++#[test]
++fn test_off_without_knob() {
++    let r = Repo::new();
++    let cands = [
++        r.branch("a", &[("a.cpp", "1\n")]),
++        r.branch("b", &[("b.cpp", "1\n")]),
++    ];
++    let mut notes = Vec::new();
++    let now = Utc::now();
++    assert_eq!(
++        forecast::gate(&r.p, "base", &cands, None, now, &mut notes),
++        (None, None)
++    );
++    let disabled = FreshnessCfg::default();
++    assert_eq!(
++        forecast::gate(&r.p, "base", &cands, Some(&disabled), now, &mut notes),
++        (None, None)
++    );
++    assert!(notes.is_empty());
++}
++
++#[test]
++fn test_gate_returns_reason_and_order_when_enabled() {
++    let r = Repo::new();
++    // a is exposed on one file the base moved; b on two. Both are 50 commits behind the base.
++    let a = r.branch("a", &[("a.cpp", "a1\n")]);
++    let b = r.branch("b", &[("b.cpp", "b1\n"), ("c.cpp", "b1\n")]);
++    r.commit("base moves a", &[("a.cpp", "moved\n")]);
++    r.commit(
++        "base moves b and c",
++        &[("b.cpp", "moved\n"), ("c.cpp", "moved\n")],
++    );
++    for i in 0..48 {
++        r.commit(&format!("base {i}"), &[("d.cpp", &format!("{i}\n"))]);
++    }
++    let cands = vec![a, b];
++    let later = Utc::now() + Duration::hours(9); // the candidates have waited nine hours
++    let enabled = FreshnessCfg {
++        enabled: true,
++        ..FreshnessCfg::default()
++    };
++    let mut notes = Vec::new();
++
++    let (cfg, reason) = forecast::gate(&r.p, "base", &cands, Some(&enabled), later, &mut notes);
++    assert!(cfg.unwrap().enabled);
++    assert!(reason.is_none(), "only 2 stale; the default min_stale is 5");
++
++    let two = FreshnessCfg {
++        min_stale: 2,
++        ..enabled.clone()
++    };
++    let (_, reason) = forecast::gate(&r.p, "base", &cands, Some(&two), later, &mut notes);
++    assert!(reason.unwrap().contains("2 waiting branches are stale"));
++
++    let idx = forecast::order_indices(&r.p, "base", &cands, later, &mut notes);
++    let labels: Vec<&str> = idx.iter().map(|&i| cands[i].unit.as_str()).collect();
++    assert_eq!(labels, ["b", "a"]);
++    assert!(notes.is_empty());
++}
++
++#[test]
++fn test_a_failing_forecast_never_stops_the_train() {
++    let r = Repo::new();
++    let cands = [r.branch("a", &[("a.cpp", "1\n")])];
++    let missing = r.p.join("gone"); // not a directory: git cannot run there
++    let enabled = FreshnessCfg {
++        enabled: true,
++        ..FreshnessCfg::default()
++    };
++    let now = Utc::now();
++    let mut notes = Vec::new();
++    assert_eq!(
++        forecast::gate(&missing, "base", &cands, Some(&enabled), now, &mut notes),
++        (None, None)
++    );
++    assert!(notes
++        .iter()
++        .any(|n| n.starts_with("freshness gate ignored")));
++    assert_eq!(
++        forecast::order_indices(&missing, "base", &cands, now, &mut notes),
++        vec![0]
++    );
++    assert!(notes
++        .iter()
++        .any(|n| n.starts_with("freshness order ignored")));
++}
+diff -ruN -x target -x .git base/crates/kads-train/tests/train.rs work/crates/kads-train/tests/train.rs
+--- base/crates/kads-train/tests/train.rs	2026-11-17 02:05:29.373655434 +0000
++++ work/crates/kads-train/tests/train.rs	2026-11-17 02:37:42.492721538 +0000
+@@ -2,7 +2,7 @@
+ //! `fix` (created from `main`), and feature branches from `main`, then runs the real train.
+ 
+ use chrono::{DateTime, Duration, Utc};
+-use kads_core::config::repo::{GateCfg, RepoFile, RepoSection};
++use kads_core::config::repo::{FreshnessCfg, GateCfg, RepoFile, RepoSection};
+ use kads_core::model::{UnitKind, UnitStatus, Verdict};
+ use kads_core::records::{AcceptedRow, Unit};
+ use kads_store::Store;
+@@ -504,3 +504,42 @@
+     }
+     assert_eq!(kv(&store, "fix_base"), None, "the fix base did not move");
+ }
++
++// Freshness (`[train.freshness]`): two waiting branches are fewer than min_candidates, and the fix base
++// has moved under both (the same content, so the dry run merges them cleanly). Only the knob makes a
++// train due early; without it the run is NotDue, as before.
++#[test]
++fn freshness_early_train_is_due_only_with_the_knob() {
++    let f = fixture();
++    let mut repo = repo_cfg(&f);
++    repo.train.min_candidates = 3;
++    let a = feature(&f.repo_dir, "feat-a", &[("a.txt", "a\n")]);
++    let b = feature(&f.repo_dir, "feat-b", &[("b.txt", "b\n")]);
++    write(&f.repo_dir, "a.txt", "a\n");
++    write(&f.repo_dir, "b.txt", "b\n");
++    commit(&f.repo_dir, "base moves under both");
++    let accepted = Utc::now();
++    let later = accepted + Duration::hours(4); // the candidates have waited four hours
++    let mut store = Store::open_in_memory().unwrap();
++    accept(&store, "u-a", "feat-a", &a, accepted);
++    accept(&store, "u-b", "feat-b", &b, accepted);
++
++    match run(&repo, &mut store, later, false, true) {
++        TrainVerdict::NotDue { reason } => assert!(reason.contains("2 candidates (< min 3)"), "reason: {reason}"),
++        other => panic!("expected NotDue without the knob, got {other:?}"),
++    }
++    let policy = kads_core::config::policy::PolicyFile::default();
++    let why = kads_train::why_train(&store, &repo, &policy, &|_| false, later);
++    assert!(why.contains("due: no, 2 candidates (< min 3)"), "why: {why}");
++    assert!(!why.contains("freshness:"), "no freshness line without the knob: {why}");
++
++    repo.train.freshness = Some(FreshnessCfg { enabled: true, min_stale: 2, min_behind: 1, ..FreshnessCfg::default() });
++    match run(&repo, &mut store, later, false, true) {
++        TrainVerdict::Postponed { reason, .. } => assert_eq!(reason, "dry run: would merge 2, conflicts 0"),
++        other => panic!("expected the early train to reach the dry run, got {other:?}"),
++    }
++    let why = kads_train::why_train(&store, &repo, &policy, &|_| false, later);
++    assert!(why.contains("due: yes, freshness: 2 waiting branches are stale"), "why: {why}");
++    assert!(why.contains("freshness: on (order on, early train due)"), "why: {why}");
++    assert_eq!(kv(&store, "fix_base"), None, "a dry run moves nothing");
++}
+diff -ruN -x target -x .git base/LANE-NOTES.md work/LANE-NOTES.md
+--- base/LANE-NOTES.md	1970-01-01 01:00:00.000000000 +0100
++++ work/LANE-NOTES.md	2026-11-17 02:41:06.697507032 +0000
+@@ -0,0 +1,41 @@
++# LANE-NOTES: g1-freshness (builder, 2026-11-17)
++
++## Decision entry (for DECISIONS.md, not edited here)
++
++| D-67 | Conflict forecast and freshness gate, ported from `qwen/conflict_forecast.py` (`[train.freshness]`, kads-train `forecast.rs`). Read-only git per waiting candidate: commits the fix base moved past its merge base (`behind`), files both that movement and the candidate changed (`overlap`), files shared with other waiting candidates (`shared_with`), and age from the commit time. Off when the table is absent or `enabled` is false (absent = no behaviour change). `early_train`: a train is due before `min_candidates`/`max_wait_h` when `min_stale` branches are stale (`behind >= min_behind`, `overlap >= min_overlap_files`) and the oldest waited `min_wait_h`; `order`: candidates after the `max_merges` cut merge most exposed first (stable). A failing forecast is a note, never a refusal. `kads why --train` shows `due: yes, freshness: <reason>` and a `freshness: on (...)` line only when enabled. Freshen (kads-job `attempt()`): with the knob on, a branch one of whose accepted heads is already in the fix base is not freshened again (the Python skip). The skip is gated on the same knob, so absent config is unchanged; PY skips always, and the owner decision on that is still open (TEST-PORT). | Port of the PY freshness gate (research/code-factories, 2026-10-25) with the absent-knob-is-off rule; the PY knob file `qwen/FRESHNESS-GATE.json` is absent, so the zene instance sets no `[train.freshness]`. | builder |
++
++## Files changed (relative to base/)
++
++- crates/kads-core/src/config/repo.rs: `TrainCfg.freshness: Option<FreshnessCfg>` (serde default None), new `FreshnessCfg` (deny_unknown_fields, default: enabled false, order true, early_train true, min_stale 5, min_behind 30, min_overlap_files 1, min_wait_h 3.0).
++- crates/kads-train/src/forecast.rs (new): Candidate, Forecast, forecast(), exposure, is_stale, order(), early_due(), gate(), order_indices(). Generated-file pattern is the Python GENERATED regex, unchanged.
++- crates/kads-train/src/lib.rs: `pub mod forecast;`.
++- crates/kads-train/src/train.rs: run_locked step 3b (gate and early-due in the due rule), step 5b (order after the max_merges cut), why_train due line and freshness line, `candidate_of` helper.
++- crates/kads-job/src/run.rs: `freshness_skip_on`, `merged_by_train`; `attempt()` freshen condition.
++- CONFIG.md: rows for `[train.freshness]` and its keys, and the freshen note.
++- spec/TEST-PORT.md: table and list rows only (see below). No count or summary line changed.
++- LANE-NOTES.md (new).
++- Tests: crates/kads-train/tests/conflict_forecast.rs (new), crates/kads-train/tests/merge_train_freshness.rs (new), crates/kads-train/tests/train.rs (one test appended, existing tests untouched), crates/kads-job/tests/run_fix.rs (two tests appended).
++- NOT changed: instances/zene/repo.toml (PY knob file absent), spec/DECISIONS.md, spec/parity/*, spec/TRACEABILITY.md, examples/.
++
++## Tests added (13)
++
++kads-train/tests/conflict_forecast.rs (7, Python names): test_fresh_branch_has_no_overlap, test_base_moving_under_a_branch_is_seen_only_for_shared_files, test_files_shared_between_waiting_branches, test_generated_registries_are_not_counted, test_order_puts_exposed_first_and_is_stable, test_early_due_needs_enough_stale_and_old_enough, test_knob_absent_means_off.
++kads-train/tests/merge_train_freshness.rs (3, Python names): test_off_without_knob, test_gate_returns_reason_and_order_when_enabled, test_a_failing_forecast_never_stops_the_train. The third was not in the packet list; it is in TEST-PORT as PORT, so it is included.
++kads-train/tests/train.rs (1, new name): freshness_early_train_is_due_only_with_the_knob. Wiring check: NotDue without the knob, the dry run reached with it, and the why_train lines.
++kads-job/tests/run_fix.rs (2, new names): py_freshen_previously_merged_skipped (knob on), py_freshen_previously_merged_needs_the_knob (knob absent: base merged as before).
++
++## TEST-PORT deltas (rows only; summary lines are NOT updated, so they are now stale)
++
++- Conflict forecast (qwen/test_conflict_forecast.py): 7 GAP -> 7 COVERED. Section counts in the checklist ("0/0/0/0/7") and the "GAP (7)" bullet are now stale.
++- Merge train freshness (qwen/test_merge_train_freshness.py): 2 GAP -> COVERED, 1 PORT -> COVERED. Checklist bullet "Merge train" (GAP 12, PORT 4 for the whole merge-train group) and the per-file count "3: 0/1/0/0/2" are now stale: the file is 3 COVERED.
++- Freshen (qwen/test_freshen.py): 1 GAP -> COVERED ("previously merged branch skipped"). Checklist bullet "GAP: 1 check" is now stale. The COVERED row carries the caveat that the skip is knob-gated.
++
++## Assumptions and open points
++
++- Freshen skip is knob-gated (`[train.freshness].enabled`). The live PY freshen() skips always, and TEST-PORT lists the skip as an open owner decision. If the owner says "always", drop the `freshness_skip_on` condition in kads-job/src/run.rs and update the two tests.
++- `test_knob_absent_means_off` maps the PY file-absent rule onto a TOML table: absent table, or a table without `enabled`, is off. Marked COVERED as the analogue; it is not the same input kind.
++- Forecast git calls: about five git processes per candidate per run (merge-base, rev-list, two diffs, show), run in the train worktree. PY does the same. Not measured on a real backlog.
++- The GENERATED pattern is the Python list, hard-coded. It is not read from `train.generated_files`, which for zene names other files.
++- Early-due uses commit age for `min_wait_h` (PY does the same); `accepted.at` is not used.
++- A forecast on an unreadable repo is an error here; the Python code silently treated failed git calls as empty. The tests use a missing directory, not a mock.
++- Not verified: an end-to-end train on the real zene repo (no run against the product worktree); `kads why --train` on the real instance (it reads the product worktree). The early-train path is verified only in dry-run mode.
+diff -ruN -x target -x .git base/spec/TEST-PORT.md work/spec/TEST-PORT.md
+--- base/spec/TEST-PORT.md	2026-11-17 02:24:08.112951947 +0000
++++ work/spec/TEST-PORT.md	2026-11-17 02:40:30.487891470 +0000
+@@ -250,13 +250,13 @@
+ 
+ | Python test | Behaviour | Class | Rust test / reason |
+ |---|---|---|---|
+-| test_fresh_branch_has_no_overlap | A fresh branch reports behind 0, no overlap, shared 0 | GAP | Missing: per-branch behind, overlap and shared_with. grep: behind, overlap, shared_with, forecast, freshness in kads-train/src, kads-job/src, kads-cli/src (only the merge-tree dry run in kads-train/src/train.rs:200-235) |
+-| test_base_moving_under_a_branch_is_seen_only_for_shared_files | Base moves: only branches touching the moved files show overlap | GAP | Same as above. Closest: dry-run conflict per candidate (kads-train/tests/train.rs::merge_conflict_puts_second_unit_port_pending) |
+-| test_files_shared_between_waiting_branches | Files touched by two waiting branches are counted | GAP | Same; no cross-branch file sharing count |
+-| test_generated_registries_are_not_counted | Generated registries (all-sources.txt) are ignored in overlap | GAP | Same. KADS only uses `train.generated_files` for the -X ours merge (kads-train/tests/train.rs::generated_only_conflict_merges_with_ours) |
+-| test_order_puts_exposed_first_and_is_stable | Exposed branches are merged first, order stable | GAP | Train order is first_file then oldest (kads-train/src/train.rs select); no exposure ordering. grep: order, exposed |
+-| test_early_due_needs_enough_stale_and_old_enough | Early train when enough stale branches and old enough | GAP | Due logic is min_candidates or max_wait_h only (kads-train/src/train.rs:185-195). grep: early_due, min_stale, min_behind, min_wait_h |
+-| test_knob_absent_means_off | No knob file means the gate is off | GAP | No gate to turn off. Also see area 05 item 12 (gate exists but off in the live Python) |
++| test_fresh_branch_has_no_overlap | A fresh branch reports behind 0, no overlap, shared 0 | COVERED | kads-train/tests/conflict_forecast.rs::test_fresh_branch_has_no_overlap (kads-train/src/forecast.rs forecast()) |
++| test_base_moving_under_a_branch_is_seen_only_for_shared_files | Base moves: only branches touching the moved files show overlap | COVERED | kads-train/tests/conflict_forecast.rs::test_base_moving_under_a_branch_is_seen_only_for_shared_files |
++| test_files_shared_between_waiting_branches | Files touched by two waiting branches are counted | COVERED | kads-train/tests/conflict_forecast.rs::test_files_shared_between_waiting_branches |
++| test_generated_registries_are_not_counted | Generated registries (all-sources.txt) are ignored in overlap | COVERED | kads-train/tests/conflict_forecast.rs::test_generated_registries_are_not_counted (forecast.rs GENERATED, the Python pattern unchanged) |
++| test_order_puts_exposed_first_and_is_stable | Exposed branches are merged first, order stable | COVERED | kads-train/tests/conflict_forecast.rs::test_order_puts_exposed_first_and_is_stable (forecast::order returns indices; the train permutes its rows, kads-train/src/train.rs step 5b) |
++| test_early_due_needs_enough_stale_and_old_enough | Early train when enough stale branches and old enough | COVERED | kads-train/tests/conflict_forecast.rs::test_early_due_needs_enough_stale_and_old_enough; the wiring is kads-train/tests/train.rs::freshness_early_train_is_due_only_with_the_knob |
++| test_knob_absent_means_off | No knob means the gate is off | COVERED | kads-train/tests/conflict_forecast.rs::test_knob_absent_means_off (analogue: the knob is a [train.freshness] table; absent or without enabled is off) |
+ 
+ ## qwen/test_followup_sweep.py
+ Priority area: other:followup-sweep
+@@ -282,7 +282,7 @@
+ |---|---|---|---|
+ | clean merge OK | Reused branch gets the base merged in, no freshen note | COVERED | kads-job/tests/run_fix.rs::py_freshen_clean_merge_ok (kads-job/src/run.rs attempt(), git merge --no-edit) |
+ | conflict left for session OK | On conflict the merge is aborted, HEAD unchanged, tree clean, a note names the file | COVERED | kads-job/tests/run_fix.rs::py_freshen_conflict_left_for_session_ok. The merge is aborted and the session is told in its brief; the note does not name the file and no freshen.txt is written (wording differs by design) |
+-| previously merged branch skipped | A branch the train already merged is not freshened again | GAP | KADS merges the base unconditionally. Left GAP 2026-11-17: a skip needs a rule for a branch a train has already merged (the store has accepted rows, but the design states no skip rule); owner decision on whether a train-merged branch may still take the base. grep: freshen, FRESHEN-OFF |
++| previously merged branch skipped | A branch the train already merged is not freshened again | COVERED | kads-job/tests/run_fix.rs::py_freshen_previously_merged_skipped (with `[train.freshness]` enabled) and py_freshen_previously_merged_needs_the_knob (absent: merged as before). Caveat: Python skips always; KADS skips only with the knob, pending the owner decision (the skip rule is the one the live PY freshen() uses) |
+ | integration items skipped | Integration units are not freshened | COVERED | kads-job/tests/run_fix.rs::py_freshen_integration_items_skipped. Fixed 2026-11-17: attempt() in kads-job/src/run.rs does not merge the fix base into a UnitKind::Integration unit |
+ 
+ ## qwen/test_lane_groups.py
+@@ -333,9 +333,9 @@
+ 
+ | Python test | Behaviour | Class | Rust test / reason |
+ |---|---|---|---|
+-| test_off_without_knob | No knob file: gate returns (None, None) | GAP | Missing: freshness_gate and its knob. grep: freshness, FRESHNESS-GATE, freshness_gate in crates/*/src (none) |
+-| test_gate_returns_reason_and_order_when_enabled | Enabled gate returns the "N waiting branches are stale" reason and a freshness order | GAP | Same; train order is first_file then age (kads-train/src/train.rs select) |
+-| test_a_failing_forecast_never_stops_the_train | A forecast error leaves the train going with the original order | PORT | kads-train/src/train.rs:223 (`Tree::Error` becomes a note "dry run skipped" and the loop continues). Propose `kads-train/tests/train.rs::a_failing_dry_run_skips_that_candidate_and_never_stops_the_train` |
++| test_off_without_knob | No knob file: gate returns (None, None) | COVERED | kads-train/tests/merge_train_freshness.rs::test_off_without_knob (forecast::gate with no or a disabled [train.freshness]) |
++| test_gate_returns_reason_and_order_when_enabled | Enabled gate returns the "N waiting branches are stale" reason and a freshness order | COVERED | kads-train/tests/merge_train_freshness.rs::test_gate_returns_reason_and_order_when_enabled (real repository; the Python mocks are replaced by a 50-commit base movement and an explicit `now`) |
++| test_a_failing_forecast_never_stops_the_train | A forecast error leaves the train going with the original order | COVERED | kads-train/tests/merge_train_freshness.rs::test_a_failing_forecast_never_stops_the_train (an unreadable repo path makes the forecast fail; the gate gives (None, None) and the order stays) |
+ 
+ ## qwen/test_merge_train_repairs_due.py
+ Priority area: train-watch/handoff/repairs/versions/backup
+@@ -442,7 +442,7 @@
+ - [GAP] test_followup_sweep.py::test_run_is_one_pinned_pass_then_stop_and_triage -> missing: pinned one-pass sweep runner ; grep: sweep, --passes
+ - [COVERED] test_freshen.py::clean merge OK -> kads-job/tests/run_fix.rs::py_freshen_clean_merge_ok
+ - [COVERED] test_freshen.py::conflict left for session OK -> kads-job/tests/run_fix.rs::py_freshen_conflict_left_for_session_ok
+-- [GAP] test_freshen.py::previously merged branch skipped -> missing: skip when a train already merged the branch ; grep: freshen, FRESHEN-OFF
++- [COVERED] test_freshen.py::previously merged branch skipped -> kads-job/tests/run_fix.rs::py_freshen_previously_merged_skipped (knob on; the skip is part of [train.freshness], knob absent is py_freshen_previously_merged_needs_the_knob) 
+ - [COVERED] test_freshen.py::integration items skipped -> kads-job/tests/run_fix.rs::py_freshen_integration_items_skipped (fixed 2026-11-17)
+ - [COVERED] test_lane_groups.py::test_peers_exclude_each_other_but_other_groups_can_run -> kads-dispatch/tests/engine.rs::py_test_peers_exclude_each_other_but_other_groups_can_run
+ - [COVERED] test_lane_groups.py::test_review_retains_group_and_legacy_multiple_holders_drain -> kads-dispatch/tests/engine.rs::py_test_review_retains_group_and_legacy_multiple_holders_drain (fixed 2026-11-17)
+@@ -455,9 +455,9 @@
+ - [GAP] test_luna_pace.py::test_deepseek_available -> missing: DeepSeek availability input ; grep: opendesign, deepseek_available, opencode_rested
+ - [GAP] test_luna_pace.py::test_cap_lowers_but_never_raises_and_ignores_stale -> missing: pace-driven cap with stale handling and QA-unpaced ; grep: cap, LUNA-QA-UNPACED, qa_max
+ - [COVERED] test_luna_urgent.py::test_ignores_ordinary_bugs_and_features -> kads-dispatch/tests/engine.rs::py_test_ignores_ordinary_bugs_and_features
+-- [GAP] test_merge_train_freshness.py::test_off_without_knob -> missing: freshness_gate and knob ; grep: freshness_gate, FRESHNESS-GATE
+-- [GAP] test_merge_train_freshness.py::test_gate_returns_reason_and_order_when_enabled -> missing: stale-branch reason and freshness order ; grep: freshness, min_stale
+-- [PORT] test_merge_train_freshness.py::test_a_failing_forecast_never_stops_the_train -> kads-train/train -> proposed kads-train/tests/train.rs::a_failing_dry_run_skips_that_candidate_and_never_stops_the_train
++- [COVERED] test_merge_train_freshness.py::test_off_without_knob -> kads-train/tests/merge_train_freshness.rs::test_off_without_knob
++- [COVERED] test_merge_train_freshness.py::test_gate_returns_reason_and_order_when_enabled -> kads-train/tests/merge_train_freshness.rs::test_gate_returns_reason_and_order_when_enabled
++- [COVERED] test_merge_train_freshness.py::test_a_failing_forecast_never_stops_the_train -> kads-train/tests/merge_train_freshness.rs::test_a_failing_forecast_never_stops_the_train (an unreadable repo path, not a mocked error)
+ - [COVERED] test_merge_train_repairs_due.py::test_pending_current_base_repair_starts_without_candidates -> kads-train/tests/repairs_due.rs::pending_current_base_repair_starts_without_candidates
+ - [COVERED] test_merge_train_repairs_due.py::test_pending_repair_does_not_wait_for_ordinary_batch_threshold -> kads-train/tests/repairs_due.rs::pending_repair_does_not_wait_for_ordinary_batch_threshold
+ - [COVERED] test_merge_train_repairs_due.py::test_stale_and_completed_repairs_do_not_trigger_empty_train -> kads-train/tests/repairs_due.rs::stale_and_completed_repairs_do_not_trigger_empty_train

@@ -1,0 +1,21 @@
+{
+  "id": "3449",
+  "status": "blocked-build",
+  "events": [
+    {
+      "key": "1f6b6d0a4c1d403fba37dfdb58b7770e",
+      "kind": "infrastructure",
+      "at": "2026-11-05T07:04:04",
+      "reason": "Preparation failed before a model session: git rev-parse --verify 050/m0-train-24 in /home/kruzzzzy/Documents/AI_KOS_PROJECT/projects/zene-studio-program/zene-bunny-core: fatal: cannot change to '/home/kruzzzzy/Documents/AI_KOS_PROJECT/projects/zene-studio-program/zene-bunny-core': No such file or directory"
+    }
+  ],
+  "checkpoints": [],
+  "aliases": [
+    "3449"
+  ],
+  "title": "Rubber Band accepts invalid playback rates",
+  "updated_at": "2026-11-05T07:04:04",
+  "reason": "Preparation failed before a model session: git rev-parse --verify 050/m0-train-24 in /home/kruzzzzy/Documents/AI_KOS_PROJECT/projects/zene-studio-program/zene-bunny-core: fatal: cannot change to '/home/kruzzzzy/Documents/AI_KOS_PROJECT/projects/zene-studio-program/zene-bunny-core': No such file or directory",
+  "blocked_stamp": "4316dc50fd9fb075837abee039ef87457cf05820d21dbae06c70aab544e6a240",
+  "blocked_tree": "/home/kruzzzzy/Documents/AI_KOS_PROJECT/projects/zene-studio-program/zene-bunny-core"
+}

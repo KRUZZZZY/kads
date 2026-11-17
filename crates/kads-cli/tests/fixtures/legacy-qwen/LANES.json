@@ -1,0 +1,250 @@
+{
+  "_note": "Claude feature lanes of the fix loop (owner 2026-10-19). Read live by qwenfix.py; edit by hand or with lanes.py. Each lane runs one unit at a time and stays busy while that unit is in review or rework. Tiers 'bug' / 'bug-hard' (2026-10-19): bugs escalated past the OpenCode fixers (BUG-ESCALATIONS.json levels 2 and 3). max_concurrent (2026-10-19 owner: 'go back to only one claude lane'): at most this many lanes open at once. 2026-10-19 ~14:30 owner: 'stop the claude lanes, this account is just being used to supervise' - all lanes disabled until the owner says. 2026-10-19 ~17:15 owner: 'allow singular claude lanes' - both lanes enabled, max_concurrent 1 (one Claude unit open at a time). 2026-10-19 ~21:45 owner: 'Dont start a claude lane, disable that for now, swapped account' - all lanes disabled. 2026-10-20 ~01:15 owner: 'do the haiku thing, but only with bugs, and stop the sonnet feature lane temporarily' - haiku-bugs lane (untouched bugs, BUG-RANK pct <= 0.5, reworks return to it); sonnet-1 off; opus-1 left off while the owner decides (with max_concurrent 1 its held Q050-183 would block the Haiku lane). 2026-10-20 ~17:45 owner: 'get a sonnet lane working on features again, or 2' - sonnet-1 enabled, sonnet-2 added (same tiers), max_concurrent 1 -> 3 so the Haiku bug lane does not block them; opus-1 stays off. sonnet-2 tiers -> ['sonnet'] (features only); sonnet-1 keeps 'bug' for the 12 bugs escalated to level 2, which lanes take first. 2026-10-21 01:00 (scheduled, owner 2026-10-20): all Claude lanes disabled after the weekly reset. 2026-10-21 09:03 owner 'You can resume claude sessions': sonnet-1, sonnet-2 and haiku-bugs enabled again (opus-1 stays off). 2026-10-21 09:13 owner 'only 1 sonnet lane after one of these are done': both Sonnet lanes drain (tiers ['drain']: finish their held unit, take nothing new); sonnet-handoff.py (timer zene-sonnet-handoff, every 3 min) disables whichever finishes first and restores the other's tiers. 2026-10-21 09:48 sonnet-handoff: sonnet-2 finished its unit and is disabled; sonnet-1 continues as the one Sonnet lane (tiers ['sonnet', 'bug']). 2026-10-22 00:02 owner 'stop the bug fix lanes for claude, just do feature lanes': haiku-bugs disabled; sonnet-1 tiers ['sonnet'] (no 'bug' escalations). Level-2/3 bug escalations now wait for a Claude lane. 2026-10-24 owner: replace Sonnet 5.5 high with Opus 5.5 medium in all cases. Existing lane names and tier assignments remain stable; both former Sonnet lanes now select Opus medium. 2026-10-25 ~22:55 owner 'get feature lane going': sonnet-2 (Opus medium, tier sonnet) enabled again so a lane keeps building while sonnet-1 holds a unit in review; opus-1 (tier opus) stays off. 2026-10-26 owner 'get some small bug lanes going with haiku too if a feature lane is going': haiku-bugs enabled and haiku-bugs-2 added (same easy-half bug queue), max_concurrent 3 -> 4 so the two Opus feature lanes keep running. 2026-10-27 owner 'Raise all those as urgent bugs, figure them out and get fixers on them': urgent-1 and urgent-2 (Opus 5.5 high, tier bug-urgent only) take the five plug-in stress-run bugs stress-1..5 (rework jobs with claude_tier bug-urgent and the orchestrator's investigation notes); max_concurrent 4 -> 6 so they run beside the feature and Haiku lanes. Remove both lanes once the five are accepted. 2026-10-29 owner 'Re-enable everything that you can, get the train going, luna reviews, haiku fixes, deepseek fixes, opus features, the whole shabang': opus-1 (tier opus, bug-hard) enabled; max_concurrent 6 -> 7 so it runs beside the two Opus feature lanes, two Haiku bug lanes and two urgent lanes. 2026-10-29 ~15:20 owner 'it should just be 1 haiku lanes and 2 opus feature lanes': only sonnet-1, sonnet-2 (Opus 5.5 medium, features) and haiku-bugs on; opus-1, urgent-1, urgent-2 and haiku-bugs-2 off (held units finish); max_concurrent 7 -> 3. 2026-10-29 owner 'you can turn haiku 2 on as well': haiku-bugs-2 on; max_concurrent 3 -> 4. 2026-10-29 owner 'Stop all claude lanes, it should be impossible for usage to all go in 20 mins': every lane disabled, max_concurrent 0, until the owner says otherwise. 2026-10-30 owner 'make this a feature, re-enable 1 feature worker, lets get all the features in': sonnet-2 (Opus 5.5 medium, features) on, max_concurrent 0 -> 1; Q050-504 (composer view) first in CLAUDE-FIRST.txt. The 40% five-hour brake in usage_monitor.py stays. 2026-10-30 owner 'disable all bug fixers and focus all of our work on feature lanes ... 4 deepseek feature lanes that cover everything from difficulty 1-2, 1 sonnet lane 2-2.5, an opus lane 2.5-3, and the free lane which covers 1-1.5' (difficulty = 1 + 2 x Clef pct): sonnet-2 (sonnet tier, 2-2.5) and opus-1 (tiers opus only, no bug-hard; 2.5-3) on, max_concurrent 2; every bug lane off. The 40% five-hour brake stays. 2026-10-30 owner 'sonnet-2 back to sonnet high and opus 5.5 to medium': sonnet-2 = claude-sonnet-5-5 effort high (ends the 10-24 Sonnet->Opus routing for this lane); opus-1 effort high -> medium. Running sessions finish on their old settings. 2026-10-30 owner 'if a bug is marked as urgent then a haiku lane fixes it no matter what': haiku-urgent (Haiku 5.5 high) takes only bugs in URGENT-BUGS.txt / rows with urgent=true; it runs outside max_concurrent, BUGS-HOLD, FEATURES-ON, the 40% brake (now CLAUDE-BRAKE-UNTIL) and the RAM floor; only a real usage limit stops it. 2026-11-01 owner: urgent bugs move to Sonnet high; haiku-urgent disabled; Luna fix capacity is zero while reviews keep their existing capacity. Completed/false-positive urgent entries removed; related Terra reports run as explicit companion batches. 2026-11-02 owner: add an Opus feature lane alongside existing lanes. opus-2 uses Opus 5.5 medium for both Claude feature tiers (sonnet and opus); ordinary lane cap 2 -> 3. Sonnet urgent bug routing remains unchanged. Owner 2026-11-10: seven-step per-task Claude feature ladder; Haiku max and DeepSeek/free bugs, Sonnet high only escalated bugs; persistent Sol reviews/supervision retained. Owner 2026-11-10: Fable removed; four-rung feature ladder. Disabled urgent lanes reset to Sonnet high and remain disabled. Owner 2026-11-11: work account limited to one enabled lane (opus-2); opus-1 and haiku-bugs disabled for new dispatch. Existing sessions retain their pinned accounts and finish normally. Personal lane configuration unchanged. Owner 2026-11-12: pause all other Claude lanes temporarily while the separate Rune prototype launcher remains available. All lanes disabled for new dispatch; running tasks may finish. Previous configuration saved in LANES.json.before-owner-pause-20261112T091540Z. Owner 2026-11-12: resume the lanes paused earlier today; restore previous concurrency and enabled states, retaining account limits and the standalone session 60% guard. 2026-11-13 owner ('opus guides, haiku does the rest'; Haiku kept under 100k context): duet lanes added, DISABLED until the owner enables one. A lane model 'duet:<pairing>' runs ~/.local/share/zene-bunny-fix/duet/duet.py through haiku-exec (lead plans and reviews, worker edits/builds/tests in fresh capped sessions); pairings in duet/duet.json, effort is set per profile there. duet-features takes the opus-medium band for an A/B against Opus medium; duet-bugs takes the easier half of the bug ranking. 2026-11-13 owner 'enable the Duet lanes and give it some tasks, use it from my personal account': duet-features and duet-bugs enabled on the personal account; max_concurrent 3 -> 5 so they run beside sonnet-2, opus-2 and sonnet-escalated. The 40% five-hour brake stays. 2026-11-13 owner 'try deepseek lead haiku worker ... line up 3 with all 3 of the combos': three duet feature lanes on the opus-medium band, 3 new units each (max_new_units; LANE-UNITS/<lane>.txt), reworks continue: duet-features = opus-haiku, duet-opus-deepseek, duet-deepseek-haiku. max_concurrent 5 -> 7. 2026-11-13 owner 'one of each of the combos running right now ... luna reviews', 'disable the work account until the personal one turns off', 'i dont really want bug fixes i want features': the three duet feature lanes carry terra_downtime (they build features and get Luna reviews while Terra priority holds, and take no Terra jobs); duet-bugs and sonnet-escalated disabled; work_after_personal_limit: work-account lanes (opus-2) start only while the personal account is at a usage limit; max_concurrent 7 -> 5. 2026-11-13 owner 'disable the work account temporarily': every work-account lane (opus-2, opus-1, haiku-bugs) disabled for new dispatch; a running session finishes. Re-enable opus-2 to bring it back. Backup LANES.json.before-work-off-20261113. Owner 2026-11-15: work duet enabled after OpenCode reset with a 40% brake; remove personal-only fallback restriction; disable OpenAI duet for future jobs. Existing sessions finish. Owner 2026-11-15: keep Opus -> Haiku as the main duet and Sonnet -> Haiku as the second. Disable new dispatch on the other duet lanes while investigating DeepSeek provider quota failures; existing sessions finish normally. Two concurrent lanes; existing account, usage, Terra and review limits remain. Owner 2026-11-15: all enabled duet lanes explicitly use work. Easy DeepSeek/Haiku, medium Sonnet/Haiku or Sonnet/DeepSeek, hard Opus/Haiku or Opus/DeepSeek; at most one open lane per group (including review/rework), three groups total. Idle peers alternate. DeepSeek duet profiles pin the verified OpenCode Go provider. Preserve account guards, review policy and shared issue budgets. Owner 2026-11-16: 'it shouldn't prevent duets with the claude work account, and the opencode go deepseek usage' - audit of the last 20 h found the hard group's single open slot (held through review/rework, ~1 h per cycle) serialising all 127 ready opus-xhigh units, so only one work-account duet ran at a time (work 5h 5%, Go monthly 2%). duet-features and duet-opus-deepseek now each have their own slot (concurrency_group removed on those two; medium/easy groups unchanged, no ready work there); max_concurrent 3 -> 5. Work 40% five-hour brake, account guards, Luna review and shared issue budgets unchanged.",
+  "lanes": [
+    {
+      "name": "sonnet-1",
+      "model": "claude-opus-5-5",
+      "effort": "medium",
+      "tiers": [
+        "sonnet"
+      ],
+      "enabled": false
+    },
+    {
+      "name": "opus-1",
+      "model": "claude-haiku-5-5",
+      "effort": "max",
+      "tiers": [
+        "haiku-max",
+        "sonnet-high",
+        "opus-medium",
+        "opus-xhigh"
+      ],
+      "enabled": false,
+      "account": "work",
+      "difficulty_ladder": true
+    },
+    {
+      "name": "haiku-bugs",
+      "model": "claude-haiku-5-5",
+      "effort": "max",
+      "tiers": [
+        "bug-easy"
+      ],
+      "bug_queue": {
+        "max_pct": 0.35,
+        "tier": "bug-easy"
+      },
+      "enabled": false,
+      "account": "work",
+      "bug_role": "easy"
+    },
+    {
+      "name": "sonnet-2",
+      "model": "claude-haiku-5-5",
+      "effort": "max",
+      "tiers": [
+        "haiku-max",
+        "sonnet-high",
+        "opus-medium",
+        "opus-xhigh"
+      ],
+      "enabled": false,
+      "difficulty_ladder": true
+    },
+    {
+      "name": "haiku-bugs-2",
+      "model": "claude-haiku-5-5",
+      "effort": "high",
+      "tiers": [
+        "bug-easy"
+      ],
+      "bug_queue": {
+        "max_pct": 0.5,
+        "tier": "bug-easy"
+      },
+      "enabled": false
+    },
+    {
+      "name": "urgent-1",
+      "model": "claude-sonnet-5-5",
+      "effort": "high",
+      "tiers": [
+        "bug-urgent"
+      ],
+      "enabled": false
+    },
+    {
+      "name": "urgent-2",
+      "model": "claude-sonnet-5-5",
+      "effort": "high",
+      "tiers": [
+        "bug-urgent"
+      ],
+      "enabled": false
+    },
+    {
+      "name": "haiku-urgent",
+      "model": "claude-haiku-5-5",
+      "effort": "high",
+      "tiers": [
+        "bug-urgent"
+      ],
+      "bug_queue": {
+        "urgent_only": true,
+        "tier": "bug-urgent"
+      },
+      "enabled": false
+    },
+    {
+      "name": "sonnet-urgent",
+      "model": "claude-sonnet-5-5",
+      "effort": "high",
+      "tiers": [
+        "bug-urgent"
+      ],
+      "bug_queue": {
+        "urgent_only": true,
+        "tier": "bug-urgent"
+      },
+      "enabled": false
+    },
+    {
+      "name": "opus-2",
+      "model": "claude-haiku-5-5",
+      "effort": "max",
+      "tiers": [
+        "haiku-max",
+        "sonnet-high",
+        "opus-medium",
+        "opus-xhigh"
+      ],
+      "enabled": false,
+      "account": "work",
+      "difficulty_ladder": true
+    },
+    {
+      "name": "sonnet-escalated",
+      "model": "claude-sonnet-5-5",
+      "effort": "high",
+      "tiers": [
+        "bug",
+        "bug-hard"
+      ],
+      "enabled": false,
+      "account": "personal",
+      "bug_role": "escalation"
+    },
+    {
+      "name": "duet-features",
+      "model": "duet:opus-haiku",
+      "effort": "medium",
+      "tiers": [
+        "opus-medium",
+        "opus-xhigh"
+      ],
+      "enabled": true,
+      "account": "work",
+      "terra_downtime": true
+    },
+    {
+      "name": "duet-bugs",
+      "model": "duet:opus-haiku",
+      "effort": "medium",
+      "tiers": [
+        "bug-easy"
+      ],
+      "bug_queue": {
+        "max_pct": 0.5,
+        "tier": "bug-easy"
+      },
+      "enabled": false,
+      "bug_role": "easy",
+      "account": "personal"
+    },
+    {
+      "name": "duet-opus-deepseek",
+      "model": "duet:opus-deepseek",
+      "effort": "medium",
+      "tiers": [
+        "opus-medium",
+        "opus-xhigh"
+      ],
+      "enabled": true,
+      "account": "work",
+      "terra_downtime": true
+    },
+    {
+      "name": "duet-deepseek-haiku",
+      "model": "duet:deepseek-haiku",
+      "effort": "medium",
+      "tiers": [
+        "haiku-max"
+      ],
+      "enabled": true,
+      "account": "work",
+      "terra_downtime": true,
+      "concurrency_group": "easy"
+    },
+    {
+      "name": "duet-sonnet-deepseek",
+      "model": "duet:sonnet-deepseek",
+      "effort": "medium",
+      "tiers": [
+        "sonnet-high"
+      ],
+      "enabled": true,
+      "account": "work",
+      "terra_downtime": true,
+      "concurrency_group": "medium"
+    },
+    {
+      "name": "duet-sonnet-haiku",
+      "model": "duet:sonnet-haiku",
+      "effort": "medium",
+      "tiers": [
+        "sonnet-high"
+      ],
+      "enabled": true,
+      "account": "work",
+      "terra_downtime": true,
+      "concurrency_group": "medium"
+    },
+    {
+      "name": "duet-hard",
+      "model": "duet:opus-high-deepseek",
+      "effort": "medium",
+      "tiers": [
+        "opus-xhigh"
+      ],
+      "enabled": false,
+      "account": "personal",
+      "terra_downtime": true
+    },
+    {
+      "name": "duet-opus-terra",
+      "model": "duet:opus-terra",
+      "effort": "medium",
+      "tiers": [
+        "opus-xhigh"
+      ],
+      "enabled": false,
+      "account": "personal",
+      "terra_downtime": true
+    },
+    {
+      "name": "duet-work-deepseek-free",
+      "model": "duet:opus-high-deepseek-free",
+      "effort": "high",
+      "tiers": [
+        "opus-medium",
+        "opus-xhigh"
+      ],
+      "enabled": false,
+      "account": "work",
+      "terra_downtime": true
+    }
+  ],
+  "max_concurrent": 5,
+  "work_after_personal_limit": false
+}

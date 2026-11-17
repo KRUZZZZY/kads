@@ -1,0 +1,18 @@
+[package]
+name = "kads-stages"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "KADS stages: pluggable stage runtime"
+
+[dependencies]
+anyhow.workspace = true
+chrono.workspace = true
+kads-core.workspace = true
+kads-store.workspace = true
+libc.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

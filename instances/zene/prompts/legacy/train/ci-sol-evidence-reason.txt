@@ -1,0 +1,10 @@
+# LEGACY PROMPT train.ci-sol-evidence-reason (verbatim copy)
+# source: train_ci.py:198-199
+# builder: the why argument of train_sol.note_failure(...) at train_ci.py:197-199
+# dynamic inputs (python names, as they appear as {placeholders} in the body): sha, path
+# output goes to: becomes job['why'] in the Sol queue and is printed inside sol-brief under 'What failed'
+# receiver: GPT 6.1 Sol (as part of sol-brief)
+# composition: two adjacent string literals
+# ---- verbatim body follows ----
+                    f'Hosted CI reports success without verified nonzero ctest evidence; SHA {sha}; see {path}. '
+                    'Inspect CI configuration/logs; preserve all tests and gates.')

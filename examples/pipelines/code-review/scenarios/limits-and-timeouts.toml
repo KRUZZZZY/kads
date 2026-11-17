@@ -1,0 +1,101 @@
+# limits-and-timeouts.toml: the code-review flow when three sessions do not finish cleanly. Run it with
+#
+#     kads sim examples/pipelines/code-review --scenario examples/pipelines/code-review/scenarios/limits-and-timeouts.toml
+#
+# The story. The scan's first answer is not JSON; its retry (on_invalid = retry-once) is valid and
+# records one finding. Clef answers twice with an id that does not exist, so the triage falls back to
+# route:bug-medium. Child 1's first fix hits a usage limit on the duet's account: the attempt does not
+# count, no round is spent, and the unit waits until the limit's `until`. Its next fix is valid. The
+# first review stalls (no output for the provider's quiet window); the stalled session does not count
+# either, and the review runs again once the model is out of its rest. Sonnet integrates, Sol says done.
+#
+# Not-an-attempt runs (limit, stalled) and invalid outputs are read by `[expect]` keys
+# `not_attempt_runs.<role>` and `invalid_outputs`. See crates/kads-cli/src/sim.rs.
+
+[sim]
+submit = { kind = "code-review", target = "src/" }
+max_ticks = 90
+
+[[agents.luna-scanner.steps]]
+lines = ["scan: first answer is prose, not JSON"]
+report = "Two defects, I think. Not in a fence."
+
+[[agents.luna-scanner.steps]]
+lines = ["scan: retry, one finding"]
+report = '''
+```json
+{"findings": [
+  {"title": "lib has no body", "file": "src/lib.txt", "line": 1, "what": "The function is empty; callers get nothing.", "severity": "medium", "confidence": "high"}
+]}
+```
+'''
+
+[[agents.clef.steps]]
+lines = ["decide: first answer names no child"]
+report = '''
+```json
+{"items": [{"id": "child-404", "difficulty": 0.5, "tier": "bug-medium", "priority": 1, "duplicate_of": null, "rationale": "first try"}], "merge": []}
+```
+'''
+
+[[agents.clef.steps]]
+lines = ["decide: retry names no child either"]
+report = '''
+```json
+{"items": [{"id": "child-404", "difficulty": 0.5, "tier": "bug-medium", "priority": 1, "duplicate_of": null, "rationale": "retry"}], "merge": []}
+```
+'''
+
+# The duet lead hits its usage limit on the first fix. The account rests until `until`; no round is spent.
+[[agents.opus-deepseek-duet.steps]]
+lines = ["fix: child 1, usage limit"]
+outcome = "limit"
+until = "2026-11-16T12:04:00Z"
+report = '{"outcome": "pass", "summary": "never written"}'
+
+[[agents.opus-deepseek-duet.steps]]
+lines = ["fix: child 1, round 1"]
+files = [["src/lib.txt", "pub fn lib() -> u32 { 1 }\n"]]
+commit_message = "fix child 1: give lib a body"
+report = '{"outcome": "pass", "summary": "Gave lib a body."}'
+
+# The first review stalls. The stalled session does not count; the review runs again after the rest.
+[[agents.luna-reviewer.steps]]
+lines = ["review: child 1, stalled"]
+outcome = "stall"
+report = ""
+
+[[agents.luna-reviewer.steps]]
+lines = ["review: child 1, accepted"]
+report = '{"outcome": "accept", "summary": "The fix gives lib a body.", "blocking": []}'
+
+[[agents.sonnet-deepseek.steps]]
+lines = ["integrate: child 1"]
+files = [["src/merged-1.txt", "child 1 merged\n"]]
+commit_message = "integrate child 1"
+report = '{"outcome": "pass", "summary": "Merged child 1.", "commits": []}'
+
+[[agents.sol-supervisor.steps]]
+lines = ["supervise: child 1"]
+report = '{"outcome": "done", "summary": "Child 1 is on the train."}'
+
+[[agents.sol-supervisor.steps]]
+lines = ["supervise: parent"]
+report = '{"outcome": "done", "summary": "The fix is on the train."}'
+
+[expect]
+parent_state = "done"
+children = 1
+children_complete = 1
+decision_fallback = true
+max_ticks_used = 90
+invalid_outputs = 2
+
+[expect.min_runs]
+scan = 1
+fix = 2
+review = 2
+
+[expect.not_attempt_runs]
+fix = 1
+review = 1

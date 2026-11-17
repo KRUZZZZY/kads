@@ -1,0 +1,89 @@
+# Zene instance, translated from the live Python knobs on 2026-11-17; source: qwen/CLAUDE-ACCOUNT-LIMITS.json, qwen/AUTOSCALE.json and examples/zene/quotas.toml
+# quotas.toml: how the queue learns each account's usage. The probes read the usage files that the
+# existing poller keeps current; the windows say which numbers gate which account; and what a
+# stale number means. The autoscale block is the fix-slot autoscaler (D-09).
+
+[defaults]
+# A usage sample older than this is stale.
+stale_after_s = 900
+# What a stale sample means when the window does not set its own. assume_limited blocks the account.
+on_stale = "assume_limited"
+# Usage percentage at which a window counts as limited.
+limit_pct = 100.0
+# Parsed only (the runtime does not read these yet).
+poll_s = 300
+max_age_s = 600
+
+[[probe]]
+# Personal usage, read from the file the existing poller writes (path unchanged from the Python).
+name = "personal-usage"
+kind = "file"
+path = "/home/kruzzzzy/.local/share/zene-bunny-fix/qwen/CLAUDE-USAGE.personal.json"
+account = "personal"
+every = "10m"
+
+[[probe]]
+# Work usage. The work account carries a standing 40% five-hour brake (CLAUDE-ACCOUNT-LIMITS.json).
+name = "work-usage"
+kind = "file"
+path = "/home/kruzzzzy/.local/share/zene-bunny-fix/qwen/CLAUDE-USAGE.work.json"
+account = "work"
+every = "10m"
+
+[[probe]]
+# Codex (Luna, Sol) weekly usage (D-56), read from the banked-reset watcher's state file. The field
+# names are the ones qwen/usage_monitor.py reads: `last_usage.weekly_remaining_percent` (line 199,
+# used = 100 - remaining) and `last_usage.weekly_resets_at` (line 210, passed to luna_pace.step as
+# epoch seconds). A missing file or field is a probe error, so no weekly sample is made from it.
+# `seven_day` is the window kind the pacing reads (pace.rs step_paces); the sample is dated by the
+# file's modification time, so a watcher that stops rewriting it goes stale.
+# No [[window]] below feeds codex, so this probe only drives the Luna pace (admission is unchanged).
+name = "codex-weekly"
+kind = "json-file"
+path = "~/.local/share/codex-banked-reset/state.json"
+account = "codex"
+window = "seven_day"
+remaining_pointer = "/last_usage/weekly_remaining_percent"
+resets_at_pointer = "/last_usage/weekly_resets_at"
+every = "10m"
+
+# Windows. Each braked account needs a window carrying its brake (the doctor rule). Personal has
+# no brake (100), so its windows only record usage; on_stale is assume_ok for parity with the
+# Python, which never checked personal freshness.
+[[window]]
+account = "personal"
+window = "five_hour"
+probe = "personal-usage"
+on_stale = "assume_ok"
+
+[[window]]
+account = "personal"
+window = "seven_day"
+probe = "personal-usage"
+on_stale = "assume_ok"
+
+[[window]]
+# The 40% standing brake: no new non-urgent session on work once its five-hour window reaches 40%.
+account = "work"
+window = "five_hour"
+probe = "work-usage"
+brake_pct = 40.0
+
+[[window]]
+account = "work"
+window = "seven_day"
+probe = "work-usage"
+
+[reserve]
+# Reserve gate. Off, as in the Python (parsed only).
+enabled = false
+cutoff_pct = 96.0
+horizon_h = 24.0
+
+[autoscale]
+# AUTOSCALE.json enabled. When false the fix factor is always 1.0.
+enabled = true
+# Units awaiting review at which fix starts are halved (AUTOSCALE.json backlog_slow).
+backlog_slow = 12
+# Units awaiting review at which no new fix starts (AUTOSCALE.json backlog_hold).
+backlog_hold = 24

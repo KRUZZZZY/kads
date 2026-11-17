@@ -1,0 +1,34 @@
+[workspace]
+resolver = "2"
+
+[package]
+name = "kads-gui"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-2.0-or-later"
+description = "KADS status window (Rune): a read-only view of a kads home"
+publish = false
+
+[dependencies]
+# Rune pinned at b53fe7236ab11225108f6aee837c2d9942f63991 (prototype vendor/rune, see NOTICE.md).
+rune = { path = "/home/kruzzzzy/Documents/AI_KOS_PROJECT/projects/zene-studio-program/side-projects/zene-rune-prototype/vendor/rune/crates/rune" }
+kads-core = { path = "../crates/kads-core" }
+kads-store = { path = "../crates/kads-store" }
+kads-ui = { path = "../crates/kads-ui" }
+kads-job = { path = "../crates/kads-job" }
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+serde_json = "1"
+
+# Rune's own patched dependencies: an app that builds Rune must repeat them (vendor/rune/Cargo.toml).
+[patch.crates-io]
+wgpu-hal = { path = "/home/kruzzzzy/Documents/AI_KOS_PROJECT/projects/zene-studio-program/side-projects/zene-rune-prototype/vendor/rune/vendor/wgpu-hal" }
+winit = { path = "/home/kruzzzzy/Documents/AI_KOS_PROJECT/projects/zene-studio-program/side-projects/zene-rune-prototype/vendor/rune/vendor/winit" }
+parley_engine = { path = "/home/kruzzzzy/Documents/AI_KOS_PROJECT/projects/zene-studio-program/side-projects/zene-rune-prototype/vendor/rune/vendor/parley_engine" }
+accesskit_windows = { path = "/home/kruzzzzy/Documents/AI_KOS_PROJECT/projects/zene-studio-program/side-projects/zene-rune-prototype/vendor/rune/vendor/accesskit_windows" }
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+opt-level = 1

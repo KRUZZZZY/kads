@@ -1,0 +1,23 @@
+# LEGACY PROMPT misc.review-hooks-reviewer-note (verbatim copy)
+# source: review_hooks.py:73-87 (return f""" ... """ in reviewer_note(), the return line is the first line of the range)
+# builder: reviewer_note(rec, folder) in review_hooks.py:71, called at qwenfix.py:2893
+# dynamic inputs (python names, as they appear as {placeholders} in the body): state['path'], state['status'], '; '.join(state.get('reasons', [])) or 'Input and artifact hashes match.'
+# output goes to: part of the reviewer's normal verdict output (parsed by qwenfix); nothing is parsed from this note itself
+# receiver: the independent QA reviewer (Luna) of a fix or feature
+# composition: returned string is appended to the review brief: brief += review_hooks.reviewer_note(...) at qwenfix.py:2893
+# ---- verbatim body follows ----
+    return f"""
+## Independently assess workflow evidence
+Workflow capture: {state['path']}; current mechanical status: {state['status']}.
+Details: {'; '.join(state.get('reasons', [])) or 'Input and artifact hashes match.'}
+If present, inspect evidence.json and the relevant raw artifacts yourself. Bind each
+behavioural claim to its actual production entry point and observable assertion; check
+that the test reaches it and that its oracle detects the defect. Captures and author
+observations do not certify themselves. Historical imports are not fresh executions.
+Semantic correctness remains unverified by the capture tool. Stale, incomplete or absent
+captures cannot stand in for proof; use the existing tests, red/green evidence and review
+categories. Missing bundle/report wording alone is not a new blocker. If the changed
+behaviour fails, report all concrete evidenced blockers under the existing rules.
+For a confirmed recurring cause, identify the narrow executable prevention or a scoped
+follow-up, retaining the existing issue budget, Terra priority and independent acceptance.
+"""

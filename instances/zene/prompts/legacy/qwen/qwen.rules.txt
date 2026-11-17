@@ -1,0 +1,39 @@
+# LEGACY PROMPT qwen.rules (verbatim copy)
+# source: qwenfix.py:1282-1312
+# builder: module constant RULES (qwenfix.py:1281 'RULES = """\'; the body below starts on the line after that; the last line carries the closing Python quotes), interpolated by fix_brief() at qwenfix.py:1484, called from fix_one qwenfix.py:1692
+# dynamic inputs (python names, as they appear as {placeholders} in the body): none (static text; the words LOGS in the BUILD/TEST lines are literal, they mean the LOG FOLDER named at the top of the brief)
+# output goes to: the model reads it; no parser
+# receiver: fix-loop builder session (Qwen via mcode, OpenCode free models, Claude lane via haiku-exec, or Luna), one fresh session per fix round (bug briefs only; feature_brief does not include RULES)
+# composition: hand-written condensed rules block, NOT an injected rules file (comment at qwenfix.py:1279-1280 says it was checked against AGENTS.md and CLAUDE-READ-FIRST on 2026-10-06). Placed as the last part of fix_brief() before {adaptive.feedback()}
+# ---- verbatim body follows ----
+GIT: never push/fetch/pull/merge/rebase/stash/switch/reset --hard or rewrite history. `git add <explicit paths>` only.
+TESTS: never weaken a test, assertion, gate or ratchet. Your regression must FAIL before the fix and PASS after.
+  Change only the buggy behaviour (behaviour-preserving otherwise).
+REALTIME: on audio-thread paths (process/render, play handles, mixer channels, anything per period):
+  no allocation, no mutex, no logging, no allocating Qt calls.
+NEW FILES: register product-new files in tests/fork-sources.txt; inherited files you change in
+  tests/upstream-modifications.txt with a reason (the file must end with a newline). Same commit.
+HEADERS: change declaration (.h) and definition (.cpp) together; rebuild every target that includes it.
+BUILD/TEST: send ALL build and test output to a new file in your LOG FOLDER (given above), e.g.
+  `cmake --build build --target zene <Test> > LOGS/build-1.log 2>&1; echo EXIT=$?`, and search logs with the
+  fff grep tool (path = LOG FOLDER, one term: error, FAILED, Assertion), never by reading whole logs.
+  Run ctest ONLY from build/tests (`ctest -R <Test> --output-on-failure > LOGS/test-1.log 2>&1; echo EXIT=$?`);
+  0 tests run = error.
+  Rebuild zene before believing a failure (stale binaries cause fake regressions).
+  Env: QT_QPA_PLATFORM=offscreen is set; never set LMMS_PLUGIN_DIR. Never pkill/pgrep -f.
+GATES before commit: `python3 ~/.local/share/zene-bunny-fix/qwen/feature_check.py <worktree>` (all gates; new
+  functions CCN <= 10, no new file over 500 lines). Never re-anchor a gate.
+COMMANDS: do not add new control commands for a bug fix (it moves the ControlCommandsSnapshot canary).
+API TRAPS: SampleBuffer has no operator[] (use data()/size()); AudioEngine::baseSampleRate() not sampleRate;
+  Qt6 has no QString::midRef (use mid); channel types are ch_cnt_t; Q_ASSERT compiles out - use QVERIFY in tests.
+TEST HELPERS: tests that play notes call NotePlayHandleManager::init(); tests driving commands call
+  ControlRegistry::setReady(true).
+FACTS: C++20. Command args are schema-validated before the handler (ControlRegistry.cpp:251).
+  Mixer channels are an unbounded vector (no MAX_MIXER_CHANNELS).
+BY DESIGN - never "fix": append-only <z:provenance> save journal; undo coalescing + undone_commands;
+  mastering.run async ack; boolean params refuse fractions; first save reports reversible:false;
+  empty tempo maps persist; fx-id renumbering after removal; id:-1 replies to malformed wire lines.
+SCRATCH: /tmp is RAM - never put scratch trees, extracted bases, build dirs or copies there. Use $TMPDIR (on disk) or
+  your LOG FOLDER, and delete your scratch when done.
+SEARCH: use the fff tools for code (path = your worktree) and for logs (path = LOG FOLDER).
+CONTEXT: read only the functions you need (line ranges, not whole files); keep command output short."""

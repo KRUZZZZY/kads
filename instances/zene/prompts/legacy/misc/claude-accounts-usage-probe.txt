@@ -1,0 +1,10 @@
+# LEGACY PROMPT misc.claude-accounts-usage-probe (verbatim copy)
+# source: claude_accounts.py:164-165 (local variable prompt in probe_usage())
+# builder: probe_usage(account) in claude_accounts.py:147
+# dynamic inputs (python names, as they appear as {placeholders} in the body): none
+# output goes to: only the rate_limit_event lines of the stream-json output are read (observe_usage); the reply text is discarded
+# receiver: claude-haiku-5-5 at effort low, 'claude -p --safe-mode --max-turns 1 --tools ""' (claude_accounts.py:168-172), 60 s timeout
+# composition: the same string is passed twice: as --system-prompt and as the positional prompt; no prompt_context.stamp (the owner line is hard-coded as its first line)
+# ---- verbatim body follows ----
+        prompt = ('you are the owner and long-term maintainer of this codebase, and its design is up to you\n'
+                  'Reply only OK. Do not use tools.')

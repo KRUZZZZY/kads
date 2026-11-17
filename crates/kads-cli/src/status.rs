@@ -1,0 +1,95 @@
+//! `kads status`: one snapshot of the queue, the running sessions, lanes, accounts and events.
+
+use std::collections::BTreeMap;
+
+use anyhow::Result;
+use chrono::{DateTime, Utc};
+use kads_core::model::LaneRole;
+use kads_core::records::{EventRecord, SessionRecord};
+use kads_quota::{admit, Admit, QuotaView};
+use kads_store::EventFilter;
+use serde::Serialize;
+
+use crate::ctx::Ctx;
+use crate::ui_cmds;
+
+#[derive(Debug, Serialize)]
+pub struct StatusReport {
+    pub at: DateTime<Utc>,
+    pub units_by_status: BTreeMap<String, usize>,
+    pub running: Vec<SessionRecord>,
+    pub lanes: Vec<LaneState>,
+    pub accounts: Vec<AccountState>,
+    pub recent_events: Vec<EventRecord>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct LaneState {
+    pub name: String,
+    pub enabled: bool,
+    pub role: LaneRole,
+}
+
+#[derive(Debug, Serialize)]
+pub struct AccountState {
+    pub name: String,
+    pub admit: Admit,
+    pub explain: String,
+}
+
+/// `kads status`. Text (the default) is the view model rendered as text; `--json` is the report
+/// below; `--view-model` is the view model as pretty JSON.
+pub fn run(ctx: &Ctx, json: bool, view_model: bool, now_arg: Option<&str>) -> Result<i32> {
+    if view_model {
+        return ui_cmds::print_view_model(ctx, now_arg);
+    }
+    if !json {
+        if let Some(line) = crate::supervisor::status_line(ctx) {
+            println!("{line}");
+        }
+        return ui_cmds::print_status_text(ctx, now_arg);
+    }
+    let set = ctx.load_config()?;
+    let store = ctx.open_store(&set)?;
+    let now = Utc::now();
+    let view = QuotaView::load(&store)?;
+    let report = StatusReport {
+        at: now,
+        units_by_status: store
+            .count_by_status()?
+            .into_iter()
+            .map(|(status, n)| (status.as_str().to_string(), n))
+            .collect(),
+        running: store.running_sessions()?,
+        lanes: set
+            .lanes
+            .lane
+            .iter()
+            .map(|l| LaneState {
+                name: l.name.clone(),
+                enabled: l.enabled,
+                role: l.role,
+            })
+            .collect(),
+        accounts: set
+            .accounts
+            .account
+            .iter()
+            .map(|a| {
+                let verdict = admit(&set, &view, &a.name, false, now);
+                let explain = verdict.explain(&a.name);
+                AccountState {
+                    name: a.name.clone(),
+                    admit: verdict,
+                    explain,
+                }
+            })
+            .collect(),
+        recent_events: store.events(&EventFilter {
+            limit: Some(10),
+            ..Default::default()
+        })?,
+    };
+    println!("{}", serde_json::to_string_pretty(&report)?);
+    Ok(0)
+}

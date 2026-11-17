@@ -1,0 +1,595 @@
+//! repo.toml: the repository being worked on, branch naming, gates, train and report settings.
+
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct RepoFile {
+    /// Required: `[repo]` with at least `name` and `path`.
+    pub repo: RepoSection,
+    #[serde(default)]
+    pub branches: Branches,
+    #[serde(default)]
+    pub commands: Commands,
+    /// `[[gate]]` entries, run in order.
+    #[serde(default)]
+    pub gate: Vec<GateCfg>,
+    #[serde(default)]
+    pub rules: Rules,
+    #[serde(default)]
+    pub product: Product,
+    #[serde(default)]
+    pub negctl: NegctlCfg,
+    #[serde(default)]
+    pub train: TrainCfg,
+    #[serde(default)]
+    pub resources: Resources,
+    #[serde(default)]
+    pub paths: Paths,
+    #[serde(default)]
+    pub report: ReportCfg,
+    /// `[repair]`: verified repair deltas for the merge train (D-58). Absent means the repair
+    /// queue refuses every repair; nothing else changes.
+    #[serde(default)]
+    pub repair: RepairCfg,
+    /// `[build_pool]`: the build-slot pool (D-66). Absent means no build gate, no pool and no build
+    /// environment; every build session runs as before.
+    #[serde(default)]
+    pub build_pool: Option<BuildPoolCfg>,
+    /// `[prompt_vars]`: string values every prompt sees as `vars.<key>` (machine and config paths,
+    /// commands, limits). `report_dir` is filled from `[report]` unless this table sets it.
+    #[serde(default)]
+    pub prompt_vars: BTreeMap<String, String>,
+    /// `[scope_guard]`: the scope check on a bug-fix patch (PY scope_guard.py, D-68). Absent or
+    /// `enabled = false` adds no check row.
+    #[serde(default)]
+    pub scope_guard: ScopeGuardCfg,
+}
+
+/// `[scope_guard]`: a bug-fix patch that changes product files outside the finding's neighbourhood
+/// (same directory, header or implementation sibling, matching test, CMakeLists, or named in the
+/// report), or more product lines than `max_product_lines`, gets one pre-submit row. `fail = false`
+/// shows it as WARN; `fail = true` makes it FAIL, which sends the work back once.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields, default)]
+pub struct ScopeGuardCfg {
+    pub enabled: bool,
+    pub fail: bool,
+    /// Changed product lines (added plus deleted) before the row notes a large patch. The instance
+    /// keeps it equal to `[prompt_vars].scope_max_product_lines`.
+    pub max_product_lines: u64,
+}
+
+impl Default for ScopeGuardCfg {
+    fn default() -> Self {
+        ScopeGuardCfg { enabled: false, fail: false, max_product_lines: 200 }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct RepoSection {
+    pub name: String,
+    pub path: String,
+    #[serde(default = "main_branch")]
+    pub base_branch: String,
+    #[serde(default)]
+    pub fix_base: String,
+    #[serde(default)]
+    pub worktree_root: String,
+    #[serde(default)]
+    pub upstream_base: Option<String>,
+}
+
+impl Default for RepoSection {
+    fn default() -> Self {
+        RepoSection {
+            name: String::new(),
+            path: String::new(),
+            base_branch: main_branch(),
+            fix_base: String::new(),
+            worktree_root: String::new(),
+            upstream_base: None,
+        }
+    }
+}
+
+fn main_branch() -> String {
+    "main".into()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields, default)]
+pub struct Branches {
+    pub bug: String,
+    pub feature: String,
+    pub port: String,
+    pub integration: String,
+    pub train: String,
+}
+
+impl Default for Branches {
+    fn default() -> Self {
+        Branches {
+            bug: "bugs/kads-{id}".into(),
+            feature: "feat/{id}".into(),
+            port: "port/{id}".into(),
+            integration: "integration/{id}-{target}".into(),
+            train: "train-{n}".into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields, default)]
+pub struct Commands {
+    pub configure: String,
+    pub build: String,
+    pub test: String,
+    pub test_focused: String,
+    pub lint: String,
+    pub submit_check: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct GateCfg {
+    pub name: String,
+    pub command: String,
+    #[serde(default = "row_regex_default")]
+    pub row_regex: String,
+    #[serde(default = "ok_exit_default")]
+    pub ok_exit: Vec<i32>,
+    #[serde(default = "gate_timeout_default")]
+    pub timeout_s: u64,
+    #[serde(default)]
+    pub retry: u32,
+    #[serde(default)]
+    pub exclude: Vec<String>,
+}
+
+impl Default for GateCfg {
+    fn default() -> Self {
+        GateCfg {
+            name: String::new(),
+            command: String::new(),
+            row_regex: row_regex_default(),
+            ok_exit: ok_exit_default(),
+            timeout_s: gate_timeout_default(),
+            retry: 0,
+            exclude: Vec::new(),
+        }
+    }
+}
+
+fn row_regex_default() -> String {
+    r"^\s*(\S+)\s+\S+\s+(PASS|FAIL|SKIP)\s*$".into()
+}
+
+fn ok_exit_default() -> Vec<i32> {
+    vec![0]
+}
+
+fn gate_timeout_default() -> u64 {
+    3600
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields, default)]
+pub struct Rules {
+    pub files: Vec<String>,
+    pub checklist_section: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields, default)]
+pub struct Product {
+    pub description: String,
+    pub language: String,
+    pub realtime_rule: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields, default)]
+pub struct NegctlCfg {
+    pub product_globs: Vec<String>,
+    pub not_product_globs: Vec<String>,
+    pub test_globs: Vec<String>,
+    pub build_command: String,
+    pub test_command: String,
+    pub timeout_s: u64,
+    /// Pattern rules over the added lines of a unit's diff, run by the submit check (`[[negctl.submit_rules]]`).
+    /// Empty: the submit check adds no pattern row.
+    pub submit_rules: Vec<SubmitRule>,
+}
+
+impl Default for NegctlCfg {
+    fn default() -> Self {
+        NegctlCfg {
+            product_globs: vec!["**/*".into()],
+            not_product_globs: vec!["tests/**".into(), "docs/**".into()],
+            test_globs: vec!["tests/**".into()],
+            build_command: String::new(),
+            test_command: String::new(),
+            timeout_s: 3600,
+            submit_rules: Vec::new(),
+        }
+    }
+}
+
+/// Whether a submit rule forbids a pattern in added lines or requires one.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum RuleMode {
+    /// A matching added line is a hit. Any hit gives the row a WARN (or FAIL when `fail` is set).
+    #[default]
+    Forbid,
+    /// The rule applies only when a changed file matches `files`. It passes when one added line
+    /// in those files matches; otherwise the row is a WARN (or FAIL when `fail` is set).
+    Require,
+}
+
+/// One submit-check pattern rule (`[[negctl.submit_rules]]`). Patterns are Rust `regex` syntax.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields, default)]
+pub struct SubmitRule {
+    /// Name of the rule; the row label is `label` when set, else this name.
+    pub name: String,
+    pub label: String,
+    /// Unit kinds the rule applies to. Empty: every kind.
+    pub kinds: Vec<crate::model::UnitKind>,
+    /// Globs of the changed files the rule reads. Empty: every changed file.
+    pub files: Vec<String>,
+    /// Regex on each added line. Required.
+    pub line: String,
+    /// Regex on the function context of the hunk (text after the second `@@`). Empty: any context.
+    pub context: String,
+    pub mode: RuleMode,
+    /// Also read added lines that start with `//`, `*` or `/*`. False (the default) skips C-family comment lines.
+    pub include_comments: bool,
+    /// Text appended to the row detail when the rule does not pass.
+    pub hint: String,
+    /// Report a FAIL instead of a WARN when the rule does not pass.
+    pub fail: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields, default)]
+pub struct TrainCfg {
+    pub min_candidates: u32,
+    pub max_wait_h: f64,
+    pub max_merges: u32,
+    pub cohort_max_wait_h: f64,
+    pub max_reverts: u32,
+    pub bisect_per_run: u32,
+    pub bar_command: String,
+    pub bar_jobs: u32,
+    pub bar_jobs_floor: u32,
+    pub baseline_file: String,
+    pub exclude_file: String,
+    pub first_file: String,
+    pub generated_files: Vec<String>,
+    pub worktree: String,
+    pub doctor_streak: u32,
+    pub doctor_max_exclusions: u32,
+    /// Per-process resident-memory budget of the train's commands, in MiB (0 = no budget). The
+    /// environment variable `ZENE_TRAIN_PROCESS_RSS_MB` overrides it.
+    pub process_rss_mb: u64,
+    /// Display-version scheme of promoted trains. None keeps no version ledger.
+    pub versions: Option<VersionsCfg>,
+    /// `[train.handoff]`: a failed or aborted train goes once to the supervise role as a train-watch
+    /// unit, and the doctor ladder does not run while it is on (the Python SOL-QUEUE). Off by default.
+    #[serde(default)]
+    pub handoff: HandoffCfg,
+    /// `[train.watch]`: alerts for a running, postponed or repeatedly refused train. The table absent
+    /// (None) keeps them off.
+    #[serde(default)]
+    pub watch: Option<WatchCfg>,
+    /// `[train.freshness]`: the conflict forecast that orders the train's candidates most exposed first
+    /// and starts a train early when enough waiting branches have gone stale (kads-train `forecast`).
+    /// The table absent (None), or `enabled` false, keeps it off (the Python FRESHNESS-GATE.json rule).
+    #[serde(default)]
+    pub freshness: Option<FreshnessCfg>,
+    /// `freshen_skip_merged`: a fix branch a train already merged (one of its accepted heads is in the
+    /// fix base) is not freshened again. Independent of `[train.freshness]`. Python `freshen()` skips
+    /// always; false keeps the absent-config behaviour (kads-job `attempt()`).
+    #[serde(default)]
+    pub freshen_skip_merged: bool,
+}
+
+/// `[train.freshness]`: thresholds of the conflict forecast (kads-train `forecast`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields, default)]
+pub struct FreshnessCfg {
+    /// Turns the forecast on. Absent or false: no forecast, no reordering, no early train.
+    pub enabled: bool,
+    /// Reorder the train's candidates, most exposed first (after the cut to `max_merges`).
+    pub order: bool,
+    /// Start a train before the candidate / max-wait rule says so, when enough branches are stale.
+    pub early_train: bool,
+    /// Stale waiting branches needed for an early train.
+    pub min_stale: u32,
+    /// Commits the fix base must have moved past a branch for it to count as behind.
+    pub min_behind: u32,
+    /// Files a branch shares with the base's movement needed for it to count as stale.
+    pub min_overlap_files: u32,
+    /// Hours the oldest stale branch must have waited before an early train.
+    pub min_wait_h: f64,
+}
+
+impl Default for FreshnessCfg {
+    fn default() -> Self {
+        FreshnessCfg {
+            enabled: false,
+            order: true,
+            early_train: true,
+            min_stale: 5,
+            min_behind: 30,
+            min_overlap_files: 1,
+            min_wait_h: 3.0,
+        }
+    }
+}
+
+/// `[train.handoff]`: the failure handoff to a supervising session (kads-train `handoff`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields, default)]
+pub struct HandoffCfg {
+    /// Hand each failed or aborted train, and each long postponement, to the supervise step.
+    pub enabled: bool,
+    /// Pipeline step the handed-off unit enters. The step's role is a supervise role.
+    pub step: String,
+    /// Legacy configure options file: the `-D` lines in it become the configure command in the brief
+    /// (`cmake -S . -B build -G Ninja <lines> -DWANT_WASM=<ON|OFF>`, WASM read from the train build's
+    /// CMakeCache). Empty: the configure command has no options. Refused together with `configure_args`.
+    pub configure_file: String,
+    /// The `-D` options inline, in place of `configure_file`: the same lines, each one a `-D...` argument
+    /// (`validate::repo`). Empty: `configure_file` is read as before.
+    pub configure_args: Vec<String>,
+}
+
+impl Default for HandoffCfg {
+    fn default() -> Self {
+        HandoffCfg {
+            enabled: false,
+            step: "train-watch".into(),
+            configure_file: String::new(),
+            configure_args: Vec::new(),
+        }
+    }
+}
+
+/// `[train.watch]`: alert thresholds of the train watch (kads-train `watch`). Each alert is sent once
+/// per occurrence.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields, default)]
+pub struct WatchCfg {
+    /// Hours a train may run before the owner is told it may be stuck.
+    pub running_alert_h: f64,
+    /// Consecutive refusals with the same reason (train numbers and hashes ignored) before a notice.
+    pub repeat_blocks: u32,
+    /// Hours a train may be postponed before the owner is told, and the next train is handed off.
+    pub postponed_alert_h: f64,
+}
+
+impl Default for WatchCfg {
+    fn default() -> Self {
+        WatchCfg { running_alert_h: 4.0, repeat_blocks: 3, postponed_alert_h: 6.0 }
+    }
+}
+
+/// `[train.versions]`: the display-version scheme of promoted trains (kads-train `versions`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct VersionsCfg {
+    /// Milestone as `[major, minor]`, for example `[0, 4]` for 0.4.x.
+    pub milestone: [u32; 2],
+    /// Pre-release stage word, for example `"alpha"`.
+    pub stage: String,
+    /// Cluster-id prefixes that make a promoted train a feature delivery, for example `"Q050-"`.
+    #[serde(default)]
+    pub feature_cluster_prefixes: Vec<String>,
+    /// Branch prefixes that make a merged lane a feature delivery, for example `"feat/050-"`.
+    #[serde(default)]
+    pub feature_branch_prefixes: Vec<String>,
+    /// The first ledger row, used only while the ledger is empty. Without it the first
+    /// promotion is refused.
+    #[serde(default)]
+    pub seed: Option<VersionSeed>,
+}
+
+/// `[train.versions.seed]`: an already promoted train the ledger starts from.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct VersionSeed {
+    /// Train name, as the fix base names it.
+    pub train: String,
+    /// Promoted commit of that train.
+    pub sha: String,
+    /// Feature train number of the seed version.
+    pub feature_train: u32,
+    /// Revision of the seed version.
+    pub revision: u32,
+}
+
+impl Default for TrainCfg {
+    fn default() -> Self {
+        TrainCfg {
+            min_candidates: 25,
+            max_wait_h: 24.0,
+            max_merges: 40,
+            cohort_max_wait_h: 24.0,
+            max_reverts: 6,
+            bisect_per_run: 2,
+            bar_command: String::new(),
+            bar_jobs: 8,
+            bar_jobs_floor: 2,
+            baseline_file: String::new(),
+            exclude_file: String::new(),
+            first_file: String::new(),
+            generated_files: Vec::new(),
+            worktree: String::new(),
+            doctor_streak: 2,
+            doctor_max_exclusions: 3,
+            process_rss_mb: 0,
+            versions: None,
+            handoff: HandoffCfg::default(),
+            watch: None,
+            freshness: None,
+            freshen_skip_merged: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields, default)]
+pub struct Resources {
+    pub ram_floor_gb: f64,
+    pub ram_floor_gaming_gb: f64,
+    pub gaming_command: Vec<String>,
+    pub disk_floor_gb: f64,
+    pub disk_path: String,
+}
+
+impl Default for Resources {
+    fn default() -> Self {
+        Resources {
+            ram_floor_gb: 6.0,
+            ram_floor_gaming_gb: 12.0,
+            gaming_command: Vec::new(),
+            disk_floor_gb: 40.0,
+            disk_path: String::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields, default)]
+pub struct Paths {
+    pub state_dir: String,
+    pub runs_dir: String,
+    pub prompts_dir: String,
+    pub legacy_dir: String,
+}
+
+impl Default for Paths {
+    fn default() -> Self {
+        Paths {
+            state_dir: "state".into(),
+            runs_dir: "runs".into(),
+            prompts_dir: "prompts".into(),
+            legacy_dir: String::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields, default)]
+pub struct ReportCfg {
+    pub dir: String,
+}
+
+impl Default for ReportCfg {
+    fn default() -> Self {
+        ReportCfg { dir: "docs/kads-reports".into() }
+    }
+}
+
+/// `[repair]` (D-58): the verification a model-supplied train repair must pass before it is queued.
+/// The command lines and file lists are config, never model text. The default is off: every list
+/// is empty and `enabled` is false, so a queue attempt is refused until the table is written.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields, default)]
+pub struct RepairCfg {
+    /// Master switch. False refuses `queue_repair` and `checkout` with a message naming the table.
+    pub enabled: bool,
+    /// Argv lists run in the repair worktree before each build (for example submodule prep).
+    pub prep: Vec<Vec<String>>,
+    /// Build directory, relative to the repair worktree.
+    pub build_dir: String,
+    /// Directory the targeted ctest runs in, relative to the repair worktree.
+    pub tests_dir: String,
+    /// Parallel jobs for `cmake --build` (passed as `-j<n>`).
+    pub build_jobs: u32,
+    /// Parallel jobs for the targeted ctest (`-j<n>`).
+    pub ctest_jobs: u32,
+    /// Per-test ctest timeout, seconds (`--timeout`).
+    pub ctest_timeout_s: u32,
+    /// Timeout for each verification command, seconds.
+    pub check_timeout_s: u64,
+    /// Gate scripts that always run first, in order (relative to the repair worktree).
+    pub gate_checks: Vec<String>,
+    /// Gate scripts a model-supplied `kind = "gate"` check may name.
+    pub allowed_gates: Vec<String>,
+    /// Files a repair may touch that count as declarations rather than behaviour (exempt from the
+    /// targeted-ctest rule).
+    pub metadata_files: Vec<String>,
+    /// Path prefix whose files are docs (exempt from the targeted-ctest rule).
+    pub docs_prefix: String,
+    /// Files under this prefix whose basename contains a marker are gate enforcement: refused.
+    pub protected_prefix: String,
+    /// Basename markers that make a protected file gate enforcement.
+    pub gate_name_markers: Vec<String>,
+    /// Directory holding repair worktrees (`checkout`). Empty refuses checkout.
+    pub trees_dir: String,
+    /// Sandbox profile (sandboxes.toml) every repair check runs under, with the repair worktree as
+    /// its writable worktree. Empty runs the checks unjailed (the D-58 behaviour). `enabled = true`
+    /// requires a profile (validate.rs).
+    pub sandbox: String,
+    /// Environment values set for each jailed check, after the profile's `env.allow` names. Ignored
+    /// when `sandbox` is empty. Values are literal: a path here must be readable inside the profile.
+    pub env: BTreeMap<String, String>,
+}
+
+/// `[build_pool]` (D-66): the build slots that fix and review-with-build sessions and the merge
+/// train share, and the make parallelism each build is given. Values follow the Python build pool
+/// (bunny/jobserver.py). Unlike the Python clamps, a value out of range is a validation error.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields, default)]
+pub struct BuildPoolCfg {
+    /// Extra make jobs shared by the running builds (the Python `tokens`).
+    pub tokens: u32,
+    /// Builds that may run at once (1 or more). A build is a fix-role session, a review session on
+    /// a lane with the `build` flag, or the merge train.
+    pub max_builds: u32,
+    /// Total jobs across the pool: `max_builds` plus `tokens`.
+    pub max_jobs: u32,
+    /// Free memory the pool keeps; below it, tokens retire at `reserve_gb_per_token` each.
+    pub min_free_gb: f64,
+    /// Memory that one token is worth under pressure (must be above zero).
+    pub reserve_gb_per_token: f64,
+    /// Niceness of build work. Parsed only: KADS does not wrap sessions in `nice`.
+    pub nice: u32,
+}
+
+impl Default for BuildPoolCfg {
+    fn default() -> Self {
+        BuildPoolCfg { tokens: 4, max_builds: 2, max_jobs: 6, min_free_gb: 4.0, reserve_gb_per_token: 1.0, nice: 10 }
+    }
+}
+
+impl Default for RepairCfg {
+    fn default() -> Self {
+        RepairCfg {
+            enabled: false,
+            prep: Vec::new(),
+            build_dir: "build".into(),
+            tests_dir: "build/tests".into(),
+            build_jobs: 12,
+            ctest_jobs: 1,
+            ctest_timeout_s: 900,
+            check_timeout_s: 1800,
+            gate_checks: Vec::new(),
+            allowed_gates: Vec::new(),
+            metadata_files: Vec::new(),
+            docs_prefix: "docs/".into(),
+            protected_prefix: "tests/".into(),
+            gate_name_markers: vec!["gate".into(), "ratchet".into()],
+            trees_dir: String::new(),
+            sandbox: String::new(),
+            env: BTreeMap::new(),
+        }
+    }
+}

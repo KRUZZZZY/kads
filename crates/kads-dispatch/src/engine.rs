@@ -1,0 +1,1742 @@
+//! The dispatch engine. Lanes are walked in order; each runs the gates and may plan at most one
+//! start per tick. A refusal is a `GateResult` naming the first gate that failed, the numbers
+//! behind it, and the config key that would change the outcome.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::str::FromStr;
+
+use chrono::{DateTime, Duration, Utc};
+use kads_core::config::lanes::Lane;
+use kads_core::config::policy::{Policy, SweepGateCfg, SWEEP_EXCLUSIVE_SIGNAL};
+use kads_core::config::roles::RoleKind;
+use kads_core::config::{active_pause, PauseTarget};
+use kads_core::config::{ConfigSet, SessionAccount};
+use kads_core::expr::Expr;
+use kads_core::model::{LaneKind, LaneRole, PacketVerdict, UnitStatus};
+use kads_core::records::{GateResult, Unit};
+use kads_core::timeutil::{fmt_local, TimeWindow};
+use kads_quota::autoscale::{fixer_factor, scale};
+use kads_quota::pace::{self, PaceParams};
+use kads_quota::{admit, choose_account, AccountChoice, Admit};
+use crate::select::select_agent;
+use serde::Serialize;
+use serde_json::{json, Map, Value};
+
+use crate::expr_ctx::{lane_view, policy_active, EvalCtx};
+use crate::rank::{self, Keyed, Spec};
+use crate::position::{
+    counts_as_review, counts_as_work, held_in_review_like, is_review_kind_lane, is_work_kind_lane, lane_role,
+    position, session_builds, waiting_at_kind, waiting_at_served_review, waiting_at_served_step,
+};
+use crate::world::World;
+
+/// Gate order. The first gate that fails is the one recorded for the lane.
+pub const GATES: &[&str] = &[
+    "enabled",
+    "pause_window",
+    "policy_hold",
+    "sweep_gate",
+    "slot_group",
+    "max_open",
+    "global_cap",
+    "build_pool",
+    "review_backlog",
+    "account_available",
+    "account_brake",
+    "quota_window",
+    "pace",
+    "provider_resting",
+    "model_slots",
+    "schedule_block",
+    "ram_floor",
+    "disk_floor",
+    "queue_has_work_for_tiers",
+    "claim_conflict",
+];
+
+/// A session the tick plans to start.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct Start {
+    pub lane: String,
+    pub unit: String,
+    pub role: LaneRole,
+    /// The pipeline step the unit is at (D-26). Empty for the classic pipeline, where the step is
+    /// implied by the role, and then left out of the plan JSON so classic output is unchanged.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub step: String,
+    pub account: Option<String>,
+    pub via_failover: bool,
+    pub models: Vec<String>,
+}
+
+/// The result of one tick: one `GateResult` per lane, in evaluation order, plus the starts.
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct Plan {
+    pub at: Option<DateTime<Utc>>,
+    pub results: Vec<GateResult>,
+    pub starts: Vec<Start>,
+}
+
+type Index<'a> = BTreeMap<&'a str, &'a Unit>;
+/// A refused gate, boxed so `GateOutcome` stays small (`clippy::result_large_err`).
+type GateFail = Box<Block>;
+type GateOutcome = Result<(), GateFail>;
+
+/// Why a gate refused a lane.
+#[derive(Debug)]
+struct Block {
+    reason: String,
+    until: Option<DateTime<Utc>>,
+    evidence: Value,
+    fix_hint: String,
+}
+
+fn block(reason: impl Into<String>, evidence: Value, fix_hint: impl Into<String>) -> GateFail {
+    Box::new(Block { reason: reason.into(), until: None, evidence, fix_hint: fix_hint.into() })
+}
+
+fn block_until(
+    reason: impl Into<String>,
+    until: DateTime<Utc>,
+    evidence: Value,
+    fix_hint: impl Into<String>,
+) -> GateFail {
+    Box::new(Block { reason: reason.into(), until: Some(until), evidence, fix_hint: fix_hint.into() })
+}
+
+/// Which pool a fix candidate came from. Earlier classes win.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Class {
+    /// The lane's own rework, retry or precheck unit (F-095: resume first).
+    Own,
+    /// Rework or retry with no lane, or with a lane that no longer exists.
+    Unowned,
+    /// A queued unit with no lane.
+    Queued,
+}
+
+impl Class {
+    pub(crate) const ORDER: [Class; 3] = [Class::Own, Class::Unowned, Class::Queued];
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Class::Own => "own-rework",
+            Class::Unowned => "unowned-rework",
+            Class::Queued => "queued",
+        }
+    }
+}
+
+#[derive(Debug)]
+enum Outcome {
+    Pick { unit: String, class: &'static str, candidates: usize },
+    NoWork,
+    /// Every candidate is claimed: `by` names the lanes that took them this tick, `aliases` the
+    /// units (with their lane) that hold their canonical identity (D-71).
+    Claimed { candidates: usize, by: Vec<String>, aliases: Vec<String> },
+}
+
+/// Counts from the selection pipeline. Stage counts are cumulative survivors; the drop counts
+/// are units removed at that stage.
+#[derive(Debug, Default)]
+struct Funnel {
+    ready: usize,
+    kind_ok: usize,
+    tier_ok: usize,
+    urgent_ok: usize,
+    pct_ok: usize,
+    deps_blocked: usize,
+    packet_not_ready: usize,
+    /// Units held by another existing lane.
+    held_by_other_lanes: usize,
+    /// Candidates a `prefer` policy removed because their unit_filter was false.
+    filtered_by_policy: usize,
+    /// Names of the prefer policies that removed candidates.
+    filtered_policies: BTreeSet<String>,
+    /// Review candidates excluded because the fixer shares the reviewer's model family.
+    same_family: usize,
+    claimed: usize,
+    tiers: String,
+}
+
+impl Funnel {
+    /// Add the counts of another pass over the same lane. The tier list stays this pass's.
+    fn absorb(&mut self, other: Funnel) {
+        self.ready += other.ready;
+        self.kind_ok += other.kind_ok;
+        self.tier_ok += other.tier_ok;
+        self.urgent_ok += other.urgent_ok;
+        self.pct_ok += other.pct_ok;
+        self.deps_blocked += other.deps_blocked;
+        self.packet_not_ready += other.packet_not_ready;
+        self.held_by_other_lanes += other.held_by_other_lanes;
+        self.filtered_by_policy += other.filtered_by_policy;
+        self.filtered_policies.extend(other.filtered_policies);
+        self.same_family += other.same_family;
+        self.claimed += other.claimed;
+    }
+}
+
+#[derive(Debug)]
+struct Selection {
+    outcome: Outcome,
+    funnel: Funnel,
+}
+
+/// State shared across the lanes of one tick.
+#[derive(Default)]
+struct Tick {
+    /// unit id -> lane that claimed it this tick
+    claimed: BTreeMap<String, String>,
+    starts: Vec<Start>,
+    planned_ram_gb: f64,
+}
+
+/// Everything one gate may read for one lane.
+struct Ctx<'a> {
+    cfg: &'a ConfigSet,
+    w: &'a World,
+    lane: &'a Lane,
+    tick: &'a Tick,
+    sel: Selection,
+}
+
+/// Plan one dispatch tick: for each lane in order, run the gates and pick a unit.
+pub fn evaluate(cfg: &ConfigSet, w: &World) -> Plan {
+    let index: Index = w.units.iter().map(|u| (u.id.as_str(), u)).collect();
+    let mut order: Vec<&Lane> = cfg.lanes.lane.iter().collect();
+    // Stable sort (D-49): lanes with a cost_rank come first, cheapest first; lanes without one
+    // come after every ranked lane. Then priority, and the lane dispatched longest ago. With no
+    // cost_rank set anywhere this is the order it has always been.
+    order.sort_by(|a, b| {
+        (a.cost_rank.is_none(), a.cost_rank.unwrap_or(0))
+            .cmp(&(b.cost_rank.is_none(), b.cost_rank.unwrap_or(0)))
+            .then_with(|| a.priority.cmp(&b.priority))
+            .then_with(|| last_dispatch(w, a).cmp(&last_dispatch(w, b)))
+    });
+
+    let mut tick = Tick::default();
+    let mut results = Vec::with_capacity(order.len());
+    for lane in order {
+        let (result, start) = evaluate_lane(cfg, w, &index, lane, &tick);
+        if let Some(start) = start {
+            tick.claimed.insert(start.unit.clone(), start.lane.clone());
+            tick.planned_ram_gb += lane.needs.ram_gb;
+            tick.starts.push(start);
+        }
+        results.push(result);
+    }
+    Plan { at: Some(w.now), results, starts: tick.starts }
+}
+
+fn last_dispatch(w: &World, lane: &Lane) -> Option<DateTime<Utc>> {
+    w.lane_runtime.get(&lane.name).and_then(|(last, _)| *last)
+}
+
+fn evaluate_lane(
+    cfg: &ConfigSet,
+    w: &World,
+    index: &Index<'_>,
+    lane: &Lane,
+    tick: &Tick,
+) -> (GateResult, Option<Start>) {
+    let sel = select(cfg, w, index, lane, tick);
+    let ctx = Ctx { cfg, w, lane, tick, sel };
+    for gate in GATES {
+        if let Err(b) = run_gate(gate, &ctx) {
+            return (refusal(lane, gate, *b), None);
+        }
+    }
+    match &ctx.sel.outcome {
+        Outcome::Pick { unit, class, candidates } => {
+            let picked = unit_by_id(w, unit);
+            let choice = lane_choice(&ctx, picked);
+            let account = choice.as_ref().map(|c| c.account.clone());
+            let via_failover = choice.as_ref().is_some_and(|c| c.via_failover);
+            let step = match picked {
+                Some(u) if !cfg.classic_default => position(cfg, u).0,
+                _ => String::new(),
+            };
+            let start = Start {
+                lane: lane.name.clone(),
+                unit: unit.clone(),
+                role: lane_role(cfg, lane),
+                step,
+                account: account.clone(),
+                via_failover,
+                models: cfg.lane_models(lane).into_iter().map(|(_, m, _)| m).collect(),
+            };
+            let mut evidence = json!({
+                "class": class,
+                "candidates": candidates,
+                "planned_ram_gb": tick.planned_ram_gb,
+            });
+            if let Some(c) = choice.as_ref().filter(|c| c.via_failover) {
+                if let Some(map) = evidence.as_object_mut() {
+                    map.insert("failover_from".into(), json!(c.primary));
+                    map.insert("primary".into(), json!(c.primary_admit.explain(&c.primary)));
+                }
+            }
+            let result = GateResult {
+                lane: lane.name.clone(),
+                gate: "start".to_string(),
+                passed: true,
+                reason: match &choice {
+                    Some(c) if c.via_failover => {
+                        format!("would start {unit} on failover account {} (from {})", c.account, c.primary)
+                    }
+                    _ => format!("would start {unit}"),
+                },
+                until: None,
+                evidence,
+                fix_hint: String::new(),
+                unit: Some(unit.clone()),
+                account,
+            };
+            (result, Some(start))
+        }
+        // Unreachable once the queue gates pass; kept so a logic slip refuses instead of panicking.
+        _ => (
+            refusal(lane, "queue_has_work_for_tiers", *block("no unit selected", json!({}), "")),
+            None,
+        ),
+    }
+}
+
+fn refusal(lane: &Lane, gate: &str, b: Block) -> GateResult {
+    GateResult {
+        lane: lane.name.clone(),
+        gate: gate.to_string(),
+        passed: false,
+        reason: b.reason,
+        until: b.until,
+        evidence: b.evidence,
+        fix_hint: b.fix_hint,
+        unit: None,
+        account: None,
+    }
+}
+
+fn run_gate(gate: &str, ctx: &Ctx<'_>) -> GateOutcome {
+    match gate {
+        "enabled" => gate_enabled(ctx),
+        "pause_window" => gate_pause_window(ctx),
+        "policy_hold" => gate_policy_hold(ctx),
+        "sweep_gate" => gate_sweep(ctx),
+        "slot_group" => gate_slot_group(ctx),
+        "max_open" => gate_max_open(ctx),
+        "global_cap" => gate_global_cap(ctx),
+        "build_pool" => gate_build_pool(ctx),
+        "review_backlog" => gate_review_backlog(ctx),
+        "account_available" => gate_account_available(ctx),
+        "account_brake" => gate_account_brake(ctx),
+        "quota_window" => gate_quota_window(ctx),
+        "pace" => gate_pace(ctx),
+        "provider_resting" => gate_provider_resting(ctx),
+        "model_slots" => gate_model_slots(ctx),
+        "schedule_block" => gate_schedule_block(ctx),
+        "ram_floor" => gate_ram_floor(ctx),
+        "disk_floor" => gate_disk_floor(ctx),
+        "queue_has_work_for_tiers" => gate_queue_has_work(ctx),
+        "claim_conflict" => gate_claim_conflict(ctx),
+        other => unreachable!("gate '{other}' is listed in GATES but has no implementation"),
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Gates
+// ---------------------------------------------------------------------------------------------
+
+fn gate_enabled(ctx: &Ctx<'_>) -> GateOutcome {
+    if ctx.lane.enabled {
+        return Ok(());
+    }
+    Err(block(
+        "lane is disabled",
+        json!({ "enabled": false }),
+        format!("lanes.toml: lane '{}' enabled = true", ctx.lane.name),
+    ))
+}
+
+/// `[[pause_window]]` (D-66): an active window that stops dispatch refuses every lane until it ends.
+fn gate_pause_window(ctx: &Ctx<'_>) -> GateOutcome {
+    match active_pause(&ctx.cfg.schedule, ctx.w.now, PauseTarget::Dispatch) {
+        None => Ok(()),
+        Some(p) => Err(block_until(
+            format!("pause window '{}' stops dispatch until {}", p.name, fmt_local(p.until)),
+            p.until,
+            json!({ "window": p.name, "until": p.until, "note": p.note }),
+            format!("schedule.toml [[pause_window]] '{}'", p.name),
+        )),
+    }
+}
+
+/// `[build_pool]` (D-66): a session that builds waits while `max_builds` builds (running, planned
+/// this tick, or merge trains) are already in use. Absent table: no limit.
+fn gate_build_pool(ctx: &Ctx<'_>) -> GateOutcome {
+    let Some(pool) = &ctx.cfg.repo.build_pool else {
+        return Ok(());
+    };
+    let role = lane_role(ctx.cfg, ctx.lane);
+    if !session_builds(ctx.cfg, &ctx.lane.name, role) {
+        return Ok(());
+    }
+    let sessions = count_sessions(ctx, |lane, r| session_builds(ctx.cfg, lane, r));
+    let used = sessions + ctx.w.build_trains;
+    let max = pool.max_builds as usize;
+    if used >= max {
+        return Err(block(
+            format!("build pool: {used} of {max} build slots in use (running builds and the merge train)"),
+            json!({ "builds_in_use": used, "max_builds": max, "build_trains": ctx.w.build_trains }),
+            "repo.toml [build_pool] max_builds",
+        ));
+    }
+    Ok(())
+}
+
+fn gate_policy_hold(ctx: &Ctx<'_>) -> GateOutcome {
+    let lane = ctx.lane;
+    if lane.kind == LaneKind::Feature && !ctx.cfg.policy.global.features_on {
+        return Err(block(
+            "features are off",
+            json!({ "features_on": false, "lane": lane.name, "kind": "feature" }),
+            "policy.toml [global] features_on",
+        ));
+    }
+    if !lane.when.trim().is_empty() {
+        let eval = EvalCtx { cfg: ctx.cfg, world: ctx.w, lane: Some(lane), unit: None, depth: 0, facts: None };
+        match Expr::parse(&lane.when) {
+            Ok(expr) if expr.eval_bool(&eval) => {}
+            Ok(_) => {
+                return Err(block(
+                    format!("lane condition is false: {}", lane.when),
+                    json!({ "when": lane.when }),
+                    format!("lanes.toml: lane '{}' when", lane.name),
+                ));
+            }
+            Err(e) => {
+                return Err(block(
+                    format!("lane condition does not parse ({e}): {}", lane.when),
+                    json!({ "when": lane.when }),
+                    format!("lanes.toml: lane '{}' when", lane.name),
+                ));
+            }
+        }
+    }
+    if let Some(p) = applying_policies(ctx.cfg, ctx.w, lane, "block").first() {
+        let note = if p.note.is_empty() { String::new() } else { format!(": {}", p.note) };
+        return Err(block(
+            format!("policy '{}' blocks this lane{note}", p.name),
+            json!({ "policy": p.name, "owner": p.owner, "expires": p.expires }),
+            format!("policy.toml: policy '{}' enabled = false (or: kads policy disable {})", p.name, p.name),
+        ));
+    }
+    Ok(())
+}
+
+/// `[sweep_gate]` (D-57): while the Terra gate is exclusive, a lane starts only a Terra unit or an
+/// exempt feature (the filter in `fix_survivors` and `select_review` keeps the rest out). The gate
+/// refuses a lane that has nothing of either kind to take. Off, or not exclusive, it always passes.
+fn gate_sweep(ctx: &Ctx<'_>) -> GateOutcome {
+    if !sweep_exclusive(ctx.cfg, ctx.w) {
+        return Ok(());
+    }
+    match &ctx.sel.outcome {
+        Outcome::Pick { .. } => Ok(()),
+        _ => Err(block(
+            "Terra priority: ordinary work is paused while Terra findings and sweeps are open, and this lane has no Terra unit or exempt feature to take",
+            json!({ "exclusive": true, "note": ctx.cfg.policy.sweep_gate.note }),
+            "kads train why (the terra gate lines); policy.toml [sweep_gate]",
+        )),
+    }
+}
+
+/// True when the sweep gate is on and the tick reported it exclusive.
+fn sweep_exclusive(cfg: &ConfigSet, w: &World) -> bool {
+    cfg.policy.sweep_gate.enabled && w.signals.get(SWEEP_EXCLUSIVE_SIGNAL) == Some(&true)
+}
+
+/// Whether a unit is a Terra finding for this lane (`[sweep_gate].item_filter`).
+fn sweep_terra(gate: &SweepGateCfg, cfg: &ConfigSet, w: &World, lane: &Lane, u: &Unit) -> bool {
+    let eval = EvalCtx { cfg, world: w, lane: Some(lane), unit: Some(u), depth: 0, facts: None };
+    Expr::parse(&gate.item_filter).is_ok_and(|e| e.eval_bool(&eval))
+}
+
+/// Whether a unit is exempt from exclusivity for this lane (`[sweep_gate].exclusive_exempt`).
+fn sweep_exempt(gate: &SweepGateCfg, cfg: &ConfigSet, w: &World, lane: &Lane, u: &Unit) -> bool {
+    if gate.exclusive_exempt.trim().is_empty() {
+        return false;
+    }
+    let eval = EvalCtx { cfg, world: w, lane: Some(lane), unit: Some(u), depth: 0, facts: None };
+    Expr::parse(&gate.exclusive_exempt).is_ok_and(|e| e.eval_bool(&eval))
+}
+
+/// Keeps a unit out of a lane's candidates while the gate is exclusive: anything that is neither a
+/// Terra unit nor exempt. Returns the name of the gate when it refuses, for the funnel.
+fn sweep_refusal(cfg: &ConfigSet, w: &World, lane: &Lane, u: &Unit) -> Option<&'static str> {
+    if !sweep_exclusive(cfg, w) {
+        return None;
+    }
+    let gate = &cfg.policy.sweep_gate;
+    if sweep_terra(gate, cfg, w, lane, u) || sweep_exempt(gate, cfg, w, lane, u) {
+        return None;
+    }
+    Some("sweep_gate")
+}
+
+/// While exclusive, an exempt unit is taken only when no Terra unit survived for the lane. Returns
+/// how many survivors were dropped (zero when the gate is off or no Terra unit survived).
+fn prefer_terra_over_exempt<T>(
+    cfg: &ConfigSet,
+    w: &World,
+    survivors: &mut Vec<T>,
+    is_terra_unit: impl Fn(&T) -> bool,
+) -> usize {
+    if !sweep_exclusive(cfg, w) || !survivors.iter().any(&is_terra_unit) {
+        return 0;
+    }
+    let before = survivors.len();
+    survivors.retain(&is_terra_unit);
+    before - survivors.len()
+}
+
+/// The policies with the given effect that are in force now and whose scope takes this lane.
+fn applying_policies<'c>(cfg: &'c ConfigSet, w: &World, lane: &Lane, effect: &str) -> Vec<&'c Policy> {
+    let view = lane_view(cfg, lane);
+    cfg.policy
+        .policy
+        .iter()
+        .filter(|p| p.effect == effect)
+        .filter(|p| policy_active(cfg, w, &p.name, 0))
+        .filter(|p| p.blocks.matches_all(&view) && !p.exempt.matches_any(&view))
+        .collect()
+}
+
+/// The first prefer policy whose unit_filter is false for this unit, by name.
+fn prefer_refusal<'c>(prefers: &[&'c Policy], cfg: &ConfigSet, w: &World, lane: &Lane, u: &Unit) -> Option<&'c str> {
+    prefers.iter().copied().find(|p| !unit_matches(cfg, w, lane, u, p)).map(|p| p.name.as_str())
+}
+
+fn unit_matches(cfg: &ConfigSet, w: &World, lane: &Lane, u: &Unit, p: &Policy) -> bool {
+    let eval = EvalCtx { cfg, world: w, lane: Some(lane), unit: Some(u), depth: 0, facts: None };
+    Expr::parse(&p.unit_filter).is_ok_and(|expr| expr.eval_bool(&eval))
+}
+
+fn gate_slot_group(ctx: &Ctx<'_>) -> GateOutcome {
+    let group = ctx.lane.slot_group.as_str();
+    if group.is_empty() {
+        return Ok(());
+    }
+    // Legacy state can leave several peers holding the group through review. Only running
+    // sessions block a peer then; among the review holders the first in lane order drains and the
+    // others wait (lane_groups.available in the Python driver). With one holder nothing changes.
+    let first_review_holder = ctx
+        .cfg
+        .lanes
+        .lane
+        .iter()
+        .filter(|l| l.slot_group == group && l.holds_slot_in_review)
+        .find(|l| !review_for(ctx.cfg, ctx.w, l).is_empty())
+        .map(|l| l.name.as_str());
+    let drain_first = first_review_holder == Some(ctx.lane.name.as_str());
+    for other in ctx
+        .cfg
+        .lanes
+        .lane
+        .iter()
+        .filter(|l| l.name != ctx.lane.name && l.slot_group == group)
+    {
+        let occ = occupancy(ctx.cfg, ctx.w, ctx.tick, other);
+        if occ == 0 {
+            continue;
+        }
+        let running = running_for(ctx.w, ctx.tick, &other.name);
+        if drain_first && running.is_empty() {
+            continue;
+        }
+        let review = review_for(ctx.cfg, ctx.w, other);
+        let held = running
+            .first()
+            .map(|(u, t)| (u.clone(), *t, "running"))
+            .or_else(|| review.first().map(|(u, t)| (u.clone(), *t, "in review")));
+        let Some((unit, since, state)) = held else {
+            continue;
+        };
+        let hint = if state == "running" {
+            format!("lanes.toml: remove slot_group '{group}' from '{}' to run in parallel", ctx.lane.name)
+        } else {
+            format!(
+                "lanes.toml: lane '{}' holds_slot_in_review = false (or remove slot_group from '{}')",
+                other.name, ctx.lane.name
+            )
+        };
+        return Err(block(
+            format!(
+                "slot_group '{group}' held by {} unit {unit} {state} since {}",
+                other.name,
+                fmt_local(since)
+            ),
+            json!({
+                "slot_group": group,
+                "holder": other.name,
+                "occupancy": occ,
+                "running": running.len(),
+                "held_in_review": review.len(),
+                "holds_slot_in_review": other.holds_slot_in_review,
+            }),
+            hint,
+        ));
+    }
+    Ok(())
+}
+
+fn gate_max_open(ctx: &Ctx<'_>) -> GateOutcome {
+    let lane = ctx.lane;
+    // max_open 0 is unlimited (D-50): no per-lane occupancy cap, only max_new_units below.
+    if let Some(max) = lane.open_cap().map(|m| m as usize) {
+        let running = running_for(ctx.w, ctx.tick, &lane.name);
+        let review = review_for(ctx.cfg, ctx.w, lane);
+        let occ = occupancy(ctx.cfg, ctx.w, ctx.tick, lane);
+        if occ >= max {
+            let mut units: Vec<&str> = running.iter().map(|(u, _)| u.as_str()).collect();
+            if lane.holds_slot_in_review {
+                units.extend(review.iter().map(|(u, _)| u.as_str()));
+            }
+            return Err(block(
+                format!("lane holds {occ} of max_open {max}: {}", units.join(", ")),
+                json!({ "occupancy": occ, "max_open": max, "units": units }),
+                format!("lanes.toml: lane '{}' max_open", lane.name),
+            ));
+        }
+    }
+    if let Some(limit) = lane.max_new_units {
+        let started = ctx.w.lane_runtime.get(&lane.name).map_or(0, |(_, n)| *n);
+        // A unit this lane already holds (class A: queued, or rework/retry/precheck) is work
+        // coming back to it, so the new-unit cap never blocks it.
+        let held_rework = ctx.w.units.iter().any(|u| class_of(ctx.cfg, lane, u) == Some(Class::Own));
+        if started >= limit && !held_rework {
+            return Err(block(
+                format!("max_new_units {limit} reached ({started} started)"),
+                json!({ "started": started, "max_new_units": limit, "held_rework": held_rework }),
+                format!("lanes.toml: lane '{}' max_new_units", lane.name),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn gate_global_cap(ctx: &Ctx<'_>) -> GateOutcome {
+    let g = &ctx.cfg.policy.global;
+    if is_work_kind_lane(ctx.cfg, ctx.lane) {
+        let max = g.max_concurrent as usize;
+        let total = count_work(ctx);
+        if total >= max {
+            return Err(block(
+                format!("global max_concurrent {max} reached: {total} fix sessions running"),
+                json!({ "max_concurrent": max, "fix_running": total }),
+                "policy.toml [global] max_concurrent",
+            ));
+        }
+        let mut unmet = 0usize;
+        let mut first: Option<LaneKind> = None;
+        let mut reserved = Map::new();
+        for (key, &reserve) in &g.reserved {
+            let Ok(kind) = LaneKind::from_str(key) else {
+                continue;
+            };
+            if kind == ctx.lane.kind {
+                continue;
+            }
+            let running_k = work_of_kind(ctx, kind);
+            let short = (reserve as usize).saturating_sub(running_k);
+            unmet += short;
+            if short > 0 && first.is_none() {
+                first = Some(kind);
+            }
+            reserved.insert(kind.as_str().to_string(), json!({ "reserve": reserve, "running": running_k }));
+        }
+        let available = max as i64 - total as i64 - unmet as i64;
+        if available <= 0 {
+            let who = first.map_or("other lane kinds", |k| k.as_str());
+            return Err(block(
+                format!("slots reserved for {who}: {total} of {max} fix slots in use, {unmet} held back"),
+                json!({
+                    "max_concurrent": max,
+                    "fix_running": total,
+                    "unmet_reserve": unmet,
+                    "available": available,
+                    "reserved": Value::Object(reserved),
+                }),
+                "policy.toml [global] reserved",
+            ));
+        }
+    } else if is_review_kind_lane(ctx.cfg, ctx.lane) {
+        let max = g.max_reviews as usize;
+        let running = count_review(ctx);
+        if running >= max {
+            return Err(block(
+                format!("global max_reviews {max} reached: {running} reviews running"),
+                json!({ "max_reviews": max, "review_running": running }),
+                "policy.toml [global] max_reviews",
+            ));
+        }
+    }
+    // TODO(D-27 item 12): lanes of other kinds (scan, decide, integrate, ...) are capped by
+    // `[global] max_by_kind` once that key exists. Until then they are unlimited.
+    Ok(())
+}
+
+fn gate_review_backlog(ctx: &Ctx<'_>) -> GateOutcome {
+    if !is_work_kind_lane(ctx.cfg, ctx.lane) {
+        return Ok(());
+    }
+    let backlog = u32::try_from(ctx.w.units.iter().filter(|u| waiting_at_kind(ctx.cfg, u, RoleKind::Review)).count())
+        .unwrap_or(u32::MAX);
+    let factor = fixer_factor(backlog, &ctx.cfg.quotas.autoscale);
+    let max = ctx.cfg.policy.global.max_concurrent;
+    let cap = scale(max, factor);
+    let running = count_work(ctx);
+    if running >= cap as usize {
+        return Err(block(
+            format!("{backlog} reviews pending: fix starts capped at {cap}"),
+            json!({
+                "backlog": backlog,
+                "factor": factor,
+                "cap": cap,
+                "max_concurrent": max,
+                "fix_running": running,
+            }),
+            "quotas.toml [autoscale] backlog_slow / backlog_hold",
+        ));
+    }
+    Ok(())
+}
+
+/// Admission verdicts for the lane: the account it would start on (as `choose_account` resolves
+/// it, failover included), then every other account its sessions may run on.
+///
+/// A lane with an account of its own is judged on that account, as before. A lane without one is
+/// judged on the account of the unit it would start (D-56). With no unit picked there is no single
+/// account yet, so every account the lane's agents may run under is judged (conservative: a
+/// refusal on any of them holds the lane).
+fn account_verdicts(ctx: &Ctx<'_>) -> Vec<(String, Admit)> {
+    let mut out: Vec<(String, Admit)> = Vec::new();
+    let unit = if ctx.lane.account.is_none() { picked_unit(ctx) } else { None };
+    let primary = lane_choice(ctx, unit);
+    if let Some(choice) = &primary {
+        out.push((choice.account.clone(), choice.admit.clone()));
+    }
+    if ctx.lane.account.is_none() && unit.is_none() {
+        for agent in ctx.cfg.lane_agents(ctx.lane) {
+            let Some(account) = ctx.cfg.session_account(ctx.lane, Some(&agent)) else {
+                continue;
+            };
+            if !out.iter().any(|(a, _)| *a == account) {
+                let verdict = admit(ctx.cfg, &ctx.w.quota, &account, ctx.lane.urgent_only, ctx.w.now);
+                out.push((account, verdict));
+            }
+        }
+    }
+    let primary_name = primary.as_ref().map(|c| c.primary.as_str());
+    for account in side_accounts(ctx.cfg, ctx.lane, primary_name) {
+        if out.iter().any(|(a, _)| *a == account) {
+            continue;
+        }
+        let verdict = admit(ctx.cfg, &ctx.w.quota, &account, ctx.lane.urgent_only, ctx.w.now);
+        out.push((account, verdict));
+    }
+    out
+}
+
+/// The account a session of the lane runs under for `unit` (D-56), with its source. The lane's own
+/// account wins. Without one, a unit's session runs as the agent its role selects for the unit, and
+/// that agent's account (or its provider's default) is the account. None: no account, or no unit to
+/// resolve it for.
+fn lane_primary(ctx: &Ctx<'_>, unit: Option<&Unit>) -> Option<SessionAccount> {
+    if ctx.lane.account.is_some() {
+        return ctx.cfg.resolve_session_account(ctx.lane, None);
+    }
+    let agent = picked_agent(ctx.cfg, ctx.w, ctx.lane, unit?);
+    ctx.cfg.resolve_session_account(ctx.lane, agent.as_deref())
+}
+
+/// The agent a unit's session runs as on the lane, when the unit's step is a generic step: the
+/// agent the role's selection picks for the unit (`kads_dispatch::select_agent`, the rule the job
+/// uses at launch). None for a classic step, which runs the lane's own runner.
+fn picked_agent(cfg: &ConfigSet, w: &World, lane: &Lane, unit: &Unit) -> Option<String> {
+    if cfg.classic_default {
+        return None;
+    }
+    let step = position(cfg, unit).0;
+    let role = cfg.step(&step).and_then(|s| cfg.role(&s.role))?;
+    if role.engine != "generic" {
+        return None;
+    }
+    select_agent(cfg, role, unit, Some(lane), w)
+}
+
+/// The account a session of the lane starts on for `unit`, with the failover choice (D-02).
+/// None when the lane has no account for the unit (no account at all, or no unit to resolve it
+/// for).
+fn lane_choice(ctx: &Ctx<'_>, unit: Option<&Unit>) -> Option<AccountChoice> {
+    let primary = lane_primary(ctx, unit)?;
+    Some(choose_account(ctx.cfg, &ctx.w.quota, &primary.account, unit, ctx.lane.urgent_only, ctx.w.now))
+}
+
+/// The note a refusal carries when the lane has no account of its own: which account was judged,
+/// and where it came from (D-56). Empty for a lane with its own account, so their reasons are
+/// unchanged.
+fn account_source_note(ctx: &Ctx<'_>, account: &str) -> String {
+    if ctx.lane.account.is_some() {
+        return String::new();
+    }
+    match lane_primary(ctx, picked_unit(ctx)).filter(|p| p.account == account) {
+        Some(p) => format!(" (account {account} from {})", p.source),
+        None => String::new(),
+    }
+}
+
+/// The accounts the lane's models run on, other than `primary`: the lane's own account when it is
+/// on the model's provider, else the provider's default account. These are the accounts of the
+/// subagents and workers a lane runs (D-02, D-54).
+fn side_accounts(cfg: &ConfigSet, lane: &Lane, primary: Option<&str>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for (_, model, _) in cfg.lane_models(lane) {
+        let Some(provider) = cfg.model_provider(&model) else {
+            continue;
+        };
+        let on_provider = lane
+            .account
+            .as_deref()
+            .filter(|a| cfg.account(a).is_some_and(|acc| acc.provider == provider.name));
+        let account = on_provider.map(str::to_string).or_else(|| provider.default_account.clone());
+        if let Some(a) = account {
+            if primary != Some(a.as_str()) && !out.contains(&a) {
+                out.push(a);
+            }
+        }
+    }
+    out
+}
+
+/// A refusal caused by an account verdict. The verdict carries the time it lifts, if any.
+fn verdict_block(reason: String, verdict: &Admit, evidence: Value, fix_hint: impl Into<String>) -> GateFail {
+    Box::new(Block { reason, until: verdict.until(), evidence, fix_hint: fix_hint.into() })
+}
+
+fn gate_account_available(ctx: &Ctx<'_>) -> GateOutcome {
+    for (account, verdict) in account_verdicts(ctx) {
+        if matches!(verdict, Admit::Unknown | Admit::Disabled | Admit::Identity { .. } | Admit::Manual { .. }) {
+            return Err(verdict_block(
+                format!("{}{}", verdict.explain_with(&account, &ctx.w.quota, ctx.w.now), account_source_note(ctx, &account)),
+                &verdict,
+                json!({ "account": account, "admit": verdict }),
+                format!("accounts.toml: account '{account}'"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn gate_account_brake(ctx: &Ctx<'_>) -> GateOutcome {
+    for (account, verdict) in account_verdicts(ctx) {
+        if matches!(verdict, Admit::Brake { .. }) {
+            return Err(verdict_block(
+                format!("{}{}", verdict.explain_with(&account, &ctx.w.quota, ctx.w.now), account_source_note(ctx, &account)),
+                &verdict,
+                json!({ "account": account, "admit": verdict, "urgent": ctx.lane.urgent_only }),
+                "accounts.toml brake_five_hour_pct / quotas.toml [[window]] brake_pct",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn gate_quota_window(ctx: &Ctx<'_>) -> GateOutcome {
+    for (account, verdict) in account_verdicts(ctx) {
+        if matches!(verdict, Admit::Limit { .. } | Admit::Stale { .. } | Admit::Infra { .. } | Admit::Reserve { .. }) {
+            let hint = quota_hint(&account, &verdict);
+            return Err(verdict_block(
+                format!("{}{}", verdict.explain_with(&account, &ctx.w.quota, ctx.w.now), account_source_note(ctx, &account)),
+                &verdict,
+                json!({ "account": account, "admit": verdict }),
+                hint,
+            ));
+        }
+    }
+    // A unit pinned to a failover account is held to that account's verdict, even when the
+    // lane's own account is fine. `unit.account_pin` is never consulted.
+    if let Some(u) = picked_unit(ctx) {
+        let pinned = lane_choice(ctx, Some(u))
+            .filter(|c| c.via_failover && u.failover_account.as_deref() == Some(c.account.as_str()));
+        if let Some(c) = pinned.filter(|c| !c.admit.is_ok()) {
+            let reason = format!("unit {} is on failover account {}: {}", u.id, c.account, c.admit.explain(&c.account));
+            let hint = quota_hint(&c.account, &c.admit);
+            return Err(verdict_block(
+                reason,
+                &c.admit,
+                json!({ "unit": u.id, "failover_account": c.account, "admit": c.admit }),
+                hint,
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// The pace kind a lane's pick is paced as (D-54): "fix" for a work-kind lane, "review" for a
+/// review-kind lane, "scan" for a lane that serves a scan role. None: not paced.
+fn pace_kind(cfg: &ConfigSet, lane: &Lane) -> Option<&'static str> {
+    if is_work_kind_lane(cfg, lane) {
+        return Some("fix");
+    }
+    if is_review_kind_lane(cfg, lane) {
+        return Some("review");
+    }
+    let scan = cfg.lane_roles(lane).iter().any(|r| cfg.role(r).is_some_and(|role| role.kind == RoleKind::Scan));
+    scan.then_some("scan")
+}
+
+/// Running plus planned sessions of one paced kind ("fix" or "review") on one account.
+fn paced_running(ctx: &Ctx<'_>, account: &str, kind: &str) -> usize {
+    let counts = |lane: &str, role: LaneRole| match kind {
+        "fix" => counts_as_work(ctx.cfg, lane, role),
+        _ => counts_as_review(ctx.cfg, lane, role),
+    };
+    let running = ctx.w.running.iter().filter(|s| s.account.as_deref() == Some(account) && counts(&s.lane, s.role));
+    let planned = ctx.tick.starts.iter().filter(|s| s.account.as_deref() == Some(account) && counts(&s.lane, s.role));
+    running.count() + planned.count()
+}
+
+/// The weekly pace of the account the unit would start on (D-54, `[[pace]]`, the Python Luna
+/// pacing). A scan start is refused while scoping is paused. A fix or review start is refused once
+/// the running sessions of its kind on that account reach the paced ceiling. The fix ceiling is
+/// the global `max_concurrent` less the fix sessions on other accounts (the slots this account
+/// could still use); the review ceiling is `max_reviews`. No enabled pace for the account, no
+/// pick, or an unpaced kind passes, so a config without `[[pace]]` changes nothing.
+fn gate_pace(ctx: &Ctx<'_>) -> GateOutcome {
+    let Outcome::Pick { unit, .. } = &ctx.sel.outcome else {
+        return Ok(());
+    };
+    let Some(kind) = pace_kind(ctx.cfg, ctx.lane) else {
+        return Ok(());
+    };
+    let picked = unit_by_id(ctx.w, unit);
+    let Some(account) = lane_choice(ctx, picked).map(|c| c.account) else {
+        return Ok(());
+    };
+    let Some(setting) = ctx.cfg.policy.pace.iter().find(|p| p.enabled && p.account == account) else {
+        return Ok(());
+    };
+    if setting.unpaced.iter().any(|k| k == kind) {
+        return Ok(());
+    }
+    let stale = PaceParams::from_cfg(setting).stale;
+    let now = ctx.w.now;
+    let stored = ctx.w.quota.paces.get(&account);
+    let Some(live) = pace::live(stored, now, stale) else {
+        return Ok(());
+    };
+    let detail = match (live.burn_pct_h, live.budget_pct_h) {
+        (Some(burn), Some(budget)) if live.why == "steady" => {
+            format!("burn {burn:.1}%/h, budget {budget:.1}%/h")
+        }
+        _ => live.why.clone(),
+    };
+    let level = live.level;
+    let fix = format!("policy.toml [[pace]] account '{account}'");
+    if kind == "scan" {
+        if pace::scoping_allowed(stored, &setting.unpaced, now, stale) {
+            return Ok(());
+        }
+        return Err(block(
+            format!("pace {account} level {level}: scan sessions paused ({detail}){}", account_source_note(ctx, &account)),
+            json!({ "account": account, "kind": kind, "level": level, "why": live.why, "burn_pct_h": live.burn_pct_h, "budget_pct_h": live.budget_pct_h }),
+            fix,
+        ));
+    }
+    let ceiling = match kind {
+        "fix" => {
+            let on_other_accounts = count_work(ctx).saturating_sub(paced_running(ctx, &account, "fix"));
+            (ctx.cfg.policy.global.max_concurrent as usize).saturating_sub(on_other_accounts)
+        }
+        _ => ctx.cfg.policy.global.max_reviews as usize,
+    };
+    let limit = pace::cap(kind, u32::try_from(ceiling).unwrap_or(u32::MAX), stored, &setting.unpaced, now, stale);
+    let running = paced_running(ctx, &account, kind);
+    if running < limit as usize {
+        return Ok(());
+    }
+    Err(block(
+        format!(
+            "pace {account} level {level}: {kind} sessions capped at {limit} ({detail}){}",
+            account_source_note(ctx, &account)
+        ),
+        json!({
+            "account": account,
+            "kind": kind,
+            "level": level,
+            "cap": limit,
+            "running": running,
+            "why": live.why,
+            "fix_factor": live.fix_factor,
+            "qa_max": live.qa_max,
+            "burn_pct_h": live.burn_pct_h,
+            "budget_pct_h": live.budget_pct_h,
+        }),
+        fix,
+    ))
+}
+
+fn quota_hint(account: &str, verdict: &Admit) -> String {
+    match verdict {
+        Admit::Stale { .. } => "quotas.toml [[window]] on_stale, or check probe".to_string(),
+        Admit::Limit { until: Some(until), .. } => {
+            format!("clears at {} or when a newer sample is below the limit", fmt_local(*until))
+        }
+        Admit::Limit { until: None, .. } => "clears when a newer sample is below the limit".to_string(),
+        _ => match verdict.until() {
+            Some(until) => format!("clears at {}", fmt_local(until)),
+            None => format!("accounts.toml: account '{account}'"),
+        },
+    }
+}
+
+fn gate_provider_resting(ctx: &Ctx<'_>) -> GateOutcome {
+    let now = ctx.w.now;
+    for (_, model, _) in ctx.cfg.lane_models(ctx.lane) {
+        let cfg_model = ctx.cfg.model(&model);
+        if cfg_model.is_some_and(|m| m.retired) {
+            return Err(block(
+                format!("model {model} is retired"),
+                json!({ "model": model, "retired": true }),
+                format!("providers.toml: model '{model}' retired"),
+            ));
+        }
+        let provider_target = cfg_model.map(|m| format!("provider:{}", m.provider));
+        for rest in &ctx.w.rests {
+            let hit = rest.target == model || provider_target.as_deref() == Some(rest.target.as_str());
+            if hit && rest.until > now {
+                return Err(block_until(
+                    format!("{} resting until {}: {}", rest.target, fmt_local(rest.until), rest.reason),
+                    rest.until,
+                    json!({ "model": model, "target": rest.target, "until": rest.until, "rest_reason": rest.reason }),
+                    format!("rest clears at {}", fmt_local(rest.until)),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Per-model session limits (`[[model]].slots` and `slots_by_kind`). Both count sessions that are
+/// running (by the model each records) plus starts planned earlier this tick on a lane that runs
+/// the model. `slots` is checked for every model of the lane. `slots_by_kind` is checked once a
+/// unit is picked, against that unit's kind; a limit of 0 refuses that kind outright.
+fn gate_model_slots(ctx: &Ctx<'_>) -> GateOutcome {
+    let models = ctx.cfg.lane_models(ctx.lane);
+    for (_, model, _) in &models {
+        let Some(m) = ctx.cfg.model(model) else {
+            continue;
+        };
+        if m.slots == 0 {
+            continue;
+        }
+        let running = ctx.w.running.iter().filter(|s| &s.model == model).count();
+        let planned = ctx.tick.starts.iter().filter(|s| s.models.contains(model)).count();
+        let used = running + planned;
+        if used >= m.slots as usize {
+            return Err(block(
+                format!("model {model} has {used} of {} slots in use", m.slots),
+                json!({ "model": model, "slots": m.slots, "running": running, "planned": planned }),
+                format!("providers.toml: model '{model}' slots"),
+            ));
+        }
+    }
+    let Outcome::Pick { unit, .. } = &ctx.sel.outcome else {
+        return Ok(());
+    };
+    let Some(u) = unit_by_id(ctx.w, unit) else {
+        return Ok(());
+    };
+    let kind = u.kind;
+    let same_kind = |id: &str| unit_by_id(ctx.w, id).is_some_and(|other| other.kind == kind);
+    for (_, model, _) in &models {
+        let Some(limit) = ctx.cfg.model(model).and_then(|m| m.slots_by_kind.get(kind.as_str())) else {
+            continue;
+        };
+        let running = ctx.w.running.iter().filter(|s| &s.model == model && same_kind(&s.unit)).count();
+        let planned = ctx.tick.starts.iter().filter(|s| s.models.contains(model) && same_kind(&s.unit)).count();
+        let used = running + planned;
+        if used >= *limit as usize {
+            return Err(block(
+                format!("model {model} allows {limit} {kind} sessions (running {used})"),
+                json!({
+                    "model": model,
+                    "kind": kind.as_str(),
+                    "slots_by_kind": limit,
+                    "running": running,
+                    "planned": planned,
+                    "unit": unit,
+                }),
+                format!("providers.toml: model '{model}' slots_by_kind"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn gate_schedule_block(ctx: &Ctx<'_>) -> GateOutcome {
+    let now = ctx.w.now;
+    for (_, model, _) in ctx.cfg.lane_models(ctx.lane) {
+        let Some(m) = ctx.cfg.model(&model) else {
+            continue;
+        };
+        let lead = Duration::minutes(i64::from(m.lead_min));
+        for b in &m.block {
+            let window = TimeWindow::parse(&b.days, &b.from, &b.to, &b.tz).map_err(|e| {
+                block(
+                    format!("model {model} block window is invalid: {e}"),
+                    json!({ "model": model }),
+                    format!("providers.toml: model '{model}' block"),
+                )
+            })?;
+            if let Some(end) = window.blocks(now, lead) {
+                let why = if b.why.is_empty() { String::new() } else { format!(" ({})", b.why) };
+                return Err(block_until(
+                    format!("model {model} blocked {} {}-{} {}{why}", b.days, b.from, b.to, b.tz),
+                    end,
+                    json!({
+                        "model": model,
+                        "days": b.days,
+                        "from": b.from,
+                        "to": b.to,
+                        "tz": b.tz,
+                        "why": b.why,
+                        "lead_min": m.lead_min,
+                        "until": end,
+                    }),
+                    format!("providers.toml: model '{model}' block"),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn gate_ram_floor(ctx: &Ctx<'_>) -> GateOutcome {
+    let res = &ctx.cfg.repo.resources;
+    let gaming = ctx.w.resources.gaming;
+    let floor = if gaming { res.ram_floor_gaming_gb } else { res.ram_floor_gb };
+    let hint = "repo.toml [resources] ram_floor_gb, lanes.toml needs.ram_gb";
+    let Some(avail) = ctx.w.resources.ram_avail_gb else {
+        return Err(block(
+            "cannot read available RAM (fails closed)",
+            json!({ "ram_avail_gb": null, "floor_gb": floor, "gaming": gaming }),
+            hint,
+        ));
+    };
+    let planned = ctx.tick.planned_ram_gb;
+    let need = ctx.lane.needs.ram_gb;
+    let free = avail - floor - planned;
+    if free < need {
+        let mode = if gaming { " (gaming floor)" } else { "" };
+        return Err(block(
+            format!(
+                "RAM: {avail:.1} GB available - {floor:.1} GB floor{mode} - {planned:.1} GB planned this tick leaves {free:.1} GB, lane needs {need:.1} GB"
+            ),
+            json!({ "ram_avail_gb": avail, "floor_gb": floor, "planned_ram_gb": planned, "needs_ram_gb": need, "gaming": gaming }),
+            hint,
+        ));
+    }
+    Ok(())
+}
+
+fn gate_disk_floor(ctx: &Ctx<'_>) -> GateOutcome {
+    let floor = ctx.cfg.repo.resources.disk_floor_gb;
+    let need = ctx.lane.needs.disk_gb;
+    if floor == 0.0 && need == 0.0 {
+        return Ok(());
+    }
+    let hint = "repo.toml [resources] disk_floor_gb, lanes.toml needs.disk_gb";
+    let Some(free) = ctx.w.resources.disk_free_gb else {
+        return Err(block(
+            "cannot read free disk space (fails closed)",
+            json!({ "disk_free_gb": null, "floor_gb": floor }),
+            hint,
+        ));
+    };
+    let spare = free - floor;
+    if spare < need {
+        return Err(block(
+            format!("disk: {free:.1} GB free - {floor:.1} GB floor leaves {spare:.1} GB, lane needs {need:.1} GB"),
+            json!({ "disk_free_gb": free, "floor_gb": floor, "needs_disk_gb": need }),
+            hint,
+        ));
+    }
+    Ok(())
+}
+
+/// The unit the selection picked, if any.
+fn picked_unit<'a>(ctx: &Ctx<'a>) -> Option<&'a Unit> {
+    match &ctx.sel.outcome {
+        Outcome::Pick { unit, .. } => unit_by_id(ctx.w, unit),
+        _ => None,
+    }
+}
+
+fn unit_by_id<'a>(w: &'a World, id: &str) -> Option<&'a Unit> {
+    w.units.iter().find(|u| u.id == id)
+}
+
+fn gate_queue_has_work(ctx: &Ctx<'_>) -> GateOutcome {
+    if !matches!(ctx.sel.outcome, Outcome::NoWork) {
+        return Ok(());
+    }
+    let f = &ctx.sel.funnel;
+    let lane = &ctx.lane.name;
+    let policy_note = policy_removals(f);
+    if is_review_kind_lane(ctx.cfg, ctx.lane) {
+        let family_note =
+            if f.same_family > 0 { format!(", {} excluded as same model family", f.same_family) } else { String::new() };
+        return Err(block(
+            format!(
+                "review queue has {} units awaiting review, {} match kind {}{family_note}{policy_note}",
+                f.ready, f.kind_ok, ctx.lane.kind
+            ),
+            json!({
+                "ready": f.ready,
+                "kind_ok": f.kind_ok,
+                "same_family": f.same_family,
+                "filtered_by_policy": f.filtered_by_policy,
+                "claimed": f.claimed,
+            }),
+            format!("lanes.toml: lane '{lane}' kind"),
+        ));
+    }
+    Err(block(
+        format!(
+            "queue has {} ready units, {} match tiers [{}] (kind ok {}, tier {}, urgent {}, pct {}, deps blocked {}, packet not ready {}, held by other lanes {}, filtered by policy {}){policy_note}",
+            f.ready,
+            f.tier_ok,
+            f.tiers,
+            f.kind_ok,
+            f.tier_ok,
+            f.urgent_ok,
+            f.pct_ok,
+            f.deps_blocked,
+            f.packet_not_ready,
+            f.held_by_other_lanes,
+            f.filtered_by_policy,
+        ),
+        json!({
+            "ready": f.ready,
+            "kind_ok": f.kind_ok,
+            "tier_ok": f.tier_ok,
+            "urgent_ok": f.urgent_ok,
+            "pct_ok": f.pct_ok,
+            "deps_blocked": f.deps_blocked,
+            "packet_not_ready": f.packet_not_ready,
+            "held_by_other_lanes": f.held_by_other_lanes,
+            "filtered_by_policy": f.filtered_by_policy,
+            "claimed": f.claimed,
+        }),
+        format!("lanes.toml: lane '{lane}' tiers, kind, urgent_only or max_pct"),
+    ))
+}
+
+/// " (removed by prefer policy 'x')" when a prefer policy took candidates; empty otherwise.
+fn policy_removals(f: &Funnel) -> String {
+    if f.filtered_policies.is_empty() {
+        return String::new();
+    }
+    let names: Vec<String> = f.filtered_policies.iter().map(|n| format!("'{n}'")).collect();
+    format!(" (removed by prefer policy {})", names.join(", "))
+}
+
+fn gate_claim_conflict(ctx: &Ctx<'_>) -> GateOutcome {
+    if let Outcome::Claimed { candidates, by, aliases } = &ctx.sel.outcome {
+        let mut parts = Vec::new();
+        if !by.is_empty() {
+            parts.push(format!("this tick by {}", by.join(", ")));
+        }
+        if !aliases.is_empty() {
+            parts.push(format!("through its alias {}, running", aliases.join(", ")));
+        }
+        let mut evidence = json!({ "candidates": candidates, "claimed_by": by });
+        if !aliases.is_empty() {
+            evidence["alias_holders"] = json!(aliases);
+        }
+        return Err(block(
+            format!("all {candidates} candidates already claimed {}", parts.join(" and ")),
+            evidence,
+            format!(
+                "lanes.toml: lane '{}' kind or tiers (units go to the first lane in config order)",
+                ctx.lane.name
+            ),
+        ));
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------------------------
+// Occupancy and counts
+// ---------------------------------------------------------------------------------------------
+
+/// Sessions on `lane` (including starts planned this tick), with their start times.
+fn running_for(w: &World, tick: &Tick, lane: &str) -> Vec<(String, DateTime<Utc>)> {
+    let sessions = w.running.iter().filter(|s| s.lane == lane).map(|s| (s.unit.clone(), s.started));
+    let planned = tick.starts.iter().filter(|s| s.lane == lane).map(|s| (s.unit.clone(), w.now));
+    sessions.chain(planned).collect()
+}
+
+/// Units held by `lane` through review and rework, with the time they entered that position.
+fn review_for(cfg: &ConfigSet, w: &World, lane: &Lane) -> Vec<(String, DateTime<Utc>)> {
+    w.units
+        .iter()
+        .filter(|u| held_in_review_like(cfg, lane, u))
+        .map(|u| (u.id.clone(), u.status_since))
+        .collect()
+}
+
+/// Slots a lane occupies: its running sessions, plus its review holds when it holds the slot
+/// in review.
+fn occupancy(cfg: &ConfigSet, w: &World, tick: &Tick, lane: &Lane) -> usize {
+    let running = running_for(w, tick, &lane.name).len();
+    let review = if lane.holds_slot_in_review { review_for(cfg, w, lane).len() } else { 0 };
+    running + review
+}
+
+/// Running plus planned sessions for which `counts` holds, across all lanes.
+fn count_sessions(ctx: &Ctx<'_>, counts: impl Fn(&str, LaneRole) -> bool) -> usize {
+    ctx.w.running.iter().filter(|s| counts(&s.lane, s.role)).count()
+        + ctx.tick.starts.iter().filter(|s| counts(&s.lane, s.role)).count()
+}
+
+/// Running plus planned sessions of work-kind lanes (the `max_concurrent` count).
+fn count_work(ctx: &Ctx<'_>) -> usize {
+    count_sessions(ctx, |lane, role| counts_as_work(ctx.cfg, lane, role))
+}
+
+/// Running plus planned sessions of review-kind lanes (the `max_reviews` count).
+fn count_review(ctx: &Ctx<'_>) -> usize {
+    count_sessions(ctx, |lane, role| counts_as_review(ctx.cfg, lane, role))
+}
+
+/// Running plus planned work sessions whose lane has the given kind.
+fn work_of_kind(ctx: &Ctx<'_>, kind: LaneKind) -> usize {
+    count_sessions(ctx, |lane, role| {
+        counts_as_work(ctx.cfg, lane, role) && ctx.cfg.lane(lane).is_some_and(|l| l.kind == kind)
+    })
+}
+
+// ---------------------------------------------------------------------------------------------
+// Selection
+// ---------------------------------------------------------------------------------------------
+
+fn tier_list(lane: &Lane) -> String {
+    if lane.tiers.is_empty() {
+        "any".to_string()
+    } else {
+        lane.tiers.join(", ")
+    }
+}
+
+/// A unit whose `unit.lane` names another lane that exists in the config.
+fn held_by_other_lane(cfg: &ConfigSet, lane: &Lane, u: &Unit) -> bool {
+    u.lane.as_deref().is_some_and(|l| l != lane.name.as_str() && cfg.lane(l).is_some())
+}
+
+/// Whether the unit is a fix-style candidate for the lane: waiting at a step the lane serves, and
+/// not at a review-kind step.
+fn fix_candidate(cfg: &ConfigSet, lane: &Lane, u: &Unit) -> bool {
+    waiting_at_served_step(cfg, lane, u) && !waiting_at_kind(cfg, u, RoleKind::Review)
+}
+
+/// The candidate class of a fix-style unit. Class A (`Own`) is a unit this lane holds. A unit held
+/// by no lane is queued, or unowned when it is a rework or retry; a precheck unit with no holder is
+/// not a candidate. A rework or retry whose lane no longer exists is unowned; any other unit with a
+/// missing lane is not a candidate. `None` when the unit is not a candidate at all.
+///
+/// The status names decide only the class label, because a step and state cannot tell a fresh
+/// unit from a returned one. A unit at a non-classic step with no holder is queued.
+fn class_of(cfg: &ConfigSet, lane: &Lane, u: &Unit) -> Option<Class> {
+    if !fix_candidate(cfg, lane, u) {
+        return None;
+    }
+    match u.lane.as_deref() {
+        Some(l) if l == lane.name.as_str() => Some(Class::Own),
+        Some(_) => matches!(u.status, UnitStatus::Rework | UnitStatus::Retry).then_some(Class::Unowned),
+        None => match u.status {
+            UnitStatus::Rework | UnitStatus::Retry => Some(Class::Unowned),
+            UnitStatus::Precheck => None,
+            _ => Some(Class::Queued),
+        },
+    }
+}
+
+/// A dependency is met when the unit is Integrated, or when it was split and every child is
+/// Integrated (`data["split_into"]`).
+fn dep_satisfied(index: &Index<'_>, id: &str) -> bool {
+    let Some(dep) = index.get(id) else {
+        return false;
+    };
+    if dep.status == UnitStatus::Integrated {
+        return true;
+    }
+    match dep.data.get("split_into").and_then(Value::as_array) {
+        Some(parts) if !parts.is_empty() => parts.iter().all(|p| {
+            p.as_str()
+                .and_then(|c| index.get(c))
+                .is_some_and(|child| child.status == UnitStatus::Integrated)
+        }),
+        _ => false,
+    }
+}
+
+/// Whether an `any_tier` lane (D-49) takes this unit past its tier list: the lane sets `any_tier`,
+/// and the unit's tier is in the `[any_tier]` set. The kind check is the caller's.
+pub fn any_tier_takes(cfg: &ConfigSet, lane: &Lane, u: &Unit) -> bool {
+    lane.any_tier && takes_past_tiers(lane, &cfg.any_tier_set(), u)
+}
+
+/// `any_tier_takes` with the `[any_tier]` set already computed (the selection reads it per unit).
+fn takes_past_tiers(lane: &Lane, any_set: &[String], u: &Unit) -> bool {
+    lane.any_tier && u.tier.as_deref().is_some_and(|t| any_set.iter().any(|x| x == t))
+}
+
+/// Whether a lane's tier list admits a unit with this tier (D-17). An empty list admits any unit.
+/// A unit with a tier must be listed. A unit with no tier passes only when the lane sets `max_pct`
+/// or `urgent_only`, the filters that take untouched units by difficulty (the Python bug lanes).
+pub(crate) fn tier_admits(lane: &Lane, tier: Option<&str>) -> bool {
+    if lane.tiers.is_empty() {
+        return true;
+    }
+    match tier {
+        Some(t) => lane.tiers.iter().any(|x| x == t),
+        None => lane.max_pct.is_some() || lane.urgent_only,
+    }
+}
+
+fn pct_of(u: &Unit) -> f64 {
+    u.pct.unwrap_or(0.5)
+}
+
+/// Plan the lane's pick over the units it may take: fix-style units first, then review-style units.
+/// A lane that serves both kinds gets the fix-style pick when there is one.
+fn select(cfg: &ConfigSet, w: &World, index: &Index<'_>, lane: &Lane, tick: &Tick) -> Selection {
+    let fix = select_fix(cfg, w, index, lane, tick);
+    let review = select_review(cfg, w, lane, tick);
+    merge_selections(fix, review)
+}
+
+fn merge_selections(fix: Selection, review: Selection) -> Selection {
+    let Selection { outcome: fix_outcome, mut funnel } = fix;
+    let Selection { outcome: review_outcome, funnel: review_funnel } = review;
+    funnel.absorb(review_funnel);
+    let outcome = match (fix_outcome, review_outcome) {
+        (pick @ Outcome::Pick { .. }, _) | (_, pick @ Outcome::Pick { .. }) => pick,
+        (
+            Outcome::Claimed { candidates: a, mut by, mut aliases },
+            Outcome::Claimed { candidates: b, by: more, aliases: more_aliases },
+        ) => {
+            by.extend(more);
+            by.sort();
+            by.dedup();
+            aliases.extend(more_aliases);
+            aliases.sort();
+            aliases.dedup();
+            Outcome::Claimed { candidates: a + b, by, aliases }
+        }
+        (claimed @ Outcome::Claimed { .. }, _) | (_, claimed @ Outcome::Claimed { .. }) => claimed,
+        _ => Outcome::NoWork,
+    };
+    Selection { outcome, funnel }
+}
+
+/// The fix-style candidates a lane may take, before claims: each with its class, and the funnel
+/// counts up to the policy filters.
+fn fix_survivors<'a>(
+    cfg: &ConfigSet,
+    w: &'a World,
+    index: &Index<'_>,
+    lane: &Lane,
+) -> (Vec<(Class, &'a Unit)>, Funnel) {
+    let mut f = Funnel { tiers: tier_list(lane), ..Funnel::default() };
+    let mut survivors: Vec<(Class, &Unit)> = Vec::new();
+    let prefers = applying_policies(cfg, w, lane, "prefer");
+    let any_set = if lane.any_tier { cfg.any_tier_set() } else { Vec::new() };
+    for u in &w.units {
+        if !fix_candidate(cfg, lane, u) {
+            continue;
+        }
+        if held_by_other_lane(cfg, lane, u) {
+            f.held_by_other_lanes += 1;
+            continue;
+        }
+        let Some(class) = class_of(cfg, lane, u) else {
+            continue;
+        };
+        f.ready += 1;
+        if !lane.kind.accepts(u.kind, u.ci) {
+            continue;
+        }
+        f.kind_ok += 1;
+        if class != Class::Own && !tier_admits(lane, u.tier.as_deref()) && !takes_past_tiers(lane, &any_set, u) {
+            continue;
+        }
+        f.tier_ok += 1;
+        if lane.urgent_only && !u.urgent {
+            continue;
+        }
+        f.urgent_ok += 1;
+        if lane.max_pct.is_some_and(|m| pct_of(u) > m) {
+            continue;
+        }
+        f.pct_ok += 1;
+        if !u.depends_on.iter().all(|d| dep_satisfied(index, d)) {
+            f.deps_blocked += 1;
+            continue;
+        }
+        if u.packet_verdict.is_some_and(|v| v != PacketVerdict::Ready) {
+            f.packet_not_ready += 1;
+            continue;
+        }
+        if let Some(name) = prefer_refusal(&prefers, cfg, w, lane, u) {
+            f.filtered_by_policy += 1;
+            f.filtered_policies.insert(name.to_string());
+            continue;
+        }
+        if let Some(name) = sweep_refusal(cfg, w, lane, u) {
+            f.filtered_by_policy += 1;
+            f.filtered_policies.insert(name.to_string());
+            continue;
+        }
+        survivors.push((class, u));
+    }
+    let preferred = prefer_terra_over_exempt(cfg, w, &mut survivors, |(_, u)| {
+        sweep_terra(&cfg.policy.sweep_gate, cfg, w, lane, u)
+    });
+    f.filtered_by_policy += preferred;
+    if preferred > 0 {
+        f.filtered_policies.insert("sweep_gate".to_string());
+    }
+    (survivors, f)
+}
+
+fn select_fix(cfg: &ConfigSet, w: &World, index: &Index<'_>, lane: &Lane, tick: &Tick) -> Selection {
+    let (survivors, mut f) = fix_survivors(cfg, w, index, lane);
+    f.claimed = survivors.iter().filter(|(_, u)| claimed_now(w, tick, u)).count();
+    let outcome = pick_fix(cfg, w, &survivors, tick);
+    Selection { outcome, funnel: f }
+}
+
+/// The survivors of each class, ranked (D-48). Classes come in the order `Class::ORDER`; empty
+/// classes are left out.
+fn rank_by_class<'a>(cfg: &ConfigSet, specs: &[Spec], survivors: &[(Class, &'a Unit)]) -> Vec<(Class, Vec<&'a Unit>)> {
+    let mut out = Vec::new();
+    for class in Class::ORDER {
+        let mut keyed: Vec<(&Unit, Keyed)> = survivors
+            .iter()
+            .filter(|(c, _)| *c == class)
+            .map(|(_, u)| (*u, rank::keyed(cfg, specs, u)))
+            .collect();
+        if keyed.is_empty() {
+            continue;
+        }
+        keyed.sort_by(|a, b| rank::compare(specs, &a.1, &b.1));
+        out.push((class, keyed.into_iter().map(|(u, _)| u).collect()));
+    }
+    out
+}
+
+/// The first non-empty class wins. Within it the ranking decides (D-48): by default urgent first,
+/// then priority, pct and age (D-15).
+fn pick_fix(cfg: &ConfigSet, w: &World, survivors: &[(Class, &Unit)], tick: &Tick) -> Outcome {
+    let specs = rank::specs(cfg);
+    match rank_by_class(cfg, &specs, survivors).into_iter().next() {
+        Some((class, ranked)) => pick_first_unclaimed(w, &ranked, tick, class.label()),
+        None => Outcome::NoWork,
+    }
+}
+
+/// One fix candidate of a lane, as the lane would take them: its class, its unit id and the keys
+/// the ranking read. Used by `kads rank` and the explanations (D-48).
+#[derive(Debug, Clone)]
+pub struct Candidate {
+    pub class: &'static str,
+    pub unit: String,
+    pub keyed: Keyed,
+}
+
+/// The fix candidates of a lane, in the order it takes them (class, then rank), and the specs
+/// that ordered them. Claims are not applied: this is the static order.
+pub fn ranked_candidates(cfg: &ConfigSet, w: &World, lane: &Lane) -> (Vec<Candidate>, Vec<Spec>) {
+    let index: Index = w.units.iter().map(|u| (u.id.as_str(), u)).collect();
+    let (survivors, _) = fix_survivors(cfg, w, &index, lane);
+    let specs = rank::specs(cfg);
+    let mut out = Vec::new();
+    for (class, ranked) in rank_by_class(cfg, &specs, &survivors) {
+        for u in ranked {
+            out.push(Candidate { class: class.label(), unit: u.id.clone(), keyed: rank::keyed(cfg, &specs, u) });
+        }
+    }
+    (out, specs)
+}
+
+fn select_review(cfg: &ConfigSet, w: &World, lane: &Lane, tick: &Tick) -> Selection {
+    let mut f = Funnel::default();
+    let mut survivors: Vec<&Unit> = Vec::new();
+    let prefers = applying_policies(cfg, w, lane, "prefer");
+    for u in &w.units {
+        if !waiting_at_served_review(cfg, lane, u) {
+            continue;
+        }
+        f.ready += 1;
+        if !lane.kind.accepts(u.kind, u.ci) {
+            continue;
+        }
+        f.kind_ok += 1;
+        if same_family_excluded(cfg, w, lane, u) {
+            f.same_family += 1;
+            continue;
+        }
+        if let Some(name) = prefer_refusal(&prefers, cfg, w, lane, u) {
+            f.filtered_by_policy += 1;
+            f.filtered_policies.insert(name.to_string());
+            continue;
+        }
+        if let Some(name) = sweep_refusal(cfg, w, lane, u) {
+            f.filtered_by_policy += 1;
+            f.filtered_policies.insert(name.to_string());
+            continue;
+        }
+        survivors.push(u);
+    }
+    let preferred = prefer_terra_over_exempt(cfg, w, &mut survivors, |u| {
+        sweep_terra(&cfg.policy.sweep_gate, cfg, w, lane, u)
+    });
+    f.filtered_by_policy += preferred;
+    if preferred > 0 {
+        f.filtered_policies.insert("sweep_gate".to_string());
+    }
+    f.claimed = survivors.iter().filter(|u| claimed_now(w, tick, u)).count();
+    // CI and urgent units first, then the longest wait.
+    survivors.sort_by(|a, b| {
+        (!(a.ci || a.urgent))
+            .cmp(&!(b.ci || b.urgent))
+            .then(a.status_since.cmp(&b.status_since))
+    });
+    let outcome = pick_first_unclaimed(w, &survivors, tick, "awaiting-review");
+    Selection { outcome, funnel: f }
+}
+
+/// Review diversity (policy.toml `[review.diversity]`): true when the unit's fixer shares the
+/// reviewing lane's model family and this review must not run. `require` always excludes such a
+/// unit. `prefer` excludes it only until it has waited `max_wait_h` in its current status.
+fn same_family_excluded(cfg: &ConfigSet, w: &World, lane: &Lane, u: &Unit) -> bool {
+    let div = &cfg.policy.review.diversity;
+    if !div.enabled {
+        return false;
+    }
+    let reviewer_model = cfg.lane_models(lane).into_iter().next().map(|(_, m, _)| m).unwrap_or_default();
+    let reviewer = cfg.model(&reviewer_model).map_or("", |m| m.family.as_str());
+    let fixer_model = u.data.get("fixer_model").and_then(Value::as_str).unwrap_or("");
+    let fixer = cfg.model(fixer_model).map_or("", |m| m.family.as_str());
+    if reviewer.is_empty() || fixer.is_empty() || !reviewer.eq_ignore_ascii_case(fixer) {
+        return false;
+    }
+    if div.mode == "prefer" {
+        let max_wait = Duration::milliseconds((div.max_wait_h * 3_600_000.0) as i64);
+        return w.now - u.status_since < max_wait;
+    }
+    true
+}
+
+/// The first unit not claimed this tick or through its alias. If every candidate is claimed, report
+/// who claimed them: the lanes of this tick, and the alias holders (D-71).
+fn pick_first_unclaimed(w: &World, units: &[&Unit], tick: &Tick, class: &'static str) -> Outcome {
+    let candidates = units.len();
+    let mut by = BTreeSet::new();
+    let mut aliases = BTreeSet::new();
+    for u in units {
+        if let Some(lane) = tick.claimed.get(&u.id) {
+            by.insert(lane.clone());
+            continue;
+        }
+        match alias_holder(w, &tick.starts, u) {
+            None => {
+                return Outcome::Pick { unit: u.id.clone(), class, candidates };
+            }
+            Some(holder) => {
+                aliases.insert(holder.label());
+            }
+        }
+    }
+    if candidates == 0 {
+        Outcome::NoWork
+    } else {
+        Outcome::Claimed {
+            candidates,
+            by: by.into_iter().collect(),
+            aliases: aliases.into_iter().collect(),
+        }
+    }
+}
+
+/// True when `u` cannot start this tick: its own id was claimed, or its canonical identity is
+/// held by another unit (`alias_holder`).
+fn claimed_now(w: &World, tick: &Tick, u: &Unit) -> bool {
+    tick.claimed.contains_key(&u.id) || alias_holder(w, &tick.starts, u).is_some()
+}
+
+/// The identity a unit's claim is kept under, as PY `qwen/issue_ledger.py` `issue_id` computes it:
+/// every trailing `-port` / `-portN` alias is stripped, doubled ones too (`X-port-port` -> `X`),
+/// then any char outside `[A-Za-z0-9_.-]` becomes `-`. `kads_core::records::issue_id` strips one
+/// suffix only and serves the ledger; the claim uses this rule (D-71).
+pub fn canonical_unit(id: &str) -> String {
+    let mut base = id;
+    while let Some(stripped) = strip_port_alias(base) {
+        base = stripped;
+    }
+    base.chars().map(|c| if c.is_ascii_alphanumeric() || "_.-".contains(c) { c } else { '-' }).collect()
+}
+
+/// `id` without one trailing `-port` or `-port<digits>`, or `None` when it has no such suffix.
+fn strip_port_alias(id: &str) -> Option<&str> {
+    let digits = id.len() - id.trim_end_matches(|c: char| c.is_ascii_digit()).len();
+    id[..id.len() - digits].strip_suffix("-port")
+}
+
+/// A unit other than the candidate that holds the same canonical identity (`canonical_unit`), so
+/// that the candidate's claim is taken: a start planned earlier this tick, a running session, or a
+/// unit whose status is running (Fixing, Reviewing, Negctl). PY's lock on the issue id did the same.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AliasHolder {
+    pub unit: String,
+    pub lane: Option<String>,
+}
+
+impl AliasHolder {
+    /// `U1 (lane A)`, or `U1` when no lane is known.
+    pub fn label(&self) -> String {
+        match &self.lane {
+            Some(lane) => format!("{} (lane {lane})", self.unit),
+            None => self.unit.clone(),
+        }
+    }
+}
+
+pub fn alias_holder(w: &World, planned: &[Start], u: &Unit) -> Option<AliasHolder> {
+    let mine = canonical_unit(&u.id);
+    let same = |other: &str| other != u.id && canonical_unit(other) == mine;
+    if let Some(s) = planned.iter().find(|s| same(&s.unit)) {
+        return Some(AliasHolder { unit: s.unit.clone(), lane: Some(s.lane.clone()) });
+    }
+    if let Some(s) = w.running.iter().find(|s| same(&s.unit)) {
+        return Some(AliasHolder { unit: s.unit.clone(), lane: Some(s.lane.clone()) });
+    }
+    w.units
+        .iter()
+        .find(|o| o.status.is_running() && same(&o.id))
+        .map(|o| AliasHolder { unit: o.id.clone(), lane: o.lane.clone() })
+}

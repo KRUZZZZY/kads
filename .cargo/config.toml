@@ -1,0 +1,6 @@
+[build]
+jobs = 2
+target-dir = "target"
+
+[env]
+TMPDIR = { value = "target/tmp", relative = true, force = true }

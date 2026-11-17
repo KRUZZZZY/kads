@@ -1,0 +1,561 @@
+diff -ruN -x target -x .git base/CONFIG.md work/CONFIG.md
+--- base/CONFIG.md	2026-11-17 02:42:57.942480104 +0000
++++ work/CONFIG.md	2026-11-17 02:46:49.796500419 +0000
+@@ -166,7 +166,8 @@
+ | `[train.versions.seed].revision` | u32 | (none) | Revision of the seed version. |
+ | `[train.handoff].enabled` | bool | `false` | A failed or aborted train (and a postponement past `[train.watch].postponed_alert_h`) is handed once to the supervise step as a `train-watch` unit with `data.job` `failure` or `postponed`, and the doctor ladder does not run while it is on (the Python SOL-QUEUE). Dedupe: one hand-off per train failure (its `trains` row) and per postponed next train (`kads-train/src/handoff.rs`). |
+ | `[train.handoff].step` | string | `"train-watch"` | Pipeline step the handed-off unit enters. Its role must be a supervise role (`kads-train/src/handoff.rs`). |
+-| `[train.handoff].configure_file` | string | `""` | Legacy options file whose `-D` lines form the configure command in the brief (`cmake -S . -B build -G Ninja <lines> -DWANT_WASM=<ON\|OFF>`; WASM from the train build's CMakeCache). Empty: no options. |
++| `[train.handoff].configure_file` | string | `""` | Legacy options file whose `-D` lines form the configure command in the brief (`cmake -S . -B build -G Ninja <lines> -DWANT_WASM=<ON\|OFF>`; WASM from the train build's CMakeCache). Empty: no options. Refused together with `configure_args` (`validate.rs`, `handoff_configure`). |
++| `[train.handoff].configure_args` | [string] | `[]` | The same `-D` options inline, one `-D...` argument per entry (a non-`-D` entry is refused at config check). Used when set, in place of `configure_file`; the same configure line results from the same lines (`kads-train/src/handoff.rs`, `configure_command`). The zene instance sets it, copied 2026-11-17 from PY `qwen/FIX-CMAKE-ARGS`. |
+ | `[train.watch]` | table | (absent) | Alerts of the `train-watch` schedule task (`kads-train/src/watch.rs`). Absent: no alerts and no postponed hand-off. Each alert is sent once per occurrence. |
+ | `[train.watch].running_alert_h` | f64 | `4.0` | Hours a train may run before a notice says it may be stuck. |
+ | `[train.watch].repeat_blocks` | u32 | `3` | Consecutive refusals of the same reason (train numbers and hashes ignored) before a notice. |
+@@ -179,7 +180,7 @@
+ | `[train.freshness].min_behind` | u32 | `30` | Commits the fix base must have moved past a branch for it to count as behind. |
+ | `[train.freshness].min_overlap_files` | u32 | `1` | Files a branch shares with the base's movement needed for it to count as stale. |
+ | `[train.freshness].min_wait_h` | f64 | `3.0` | Hours the oldest stale branch must have waited (its commit age) before an early train. |
+-| `[train.freshness]` (freshen) | | | With `enabled` on, a branch a train already merged (one of its accepted heads is in the fix base) is not freshened again (`kads-job/src/run.rs`, `merged_by_train`). Python `freshen()` does this always; KADS does it only with the knob, pending the owner decision recorded in TEST-PORT. |
++| `[train].freshen_skip_merged` | bool | `false` | A fix branch a train already merged (one of its accepted heads is in the fix base) is not freshened again, so the base is not merged into it (`kads-job/src/run.rs`, `merged_by_train`). Independent of `[train.freshness]`: that table does not turn it on. Absent or false: the base is merged in as before. Python `freshen()` (`qwen/qwenfix.py:1162`) skips always; the zene instance sets it `true` (D-70). |
+ | `[resources].ram_floor_gb` | f64 | `6.0` | Free RAM, in GB, that must remain after a new session starts. Used by the `ram_floor` gate. |
+ | `[resources].ram_floor_gaming_gb` | f64 | `12.0` | RAM floor used while a game is running. |
+ | `[resources].gaming_command` | [string] | `[]` | Command whose result says whether a game is running (`kads-ui/src/snapshot.rs:42`). Empty disables the gaming floor. |
+diff -ruN -x target -x .git base/crates/kads-core/src/config/repo.rs work/crates/kads-core/src/config/repo.rs
+--- base/crates/kads-core/src/config/repo.rs	2026-11-17 02:42:57.945732651 +0000
++++ work/crates/kads-core/src/config/repo.rs	2026-11-17 02:46:12.791392820 +0000
+@@ -252,6 +252,11 @@
+     /// The table absent (None), or `enabled` false, keeps it off (the Python FRESHNESS-GATE.json rule).
+     #[serde(default)]
+     pub freshness: Option<FreshnessCfg>,
++    /// `freshen_skip_merged`: a fix branch a train already merged (one of its accepted heads is in the
++    /// fix base) is not freshened again. Independent of `[train.freshness]`. Python `freshen()` skips
++    /// always; false keeps the absent-config behaviour (kads-job `attempt()`).
++    #[serde(default)]
++    pub freshen_skip_merged: bool,
+ }
+ 
+ /// `[train.freshness]`: thresholds of the conflict forecast (kads-train `forecast`).
+@@ -298,13 +303,21 @@
+     pub step: String,
+     /// Legacy configure options file: the `-D` lines in it become the configure command in the brief
+     /// (`cmake -S . -B build -G Ninja <lines> -DWANT_WASM=<ON|OFF>`, WASM read from the train build's
+-    /// CMakeCache). Empty: the configure command has no options.
++    /// CMakeCache). Empty: the configure command has no options. Refused together with `configure_args`.
+     pub configure_file: String,
++    /// The `-D` options inline, in place of `configure_file`: the same lines, each one a `-D...` argument
++    /// (`validate::repo`). Empty: `configure_file` is read as before.
++    pub configure_args: Vec<String>,
+ }
+ 
+ impl Default for HandoffCfg {
+     fn default() -> Self {
+-        HandoffCfg { enabled: false, step: "train-watch".into(), configure_file: String::new() }
++        HandoffCfg {
++            enabled: false,
++            step: "train-watch".into(),
++            configure_file: String::new(),
++            configure_args: Vec::new(),
++        }
+     }
+ }
+ 
+@@ -385,6 +398,7 @@
+             handoff: HandoffCfg::default(),
+             watch: None,
+             freshness: None,
++            freshen_skip_merged: false,
+         }
+     }
+ }
+diff -ruN -x target -x .git base/crates/kads-core/src/config/validate.rs work/crates/kads-core/src/config/validate.rs
+--- base/crates/kads-core/src/config/validate.rs	2026-11-17 02:42:57.946161920 +0000
++++ work/crates/kads-core/src/config/validate.rs	2026-11-17 02:46:19.949413627 +0000
+@@ -304,6 +304,25 @@
+             }
+         }
+         self.repair_sandbox();
++        self.handoff_configure();
++    }
++
++    /// `[train.handoff]` configure options: `configure_file` or inline `configure_args`, not both. An
++    /// inline entry is one `-D...` option, as the file's `-D` lines are (`kads-train` `handoff`).
++    fn handoff_configure(&mut self) {
++        let set = self.set;
++        let h = &set.repo.train.handoff;
++        let needles = ["[train.handoff]".to_string()];
++        if !h.configure_file.trim().is_empty() && !h.configure_args.is_empty() {
++            let msg = "[train.handoff]: set configure_file or configure_args, not both";
++            self.err(REPO, &needles, msg);
++        }
++        for arg in &h.configure_args {
++            if !arg.trim().starts_with("-D") {
++                let msg = format!("[train.handoff].configure_args entry '{arg}' must be a -D option");
++                self.err(REPO, &needles, msg);
++            }
++        }
+     }
+ 
+     /// `[repair]` (D-58): `enabled = true` needs a sandbox profile, because the checks run model-
+diff -ruN -x target -x .git base/crates/kads-core/tests/config_doc.rs work/crates/kads-core/tests/config_doc.rs
+--- base/crates/kads-core/tests/config_doc.rs	2026-11-17 02:28:05.328309260 +0000
++++ work/crates/kads-core/tests/config_doc.rs	2026-11-17 02:46:44.154484008 +0000
+@@ -73,6 +73,8 @@
+     "versions",
+     "handoff",
+     "configure_file",
++    "configure_args",
++    "freshen_skip_merged",
+     "watch",
+     "running_alert_h",
+     "repeat_blocks",
+diff -ruN -x target -x .git base/crates/kads-core/tests/handoff_configure.rs work/crates/kads-core/tests/handoff_configure.rs
+--- base/crates/kads-core/tests/handoff_configure.rs	1970-01-01 01:00:00.000000000 +0100
++++ work/crates/kads-core/tests/handoff_configure.rs	2026-11-17 02:47:06.177548077 +0000
+@@ -0,0 +1,52 @@
++//! `[train.handoff]` configure options (D-70): `configure_args` inline, or the legacy `configure_file`,
++//! never both, and every inline entry is a `-D` option.
++
++use kads_core::config::{from_sources, ConfigError, ConfigSet};
++use std::collections::BTreeMap;
++use std::path::Path;
++
++fn load(handoff: &str) -> Result<ConfigSet, Vec<ConfigError>> {
++    let mut sources = BTreeMap::new();
++    sources.insert(
++        "repo.toml".to_string(),
++        format!("[repo]\nname = \"t\"\npath = \"/tmp/t\"\n[train.handoff]\n{handoff}"),
++    );
++    from_sources(Path::new("."), &sources)
++}
++
++#[test]
++fn inline_args_load_in_order_and_absent_means_empty() {
++    let set = load("configure_args = [\"-DWANT_QT6=ON\", \"-DCMAKE_BUILD_TYPE:STRING=RelWithDebInfo\"]\n").unwrap();
++    assert_eq!(
++        set.repo.train.handoff.configure_args,
++        vec!["-DWANT_QT6=ON".to_string(), "-DCMAKE_BUILD_TYPE:STRING=RelWithDebInfo".to_string()]
++    );
++    let none = load("enabled = false\n").unwrap();
++    assert!(none.repo.train.handoff.configure_args.is_empty());
++    assert!(none.repo.train.handoff.configure_file.is_empty());
++}
++
++#[test]
++fn configure_file_alone_still_loads() {
++    let set = load("configure_file = \"/x/FIX-CMAKE-ARGS\"\n").unwrap();
++    assert_eq!(set.repo.train.handoff.configure_file, "/x/FIX-CMAKE-ARGS");
++    assert!(set.repo.train.handoff.configure_args.is_empty());
++}
++
++#[test]
++fn configure_file_and_configure_args_together_are_refused() {
++    let errs = load("configure_file = \"/x/FIX-CMAKE-ARGS\"\nconfigure_args = [\"-DWANT_QT6=ON\"]\n").unwrap_err();
++    assert!(
++        errs.iter().any(|e| e.message.contains("set configure_file or configure_args, not both")),
++        "errors: {errs:?}"
++    );
++}
++
++#[test]
++fn an_inline_entry_that_is_not_a_d_option_is_refused() {
++    let errs = load("configure_args = [\"-DWANT_QT6=ON\", \"--build\"]\n").unwrap_err();
++    assert!(
++        errs.iter().any(|e| e.message.contains("'--build' must be a -D option")),
++        "errors: {errs:?}"
++    );
++}
+diff -ruN -x target -x .git base/crates/kads-job/src/duet.rs work/crates/kads-job/src/duet.rs
+--- base/crates/kads-job/src/duet.rs	2026-11-17 02:42:57.949212570 +0000
++++ work/crates/kads-job/src/duet.rs	2026-11-17 02:48:11.905739461 +0000
+@@ -627,7 +627,10 @@
+         if let Some(detail) = &work.stopped {
+             values.push(("worker_stopped", detail.clone()));
+         }
+-        let duet = self.duet_object(req, Side::Lead, resume.is_some(), values);
++        let mut duet = self.duet_object(req, Side::Lead, resume.is_some(), values);
++        // The packet history before this packet (its own line is added after the review). A resumed
++        // lead already has it, so the template shows it only when `duet.lead_resumed` is not set (D-70).
++        duet.insert("history".to_string(), json!(st.notes));
+         let prompt = self.prompt_text(req, Phase::Review, builtin, duet)?;
+         let ask = LeadAsk {
+             kind: "lead-review",
+diff -ruN -x target -x .git base/crates/kads-job/src/run.rs work/crates/kads-job/src/run.rs
+--- base/crates/kads-job/src/run.rs	2026-11-17 02:42:57.949630948 +0000
++++ work/crates/kads-job/src/run.rs	2026-11-17 02:45:45.956314850 +0000
+@@ -231,10 +231,11 @@
+     }
+     let mut notes = notes_of(prev);
+     // An integration unit is built on the target it names, so the fix base is not merged into it.
+-    // With `[train.freshness]` on, a branch a train already merged is not freshened again: the base
+-    // may hold a revert of its fix (PY freshen(); the rule is part of the freshness knob).
++    // With `[train] freshen_skip_merged` on, a branch a train already merged is not freshened again: the
++    // base may hold a revert of its fix (PY freshen(), which skips always; the knob is independent of
++    // `[train.freshness]`, D-70).
+     let freshen = prev.kind != UnitKind::Integration
+-        && !(freshness_skip_on(cfg) && merged_by_train(store, &wt, &branch, &base)?);
++        && !(cfg.repo.train.freshen_skip_merged && merged_by_train(store, &wt, &branch, &base)?);
+     if freshen && git_as(&wt, &["merge", "--no-edit", base.as_str()]).is_err() {
+         let _ = git(&wt, &["merge", "--abort"]);
+         notes = with_note(
+@@ -832,12 +833,6 @@
+     Ok(())
+ }
+ 
+-/// `git` with a fixed identity, for commands that may create a commit (a merge).
+-/// Whether `[train.freshness]` is enabled. The skip of already merged branches is part of it.
+-fn freshness_skip_on(cfg: &ConfigSet) -> bool {
+-    cfg.repo.train.freshness.as_ref().is_some_and(|f| f.enabled)
+-}
+-
+ /// Whether a train already merged this branch: one of its accepted heads is an ancestor of the fix
+ /// base. A git failure counts as not merged, so the branch is freshened as before.
+ fn merged_by_train(store: &Store, wt: &Path, branch: &str, base: &str) -> Result<bool> {
+@@ -862,6 +857,7 @@
+     Ok(false)
+ }
+ 
++/// `git` with a fixed identity, for commands that may create a commit (a merge).
+ pub(crate) fn git_as(cwd: &Path, args: &[&str]) -> Result<String> {
+     let mut full = vec![
+         "-c",
+diff -ruN -x target -x .git base/crates/kads-job/tests/duet.rs work/crates/kads-job/tests/duet.rs
+--- base/crates/kads-job/tests/duet.rs	2026-11-17 02:19:27.878656830 +0000
++++ work/crates/kads-job/tests/duet.rs	2026-11-17 02:48:36.318810606 +0000
+@@ -819,3 +819,54 @@
+     let finals = prompts_of(&fx.run, "lead-final");
+     assert!(finals[0].contains("The work has stopped: the lead judged the task done."), "{}", finals[0]);
+ }
++
++/// The shipped `duet-lead-review.md` for the two-packet run. A plan reply with `plan_session` set makes
++/// the lead resumable (its later review turns continue that session); None keeps every review fresh.
++fn shipped_review_prompts(plan_session: Option<&str>) -> Vec<String> {
++    let fx = fixture();
++    let instance = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../instances/zene");
++    let prompts = DuetPrompts {
++        plan: Some("prompts/duet-lead-plan.md".into()),
++        review: Some("prompts/duet-lead-review.md".into()),
++        retry: Some("prompts/duet-lead-retry.md".into()),
++        final_report: Some("prompts/duet-lead-final.md".into()),
++        worker: Some("agents/duet-worker.md".into()),
++    };
++    let lead = vec![
++        step(PLAN_FENCED, 100, 20, plan_session),
++        step(REVIEW_NEXT, 10, 2, None),
++        step(REVIEW_DONE, 10, 2, None),
++        step("# Final\n\nBoth files were added.", 30, 5, None),
++    ];
++    let (_, worker) = two_packet_steps();
++    let mut built = build(lead, worker, DuetLimits::default(), false);
++    built.runner.templates = Some(DuetTemplates { dir: instance, files: prompts });
++    let res = built
++        .runner
++        .run(&with_duet(request(&fx, "Add a.txt and b.txt."), None), &CancelToken::default())
++        .expect("the duet returns a result");
++    assert_eq!(res.outcome, Outcome::Completed { rc: 0 }, "a shipped prompt failed to render");
++    prompts_of(&fx.run, "lead-review")
++}
++
++#[test]
++fn a_fresh_lead_review_shows_the_packet_history_and_a_resumed_one_does_not() {
++    // D-70 (PY lead-context HISTORY, given to a fresh lead only). REVIEW_NEXT's notes, "a.txt is in
++    // place", reach the history once packet P1 is reviewed; the diff never carries that text.
++    let fresh = shipped_review_prompts(None);
++    assert_eq!(fresh.len(), 2);
++    assert!(fresh[0].contains("<brief>\nAdd a.txt and b.txt.\n</brief>"), "fresh lead gets the brief: {}", fresh[0]);
++    assert!(fresh[0].contains("Packet history so far, one line each, oldest first:\n(none yet)\n"), "{}", fresh[0]);
++    assert!(fresh[1].contains("Packet history so far, one line each, oldest first:\npacket P1: "), "{}", fresh[1]);
++    assert!(fresh[1].contains("a.txt is in place"), "the packet's notes are in the history: {}", fresh[1]);
++    assert!(fresh[1].contains("<brief>"), "fresh lead gets the brief: {}", fresh[1]);
++
++    let resumed = shipped_review_prompts(Some("lead-s1"));
++    assert_eq!(resumed.len(), 2);
++    for (i, prompt) in resumed.iter().enumerate() {
++        assert!(!prompt.contains("<brief>"), "resumed lead gets no brief (review {i}): {prompt}");
++        assert!(!prompt.contains("Packet history so far"), "resumed lead gets no history (review {i}): {prompt}");
++        assert!(!prompt.contains("a.txt is in place"), "resumed lead gets no history (review {i}): {prompt}");
++        assert!(prompt.contains("Packet P"), "the review itself is still rendered (review {i})");
++    }
++}
+diff -ruN -x target -x .git base/crates/kads-job/tests/run_fix.rs work/crates/kads-job/tests/run_fix.rs
+--- base/crates/kads-job/tests/run_fix.rs	2026-11-17 02:42:57.809827563 +0000
++++ work/crates/kads-job/tests/run_fix.rs	2026-11-17 02:45:57.999349835 +0000
+@@ -807,12 +807,12 @@
+         .success()
+ }
+ 
+-/// Python test_freshen.py, "previously merged branch skipped" (with `[train.freshness]` on): a branch
+-/// a train already merged is not freshened again, so the fix base is not merged into it.
++/// Python test_freshen.py, "previously merged branch skipped" (with `[train] freshen_skip_merged` on): a
++/// branch a train already merged is not freshened again, so the fix base is not merged into it.
+ #[test]
+ fn py_freshen_previously_merged_skipped() {
+     let mut fx = fixture();
+-    fx.cfg.repo.train.freshness = Some(FreshnessCfg { enabled: true, ..FreshnessCfg::default() });
++    fx.cfg.repo.train.freshen_skip_merged = true;
+     let mut store = merged_by_train_fixture(&fx);
+     let before = git(&fx.repo, &["rev-parse", "bugs/kads-608"]);
+     let runner = FakeAdapter::new(vec![FakeStep::default()]);
+@@ -833,3 +833,16 @@
+     fix(&fx, &mut store, &runner, "608", Some(work_account(&fx, "")));
+     assert!(is_ancestor(&fx.repo, "main", "bugs/kads-608"), "without the knob the base is merged in");
+ }
++
++/// `freshen_skip_merged` is independent of `[train.freshness]`: the forecast on, the skip off, and the
++/// already merged branch is freshened as before (D-70).
++#[test]
++fn py_freshen_skip_is_independent_of_the_freshness_table() {
++    let mut fx = fixture();
++    fx.cfg.repo.train.freshness = Some(FreshnessCfg { enabled: true, ..FreshnessCfg::default() });
++    let mut store = merged_by_train_fixture(&fx);
++    let runner = FakeAdapter::new(vec![FakeStep::default()]);
++
++    fix(&fx, &mut store, &runner, "608", Some(work_account(&fx, "")));
++    assert!(is_ancestor(&fx.repo, "main", "bugs/kads-608"), "[train.freshness] alone does not skip the merge");
++}
+diff -ruN -x target -x .git base/crates/kads-train/src/handoff.rs work/crates/kads-train/src/handoff.rs
+--- base/crates/kads-train/src/handoff.rs	2026-11-17 02:24:08.106549362 +0000
++++ work/crates/kads-train/src/handoff.rs	2026-11-17 02:46:25.583430006 +0000
+@@ -171,15 +171,20 @@
+ }
+ 
+ /// The configure command of the brief: `cmake -S . -B build -G Ninja <-D lines> -DWANT_WASM=<ON|OFF>`.
+-/// The `-D` lines come from `configure_file`; WASM is read from the train build's CMakeCache.
++/// The `-D` options come from `configure_args` when it is set, else from the `-D` lines of
++/// `configure_file`; WASM is read from the train build's CMakeCache.
+ pub fn configure_command(handoff: &HandoffCfg, wt: &Path) -> String {
+-    let options: Vec<String> = fs::read_to_string(&handoff.configure_file)
+-        .unwrap_or_default()
+-        .lines()
+-        .map(str::trim)
+-        .filter(|l| l.starts_with("-D"))
+-        .map(str::to_string)
+-        .collect();
++    let options: Vec<String> = if handoff.configure_args.is_empty() {
++        fs::read_to_string(&handoff.configure_file)
++            .unwrap_or_default()
++            .lines()
++            .map(str::trim)
++            .filter(|l| l.starts_with("-D"))
++            .map(str::to_string)
++            .collect()
++    } else {
++        handoff.configure_args.iter().map(|a| a.trim().to_string()).collect()
++    };
+     let cache = fs::read_to_string(wt.join("build/CMakeCache.txt")).unwrap_or_default();
+     let wasm = if cache.contains("WANT_WASM:BOOL=ON") { "ON" } else { "OFF" };
+     let mut argv: Vec<String> = ["cmake", "-S", ".", "-B", "build", "-G", "Ninja"].iter().map(|s| s.to_string()).collect();
+diff -ruN -x target -x .git base/crates/kads-train/tests/handoff.rs work/crates/kads-train/tests/handoff.rs
+--- base/crates/kads-train/tests/handoff.rs	2026-11-17 02:24:08.108642944 +0000
++++ work/crates/kads-train/tests/handoff.rs	2026-11-17 02:47:15.301574630 +0000
+@@ -5,7 +5,7 @@
+ //! instance's (`instances/zene`), loaded read-only.
+ 
+ use chrono::{DateTime, Duration, SecondsFormat, Utc};
+-use kads_core::config::repo::{RepoFile, RepoSection};
++use kads_core::config::repo::{HandoffCfg, RepoFile, RepoSection};
+ use kads_core::config::ConfigSet;
+ use kads_core::model::{EventKind, UnitKind, Verdict};
+ use kads_core::prompt::{compose_role, render_composition_in, PromptContext};
+@@ -493,3 +493,31 @@
+     assert!(prompt.contains("the train has been postponed for 14 h"));
+     assert!(!prompt.contains("OWNER UPDATE 2026-11-05"));
+ }
++
++#[test]
++fn inline_configure_args_give_the_same_configure_line_as_the_file() {
++    // D-70: the same -D lines, from the legacy file or inline, make the same configure command.
++    let dir = tempfile::tempdir().unwrap();
++    let wt = dir.path().join("wt");
++    write(&wt, "build/CMakeCache.txt", "WANT_WASM:BOOL=OFF\n");
++    let legacy = dir.path().join("FIX-CMAKE-ARGS");
++    fs::write(
++        &legacy,
++        "# CachyOS fix-tree configure\n-DCMAKE_BUILD_TYPE:STRING=RelWithDebInfo\n  -DWANT_QT6:BOOL=ON  \n\
++         -DCMAKE_CXX_FLAGS=-isystem /usr/include/cairo -Wno-error=deprecated-declarations\n",
++    )
++    .unwrap();
++    let from_file = HandoffCfg { configure_file: legacy.display().to_string(), ..HandoffCfg::default() };
++    let inline = HandoffCfg {
++        configure_args: vec![
++            "-DCMAKE_BUILD_TYPE:STRING=RelWithDebInfo".into(),
++            "-DWANT_QT6:BOOL=ON".into(),
++            "-DCMAKE_CXX_FLAGS=-isystem /usr/include/cairo -Wno-error=deprecated-declarations".into(),
++        ],
++        ..HandoffCfg::default()
++    };
++    let line = handoff::configure_command(&from_file, &wt);
++    assert_eq!(handoff::configure_command(&inline, &wt), line);
++    assert!(line.starts_with("cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE:STRING=RelWithDebInfo "), "line: {line}");
++    assert!(line.ends_with(" -DWANT_WASM=OFF"), "line: {line}");
++}
+diff -ruN -x target -x .git base/instances/zene/prompts/duet-lead-review.md work/instances/zene/prompts/duet-lead-review.md
+--- base/instances/zene/prompts/duet-lead-review.md	2026-11-17 02:19:27.881020454 +0000
++++ work/instances/zene/prompts/duet-lead-review.md	2026-11-17 02:48:18.139757626 +0000
+@@ -1,5 +1,5 @@
+ {# PORT duet.lead_review from prompts/legacy/duet/lead-review.txt (the KILLED note is duet.worker_killed_note, prompts/legacy/duet/worker-killed-note.txt). Optimised in step 2 (see spec/PROMPT-PORT.md, "Optimisation notes: duet-lead-review"). -#}
+-{# D-61: the duet runner renders this file for each packet review when the agent's duet_prompts names it. duet.brief is the task brief; duet.lead_resumed is set when the lead session is continued (the brief is then not repeated). duet.packet_id, packet, handoff (clipped to [limits].handoff_chars), diff_stat, diff (clipped to [limits].review_diff_chars), queue and worker_stopped are computed by the duet engine. -#}
++{# D-61: the duet runner renders this file for each packet review when the agent's duet_prompts names it. duet.brief is the task brief; duet.lead_resumed is set when the lead session is continued (the brief is then not repeated). duet.packet_id, packet, handoff (clipped to [limits].handoff_chars), diff_stat, diff (clipped to [limits].review_diff_chars), queue and worker_stopped are computed by the duet engine. duet.history (the packet history before this packet, one line each) is shown to a fresh lead only, as PY lead-context did (D-70). -#}
+ {# PORT-GAP: the verdict shape is the lead review's own JSON (verdict next|done|blocked, notes, packets, keep_queue), kept literal. -#}
+ {% if duet.lead_readonly is defined %}{% include "agents/duet-lead-readonly.md" %}
+ {% endif -%}
+@@ -7,6 +7,10 @@
+ {{ duet.brief }}
+ </brief>
+ 
++{% endif %}{% if duet.lead_resumed is not defined %}Packet history so far, one line each, oldest first:
++{% if duet.history is defined and duet.history %}{% for h in duet.history %}{{ h }}
++{% endfor %}{% else %}(none yet)
++{% endif %}
+ {% endif %}Packet {% if duet.packet_id is defined %}{{ duet.packet_id }}{% endif %} came back from the worker.
+ 
+ <packet>
+diff -ruN -x target -x .git base/instances/zene/repo.toml work/instances/zene/repo.toml
+--- base/instances/zene/repo.toml	2026-11-17 02:42:57.952839346 +0000
++++ work/instances/zene/repo.toml	2026-11-17 02:46:40.227472587 +0000
+@@ -84,6 +84,9 @@
+ max_merges = 40
+ # Reverts allowed in one train before it stops.
+ max_reverts = 6
++# A fix branch a train already merged is not freshened again (D-70). PY qwen/qwenfix.py:1162 freshen()
++# skips such branches always (the merge-subject check at :1178); this key is independent of [train.freshness].
++freshen_skip_merged = true
+ # Test names that already fail on the base line (known failures, not regressions).
+ baseline_file = "merge/baseline-failures.txt"
+ # Lanes held out of the next train (one name per line).
+@@ -104,9 +107,71 @@
+ enabled = true
+ # The pipeline step the unit enters (pipeline.toml, role train-supervise).
+ step = "train-watch"
+-# Legacy options file: its -D lines are the configure command in the brief (PY qwen/FIX-CMAKE-ARGS,
+-# CachyOS fix-tree configure). Read-only; the file lives in the Python pipeline checkout.
+-configure_file = "/home/kruzzzzy/.local/share/zene-bunny-fix/qwen/FIX-CMAKE-ARGS"
++# Configure options of the train failure brief, inline (D-70). Copied 2026-11-17 from the PY file
++# qwen/FIX-CMAKE-ARGS (CachyOS fix-tree configure, 2026-10-14); the Python checkout is retired after
++# cutover, so the instance no longer reads it. Each entry is one -D option, as the file's -D lines are.
++configure_args = [
++  "-DCMAKE_BUILD_TYPE:STRING=RelWithDebInfo",
++  "-DCMAKE_EXE_LINKER_FLAGS:STRING=-Wl,--strip-debug",
++  "-DUSE_WERROR:BOOL=ON",
++  "-DWANT_ABLETON_LINK:BOOL=ON",
++  "-DWANT_ALSA:BOOL=ON",
++  "-DWANT_CALF:BOOL=ON",
++  "-DWANT_CAPS:BOOL=ON",
++  "-DWANT_CARLA:BOOL=ON",
++  "-DWANT_CLAP:STRING=ON",
++  "-DWANT_CMT:BOOL=ON",
++  "-DWANT_COLLAB:BOOL=ON",
++  "-DWANT_COVERAGE:BOOL=OFF",
++  "-DWANT_CPACK_TARBALL:BOOL=OFF",
++  "-DWANT_DEBUG_ASAN:BOOL=OFF",
++  "-DWANT_DEBUG_CPACK:BOOL=ON",
++  "-DWANT_DEBUG_FPE:BOOL=OFF",
++  "-DWANT_DEBUG_GPROF:BOOL=OFF",
++  "-DWANT_DEBUG_MSAN:BOOL=OFF",
++  "-DWANT_DEBUG_RTSAN:BOOL=OFF",
++  "-DWANT_DEBUG_TSAN:BOOL=OFF",
++  "-DWANT_DEBUG_UBSAN:BOOL=OFF",
++  "-DWANT_GIG:BOOL=ON",
++  "-DWANT_JACK:BOOL=ON",
++  "-DWANT_LV2:BOOL=ON",
++  "-DWANT_MP3LAME:BOOL=ON",
++  "-DWANT_OGGVORBIS:BOOL=ON",
++  "-DWANT_OSS:BOOL=ON",
++  "-DWANT_PORTAUDIO:BOOL=ON",
++  "-DWANT_PULSEAUDIO:BOOL=ON",
++  "-DWANT_QT6:BOOL=ON",
++  "-DWANT_RUBBERBAND:BOOL=ON",
++  "-DWANT_SDL:BOOL=ON",
++  "-DWANT_SF2:BOOL=ON",
++  "-DWANT_SID:BOOL=ON",
++  "-DWANT_SNDIO:BOOL=ON",
++  "-DWANT_SOUNDIO:BOOL=ON",
++  "-DWANT_STEM_SPLIT:BOOL=ON",
++  "-DWANT_STK:BOOL=ON",
++  "-DWANT_SUIL:BOOL=ON",
++  "-DWANT_SWH:BOOL=ON",
++  "-DWANT_TAP:BOOL=ON",
++  "-DWANT_VST:BOOL=ON",
++  "-DWANT_VST3:STRING=ON",
++  "-DWANT_VST3_TEST_INSTRUMENT:BOOL=ON",
++  "-DWANT_VST_32:BOOL=ON",
++  "-DWANT_VST_64:BOOL=ON",
++  "-DWANT_WASM:BOOL=OFF",
++  "-DWANT_WEAKJACK:BOOL=ON",
++  "-DWANT_WINMM:BOOL=OFF",
++  "-DZENE_TELEMETRY:BOOL=ON",
++  "-DZENE_WANT_FFMPEG:BOOL=ON",
++  "-DZENE_WANT_LIBAAF:BOOL=ON",
++  "-DLMMS_CLAP_FETCH=ON",
++  "-DONNXRUNTIME_ROOT=/home/kruzzzzy/.local/zene-deps/onnxruntime-linux-x64-1.28.0",
++  "-DCMAKE_CXX_COMPILER_LAUNCHER=ccache",
++  "-DCMAKE_C_COMPILER_LAUNCHER=ccache",
++  "-DCMAKE_CXX_FLAGS=-isystem /usr/include/cairo -Wno-error=deprecated-declarations -Wno-error=unused-result -Wno-error=sfinae-incomplete",
++  "-DCMAKE_C_FLAGS=-isystem /usr/include/cairo -Wno-error=deprecated-declarations -Wno-error=unused-result -Wno-error=sfinae-incomplete",
++]
++# Legacy alternative (refused together with configure_args):
++# configure_file = "/home/kruzzzzy/.local/share/zene-bunny-fix/qwen/FIX-CMAKE-ARGS"
+ 
+ # Train watch alerts (PY train_watch.py): each is sent once per occurrence by the train-watch schedule
+ # task. Absent means no alerts. Values are the Python constants (RUNNING_ALERT_H, REPEAT_BLOCKS,
+diff -ruN -x target -x .git base/LANE-NOTES.md work/LANE-NOTES.md
+--- base/LANE-NOTES.md	1970-01-01 01:00:00.000000000 +0100
++++ work/LANE-NOTES.md	2026-11-17 02:51:46.787366601 +0000
+@@ -0,0 +1,58 @@
++# Lane f1-fixes: notes
++
++Lead packet items 1-3 (freshen skip, configure args, duet review history). Decision D-70 below.
++
++## D-70 (proposed, for the lead to confirm)
++
++| ID | Decision | Why | Status |
++| --- | --- | --- | --- |
++
++| D-70 | Three small fixes from the f1 packet. (1) `[train] freshen_skip_merged` (bool, default false, `TrainCfg` in `kads-core/src/config/repo.rs`) is the skip of D-67: a fix branch a train already merged is not freshened again. It is its own key, independent of `[train.freshness]`; the freshness table no longer gates the skip. `kads-job/src/run.rs` `attempt()` reads it; `merged_by_train` is unchanged. The zene instance sets it `true`, citing PY `qwen/qwenfix.py:1162` (freshen) and `:1178` (the merge-subject check that skips a merged branch). Absent or false: unchanged behaviour. (2) `[train.handoff].configure_args` (`Vec<String>`, default empty) gives the configure options inline, one `-D...` argument per entry. `kads-train/src/handoff.rs` `configure_command` uses it when set, else reads `configure_file` as before. Setting both is refused, and a non-`-D` entry is refused, in `kads-core/src/config/validate.rs` `handoff_configure`. The zene instance sets `configure_args` (58 entries, copied 2026-11-17 from PY `qwen/FIX-CMAKE-ARGS`, checked equal to the file's `-D` lines) and comments out `configure_file`. (3) `instances/zene/prompts/duet-lead-review.md` renders `duet.history` (the packet history before this packet, one line each, or `(none yet)`) only when `duet.lead_resumed` is not set. `kads-job/src/duet.rs` `review()` now puts `history` on the review turn's duet object (the final turn already had it). PY gave the history to a fresh lead only, in its lead-context (`duet/duet.py:194-199`). | (1) The D-67 skip was gated on `[train.freshness]`, so the freshness forecast and the skip could not be set apart; PY `freshen()` skips always, and the owner decision left open in TEST-PORT is now settled by the knob being explicit and off by default. (2) The live Python checkout is retired after cutover, so the instance must not read `FIX-CMAKE-ARGS` at run time; the inline form keeps the same configure line. (3) A fresh lead had no packet history on review turns (D-65 note); the resumed guard matches PY, so a resumed lead does not see it twice. | proposed (lead to confirm) |
++
++## Changes
++
++- `crates/kads-core/src/config/repo.rs`: `TrainCfg.freshen_skip_merged` (default false); `HandoffCfg.configure_args` (default empty).
++- `crates/kads-core/src/config/validate.rs`: `handoff_configure()` called from `repo()`: refuses `configure_file` with `configure_args` together, and a `configure_args` entry not starting with `-D`.
++- `crates/kads-job/src/run.rs`: the freshen skip reads `cfg.repo.train.freshen_skip_merged`; `freshness_skip_on` removed. The `git_as` doc line, which had been sitting above `freshness_skip_on`, is back above `git_as`.
++- `crates/kads-train/src/handoff.rs`: `configure_command` uses `configure_args` when set.
++- `crates/kads-job/src/duet.rs`: `review()` inserts `history` into the review duet object.
++- `instances/zene/repo.toml`: `[train] freshen_skip_merged = true` with a PY-citing comment; `[train.handoff]` `configure_args = [...]` (58 entries, dated comment, source named), `configure_file` commented out.
++- `instances/zene/prompts/duet-lead-review.md`: history block guarded by `duet.lead_resumed is not defined`; header comment updated.
++- `CONFIG.md`: rows for `[train].freshen_skip_merged` (replaces the `[train.freshness] (freshen)` row), `[train.handoff].configure_args`, and the `configure_file` row now says it is refused with `configure_args`.
++
++## Tests added or changed
++
++- `crates/kads-job/tests/run_fix.rs`
++  - `py_freshen_previously_merged_skipped`: now sets `train.freshen_skip_merged = true` instead of `[train.freshness]`. Same assertions.
++  - `py_freshen_previously_merged_needs_the_knob`: unchanged (absent config, base merged in).
++  - NEW `py_freshen_skip_is_independent_of_the_freshness_table`: `[train.freshness]` enabled, skip off, base is merged in.
++- `crates/kads-train/tests/handoff.rs`
++  - NEW `inline_configure_args_give_the_same_configure_line_as_the_file`: file with comments, indented lines and a line with spaces versus the same options inline; equal configure command, starts with the expected prefix, ends `-DWANT_WASM=OFF`.
++- `crates/kads-core/tests/handoff_configure.rs` (NEW file, 4 tests): `inline_args_load_in_order_and_absent_means_empty`, `configure_file_alone_still_loads`, `configure_file_and_configure_args_together_are_refused`, `an_inline_entry_that_is_not_a_d_option_is_refused`.
++- `crates/kads-job/tests/duet.rs`
++  - NEW `a_fresh_lead_review_shows_the_packet_history_and_a_resumed_one_does_not`, using the shipped `instances/zene` templates through the helper `shipped_review_prompts`. Fresh lead: brief present, `(none yet)` on packet 1, packet P1's line on packet 2. Resumed lead (plan turn carries a session id): no brief, no history, on both reviews. The resumed case also proves the resume state the test relies on, because `<brief>` is absent only when the lead is resumed.
++- `crates/kads-core/tests/config_doc.rs`: `CONFIG_FIELDS` gains `configure_args` and `freshen_skip_merged` (the doc guard lists every serde field).
++
++## Count deltas (TEST-PORT / TRACEABILITY)
++
++None. No count or summary line changed. `spec/TEST-PORT.md` was not edited.
++
++Rows the lead may want to update by hand (row text, not a GAP status, so left alone per the lane rules):
++- `spec/TEST-PORT.md` line 285, `py_freshen_previously_merged_skipped` row: its caveat says "with `[train.freshness]` enabled" and "KADS skips only with the knob, pending the owner decision". It now reads `[train] freshen_skip_merged`, and D-70 settles the decision.
++- `spec/TEST-PORT.md` line 73 (freshen gap note): "Owner decision on whether a train-merged branch may still take the base" is answered by D-70 and the instance's `freshen_skip_merged = true`.
++
++## Observations, not changed
++
++- The two skip rules are not the same test. KADS (`merged_by_train`) asks whether an accepted head of the branch is an ancestor of the fix base. PY (`qwenfix.py:1178`) asks whether the fix base log has a `Merge <branch> ` commit. They can disagree, for example when the train merged a head that has no accepted row, or when the merge commit has another subject. Not changed here (out of scope for the packet); worth a look if the lead wants PY parity on this rule.
++- The built-in review text (`REVIEW_TEMPLATE` in `duet.rs`) does not render history. Only the shipped template does, as the packet asked.
++
++## Verification
++
++Run from WORK. See the final report for exit codes and totals.
++
++- `cargo test --workspace --no-fail-fast` (log target/w-workspace-test2.out): EXIT=101. Totals 1305 passed, 1 failed. The one failure is kads-mcp `socket_round_trip_handshake_then_messages` ("path must be shorter than SUN_LEN"), the known lane-only failure. Not fixed.
++- `cargo clippy --workspace --all-targets -- -D warnings` (log target/w-clippy.out): EXIT=101, stopped at kads-cli lib test: `runners.rs:250` "items after a test module". `runners.rs` is byte-identical to base/, so this is pre-existing.
++- `cargo clippy -p kads-core -p kads-train -p kads-job --all-targets -- -D warnings` (log target/w-clippy2.out): EXIT=101. The only lint is `kads-job/src/subagent.rs:286` (`unnecessary_lazy_evaluations`), a file identical to base/. No lint in the files this lane changed.
++- Shadow config check: `target/debug/kads --home target/tmp/shadow-1794883766 config check` prints `config ok (843c0c9fd92d)`, EXIT=0. Warnings only (tiers and roles with no enabled lane).
++- Targeted test binaries (config_doc, handoff_configure, handoff, run_fix, duet): all pass (1 + 4 + 15 + 18 + 12).
++- Not verified: the rendered review prompt was checked by test assertions, not by reading a full rendered prompt. The PY-vs-KADS skip rule difference is noted, not tested.

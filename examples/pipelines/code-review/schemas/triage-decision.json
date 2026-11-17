@@ -1,0 +1,36 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Triage decision",
+  "description": "Difficulty, tier and priority for each pending finding, and the duplicate pairs.",
+  "type": "object",
+  "required": ["items", "merge"],
+  "additionalProperties": false,
+  "properties": {
+    "items": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["id", "difficulty", "tier", "priority", "duplicate_of", "rationale"],
+        "additionalProperties": false,
+        "properties": {
+          "id": {"type": "string", "minLength": 1, "description": "Id of a pending child unit."},
+          "difficulty": {"type": "number", "minimum": 0, "maximum": 1},
+          "tier": {"enum": ["bug-easy", "bug-medium", "bug-hard"]},
+          "priority": {"type": "integer", "description": "0 is the most urgent."},
+          "duplicate_of": {"type": ["string", "null"], "description": "Id this item duplicates, or null."},
+          "rationale": {"type": "string"}
+        }
+      }
+    },
+    "merge": {
+      "type": "array",
+      "description": "Pairs of ids that name the same defect. The engine keeps the earlier one.",
+      "items": {
+        "type": "array",
+        "items": {"type": "string"},
+        "minItems": 2,
+        "maxItems": 2
+      }
+    }
+  }
+}

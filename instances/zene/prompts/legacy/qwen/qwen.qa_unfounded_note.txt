@@ -1,0 +1,10 @@
+# LEGACY PROMPT qwen.qa_unfounded_note (verbatim copy)
+# source: qwen/qwenfix.py:3000-3001
+# builder: qa_one() qwen/qwenfix.py:2996-3002 (the second REWORK/REJECT/DISPUTE with no evidenced blocking entry is turned into ACCEPT-NOTE; this note is put first in qa['notes'])
+# dynamic inputs (python names, as they appear as {placeholders} in the body): rec['qa_unfounded']['verdict'], v['verdict'], v.get('summary','')
+# output goes to: qa['notes'] in the QA record (qa/done); shown as 'Non-blocking notes' by blocking_text() and the digest; not parsed
+# receiver: the builder or a later reader of the review record (a model only if the notes are passed on in a rework job)
+# composition: python f-string pair joined by implicit concatenation; the first element of the notes list
+# ---- verbatim body follows ----
+                qa["notes"] = [f"(a {rec['qa_unfounded']['verdict']} and then a {v['verdict']} named no evidenced failure; accepted "
+                               f"under the owner's rule) {v.get('summary', '')}"] + list(qa.get("notes") or [])

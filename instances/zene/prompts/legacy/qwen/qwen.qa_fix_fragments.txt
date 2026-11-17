@@ -1,0 +1,17 @@
+# LEGACY PROMPT qwen.qa_fix_fragments (verbatim copy)
+# source: qwen/qwenfix.py:2560-2568
+# builder: qa_fix_verdict(reviewer) qwen/qwenfix.py:2560-2561 and qa_fix_fields(reviewer) qwen/qwenfix.py:2564-2568
+# dynamic inputs (python names, as they appear as {placeholders} in the body): none
+# output goes to: extend the reviewer's verdict json (ACCEPT-FIXED, fix_commit, focused_tests, fix_summary); consumed by verify_qa_fix() qwen/qwenfix.py:2600
+# receiver: Luna reviewer (codex exec -m gpt-6-luna via light_cmd) or Haiku 5.5 second reviewer (haiku-exec), qwen/qwenfix.py:2907-2914; the same text for both (only when reviewer is luna and QA-FIX.json is enabled)
+# composition: {qa_fix_verdict(reviewer)} sits before REWORK in the verdict word list (fix, claim and feature briefs); {qa_fix_fields(reviewer)} sits at the end of the json shape
+# ---- verbatim body follows ----
+def qa_fix_verdict(reviewer):
+    return "ACCEPT-FIXED | " if reviewer == "luna" and qa_fix_cfg() else ""
+
+
+def qa_fix_fields(reviewer):
+    if reviewer != "luna" or not qa_fix_cfg():
+        return ""
+    return (', "fix_commit": "<sha, if ACCEPT-FIXED>", "focused_tests": ["<exact ctest name>", "..."], '
+            '"fix_summary": "<what you changed and why, if ACCEPT-FIXED>"')

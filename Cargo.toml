@@ -1,0 +1,45 @@
+[workspace]
+resolver = "2"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "GPL-2.0-or-later"
+rust-version = "1.80"
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+toml_edit = "0.22"
+rusqlite = { version = "0.32", features = ["bundled"] }
+chrono = { version = "0.4", default-features = false, features = ["clock", "std", "serde"] }
+clap = { version = "4", features = ["derive"] }
+thiserror = "1"
+anyhow = "1"
+regex = "1"
+sha2 = "0.10"
+flate2 = "1"
+tempfile = "3"
+libc = "0.2"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync", "signal", "process"] }
+axum = { version = "0.7", default-features = false, features = ["tokio", "http1", "json", "query"] }
+ratatui = "0.29"
+crossterm = "0.28"
+kads-core = { path = "crates/kads-core" }
+kads-store = { path = "crates/kads-store" }
+kads-quota = { path = "crates/kads-quota" }
+kads-adapters = { path = "crates/kads-adapters" }
+kads-dispatch = { path = "crates/kads-dispatch" }
+kads-job = { path = "crates/kads-job" }
+kads-train = { path = "crates/kads-train" }
+kads-stages = { path = "crates/kads-stages" }
+kads-ui = { path = "crates/kads-ui" }
+kads-mcp = { path = "crates/kads-mcp" }
+
+[profile.dev]
+debug = 1
+
+[profile.dev.package."*"]
+debug = 0

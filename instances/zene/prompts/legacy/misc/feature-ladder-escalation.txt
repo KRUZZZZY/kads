@@ -1,0 +1,10 @@
+# LEGACY PROMPT misc.feature-ladder-escalation (verbatim copy)
+# source: feature_ladder.py:255-256 (notes value in advance_states())
+# builder: advance_states() in feature_ladder.py:235, called from rebuild at feature_ladder.py:158
+# dynamic inputs (python names, as they appear as {placeholders} in the body): str(qa.get('summary') or qa.get('rework_instructions') or rec.get('outcome'))
+# output goes to: the implementer's normal report and verdict
+# receiver: the next ladder-tier implementer of a failed feature unit
+# composition: stored as esc[identity]['notes'] (ESCALATIONS.json); string concatenation of the static sentence and the review summary
+# ---- verbatim body follows ----
+            'notes': 'Preserve the existing branch and correct the independently reviewed failure. ' +
+                str(qa.get('summary') or qa.get('rework_instructions') or rec.get('outcome')),

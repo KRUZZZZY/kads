@@ -1,0 +1,57 @@
+# pipeline.toml: the flow. A unit enters at an entry step, each step runs one role, and the
+# role's outcome picks the next step. Targets are steps, complete, drop, fail, or hold:<reason>.
+
+[pipeline]
+# Name recorded on every run.
+name = "code-review"
+# Bump when the flow changes. Old records keep the version they ran under.
+version = 1
+# Steps a new unit may start at.
+entry = ["scan"]
+
+[[trigger]]
+# How units enter: manual | schedule:<spec> | event:<name> | git:<pattern>.
+on = "manual"
+# Fields for the unit `kads submit code-review <target>` creates. {arg} is the target argument.
+submit = { kind = "code-review", target = "{arg}" }
+
+[[step]]
+# A scan's children are its findings. The scan waits for them (fan-out, D-30).
+name = "scan"
+role = "scan"
+join = "all-children"
+# done: findings were recorded. empty: the scan found nothing and the unit completes.
+next = { done = "triage", empty = "complete" }
+
+[[step]]
+name = "triage"
+role = "triage"
+# Runs only when the scan recorded findings. Otherwise the unit completes.
+when = "channel.findings.count > 0"
+else = "complete"
+next = { done = "fix" }
+
+[[step]]
+name = "fix"
+role = "fix"
+# pass: go to review. fail: try again here. escalate and hold go to a person.
+next = { pass = "review", fail = "fix", escalate = "hold:needs-human", hold = "hold:held" }
+# A fix may run this many rounds before the loop back to itself is cut off.
+max_rounds = 3
+
+[[step]]
+name = "review"
+role = "review"
+# accept: integrate. reject: back to fix. unclear: a person decides.
+next = { accept = "integrate", reject = "fix", unclear = "hold:needs-human" }
+
+[[step]]
+name = "integrate"
+role = "integrate"
+next = { pass = "supervise", fail = "hold:integration-failed", escalate = "hold:needs-human", hold = "hold:held" }
+
+[[step]]
+name = "supervise"
+role = "supervise"
+# The supervisor's answer is done; the unit completes.
+next = { done = "complete" }

@@ -1,0 +1,17 @@
+# LEGACY PROMPT patrol.difficulty-v1 (verbatim copy)
+# source: difficulty.py:8-12,119-122
+# builder: difficulty.QUESTIONS (difficulty.py:8-12) and the state dict in difficulty.main(); posted by classify.post at difficulty.py:123. difficulty_review_recheck.py:98 reuses difficulty.QUESTIONS with its own state (see difficulty-recheck)
+# dynamic inputs (python names, as they appear as {placeholders} in the body): classify.CONTRACTS, rev, path, item.get('source_context_override') or classify.source_context(source,[item],14000), item['text'], item['report_evidence'], facts['script_dependency_fact'] (lane == 'script' only)
+# output goes to: difficulty.label(answers, resolved) at difficulty.py:27-32: easy if easy>=0.85 and hard<=0.25 and context>=0.75; hard if hard>=0.75; else needs_context (also needs_context when the file path did not resolve); each answer is answers[k]['noul'] (default 0.5). Clef answers JSON {answers:{<key>:{noul:<probability 0..1>}}}; score questions answer {score:<index 0..4 into criteria>}; the client raises if the answer keys differ from the question keys
+# receiver: local Clef (clef-flash via Ollama, custom endpoint http://127.0.0.1:11434/v1/systemone); request body {model, state, questions}
+# composition: state keys: contracts, realtime_rule (literal), revision, file, current_code, finding, prior_report_evidence, task (literal); dependency_evidence is added only for lane 'script'; questions easy, hard, context (type noul)
+# ---- verbatim body follows ----
+QUESTIONS = {
+ 'easy': {'type': 'noul', 'instructions': 'Can this finding be repaired with a small local deterministic behaviour-preserving patch and a practical failing-then-passing regression in this Linux Qt6 tree? Answer yes ONLY if code supplied establishes a concrete defect and patch. Thread ownership, realtime concurrency, design/API contract changes, platform hardware, external dependencies, lifecycle architecture, or missing callers are NOT easy.'},
+ 'hard': {'type': 'noul', 'instructions': 'Does repairing this finding require concurrency/lifetime architecture, real-time coordination, design/API decisions, platform hardware or dependency changes, substantial cross-component work? Local input validation/arithmetic/serialization bounds with clear existing contracts are usually easy.'},
+ 'context': {'type': 'noul', 'instructions': 'Is supplied code and evidence enough to confidently decide difficulty and identify a concrete regression strategy? Missing relevant callers/contracts/lifetime evidence means no. Prior model reports are hypotheses, not proof.'},
+}
+  state={'contracts':classify.CONTRACTS,'realtime_rule':'No allocation, locking, unbounded growth on audio-thread paths; bounded nonblocking atomic/snapshot designs are allowed.','revision':rev,'file':path,'current_code':item.get('source_context_override') or classify.source_context(source_cache[codekey],[item],14000),'finding':item['text'],'prior_report_evidence':item['report_evidence'],'task':'Difficulty only. Do not dismiss open items based on a false-positive suggestion. Easy requires local code evidence and practical deterministic regression.'}
+  if item['lane']=='script':
+   facts=json.loads((out/'review-amendments.json').read_text()) if (out/'review-amendments.json').exists() else {}
+   state['dependency_evidence']=facts.get('script_dependency_fact','No additional verified dependency evidence supplied.')

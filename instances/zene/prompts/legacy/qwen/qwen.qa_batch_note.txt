@@ -1,0 +1,20 @@
+# LEGACY PROMPT qwen.qa_batch_note (verbatim copy)
+# source: qwen/qwenfix.py:2697-2708
+# builder: batch_qa_note(rec) qwen/qwenfix.py:2697-2708
+# dynamic inputs (python names, as they appear as {placeholders} in the body): kind, rec['cluster'], bv, rec.get('qwen_verdict'), lines, batch members
+# output goes to: constrains the reviewer's verdict
+# receiver: Luna reviewer (codex exec -m gpt-6-luna via light_cmd) or Haiku 5.5 second reviewer (haiku-exec), qwen/qwenfix.py:2907-2914; the same text for both
+# composition: interpolated as {batch_qa_note(rec)} in qwen.qa_brief only; '' unless the item has a batch
+# ---- verbatim body follows ----
+def batch_qa_note(rec):
+    batch = (rec.get("item") or {}).get("batch") or []
+    if not batch:
+        return ""
+    bv = rec.get("batch_verdicts") or {}
+    lines = "\n".join(f"  - {b['cluster']}: {b.get('title', '')} (fixer: {bv.get(str(b['cluster']), '?')})" for b in batch)
+    kind = (f"ROOT-CAUSE GROUP {rec['item']['root_cause']} (bugs judged to share one cause; check the fix really addresses "
+            f"the shared cause and that each bug's own test fails without it)") if rec["item"].get("root_cause") else "SAME-FILE BATCH"
+    return (f"{kind}: besides the main finding ({rec['cluster']}, fixer: {bv.get(str(rec['cluster']), rec.get('qwen_verdict'))}) "
+            f"this branch also handles these bugs (their findings are in the brief):\n{lines}\n"
+            f"Review EVERY bug in the batch with the same rigour (own test, RED without its own fix). ACCEPT only if all of them "
+            f"hold; if one does not, REWORK and name it - the others stay on the branch.\n")

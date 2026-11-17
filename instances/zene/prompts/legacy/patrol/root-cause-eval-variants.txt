@@ -1,0 +1,22 @@
+# LEGACY PROMPT patrol.root-cause-eval-variants (verbatim copy) - EVAL ONLY, never run in production
+# source: patrol/root_cause_eval.py:58-71 (m3 'choice' SAME/PATTERN/DIFFERENT and m4 'score' 0..4 variants; m4 reuses Q_SAME, see patrol.root-causes)
+# builder: m3(a, b) and m4(a, b), called only from root_cause_eval.main() at patrol/root_cause_eval.py:120-121 (the measurement harness)
+# dynamic inputs (python names, as they appear as {placeholders} in the body): a, b (bug texts), CTX and Q_SAME (see patrol.root-causes)
+# output goes to: m3 -> answers['rel']['probabilities']['SAME']; m4 -> answers['one_fix']['score']/4.0; only used to compute AUC in eval-report.json
+# receiver: local Clef (clef-flash, /v1/systemone)
+# composition: python function bodies; the prompt text is the 'instructions'/'criteria' literals inside them
+# ---- verbatim body follows ----
+def m3(a, b):
+    ans = post({"context": CTX, "bug_a": a, "bug_b": b}, {"rel": {"type": "choice", "instructions":
+        "How are these two bugs related?", "criteria": {
+            "SAME": "one underlying root cause: a single code change (shared function, helper, data structure or duplicated logic) fixes both",
+            "PATTERN": "the same kind of mistake made in different places: each needs its own separate fix",
+            "DIFFERENT": "unrelated defects, even if they share a file or subsystem"}}})
+    return ans["rel"]["probabilities"]["SAME"]
+
+
+def m4(a, b):
+    ans = post({"context": CTX, "bug_a": a, "bug_b": b}, {"one_fix": {"type": "score", "instructions": Q_SAME,
+        "criteria": ["Certainly separate causes", "Probably separate causes", "Unclear",
+                     "Probably one shared cause", "Certainly one shared cause"]}})
+    return ans["one_fix"]["score"] / 4.0

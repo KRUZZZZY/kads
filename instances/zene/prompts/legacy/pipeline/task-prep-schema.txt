@@ -1,0 +1,18 @@
+# LEGACY PROMPT pipeline.task-prep-schema (verbatim copy)
+# source: task_pipeline.py:54-63 (module constant SCHEMA, a Python dict literal)
+# builder: SCHEMA (task_pipeline.py:54); sent as json.dumps(SCHEMA) after the line 'Required JSON schema:'
+# dynamic inputs (python names, as they appear as {placeholders} in the body): none
+# output goes to: the model's own output is checked by validate_packet() (task_pipeline.py:92-120), not by this schema directly
+# receiver: gpt-6-luna (preparation role)
+# composition: json.dumps(SCHEMA) in the task-prep-prompt assembly; the file shows the Python dict source, the model sees its compact JSON dump
+# ---- verbatim body follows ----
+SCHEMA = {"type":"object", "additionalProperties":False,
+    "required":["synopsis","evidence","likely_cause","code_areas","qa_requirements","constraints","verdict","questions"],
+    "properties":{
+      "synopsis":{"type":"string"},"evidence":{"type":"string"},"likely_cause":{"type":["string","null"]},
+      "code_areas":{"type":"array","maxItems":4,"items":{"type":"object","additionalProperties":False,
+        "required":["path","line_start","line_end","reason"],"properties":{"path":{"type":"string"},
+        "line_start":{"type":"integer","minimum":1},"line_end":{"type":"integer","minimum":1},"reason":{"type":"string"}}}},
+      "qa_requirements":{"type":"array","items":{"type":"string"}},"constraints":{"type":"array","items":{"type":"string"}},
+      "verdict":{"type":"string","enum":["READY","ALREADY_DONE","NOT_A_BUG","NEEDS_CLARIFICATION","SPLIT"]},
+      "questions":{"type":"array","items":{"type":"string"}}}}

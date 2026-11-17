@@ -1,0 +1,489 @@
+//! The Terra sweep gate (D-57): a generic, config-driven port of `qwen/terra_priority.py`.
+//!
+//! Configured by `[sweep_gate]` in policy.toml (see [`SweepGateCfg`]). Once the fix base is a
+//! train at or after `activate_after_train`, every unit matching `item_filter` is a Terra finding.
+//! Until each one has an accepted fix contained in the base, the next train waits; each sweep kind
+//! must complete for the current base; and while either is open, ordinary dispatch is exclusive
+//! (see `kads-dispatch`, signal [`SWEEP_EXCLUSIVE_SIGNAL`]).
+//!
+//! Sweep state lives in kv under `sweep.<train>.<kind>` as one JSON record with a status of
+//! `running`, `complete`, `failed` or `error`. A `running` record replaces any earlier summary, so a
+//! SUMMARY from an older run cannot satisfy the gate. A crash or a failed spawn is `error`: it is not
+//! a finished sweep.
+
+use anyhow::{anyhow, bail, Context, Result};
+use chrono::{DateTime, SecondsFormat, Utc};
+use kads_core::config::policy::SweepGateCfg;
+use kads_core::config::repo::RepoFile;
+use kads_core::config::ConfigSet;
+use kads_core::expr::{Expr, ExprContext, Value};
+use kads_core::records::{AcceptedRow, Unit};
+use kads_dispatch::world::{Resources, World};
+use kads_store::Store;
+use regex::Regex;
+use serde::{Deserialize, Serialize};
+use serde_json::Value as Json;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+pub use kads_core::config::policy::SWEEP_EXCLUSIVE_SIGNAL;
+
+/// The statuses a sweep record may carry.
+pub const SWEEP_STATUSES: &[&str] = &["running", "complete", "failed", "error"];
+
+/// Findings named in the gate reason before the list is cut.
+const LIST_MAX: usize = 12;
+
+/// The git questions the gate asks. Production answers from the product repository; tests answer
+/// from a table, the way the Python tests mock `git` and `contained`.
+pub trait Containment {
+    /// The commit a fix base name resolves to, or "" when it does not resolve.
+    fn resolve(&self, rev: &str) -> String;
+    /// True when commit `ancestor` is contained in commit `descendant`. Either empty is false.
+    fn is_ancestor(&self, ancestor: &str, descendant: &str) -> bool;
+}
+
+/// [`Containment`] answered by git in one repository.
+pub struct GitContainment {
+    pub repo: PathBuf,
+}
+
+impl Containment for GitContainment {
+    fn resolve(&self, rev: &str) -> String {
+        git_out(&self.repo, &["rev-parse", "--verify", "-q", &format!("{rev}^{{commit}}")]).unwrap_or_default()
+    }
+
+    fn is_ancestor(&self, ancestor: &str, descendant: &str) -> bool {
+        if ancestor.is_empty() || descendant.is_empty() {
+            return false;
+        }
+        Command::new("git")
+            .arg("-C")
+            .arg(&self.repo)
+            .args(["merge-base", "--is-ancestor", ancestor, descendant])
+            .status()
+            .is_ok_and(|s| s.success())
+    }
+}
+
+fn git_out(dir: &Path, args: &[&str]) -> Option<String> {
+    let out = Command::new("git").arg("-C").arg(dir).args(args).output().ok()?;
+    out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+/// A required fix: an accepted Terra finding whose fix is not yet contained in the base.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Required {
+    pub unit: String,
+    pub branch: String,
+    pub commit: String,
+}
+
+/// The gate's state for one fix base. `exclusive` is true while any of the lists is non-empty.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Snapshot {
+    /// The gate applies to this base (enabled and at or after the activation train).
+    pub enabled: bool,
+    pub base: String,
+    /// Terra findings with no accepted fix (a sibling's accepted fix covers a duplicate).
+    pub open: Vec<String>,
+    /// Accepted Terra fixes not yet contained in the base. Each must land on the next train.
+    pub required: Vec<Required>,
+    /// Sweep kinds that have not completed for this base.
+    pub waiting: Vec<String>,
+    /// Sweep kinds whose sweep ran to its SUMMARY and reported failures. Their findings are open.
+    pub swept_failed: Vec<String>,
+    pub exclusive: bool,
+}
+
+/// One sweep record as stored in kv.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SweepRecord {
+    pub train: String,
+    pub kind: String,
+    pub status: String,
+    pub started: String,
+    pub at: String,
+    /// The SUMMARY path the sweep writes, or empty when summaries are not checked.
+    #[serde(default)]
+    pub summary: String,
+}
+
+/// The train number of a fix base name: N of a trailing `train-<N>`, or -1.
+pub fn train_number(base: &str) -> i64 {
+    Regex::new(r"train-(\d+)$")
+        .ok()
+        .and_then(|re| re.captures(base).and_then(|c| c[1].parse::<i64>().ok()))
+        .unwrap_or(-1)
+}
+
+/// The last path segment of a fix base (`050/m0-train-26` gives `m0-train-26`).
+pub fn train_suffix(base: &str) -> &str {
+    base.rsplit('/').next().unwrap_or(base)
+}
+
+/// True when the gate applies to this base.
+pub fn active(cfg: &SweepGateCfg, base: &str) -> bool {
+    cfg.enabled && train_number(base) >= cfg.activate_after_train
+}
+
+/// True when a unit is a Terra finding under the configured `item_filter`.
+pub fn is_terra(cfg: &SweepGateCfg, u: &Unit) -> bool {
+    Expr::parse(&cfg.item_filter).is_ok_and(|e| e.eval_bool(&UnitCtx(u)))
+}
+
+/// The `unit.*` facts of one unit, for expressions outside dispatch. `lane.*` is missing here.
+pub struct UnitCtx<'a>(pub &'a Unit);
+
+impl ExprContext for UnitCtx<'_> {
+    fn get(&self, path: &str) -> Option<Value> {
+        let (root, rest) = path.split_once('.').unwrap_or((path, ""));
+        if root != "unit" {
+            return None;
+        }
+        let u = self.0;
+        Some(match rest {
+            "id" => Value::Str(u.id.clone()),
+            "kind" => Value::Str(u.kind.as_str().to_string()),
+            "status" => Value::Str(u.status.as_str().to_string()),
+            "urgent" => Value::Bool(u.urgent),
+            "ci" => Value::Bool(u.ci),
+            "priority" => Value::Num(u.priority as f64),
+            key => match u.data.get(key)? {
+                Json::Bool(b) => Value::Bool(*b),
+                Json::Number(n) => Value::Num(n.as_f64()?),
+                Json::String(s) => Value::Str(s.clone()),
+                _ => return None,
+            },
+        })
+    }
+}
+
+/// Where a sweep of `kind` for this base writes its SUMMARY, when the config names one.
+pub fn summary_path(cfg: &SweepGateCfg, base: &str, kind: &str) -> Option<PathBuf> {
+    let template = cfg.summary.trim();
+    (!template.is_empty())
+        .then(|| PathBuf::from(template.replace("{train}", train_suffix(base)).replace("{kind}", kind)))
+}
+
+fn record_key(suffix: &str, kind: &str) -> String {
+    format!("sweep.{suffix}.{kind}")
+}
+
+/// The stored record of one sweep kind for a base, if any.
+pub fn sweep_record(store: &Store, base: &str, kind: &str) -> Result<Option<SweepRecord>> {
+    match store.kv_get(&record_key(train_suffix(base), kind))? {
+        Some(text) => Ok(Some(serde_json::from_str(&text).with_context(|| format!("sweep record {kind} is not JSON"))?)),
+        None => Ok(None),
+    }
+}
+
+/// Writes one sweep record. `status` must be one of [`SWEEP_STATUSES`].
+pub fn write_record(store: &Store, rec: &SweepRecord, now: DateTime<Utc>) -> Result<()> {
+    if !SWEEP_STATUSES.contains(&rec.status.as_str()) {
+        bail!("sweep status '{}' is not one of {}", rec.status, SWEEP_STATUSES.join(", "));
+    }
+    if rec.kind.is_empty() || !rec.kind.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+        bail!("sweep kind '{}' must be letters, digits, '-' or '_'", rec.kind);
+    }
+    let key = record_key(&rec.train, &rec.kind);
+    store.kv_set(&key, &serde_json::to_string(rec)?, now)?;
+    Ok(())
+}
+
+/// Records a sweep outcome by hand (`kads train sweep`). The start and end times are both `now`.
+pub fn record_manual(store: &Store, cfg: &SweepGateCfg, base: &str, kind: &str, status: &str, now: DateTime<Utc>) -> Result<()> {
+    let rec = SweepRecord {
+        train: train_suffix(base).to_string(),
+        kind: kind.to_string(),
+        status: status.to_string(),
+        started: ts_precise(now),
+        at: ts(now),
+        summary: summary_path(cfg, base, kind).map(|p| p.display().to_string()).unwrap_or_default(),
+    };
+    write_record(store, &rec, now)
+}
+
+/// Runs one sweep command and records it, the way the Python `sweep_run` did. The `running` record is
+/// written before the command starts. Exit 0 is `complete`, any other exit is `failed`, and a command
+/// that cannot start or is killed by a signal is `error` (returned as an error: not a finished sweep).
+pub fn sweep_run(
+    store: &Store,
+    cfg: &SweepGateCfg,
+    base: &str,
+    kind: &str,
+    argv: &[String],
+    now: DateTime<Utc>,
+) -> Result<i32> {
+    let Some((program, args)) = argv.split_first() else {
+        bail!("sweep {kind}: no command given");
+    };
+    let mut rec = SweepRecord {
+        train: train_suffix(base).to_string(),
+        kind: kind.to_string(),
+        status: "running".into(),
+        started: ts_precise(now),
+        at: ts(now),
+        summary: summary_path(cfg, base, kind).map(|p| p.display().to_string()).unwrap_or_default(),
+    };
+    write_record(store, &rec, now)?;
+    let finish = |store: &Store, rec: &mut SweepRecord, status: &str| -> Result<()> {
+        rec.status = status.to_string();
+        rec.at = ts(Utc::now());
+        write_record(store, rec, Utc::now())
+    };
+    match Command::new(program).args(args).status() {
+        Ok(st) => match st.code() {
+            Some(0) => {
+                finish(store, &mut rec, "complete")?;
+                Ok(0)
+            }
+            Some(code) => {
+                finish(store, &mut rec, "failed")?;
+                Ok(code)
+            }
+            None => {
+                finish(store, &mut rec, "error")?;
+                Err(anyhow!("sweep {kind} was killed by a signal"))
+            }
+        },
+        Err(e) => {
+            finish(store, &mut rec, "error")?;
+            Err(anyhow!("sweep {kind} did not start: {e}"))
+        }
+    }
+}
+
+/// Accepted rows keyed by unit: the last accept verdict for each unit wins, as in the Python
+/// ACCEPTED.tsv read.
+fn accepted_by_unit(store: &Store) -> Result<BTreeMap<String, AcceptedRow>> {
+    let mut out = BTreeMap::new();
+    for row in store.accepted_rows()? {
+        if row.verdict.is_accept() {
+            out.insert(row.unit.clone(), row);
+        }
+    }
+    Ok(out)
+}
+
+/// The Terra findings in the store, keyed by unit id.
+fn terra_units(store: &Store, cfg: &SweepGateCfg) -> Result<BTreeMap<String, Unit>> {
+    Ok(store
+        .list_units()?
+        .into_iter()
+        .filter(|u| is_terra(cfg, u))
+        .map(|u| (u.id.clone(), u))
+        .collect())
+}
+
+/// A finding is covered when a duplicate (same non-empty title, file and line) has an accepted fix
+/// that is not excluded. Anything that differs in title, file or line is not a sibling.
+fn covered_by_sibling(
+    id: &str,
+    rows: &BTreeMap<String, Unit>,
+    done: &BTreeMap<String, AcceptedRow>,
+    excludes: &BTreeSet<String>,
+) -> bool {
+    let Some(item) = rows.get(id) else { return false };
+    let key = location_key(item);
+    if key.0.is_empty() || key.1.is_empty() {
+        return false;
+    }
+    rows.iter().filter(|(other, _)| other.as_str() != id).any(|(other, row)| {
+        location_key(row) == key && done.get(other).is_some_and(|r| !excludes.contains(&r.branch))
+    })
+}
+
+/// (title, file, line) of a finding. Line is compared as its JSON text, so 1837 and "1837" differ.
+fn location_key(u: &Unit) -> (String, String, String) {
+    let file = u.data.get("file").and_then(Json::as_str).map(str::to_string).or_else(|| u.file.clone()).unwrap_or_default();
+    let line = u.data.get("line").map(|v| v.to_string()).unwrap_or_default();
+    (u.title.trim().to_string(), file, line)
+}
+
+/// Computes the gate's state for `base`. `excludes` are branches the train never merges.
+pub fn snapshot(
+    store: &Store,
+    cfg: &SweepGateCfg,
+    base: &str,
+    excludes: &BTreeSet<String>,
+    git: &dyn Containment,
+) -> Result<Snapshot> {
+    let mut out = Snapshot { enabled: active(cfg, base), base: base.to_string(), ..Snapshot::default() };
+    if !out.enabled {
+        return Ok(out);
+    }
+    let rows = terra_units(store, cfg)?;
+    let done = accepted_by_unit(store)?;
+    let base_commit = git.resolve(base);
+    for id in rows.keys() {
+        let rec = done.get(id);
+        if let Some(r) = rec {
+            if !excludes.contains(&r.branch) && git.is_ancestor(&r.head, &base_commit) {
+                continue;
+            }
+            if !excludes.contains(&r.branch) {
+                out.required.push(Required { unit: id.clone(), branch: r.branch.clone(), commit: r.head.clone() });
+                continue;
+            }
+        }
+        if covered_by_sibling(id, &rows, &done, excludes) {
+            continue;
+        }
+        out.open.push(id.clone());
+    }
+    for kind in &cfg.kinds {
+        let summary = summary_path(cfg, base, kind);
+        let has_summary = summary.as_ref().is_some_and(|p| p.exists());
+        // qwen/terra_priority.py snapshot(): with no record, a SUMMARY on disk satisfies the kind and a
+        // missing one waits. A record decides by its status below.
+        let Some(rec) = sweep_record(store, base, kind)? else {
+            if !has_summary {
+                out.waiting.push(kind.clone());
+            }
+            continue;
+        };
+        // A failed sweep is done when its SUMMARY is newer than the run started: it ran and reported.
+        let fresh = has_summary
+            && summary.as_ref().is_some_and(|p| summary_newer_than(p, &rec.started));
+        match rec.status.as_str() {
+            "failed" if fresh => out.swept_failed.push(kind.clone()),
+            "complete" if summary.is_none() || has_summary => {}
+            // running, error, a failed run without a fresh SUMMARY, and complete without its SUMMARY wait.
+            _ => out.waiting.push(kind.clone()),
+        }
+    }
+    out.exclusive = !out.open.is_empty()
+        || !out.required.is_empty()
+        || !out.waiting.is_empty()
+        || !out.swept_failed.is_empty();
+    Ok(out)
+}
+
+fn summary_newer_than(path: &Path, started: &str) -> bool {
+    let Ok(started) = DateTime::parse_from_rfc3339(started) else { return false };
+    let Ok(meta) = std::fs::metadata(path) else { return false };
+    let Ok(modified) = meta.modified() else { return false };
+    DateTime::<Utc>::from(modified) >= started.with_timezone(&Utc)
+}
+
+/// The reason the next train must wait, or None. Waiting for sweeps is named before open findings.
+pub fn gate_reason(s: &Snapshot) -> Option<String> {
+    if !s.enabled {
+        return None;
+    }
+    if !s.waiting.is_empty() {
+        return Some(format!("Terra priority: waiting for completed {} sweeps", s.waiting.join(", ")));
+    }
+    if !s.open.is_empty() {
+        let first: Vec<String> = s.open.iter().take(LIST_MAX).cloned().collect();
+        return Some(format!(
+            "Terra priority: {} findings still need accepted fixes: {}",
+            s.open.len(),
+            first.join(", ")
+        ));
+    }
+    None
+}
+
+/// Picks the candidates a train may merge. Every required fix comes first, even past `maximum`;
+/// the rest follow in their order, up to `maximum` in all. A required fix that is absent, or whose
+/// accepted commit is not in the candidate's head, refuses the train.
+pub fn select_candidates(
+    s: &Snapshot,
+    candidates: &[AcceptedRow],
+    maximum: usize,
+    git: &dyn Containment,
+) -> Result<Vec<AcceptedRow>> {
+    let required: BTreeSet<&str> = s.required.iter().map(|r| r.branch.as_str()).collect();
+    let mut available: BTreeMap<&str, &AcceptedRow> = BTreeMap::new();
+    for row in candidates {
+        available.insert(row.branch.as_str(), row);
+    }
+    let mut missing: BTreeSet<String> =
+        required.iter().filter(|b| !available.contains_key(*b)).map(|b| b.to_string()).collect();
+    for r in &s.required {
+        if let Some(candidate) = available.get(r.branch.as_str()) {
+            let same = candidate.head.starts_with(&r.commit) || git.is_ancestor(&r.commit, &candidate.head);
+            if !same {
+                missing.insert(r.branch.clone());
+            }
+        }
+    }
+    if !missing.is_empty() {
+        let list: Vec<String> = missing.into_iter().collect();
+        bail!("Terra fixes are accepted but unavailable for this train: {}", list.join(", "));
+    }
+    let first: Vec<AcceptedRow> = candidates.iter().filter(|r| required.contains(r.branch.as_str())).cloned().collect();
+    let rest: Vec<AcceptedRow> = candidates.iter().filter(|r| !required.contains(r.branch.as_str())).cloned().collect();
+    let room = maximum.saturating_sub(first.len());
+    let mut out = first;
+    out.extend(rest.into_iter().take(room));
+    Ok(out)
+}
+
+/// The reason a train must not be promoted with these merged branches, or None. The gate's own reason
+/// comes first; then any required fix missing from the merged set.
+pub fn merged_gate(s: &Snapshot, merged_branches: &[String]) -> Option<String> {
+    if let Some(reason) = gate_reason(s) {
+        return Some(reason);
+    }
+    let present: BTreeSet<&str> = merged_branches.iter().map(String::as_str).collect();
+    let mut missing: Vec<String> =
+        s.required.iter().filter(|r| !present.contains(r.branch.as_str())).map(|r| r.branch.clone()).collect();
+    if missing.is_empty() {
+        return None;
+    }
+    missing.sort();
+    missing.dedup();
+    Some(format!("Terra fixes missing or reverted on this train: {}", missing.join(", ")))
+}
+
+/// Whether dispatch must be exclusive for Terra right now (the `sweep_exclusive` signal). Reads the
+/// store and git only; it changes nothing.
+pub fn exclusive_for_dispatch(store: &Store, repo: &RepoFile, cfg: &SweepGateCfg, base: &str) -> Result<bool> {
+    if !active(cfg, base) {
+        return Ok(false);
+    }
+    let excludes = excluded_branches(repo)?;
+    let git = GitContainment { repo: PathBuf::from(&repo.repo.path) };
+    Ok(snapshot(store, cfg, base, &excludes, &git)?.exclusive)
+}
+
+/// The `sweep_exclusive` value dispatch reads for this store, or None when the gate is off. Reads only.
+pub fn dispatch_signal(store: &Store, repo: &RepoFile, cfg: &SweepGateCfg) -> Result<Option<bool>> {
+    if !cfg.enabled {
+        return Ok(None);
+    }
+    let base = crate::train::current_fix_base(store, repo)?;
+    Ok(Some(exclusive_for_dispatch(store, repo, cfg, &base)?))
+}
+
+/// [`World::load`] with the sweep signal set (D-60). Every dispatch view (a tick, `kads rank`, the
+/// status snapshot, the MCP `why` tool) judges lanes on this world, so none of them shows a lane as
+/// runnable while the tick refuses it. Reads only.
+pub fn dispatch_world(set: &ConfigSet, store: &Store, now: DateTime<Utc>, resources: Resources) -> Result<World> {
+    let mut w = World::load(store, now, resources)?;
+    if let Some(on) = dispatch_signal(store, &set.repo, &set.policy.sweep_gate)? {
+        w.signals.insert(SWEEP_EXCLUSIVE_SIGNAL.to_string(), on);
+    }
+    Ok(w)
+}
+
+/// The branches named by the train's exclude file.
+pub fn excluded_branches(repo: &RepoFile) -> Result<BTreeSet<String>> {
+    Ok(crate::train::read_list(Path::new(&repo.repo.path), &repo.train.exclude_file)?.into_iter().collect())
+}
+
+fn ts(t: DateTime<Utc>) -> String {
+    t.to_rfc3339_opts(SecondsFormat::Millis, true)
+}
+
+/// The run's start stamp at full precision. The SUMMARY check compares a file's mtime with it
+/// (`>=`, as qwen/terra_priority.py does with `st_mtime` against `time.time()`). A millisecond stamp
+/// truncates the start, so a SUMMARY written in the same millisecond, before the run, counted as
+/// fresh (test_failed_sweep_does_not_satisfy_gate failed once that way).
+fn ts_precise(t: DateTime<Utc>) -> String {
+    t.to_rfc3339_opts(SecondsFormat::Nanos, true)
+}

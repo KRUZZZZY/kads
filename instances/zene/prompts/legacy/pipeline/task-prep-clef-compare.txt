@@ -1,0 +1,11 @@
+# LEGACY PROMPT pipeline.task-prep-clef-compare (verbatim copy)
+# source: task_pipeline.py:230-232 (the instruction and criteria strings inside one(a, b) in rank_packets())
+# builder: one(a, b) inside rank_packets() at task_pipeline.py:226 (called through compare() at 239 and insert_rank() at 195; rank_packets() is called from cycle() at 300)
+# dynamic inputs (python names, as they appear as {placeholders} in the body): none in the instruction; A and B are the two comparison_text(packet) dicts passed as the first argument of C.post()
+# output goes to: float(answer['harder']['probabilities']['A']), cached in task-comparisons.jsonl, used for the pairwise insertion rank in TASK-DIFFICULTY.json
+# receiver: Clef, the local pairwise-ranking model reached through tools/luna-patrol/clef_client.post()
+# composition: C.post({'A': comparison_text(a), 'B': comparison_text(b)}, {'harder': {'type': 'choice', 'instructions': <this string>, 'criteria': {...}}}); no prompt_context.stamp
+# ---- verbatim body follows ----
+            answer = C.post({"A": comparison_text(a), "B": comparison_text(b)}, {"harder": {"type": "choice",
+                "instructions": "Which task is harder to implement correctly, including ALL acceptance and QA requirements? Judge reasoning, concurrency, DSP, compatibility and cross-subsystem complexity, not urgency or prose length. Neither packet prescribes a solution.",
+                "criteria": {"A": "A is harder", "B": "B is harder"}}})

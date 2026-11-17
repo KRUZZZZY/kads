@@ -1,0 +1,23 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Supervisor report",
+  "description": "What the supervisor saw and did. done completes the unit; continue asks for a fresh session (D-47).",
+  "type": "object",
+  "required": ["outcome", "summary"],
+  "additionalProperties": false,
+  "properties": {
+    "outcome": {"enum": ["done", "continue"]},
+    "summary": {"type": "string", "description": "What the train looked like and what was done about it."},
+    "owner_decision": {"type": "string", "description": "A postponed train: what the owner must decide or change. Empty or absent when nothing. A non-empty one is sent to the owner as a notice (Needs you)."},
+    "urgent": {
+      "type": "array",
+      "description": "A postponed train: queued bug clusters to fix first.",
+      "items": {
+        "type": "object",
+        "required": ["cluster", "why"],
+        "additionalProperties": false,
+        "properties": {"cluster": {"type": "string"}, "why": {"type": "string"}}
+      }
+    }
+  }
+}

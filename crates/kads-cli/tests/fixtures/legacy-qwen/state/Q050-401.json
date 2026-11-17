@@ -1,0 +1,179 @@
+{
+ "cluster": "Q050-401",
+ "round": 1,
+ "title": "Select all clips on the active track",
+ "tier": "feature:opus-medium",
+ "lane_tree": "/home/kruzzzzy/Documents/AI_KOS_PROJECT/projects/zene-studio-program/zene-cachyos",
+ "started": "2026-11-16T16:31:21",
+ "worktree": "/home/kruzzzzy/Documents/AI_KOS_PROJECT/projects/zene-studio-program/zene-feat-q050-401",
+ "branch": "feat/050-Q050-401-oc",
+ "lane": "duet-opus-deepseek",
+ "effort": "medium",
+ "claude_account": "work",
+ "routing": {
+  "feature_tier": "opus-medium",
+  "rank": 367,
+  "pct": 0.4427020506634499,
+  "rank_method": "clef-pairwise-enriched-v1",
+  "packet_hash": "75d825b5c11b1c44fe74c7ee079470f8ae499ebdf3a28dcba79e75fe28a58ff4",
+  "task_packet": "/home/kruzzzzy/.local/share/zene-bunny-fix/qwen/task-packet-evidence/75d825b5c11b1c44fe74c7ee079470f8ae499ebdf3a28dcba79e75fe28a58ff4.json"
+ },
+ "engine": "claude",
+ "model": "duet:opus-deepseek",
+ "harness": "haiku-exec duet:opus-deepseek medium (Claude lane duet-opus-deepseek)",
+ "housekeeping": [],
+ "rc": 0,
+ "minutes": 42.5,
+ "head_before": "fa4a5f2e785c73e32216931e33cdbe140c06647d",
+ "head_after": "a97aabf741f11e30c1eb662539a77a4ce4558365",
+ "commits": [
+  "a97aabf741 docs(cluster): Q050-401 and Q050-397 self-check answers (Q050-401, Q050-397)",
+  "a6abc2a0b8 docs(cluster): Q050-401 and Q050-397 report and acceptance tables (Q050-401, Q050-397)",
+  "c35146892b docs(arranger): manual and feature notes for snap-length new clips (Q050-397)",
+  "820d5de895 docs(arranger): manual and feature notes for select-all-on-track (Q050-401)",
+  "c8cdf9929c docs(readme): command canary 934 ids after arrangement.select_track_clips (Q050-401)",
+  "401714f2a1 chore(snapshot): regenerate live command snapshot with arrangement.select_track_clips (Q050-401)",
+  "c5a92fb6ec docs(a16): histogram counts arrangement.select_track_clips as not_mutating (Q050-401)",
+  "3e610193ac test(arranger): GUI regression for snap-based new clip length (Q050-397)",
+  "32ff627167 feat(arranger): a new clip's length follows the snap grid, one bar with snap off (Q050-397)",
+  "f9781d1dee test(arranger): GUI regression for select all clips on the active track (Q050-401)",
+  "cf40e6f346 feat(arranger): select all clips on the active track - arrangement.select_track_clips and Navigate menu Ctrl+Alt+A (Q050-401)"
+ ],
+ "files": [
+  "README.md",
+  "data/manual/index.html",
+  "docs/050-features/Q050-397.md",
+  "docs/050-features/Q050-401.md",
+  "docs/RELEASE-NOTES-v0.3.0-alpha.md",
+  "docs/qwen-fixes-2026-10/cluster-Q050-401.md",
+  "include/SongEditor.h",
+  "src/core/ControlReversibilityTableArranger.cpp",
+  "src/gui/ControlCommandsArrangerView.cpp",
+  "src/gui/MenuBarExtras.cpp",
+  "src/gui/editors/SongEditor.cpp",
+  "src/gui/tracks/TrackContentWidget.cpp",
+  "tests/CMakeLists.txt",
+  "tests/all-sources.txt",
+  "tests/fork-sources.txt",
+  "tests/src/gui/ArrangerNewClipLengthTest.cpp",
+  "tests/src/gui/ArrangerTrackSelectAllTest.cpp",
+  "tools/mcp-zene-control/zene_control/commands_snapshot.json"
+ ],
+ "leftovers": false,
+ "qwen_verdict": "IMPLEMENTED",
+ "finished": "2026-11-16T17:14:51",
+ "batch_verdicts": {
+  "Q050-401": "IMPLEMENTED",
+  "Q050-397": "IMPLEMENTED"
+ },
+ "batch_size": 2,
+ "workflow_evidence": {
+  "status": "absent",
+  "path": "/home/kruzzzzy/.local/share/zene-bunny-fix/qwen/runs/Q050-401.r1/workflow-evidence",
+  "semantic_result": "unverified",
+  "reasons": [
+   "No workflow capture was supplied; existing regression and QA requirements still apply."
+  ]
+ },
+ "negctl": {
+  "ok": null,
+  "detail": "no ctest test matched the changed tests (ArrangerNewClipLengthTest, ArrangerTrackSelectAllTest)",
+  "proof_key": "b28de010d2ff8ea36458c1c40ded75152e40d46e6fc18b150e6cf15783336621",
+  "proof_dir": "/home/kruzzzzy/.local/share/zene-bunny-fix/qwen/runs/Q050-401.r1/negctl",
+  "proof_base": "fa4a5f2e785c73e32216931e33cdbe140c06647d",
+  "artifact_hashes": {}
+ },
+ "kind": "feature",
+ "item": {
+  "title": "Select all clips on the active track",
+  "goal": "Users can select every clip on the active track with a shortcut without selecting clips on other tracks.",
+  "member_ids": [
+   "R-workflow-305"
+  ],
+  "type": "feature",
+  "size": "S",
+  "priority": "P3",
+  "depends_on": [],
+  "existing_lane": "",
+  "acceptance": [
+   "A GUI regression test invokes the command with clips on two tracks and verifies only the active track's clips become selected.",
+   "The shortcut appears in the Shortcuts page and does not override text-entry or editor-local shortcuts."
+  ],
+  "why": "The editor has song-wide select-all but no active-track-only command; the request is low demand in 1 DAW.",
+  "area": "L04",
+  "ungrouped": false,
+  "score": 8,
+  "sources": [
+   "research"
+  ],
+  "unverified_members": [],
+  "queue_id": "Q050-401",
+  "cluster": "Q050-401",
+  "kind": "feature",
+  "worktree": "/home/kruzzzzy/Documents/AI_KOS_PROJECT/projects/zene-studio-program/zene-cachyos",
+  "queue_status": "ready",
+  "task_packet": "/home/kruzzzzy/.local/share/zene-bunny-fix/qwen/task-packet-evidence/75d825b5c11b1c44fe74c7ee079470f8ae499ebdf3a28dcba79e75fe28a58ff4.json",
+  "packet_hash": "75d825b5c11b1c44fe74c7ee079470f8ae499ebdf3a28dcba79e75fe28a58ff4",
+  "preparation_verdict": "READY",
+  "pct": 0.4427020506634499,
+  "rank": 367,
+  "rank_method": "clef-pairwise-enriched-v1",
+  "tier": "opus-medium",
+  "feature_tier": "opus-medium",
+  "clef_tier": "feature:opus-medium",
+  "difficulty": "opus-medium",
+  "round_base": 0,
+  "escalation_notes": null,
+  "escalated": false,
+  "feature_ladder": true,
+  "batch": [
+   {
+    "title": "Set new clip length from the snap grid",
+    "goal": "A newly clicked arrangement clip uses the current snap interval as its initial length, falling back to one bar when snap is off.",
+    "member_ids": [
+     "R-editing-158"
+    ],
+    "type": "feature",
+    "size": "S",
+    "priority": "P3",
+    "depends_on": [],
+    "existing_lane": "",
+    "acceptance": [
+     "A GUI regression test creates clips with two different snap sizes and verifies each initial length, then verifies one-bar fallback with snap off.",
+     "The click remains quantized to the existing snap position and MIDI's one-bar minimum is respected where applicable."
+    ],
+    "why": "TrackContentWidget snaps new clip position but leaves its length at the type default; the missing behavior is low demand in 1 DAW.",
+    "area": "L04",
+    "ungrouped": false,
+    "score": 8,
+    "sources": [
+     "research"
+    ],
+    "unverified_members": [],
+    "queue_id": "Q050-397",
+    "cluster": "Q050-397",
+    "kind": "feature",
+    "worktree": "/home/kruzzzzy/Documents/AI_KOS_PROJECT/projects/zene-studio-program/zene-cachyos",
+    "queue_status": "ready",
+    "task_packet": "/home/kruzzzzy/.local/share/zene-bunny-fix/qwen/task-packet-evidence/fcc2f74799e4fbe00adaae19259ec95efaba2bc09cad1def671894bd69a71a08.json",
+    "packet_hash": "fcc2f74799e4fbe00adaae19259ec95efaba2bc09cad1def671894bd69a71a08",
+    "preparation_verdict": "READY",
+    "pct": 0.44752714113389624,
+    "rank": 371,
+    "rank_method": "clef-pairwise-enriched-v1",
+    "tier": "opus-medium",
+    "feature_tier": "opus-medium",
+    "clef_tier": "feature:opus-medium",
+    "difficulty": "opus-medium",
+    "round_base": 0,
+    "escalation_notes": null,
+    "escalated": false,
+    "feature_ladder": true
+   }
+  ],
+  "work_feature_downtime": true,
+  "terra_downtime_lane": true,
+  "issue_id": "Q050-401"
+ },
+ "outcome": "in-qa"
+}

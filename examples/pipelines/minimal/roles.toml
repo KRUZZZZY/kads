@@ -1,0 +1,19 @@
+# roles.toml: the "job". Two roles: work changes the repository, review judges the change.
+
+[[role]]
+name = "work"
+kind = "work"
+agents = ["worker"]
+prompt = "prompts/work.md"
+output = "schemas/work-result.json"
+# No deterministic checks on a passing result in this example.
+checks = []
+
+[[role]]
+name = "review"
+kind = "review"
+agents = ["worker"]
+prompt = "prompts/review.md"
+output = "schemas/review.json"
+# A rejection must cite evidence (file:line or an exit code).
+evidence = true

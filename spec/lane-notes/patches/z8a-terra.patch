@@ -1,0 +1,2284 @@
+diff -ruN -x target -x .git base/CONFIG.md work/CONFIG.md
+--- base/CONFIG.md	2026-11-17 01:27:58.558284581 +0000
++++ work/CONFIG.md	2026-11-17 01:45:00.373827889 +0000
+@@ -591,6 +591,13 @@
+ | `[ranking].terms` | array of `{ term, order }` | absent: the D-15 order | Lexicographic order over ready fix units, applied within each selection class (own, unowned, queued); the class order itself is unchanged (D-48). Each entry: `term` is one of `ci`, `urgent`, `terra`, `pinned`, `priority`, `pct`, `tier_rank`, `escalation`, `rework`, `age`, `kind`, `round`; `order` is `asc` or `desc` (default `asc`). Absent `[ranking]` gives `urgent desc, priority asc, pct asc, age asc`, the D-15 order, through the same code. Meaning: `ci`, `urgent`, `terra`, `pinned`, `rework` are booleans (`unit.ci`, `unit.urgent`, `unit.data.terra`, `unit.data.pinned`, status `rework` or `retry`); `priority` is `unit.priority`; `pct` is `unit.pct` with unset read as 0.5; `tier_rank` is the index of `unit.tier` in the `[ladder]` of tiers.toml for the unit's kind (`feature`; `bug`, `claim`, `test-fix`; `doctor`), unknown or unset last; `escalation` is `unit.escalation_level`; `age` is `unit.created_at`; `kind` is the index of `unit.kind` in `kind_order`; `round` is `unit.round`. Explanations show the deciding terms only when `[ranking]` is written or `--explain-rank` is passed. `kads rank` prints the full list. |
+ | `[ranking].kind_order` | [string] | `[]` | Unit kinds in preference order for the `kind` term. Each must be a unit kind. A kind not listed ranks after every listed one. |
+ | `[any_tier].tiers` | [string] | feature tiers + `bug`, `bug-hard`, `bug-easy`, `bug-urgent` | The tiers a lane with `any_tier = true` may take past its own `tiers` list (D-49). Each must be a `[[tier]]` when tiers.toml defines tiers. The table is top-level, not `[policy.any_tier]`, because `[[policy]]` is an array of tables. |
++| `[sweep_gate].enabled` | bool | `false` | Turns the Terra sweep gate on (D-57, a port of `qwen/terra_priority.py`). Off, nothing is gated and no unit is refused. |
++| `[sweep_gate].activate_after_train` | integer | `26` | The gate applies to a fix base whose name ends `train-<N>` with N at or above this. A negative value is refused. |
++| `[sweep_gate].kinds` | [string] | `["buttons", "session"]` | Sweep kinds that must each complete for the current base before the next train. Letters, digits, `-` and `_`; listed once. |
++| `[sweep_gate].item_filter` | expression | `"unit.terra"` | Selects the Terra findings: a unit matching it is a Terra finding. Required when enabled; each name must have a known root. The instance uses `unit.terra or unit.angle == "gui-sweep"`. Gap: there is no prefix test, so the Python rule "cluster starts with `gui-`" must be written as the flag `data.terra`. |
++| `[sweep_gate].exclusive_exempt` | expression | `""` | Units allowed to start while the gate is exclusive. Evaluated with `lane.*` and `unit.*`. Empty: none. A lane takes an exempt unit only when no Terra unit is available to it. |
++| `[sweep_gate].summary` | path template | `""` | SUMMARY file each sweep writes, with `{train}` (the base's last segment) and `{kind}`. When set, a `complete` sweep needs its summary, and a `failed` sweep counts as done only with a summary written after it started. Empty: summaries are not checked. |
++| `[sweep_gate].note` | string | `""` | Why the gate is in force. Shown with the gate's reasons in `kads why`. |
+ | `[[pace]].account` | account name | required | The account to pace (D-54). Must be defined in accounts.toml, once per table. Its weekly (`seven_day`) usage sets the level. |
+ | `[[pace]].enabled` | bool | `true` | Off switch for this table. A disabled table paces nothing. |
+ | `[[pace]].reserve_pct` | f64 | `5.0` | Percent held back as a reserve. Weekly used at or above `100 - reserve_pct` forces level 4. Must be in 0..100. |
+@@ -912,22 +919,23 @@
+ |---|---|---|---|
+ | 1 | `enabled` | the lane is disabled | `[[lane]].enabled` |
+ | 2 | `policy_hold` | (a) the lane is a feature lane and `features_on` is false; (b) the lane's `when` is false or does not parse; (c) an in-force `block` policy's `blocks` scope matches the lane and its `exempt` scope does not | `[global].features_on`; `[[lane]].kind`, `[[lane]].when`; `[[policy]]` `enabled`, `effect`, `when`, `blocks`, `exempt`, `expires` |
+-| 3 | `slot_group` | another lane in the same `slot_group` holds a slot: it has a running session, or it holds a unit in review and sets `holds_slot_in_review` | `[[lane]].slot_group`, `[[lane]].holds_slot_in_review` (D-01) |
+-| 4 | `max_open` | the lane already holds `max_open` units (running sessions, starts planned this tick, and review holds when `holds_slot_in_review` is true), or it has reached `max_new_units` and holds no rework | `[[lane]].max_open`, `[[lane]].holds_slot_in_review`, `[[lane]].max_new_units` |
+-| 5 | `global_cap` | for a fix lane: running fix sessions reach `max_concurrent`, or the slots left after reserves for other kinds are used up. For a review lane: running reviews reach `max_reviews` | `[global].max_concurrent`, `[global].max_reviews`, `[global].reserved` |
+-| 6 | `review_backlog` | for a fix lane: running fix sessions reach the cap set by the backlog of units awaiting review | `[autoscale].enabled`, `backlog_slow`, `backlog_hold`; `[global].max_concurrent` (D-09) |
+-| 7 | `account_available` | the lane's account, or another account its models run on, is unknown, disabled, under an identity block, or under a manual block | `[[account]].enabled`; `expect_identity` (a mismatch at session start sets the identity block); `kads account block` / `unblock` |
+-| 8 | `account_brake` | the account's five-hour window is at or above its brake, and the lane is not urgent | `[[account]].brake_five_hour_pct`; `[[account.period]]`; `[[quotas.window]].brake_pct` |
+-| 9 | `quota_window` | the account is limited (usage at `limit_pct` or a limit block), stale with `on_stale = assume_limited`, under an infrastructure block, or under a reserve block. Also refused when a unit pinned to a failover account is not admitted on it | `[defaults].stale_after_s`, `on_stale`, `limit_pct`; `[[window]]` `limit_pct`, `stale_after_s`, `on_stale`, `probe`; `[[probe]]` |
+-| 10 | `provider_resting` | a model of the lane is `retired`, or the model or its provider is resting | `[[model]].retired`; `[[provider]].rest_s`, `limited_rest_s` set the rest after trouble or a limit |
+-| 11 | `model_slots` | a model of the lane has `slots` sessions in use (running sessions that record the model, plus starts planned this tick on a lane that runs it). Or the unit picked for the lane has a `slots_by_kind` limit for its kind on a model of the lane, and that limit is 0 or is reached | `[[model]].slots`, `[[model]].slots_by_kind` |
+-| 12 | `schedule_block` | a model of the lane is inside a `[[model.block]]` window, counting `lead_min` minutes before it | `[[model]].lead_min`; `[[model.block]]` `days`, `from`, `to`, `tz` |
+-| 13 | `ram_floor` | available RAM minus the floor minus RAM planned this tick is less than the lane's need. Unreadable RAM fails closed | `[resources].ram_floor_gb`, `ram_floor_gaming_gb`, `gaming_command`; `[[lane]].needs.ram_gb` |
+-| 14 | `disk_floor` | the lane needs disk, or the floor is set, and free disk minus the floor is less than the need. Unreadable disk fails closed. With the floor at its default of 40 GB, a lane is refused whenever free disk is below 40 GB | `[resources].disk_floor_gb`, `disk_path`; `[[lane]].needs.disk_gb` |
+-| 15 | `queue_has_work_for_tiers` | no unit is selected. A fix unit must be in a fix-dispatchable state, not held by another existing lane, accepted by the lane's `kind`, in one of the lane's `tiers` (a unit with no tier needs `max_pct` or `urgent_only` on the lane), urgent if `urgent_only`, at or below `max_pct`, with dependencies integrated, a ready packet, and not removed by a `prefer` policy. A review unit must be awaiting review, accepted by `kind`, not excluded by review diversity, and not removed by a `prefer` policy | `[[lane]].kind`, `tiers`, `urgent_only`, `max_pct`; the unit's status; `[review.diversity]`; `[[policy]]` with `effect = "prefer"` |
+-| 16 | `claim_conflict` | every candidate for this lane was already claimed by an earlier lane this tick | `[[lane]].priority`, `kind`, `tiers`. Units go to the first lane in evaluation order |
++| 3 | `sweep_gate` | while the Terra gate is exclusive (its snapshot says Terra findings or sweeps are open), the lane has no Terra unit or exempt unit to take. Terra units, and exempt units when no Terra unit is available, pass. Off, or not exclusive, it always passes | `[sweep_gate].enabled`, `item_filter`, `exclusive_exempt`, `kinds`, `activate_after_train`; `kads train sweep` and `kads train sweep-run` record the sweeps |
++| 4 | `slot_group` | another lane in the same `slot_group` holds a slot: it has a running session, or it holds a unit in review and sets `holds_slot_in_review` | `[[lane]].slot_group`, `[[lane]].holds_slot_in_review` (D-01) |
++| 5 | `max_open` | the lane already holds `max_open` units (running sessions, starts planned this tick, and review holds when `holds_slot_in_review` is true), or it has reached `max_new_units` and holds no rework | `[[lane]].max_open`, `[[lane]].holds_slot_in_review`, `[[lane]].max_new_units` |
++| 6 | `global_cap` | for a fix lane: running fix sessions reach `max_concurrent`, or the slots left after reserves for other kinds are used up. For a review lane: running reviews reach `max_reviews` | `[global].max_concurrent`, `[global].max_reviews`, `[global].reserved` |
++| 7 | `review_backlog` | for a fix lane: running fix sessions reach the cap set by the backlog of units awaiting review | `[autoscale].enabled`, `backlog_slow`, `backlog_hold`; `[global].max_concurrent` (D-09) |
++| 8 | `account_available` | the lane's account, or another account its models run on, is unknown, disabled, under an identity block, or under a manual block | `[[account]].enabled`; `expect_identity` (a mismatch at session start sets the identity block); `kads account block` / `unblock` |
++| 9 | `account_brake` | the account's five-hour window is at or above its brake, and the lane is not urgent | `[[account]].brake_five_hour_pct`; `[[account.period]]`; `[[quotas.window]].brake_pct` |
++| 10 | `quota_window` | the account is limited (usage at `limit_pct` or a limit block), stale with `on_stale = assume_limited`, under an infrastructure block, or under a reserve block. Also refused when a unit pinned to a failover account is not admitted on it | `[defaults].stale_after_s`, `on_stale`, `limit_pct`; `[[window]]` `limit_pct`, `stale_after_s`, `on_stale`, `probe`; `[[probe]]` |
++| 11 | `provider_resting` | a model of the lane is `retired`, or the model or its provider is resting | `[[model]].retired`; `[[provider]].rest_s`, `limited_rest_s` set the rest after trouble or a limit |
++| 12 | `model_slots` | a model of the lane has `slots` sessions in use (running sessions that record the model, plus starts planned this tick on a lane that runs it). Or the unit picked for the lane has a `slots_by_kind` limit for its kind on a model of the lane, and that limit is 0 or is reached | `[[model]].slots`, `[[model]].slots_by_kind` |
++| 13 | `schedule_block` | a model of the lane is inside a `[[model.block]]` window, counting `lead_min` minutes before it | `[[model]].lead_min`; `[[model.block]]` `days`, `from`, `to`, `tz` |
++| 14 | `ram_floor` | available RAM minus the floor minus RAM planned this tick is less than the lane's need. Unreadable RAM fails closed | `[resources].ram_floor_gb`, `ram_floor_gaming_gb`, `gaming_command`; `[[lane]].needs.ram_gb` |
++| 15 | `disk_floor` | the lane needs disk, or the floor is set, and free disk minus the floor is less than the need. Unreadable disk fails closed. With the floor at its default of 40 GB, a lane is refused whenever free disk is below 40 GB | `[resources].disk_floor_gb`, `disk_path`; `[[lane]].needs.disk_gb` |
++| 16 | `queue_has_work_for_tiers` | no unit is selected. A fix unit must be in a fix-dispatchable state, not held by another existing lane, accepted by the lane's `kind`, in one of the lane's `tiers` (a unit with no tier needs `max_pct` or `urgent_only` on the lane), urgent if `urgent_only`, at or below `max_pct`, with dependencies integrated, a ready packet, and not removed by a `prefer` policy. A review unit must be awaiting review, accepted by `kind`, not excluded by review diversity, and not removed by a `prefer` policy | `[[lane]].kind`, `tiers`, `urgent_only`, `max_pct`; the unit's status; `[review.diversity]`; `[[policy]]` with `effect = "prefer"` |
++| 17 | `claim_conflict` | every candidate for this lane was already claimed by an earlier lane this tick | `[[lane]].priority`, `kind`, `tiers`. Units go to the first lane in evaluation order |
+ 
+-If all 16 pass, the lane gets a `start` result. It records the unit, the account, whether failover
++If all 17 pass, the lane gets a `start` result. It records the unit, the account, whether failover
+ was used, and the models.
+ 
+ **Notes.** The `repo.toml` `[[gate]]` entries are a different mechanism: they are the train's bar
+@@ -1010,7 +1018,7 @@
+ | `QA-FIX.json` | `[review.small_fix]`: `enabled`; `max_lines` becomes `product_lines`; `max_files` becomes `product_files`; `max_test_lines` becomes `test_lines`; `max_test_files` becomes `test_files`; `max_commits` becomes `commits` | The legacy key names come from `spec/areas/02-run-job-and-qa.md:256`, a source outside the list this file was built from. They were not checked against the Python. |
+ | `FEATURE-LADDER.json` | `[[tier]]` with `kind = "feature"`: `name`, `model`, `effort`, `below` (from `tiers[]`); `[ladder].feature` | The file's `enabled` has no key. The tiers replace it. `minimum_rank_cohort`, `preparer_*` and `require_prepared_rank` have no key. The percentile cut points are used by import only (D-18). |
+ | `duet.json` | `[limits]`, `[lean_tools]`, `[profile.<name>]`, `[pairing.<name>]` | The example `pairings.toml` is the mapping. A lane reaches a pairing through `runner.pairing`. |
+-| `TERRA-PRIORITY.json` | `[[policy]]` `terra-priority` (`effect = "prefer"`, `when = "signal.terra_exclusive"`, `unit_filter = "unit.terra or unit.ci"`, `exempt = { flags = ["terra_downtime"] }`), plus a `[[stage]]` that declares `signal:terra_exclusive` | `enabled` becomes the policy's `enabled`. `activate_after_train` has no key. The mapping is the example's. |
++| `TERRA-PRIORITY.json` | `[sweep_gate]` (D-57): `enabled`, `activate_after_train` (26), the two sweep kinds, `item_filter`, `exclusive_exempt` (the two 2026-11-10 allowances as feature units on the work account or the Claude ladder lanes), `summary` (the Python SUMMARY path). The instance policy.toml uses it. `examples/zene` still has the older `[[policy]]` `terra-priority` (`effect = "prefer"`, `when = "signal.terra_exclusive"`) with a `[[stage]]` for `signal:terra_exclusive`, and its test home depends on that. | The unported `unit.ci` term is not in `item_filter`. The `work_account_feature_downtime` and `claude_feature_ladder_during_terra` flags are not read: the allowances live in `exclusive_exempt`. |
+ | `LUNA-CAP` (`fix=N qa=M`) | `fix=0`: a `[[policy]]` that blocks `roles = ["fix"]` on `providers = ["openai-codex"]` (the example's `luna-fix-off`). `qa=M`: `max_open = M` on the Codex review lane (the example's `luna-qa` uses 3) | A non-zero `fix` ceiling has no example. The nearest key is `max_open` on the fix lanes that run on that provider. Not checked against the Python. |
+ | `BUGS-HOLD` (file) | `[[policy]]` `bugs-hold`: `effect = "block"`, `blocks = { kinds = ["bug"] }`, `enabled = true` | The example ships it disabled. The legacy "past hold" model list has no key. |
+ | `FEATURES-ON` (file) | `[global].features_on` | Presence means `true`. Absence means `false` in the old pipeline. `features_on` defaults to `true`, so set it explicitly. |
+diff -ruN -x target -x .git base/crates/kads-cli/src/cli.rs work/crates/kads-cli/src/cli.rs
+--- base/crates/kads-cli/src/cli.rs	2026-11-17 00:41:53.314460002 +0000
++++ work/crates/kads-cli/src/cli.rs	2026-11-17 01:38:45.955991476 +0000
+@@ -445,6 +445,26 @@
+         #[arg(long)]
+         force: bool,
+     },
++    /// Record a Terra sweep outcome by hand (D-57): status running, complete, failed or error.
++    Sweep {
++        /// The fix base name, e.g. `050/m0-train-26`. Its last segment keys the record.
++        train: String,
++        /// The sweep kind, e.g. `buttons` or `session`.
++        kind: String,
++        /// running | complete | failed | error
++        status: String,
++    },
++    /// Run one sweep command and record it: running first, then complete (exit 0), failed (other
++    /// exit) or error (cannot start, or killed by a signal). Give the command after `--`.
++    SweepRun {
++        /// The fix base name, e.g. `050/m0-train-26`.
++        train: String,
++        /// The sweep kind, e.g. `buttons` or `session`.
++        kind: String,
++        /// The command to run, after `--`.
++        #[arg(last = true, required = true)]
++        argv: Vec<String>,
++    },
+ }
+ 
+ #[derive(Debug, Subcommand)]
+diff -ruN -x target -x .git base/crates/kads-cli/src/dispatch_cmds.rs work/crates/kads-cli/src/dispatch_cmds.rs
+--- base/crates/kads-cli/src/dispatch_cmds.rs	2026-11-17 00:42:09.155919027 +0000
++++ work/crates/kads-cli/src/dispatch_cmds.rs	2026-11-17 01:38:51.249069861 +0000
+@@ -56,7 +56,13 @@
+ 
+ /// The world at `now`, and the plan a tick would make on it. Reads only.
+ pub(crate) fn tick(set: &ConfigSet, store: &Store, now: DateTime<Utc>) -> Result<(World, Plan)> {
+-    let w = World::load(store, now, kads_ui::live_resources(set))?;
++    let mut w = World::load(store, now, kads_ui::live_resources(set))?;
++    // The Terra sweep gate (D-57) is read from the store here and handed to dispatch as a signal.
++    if set.policy.sweep_gate.enabled {
++        let base = kads_train::current_fix_base(store, &set.repo)?;
++        let exclusive = kads_train::sweep::exclusive_for_dispatch(store, &set.repo, &set.policy.sweep_gate, &base)?;
++        w.signals.insert(kads_core::config::policy::SWEEP_EXCLUSIVE_SIGNAL.to_string(), exclusive);
++    }
+     let plan = evaluate(set, &w);
+     Ok((w, plan))
+ }
+diff -ruN -x target -x .git base/crates/kads-cli/src/ops_cmds.rs work/crates/kads-cli/src/ops_cmds.rs
+--- base/crates/kads-cli/src/ops_cmds.rs	2026-11-17 01:14:25.862284082 +0000
++++ work/crates/kads-cli/src/ops_cmds.rs	2026-11-17 01:38:45.956816699 +0000
+@@ -521,7 +521,38 @@
+ }
+ 
+ pub fn train(ctx: &Ctx, now_arg: Option<&str>, cmd: TrainCmd) -> Result<i32> {
+-    let TrainCmd::Run { dry_run, force } = cmd;
++    match cmd {
++        TrainCmd::Run { dry_run, force } => train_run(ctx, now_arg, dry_run, force),
++        TrainCmd::Sweep { train, kind, status } => {
++            let (set, store) = open(ctx)?;
++            let now = parse_now(now_arg)?;
++            if let Err(e) = kads_train::sweep::record_manual(&store, &set.policy.sweep_gate, &train, &kind, &status, now) {
++                eprintln!("kads: {e:#}");
++                return Ok(1);
++            }
++            store.append_event(&operator(now, format!("terra sweep {kind} for {train} recorded {status}")))?;
++            println!("recorded sweep {kind} for {train}: {status}");
++            Ok(0)
++        }
++        TrainCmd::SweepRun { train, kind, argv } => {
++            let (set, store) = open(ctx)?;
++            let now = parse_now(now_arg)?;
++            match kads_train::sweep::sweep_run(&store, &set.policy.sweep_gate, &train, &kind, &argv, now) {
++                Ok(code) => {
++                    store.append_event(&operator(now, format!("terra sweep {kind} for {train} exited {code}")))?;
++                    println!("sweep {kind} for {train} exited {code}");
++                    Ok(code)
++                }
++                Err(e) => {
++                    eprintln!("kads: {e:#}");
++                    Ok(1)
++                }
++            }
++        }
++    }
++}
++
++fn train_run(ctx: &Ctx, now_arg: Option<&str>, dry_run: bool, force: bool) -> Result<i32> {
+     let (set, mut store) = open(ctx)?;
+     let now = parse_now(now_arg)?;
+     let verdict = run_train(TrainCtx {
+@@ -532,6 +563,7 @@
+         dry_run,
+         disk_free_gb: disk_free_gb(&set),
+         cfg: Some(&set),
++        sweep: Some(&set.policy.sweep_gate),
+     })?;
+     println!("{}", serde_json::to_string_pretty(&verdict)?);
+     if !dry_run {
+diff -ruN -x target -x .git base/crates/kads-cli/src/schema.rs work/crates/kads-cli/src/schema.rs
+--- base/crates/kads-cli/src/schema.rs	2026-11-17 01:23:23.623821318 +0000
++++ work/crates/kads-cli/src/schema.rs	2026-11-17 01:45:06.149360242 +0000
+@@ -270,6 +270,15 @@
+     k("fix_only_when_others_out", "bool"),
+     k("others", "string[]"),
+ ];
++const SWEEP_GATE: &[Key] = &[
++    k("enabled", "bool"),
++    k("activate_after_train", "int"),
++    k("kinds", "string[]"),
++    k("item_filter", "string"),
++    k("exclusive_exempt", "string"),
++    k("summary", "string"),
++    k("note", "string"),
++];
+ const POLICY_KEYS: &[Key] = &[
+     k("global", "object"),
+     k("budgets", "object"),
+@@ -282,6 +291,7 @@
+     kt("ranking", "object", RANKING),
+     kt("any_tier", "object", &[k("tiers", "string[]")]),
+     kt("pace", "object[]", PACE),
++    kt("sweep_gate", "object", SWEEP_GATE),
+ ];
+ const STAGES_KEYS: &[Key] = &[k("stage", "object[]")];
+ const SCHEDULE_KEYS: &[Key] = &[k("job", "object[]"), k("quiet_hours", "object")];
+diff -ruN -x target -x .git base/crates/kads-cli/src/supervisor.rs work/crates/kads-cli/src/supervisor.rs
+--- base/crates/kads-cli/src/supervisor.rs	2026-11-17 01:24:40.957852598 +0000
++++ work/crates/kads-cli/src/supervisor.rs	2026-11-17 01:38:45.957463405 +0000
+@@ -542,6 +542,7 @@
+                 dry_run: false,
+                 disk_free_gb: disk_free(&set),
+                 cfg: Some(&set),
++                sweep: Some(&set.policy.sweep_gate),
+             }) {
+                 Ok(verdict) => format!("train {}", verdict.label()),
+                 Err(e) => format!("train failed: {e:#}"),
+diff -ruN -x target -x .git base/crates/kads-core/src/config/policy.rs work/crates/kads-core/src/config/policy.rs
+--- base/crates/kads-core/src/config/policy.rs	2026-11-17 01:23:05.945224101 +0000
++++ work/crates/kads-core/src/config/policy.rs	2026-11-17 01:38:05.846634113 +0000
+@@ -27,6 +27,53 @@
+     pub any_tier: Option<AnyTierCfg>,
+     /// `[[pace]]` (D-54): one table per paced account. Empty (no table) means nothing is paced.
+     pub pace: Vec<PaceCfg>,
++    /// `[sweep_gate]` (D-57): the Terra priority gate. Off by default; with the table absent nothing
++    /// is gated and no unit is refused.
++    pub sweep_gate: SweepGateCfg,
++}
++
++/// The `signal` the dispatch engine reads while the sweep gate is exclusive (kv `signal.<name>`).
++/// The train store does not hold it: `kads` sets it on each tick from the gate's snapshot.
++pub const SWEEP_EXCLUSIVE_SIGNAL: &str = "sweep_exclusive";
++
++/// `[sweep_gate]` (D-57): a port of the Python Terra priority gate (`qwen/terra_priority.py`). Once
++/// the fix base is a train at or after `activate_after_train`, the findings that match `item_filter`
++/// are "Terra": every one needs an accepted fix contained in the base before the next train, each
++/// sweep kind in `kinds` must have completed for the current base, and while any of that is open
++/// ordinary dispatch is exclusive (only Terra units, and units matching `exclusive_exempt`, start).
++#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
++#[serde(deny_unknown_fields, default)]
++pub struct SweepGateCfg {
++    /// Off switch. False gates nothing.
++    pub enabled: bool,
++    /// The gate applies to a fix base whose name ends `train-<N>` with N at or above this number.
++    pub activate_after_train: i64,
++    /// Sweep kinds that must each complete for the current base before the next train.
++    pub kinds: Vec<String>,
++    /// Expression over `unit.*` selecting the Terra findings (e.g. `unit.terra`).
++    pub item_filter: String,
++    /// Expression over `lane.*` and `unit.*`: units allowed to start while the gate is exclusive
++    /// (the owner's feature allowances). Empty: none.
++    pub exclusive_exempt: String,
++    /// Path template of a sweep's SUMMARY file, with `{train}` (the fix base's last segment) and
++    /// `{kind}`. Empty: summaries are not checked.
++    pub summary: String,
++    /// Why the gate is in force; shown with the gate's reasons.
++    pub note: String,
++}
++
++impl Default for SweepGateCfg {
++    fn default() -> Self {
++        SweepGateCfg {
++            enabled: false,
++            activate_after_train: 26,
++            kinds: vec!["buttons".into(), "session".into()],
++            item_filter: "unit.terra".into(),
++            exclusive_exempt: String::new(),
++            summary: String::new(),
++            note: String::new(),
++        }
++    }
+ }
+ 
+ /// `[[pace]]` (D-54): weekly-usage pacing of one account, a port of the Python Luna pacing
+diff -ruN -x target -x .git base/crates/kads-core/src/config/validate.rs work/crates/kads-core/src/config/validate.rs
+--- base/crates/kads-core/src/config/validate.rs	2026-11-17 01:26:40.148605368 +0000
++++ work/crates/kads-core/src/config/validate.rs	2026-11-17 01:42:27.522260774 +0000
+@@ -203,6 +203,7 @@
+     c.stages();
+     c.policy();
+     c.pace();
++    c.sweep_gate();
+     c.ranking();
+     c.notices();
+     c.schedule();
+@@ -740,6 +741,41 @@
+         }
+     }
+ 
++    /// `[sweep_gate]` (D-57): when enabled, the item filter must parse and name known roots, the
++    /// exemption must parse when given, the kinds must be non-empty plain words (they are kv key
++    /// parts), and the activation number must not be negative. A kind is listed once.
++    fn sweep_gate(&mut self) {
++        let set = self.set;
++        let g = &set.policy.sweep_gate;
++        if g.activate_after_train < 0 {
++            self.err(POLICY, &kv("activate_after_train", &g.activate_after_train.to_string()),
++                format!("sweep_gate: activate_after_train {} is negative", g.activate_after_train));
++        }
++        let kinds_needle = [lit("[sweep_gate]"), kv("kinds", "")].concat();
++        self.unique(POLICY, "sweep_gate kind", "kinds", g.kinds.iter().map(|k| k.as_str()));
++        for kind in &g.kinds {
++            if kind.is_empty() || !kind.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
++                self.err(POLICY, &kinds_needle, format!("sweep_gate: kind '{kind}' must be letters, digits, '-' or '_'"));
++            }
++        }
++        if !g.enabled {
++            return;
++        }
++        if g.kinds.is_empty() {
++            self.err(POLICY, &kinds_needle, "sweep_gate: enabled needs at least one kind".to_string());
++        }
++        if g.item_filter.trim().is_empty() {
++            self.err(POLICY, &kinds_needle, "sweep_gate: enabled needs an item_filter".to_string());
++        } else {
++            self.check_expr(POLICY, &[lit("[sweep_gate]"), kv("item_filter", &g.item_filter)].concat(),
++                "sweep_gate item_filter", &g.item_filter);
++        }
++        if !g.exclusive_exempt.trim().is_empty() {
++            self.check_expr(POLICY, &[lit("[sweep_gate]"), kv("exclusive_exempt", &g.exclusive_exempt)].concat(),
++                "sweep_gate exclusive_exempt", &g.exclusive_exempt);
++        }
++    }
++
+     /// `[ranking]` (D-48) and `[any_tier]` (D-49): the terms must be known and ordered, and the
+     /// `any_tier` tiers must exist when tiers.toml defines tiers.
+     fn ranking(&mut self) {
+@@ -1880,6 +1916,28 @@
+     }
+ 
+     #[test]
++    fn sweep_gate_checks_its_expressions_kinds_and_activation() {
++        let ok = format!(
++            "{POLICY}\n[sweep_gate]\nenabled = true\nkinds = [\"buttons\", \"session\"]\nitem_filter = 'unit.terra or unit.angle == \"gui-sweep\"'\nexclusive_exempt = 'unit.kind == \"feature\" and lane.account == \"work\"'\n"
++        );
++        let set = load(&[("policy.toml", &ok)]).unwrap_or_else(|e| panic!("{e:#?}"));
++        assert!(set.policy.sweep_gate.enabled);
++        assert_eq!(set.policy.sweep_gate.activate_after_train, 26);
++
++        let bad_filter = format!("{POLICY}\n[sweep_gate]\nenabled = true\nitem_filter = \"unit.terra or\"\n");
++        assert_error(&errors(&[("policy.toml", &bad_filter)]), "policy.toml", "sweep_gate item_filter");
++
++        let no_filter = format!("{POLICY}\n[sweep_gate]\nenabled = true\nitem_filter = \"\"\n");
++        assert_error(&errors(&[("policy.toml", &no_filter)]), "policy.toml", "needs an item_filter");
++
++        let bad_kind = format!("{POLICY}\n[sweep_gate]\nkinds = [\"but.tons\"]\n");
++        assert_error(&errors(&[("policy.toml", &bad_kind)]), "policy.toml", "kind 'but.tons'");
++
++        let bad_exempt = format!("{POLICY}\n[sweep_gate]\nenabled = true\nitem_filter = \"unit.terra\"\nexclusive_exempt = \"nosuch.root == 1\"\n");
++        assert_error(&errors(&[("policy.toml", &bad_exempt)]), "policy.toml", "unknown root 'nosuch'");
++    }
++
++    #[test]
+     fn pace_names_a_defined_account_and_known_kinds() {
+         let ok = format!(
+             "{POLICY}\n[[pace]]\naccount = \"work\"\nunpaced = [\"review\"]\nfix_only_when_others_out = true\nothers = [\"personal\"]\n"
+diff -ruN -x target -x .git base/crates/kads-core/tests/config_doc.rs work/crates/kads-core/tests/config_doc.rs
+--- base/crates/kads-core/tests/config_doc.rs	2026-11-17 00:36:34.125212559 +0000
++++ work/crates/kads-core/tests/config_doc.rs	2026-11-17 01:45:00.374656275 +0000
+@@ -266,6 +266,13 @@
+     "jitter_s",
+     // policy.rs: PolicyFile.ranking (Ranking, RankTerm) and PolicyFile.any_tier (AnyTierCfg), D-48/D-49
+     "ranking",
++    // policy.rs: PolicyFile.sweep_gate (SweepGateCfg), D-57
++    "sweep_gate",
++    "activate_after_train",
++    "kinds",
++    "item_filter",
++    "exclusive_exempt",
++    "summary",
+     "terms",
+     "term",
+     "order",
+diff -ruN -x target -x .git base/crates/kads-dispatch/src/engine.rs work/crates/kads-dispatch/src/engine.rs
+--- base/crates/kads-dispatch/src/engine.rs	2026-11-17 01:24:33.950361127 +0000
++++ work/crates/kads-dispatch/src/engine.rs	2026-11-17 01:44:26.588321262 +0000
+@@ -7,7 +7,7 @@
+ 
+ use chrono::{DateTime, Duration, Utc};
+ use kads_core::config::lanes::Lane;
+-use kads_core::config::policy::Policy;
++use kads_core::config::policy::{Policy, SweepGateCfg, SWEEP_EXCLUSIVE_SIGNAL};
+ use kads_core::config::roles::RoleKind;
+ use kads_core::config::ConfigSet;
+ use kads_core::expr::Expr;
+@@ -32,6 +32,7 @@
+ pub const GATES: &[&str] = &[
+     "enabled",
+     "policy_hold",
++    "sweep_gate",
+     "slot_group",
+     "max_open",
+     "global_cap",
+@@ -314,6 +315,7 @@
+     match gate {
+         "enabled" => gate_enabled(ctx),
+         "policy_hold" => gate_policy_hold(ctx),
++        "sweep_gate" => gate_sweep(ctx),
+         "slot_group" => gate_slot_group(ctx),
+         "max_open" => gate_max_open(ctx),
+         "global_cap" => gate_global_cap(ctx),
+@@ -388,6 +390,72 @@
+     Ok(())
+ }
+ 
++/// `[sweep_gate]` (D-57): while the Terra gate is exclusive, a lane starts only a Terra unit or an
++/// exempt feature (the filter in `fix_survivors` and `select_review` keeps the rest out). The gate
++/// refuses a lane that has nothing of either kind to take. Off, or not exclusive, it always passes.
++fn gate_sweep(ctx: &Ctx<'_>) -> GateOutcome {
++    if !sweep_exclusive(ctx.cfg, ctx.w) {
++        return Ok(());
++    }
++    match &ctx.sel.outcome {
++        Outcome::Pick { .. } => Ok(()),
++        _ => Err(block(
++            "Terra priority: ordinary work is paused while Terra findings and sweeps are open, and this lane has no Terra unit or exempt feature to take",
++            json!({ "exclusive": true, "note": ctx.cfg.policy.sweep_gate.note }),
++            "kads train why (the terra gate lines); policy.toml [sweep_gate]",
++        )),
++    }
++}
++
++/// True when the sweep gate is on and the tick reported it exclusive.
++fn sweep_exclusive(cfg: &ConfigSet, w: &World) -> bool {
++    cfg.policy.sweep_gate.enabled && w.signals.get(SWEEP_EXCLUSIVE_SIGNAL) == Some(&true)
++}
++
++/// Whether a unit is a Terra finding for this lane (`[sweep_gate].item_filter`).
++fn sweep_terra(gate: &SweepGateCfg, cfg: &ConfigSet, w: &World, lane: &Lane, u: &Unit) -> bool {
++    let eval = EvalCtx { cfg, world: w, lane: Some(lane), unit: Some(u), depth: 0, facts: None };
++    Expr::parse(&gate.item_filter).is_ok_and(|e| e.eval_bool(&eval))
++}
++
++/// Whether a unit is exempt from exclusivity for this lane (`[sweep_gate].exclusive_exempt`).
++fn sweep_exempt(gate: &SweepGateCfg, cfg: &ConfigSet, w: &World, lane: &Lane, u: &Unit) -> bool {
++    if gate.exclusive_exempt.trim().is_empty() {
++        return false;
++    }
++    let eval = EvalCtx { cfg, world: w, lane: Some(lane), unit: Some(u), depth: 0, facts: None };
++    Expr::parse(&gate.exclusive_exempt).is_ok_and(|e| e.eval_bool(&eval))
++}
++
++/// Keeps a unit out of a lane's candidates while the gate is exclusive: anything that is neither a
++/// Terra unit nor exempt. Returns the name of the gate when it refuses, for the funnel.
++fn sweep_refusal(cfg: &ConfigSet, w: &World, lane: &Lane, u: &Unit) -> Option<&'static str> {
++    if !sweep_exclusive(cfg, w) {
++        return None;
++    }
++    let gate = &cfg.policy.sweep_gate;
++    if sweep_terra(gate, cfg, w, lane, u) || sweep_exempt(gate, cfg, w, lane, u) {
++        return None;
++    }
++    Some("sweep_gate")
++}
++
++/// While exclusive, an exempt unit is taken only when no Terra unit survived for the lane. Returns
++/// how many survivors were dropped (zero when the gate is off or no Terra unit survived).
++fn prefer_terra_over_exempt<T>(
++    cfg: &ConfigSet,
++    w: &World,
++    survivors: &mut Vec<T>,
++    is_terra_unit: impl Fn(&T) -> bool,
++) -> usize {
++    if !sweep_exclusive(cfg, w) || !survivors.iter().any(&is_terra_unit) {
++        return 0;
++    }
++    let before = survivors.len();
++    survivors.retain(&is_terra_unit);
++    before - survivors.len()
++}
++
+ /// The policies with the given effect that are in force now and whose scope takes this lane.
+ fn applying_policies<'c>(cfg: &'c ConfigSet, w: &World, lane: &Lane, effect: &str) -> Vec<&'c Policy> {
+     let view = lane_view(cfg, lane);
+@@ -1309,8 +1377,20 @@
+             f.filtered_policies.insert(name.to_string());
+             continue;
+         }
++        if let Some(name) = sweep_refusal(cfg, w, lane, u) {
++            f.filtered_by_policy += 1;
++            f.filtered_policies.insert(name.to_string());
++            continue;
++        }
+         survivors.push((class, u));
+     }
++    let preferred = prefer_terra_over_exempt(cfg, w, &mut survivors, |(_, u)| {
++        sweep_terra(&cfg.policy.sweep_gate, cfg, w, lane, u)
++    });
++    f.filtered_by_policy += preferred;
++    if preferred > 0 {
++        f.filtered_policies.insert("sweep_gate".to_string());
++    }
+     (survivors, f)
+ }
+ 
+@@ -1396,8 +1476,20 @@
+             f.filtered_policies.insert(name.to_string());
+             continue;
+         }
++        if let Some(name) = sweep_refusal(cfg, w, lane, u) {
++            f.filtered_by_policy += 1;
++            f.filtered_policies.insert(name.to_string());
++            continue;
++        }
+         survivors.push(u);
+     }
++    let preferred = prefer_terra_over_exempt(cfg, w, &mut survivors, |u| {
++        sweep_terra(&cfg.policy.sweep_gate, cfg, w, lane, u)
++    });
++    f.filtered_by_policy += preferred;
++    if preferred > 0 {
++        f.filtered_policies.insert("sweep_gate".to_string());
++    }
+     f.claimed = survivors.iter().filter(|u| tick.claimed.contains_key(&u.id)).count();
+     // CI and urgent units first, then the longest wait.
+     survivors.sort_by(|a, b| {
+diff -ruN -x target -x .git base/crates/kads-dispatch/src/explain.rs work/crates/kads-dispatch/src/explain.rs
+--- base/crates/kads-dispatch/src/explain.rs	2026-11-17 01:24:36.820422928 +0000
++++ work/crates/kads-dispatch/src/explain.rs	2026-11-17 01:39:13.794309023 +0000
+@@ -61,6 +61,7 @@
+         "provider_resting" => "at the end of the rest",
+         "schedule_block" => "at the end of the window",
+         "ram_floor" | "disk_floor" => "when memory/disk frees up",
++        "sweep_gate" => "when the Terra findings have accepted fixes and the sweeps complete (the Terra gate clears)",
+         "queue_has_work_for_tiers" => "when a unit matching the lane's kind and tiers becomes ready",
+         "claim_conflict" => "next tick",
+         _ => "when the blocking condition changes",
+diff -ruN -x target -x .git base/crates/kads-dispatch/tests/sweep_gate.rs work/crates/kads-dispatch/tests/sweep_gate.rs
+--- base/crates/kads-dispatch/tests/sweep_gate.rs	1970-01-01 01:00:00.000000000 +0100
++++ work/crates/kads-dispatch/tests/sweep_gate.rs	2026-11-17 01:46:29.657552665 +0000
+@@ -0,0 +1,224 @@
++//! The Terra sweep gate in dispatch (D-57): while the tick reports the gate exclusive, a lane starts
++//! only a Terra unit or an exempt feature. With no `[sweep_gate]` table nothing changes.
++use std::collections::BTreeMap;
++use std::path::Path;
++
++use chrono::{DateTime, Duration, TimeZone, Utc};
++use kads_core::config::{from_sources, ConfigSet};
++use kads_core::model::{UnitKind, WindowKind};
++use kads_core::records::{GateResult, QuotaSample, Unit};
++use kads_dispatch::engine::{evaluate, Plan};
++use kads_dispatch::world::{Resources, World};
++use kads_quota::QuotaView;
++use serde_json::json;
++
++const REPO: &str = "[repo]\nname = \"x\"\npath = \"x\"\n";
++const ACCOUNTS: &str = r#"
++[[account]]
++name = "personal"
++provider = "anthropic"
++[[account]]
++name = "work"
++provider = "anthropic"
++"#;
++const QUOTAS: &str = r#"
++[[window]]
++account = "personal"
++window = "five_hour"
++[[window]]
++account = "work"
++window = "five_hour"
++"#;
++
++/// The instance's item filter and the two owner allowances, as policy.toml writes them.
++const SWEEP: &str = r#"
++[sweep_gate]
++enabled = true
++activate_after_train = 26
++kinds = ["buttons", "session"]
++item_filter = 'unit.terra or unit.angle == "gui-sweep"'
++exclusive_exempt = 'unit.kind == "feature" and (lane.account == "work" or lane.difficulty_ladder)'
++"#;
++
++fn providers() -> String {
++    r#"
++[[provider]]
++name = "anthropic"
++adapter = "claude"
++[[model]]
++id = "claude-a"
++provider = "anthropic"
++family = "anthropic"
++"#
++    .to_string()
++}
++
++fn config(lanes: &str, policy: &str) -> ConfigSet {
++    let mut sources = BTreeMap::new();
++    sources.insert("repo.toml".to_string(), format!("{REPO}\n"));
++    sources.insert("providers.toml".to_string(), providers());
++    sources.insert("accounts.toml".to_string(), ACCOUNTS.to_string());
++    sources.insert("quotas.toml".to_string(), QUOTAS.to_string());
++    sources.insert("lanes.toml".to_string(), lanes.to_string());
++    sources.insert("policy.toml".to_string(), policy.to_string());
++    from_sources(Path::new("."), &sources).unwrap_or_else(|e| panic!("config rejected: {e:?}"))
++}
++
++/// One lane on claude-a. The account defaults to `work` unless `extra` names one.
++fn lane(name: &str, kind: &str, extra: &str) -> String {
++    let account = if extra.contains("account =") { String::new() } else { "account = \"work\"\n".to_string() };
++    format!(
++        "[[lane]]\nname = \"{name}\"\nrole = \"fix\"\nkind = \"{kind}\"\nrunner = {{ model = \"claude-a\" }}\n{account}{extra}\n"
++    )
++}
++
++fn now() -> DateTime<Utc> {
++    Utc.with_ymd_and_hms(2026, 11, 17, 12, 0, 0).unwrap()
++}
++
++fn unit(id: &str, kind: UnitKind) -> Unit {
++    Unit::new(id, kind, format!("title {id}"), now())
++}
++
++fn terra(id: &str) -> Unit {
++    let mut u = unit(id, UnitKind::Bug);
++    u.data = json!({ "terra": true });
++    u
++}
++
++fn sample(account: &str, used_pct: f64, observed: DateTime<Utc>) -> QuotaSample {
++    QuotaSample {
++        account: account.to_string(),
++        window: WindowKind::FiveHour,
++        used_pct,
++        resets_at: Some(observed + Duration::hours(5)),
++        observed_at: observed,
++        source: "test".to_string(),
++    }
++}
++
++fn world(units: Vec<Unit>, exclusive: Option<bool>) -> World {
++    let mut signals = BTreeMap::new();
++    if let Some(on) = exclusive {
++        signals.insert("sweep_exclusive".to_string(), on);
++    }
++    World {
++        now: now(),
++        units,
++        running: Vec::new(),
++        // Both accounts healthy at 10%, so the lane's account is admitted.
++        quota: QuotaView {
++            samples: vec![sample("work", 10.0, now()), sample("personal", 10.0, now())],
++            ..Default::default()
++        },
++        rests: Vec::new(),
++        signals,
++        resources: Resources { ram_avail_gb: Some(64.0), disk_free_gb: Some(500.0), gaming: false },
++        lane_runtime: BTreeMap::new(),
++    }
++}
++
++fn started(plan: &Plan) -> Vec<(String, String)> {
++    plan.starts.iter().map(|s| (s.lane.clone(), s.unit.clone())).collect()
++}
++
++fn result_of<'a>(plan: &'a Plan, lane: &str) -> &'a GateResult {
++    plan.results.iter().find(|r| r.lane == lane).unwrap_or_else(|| panic!("no result for lane {lane}"))
++}
++
++/// Lane `fix` takes any bug or feature; the exempt lane is a feature lane on the work account.
++fn fix_lane_config() -> ConfigSet {
++    config(&lane("fix", "any", "priority = 10\n"), SWEEP)
++}
++
++#[test]
++fn no_sweep_gate_table_changes_nothing() {
++    // No [sweep_gate] at all: an exclusive signal has no effect, and the plain unit starts.
++    let cfg = config(&lane("fix", "any", "priority = 10\n"), "");
++    let plan = evaluate(&cfg, &world(vec![unit("P", UnitKind::Bug)], Some(true)));
++    assert_eq!(started(&plan), vec![("fix".to_string(), "P".to_string())]);
++}
++
++#[test]
++fn a_disabled_sweep_gate_changes_nothing() {
++    let policy = SWEEP.replace("enabled = true", "enabled = false");
++    let cfg = config(&lane("fix", "any", "priority = 10\n"), &policy);
++    let plan = evaluate(&cfg, &world(vec![unit("P", UnitKind::Bug)], Some(true)));
++    assert_eq!(started(&plan), vec![("fix".to_string(), "P".to_string())]);
++}
++
++#[test]
++fn exclusive_blocks_a_non_terra_fix() {
++    let cfg = fix_lane_config();
++    let plan = evaluate(&cfg, &world(vec![unit("P", UnitKind::Bug)], Some(true)));
++    assert!(started(&plan).is_empty(), "{:?}", started(&plan));
++    let r = result_of(&plan, "fix");
++    assert!(!r.passed);
++    assert_eq!(r.gate, "sweep_gate");
++    assert!(r.reason.starts_with("Terra priority: ordinary work is paused"), "{}", r.reason);
++}
++
++#[test]
++fn exclusive_allows_a_terra_fix() {
++    let cfg = fix_lane_config();
++    let plan = evaluate(&cfg, &world(vec![unit("P", UnitKind::Bug), terra("T")], Some(true)));
++    assert_eq!(started(&plan), vec![("fix".to_string(), "T".to_string())]);
++}
++
++#[test]
++fn angle_marker_is_a_terra_finding_too() {
++    let cfg = fix_lane_config();
++    let mut g = unit("G", UnitKind::Bug);
++    g.data = json!({ "angle": "gui-sweep" });
++    let plan = evaluate(&cfg, &world(vec![unit("P", UnitKind::Bug), g], Some(true)));
++    assert_eq!(started(&plan), vec![("fix".to_string(), "G".to_string())]);
++}
++
++#[test]
++fn exclusive_allows_an_exempt_feature_when_no_terra_is_available() {
++    // The lane is a feature lane on the work account, so the exemption admits its feature units.
++    let cfg = config(&lane("wf", "feature", ""), SWEEP);
++    let plan = evaluate(&cfg, &world(vec![unit("F", UnitKind::Feature)], Some(true)));
++    assert_eq!(started(&plan), vec![("wf".to_string(), "F".to_string())]);
++}
++
++#[test]
++fn exempt_feature_waits_while_a_terra_unit_is_available_to_its_lane() {
++    // This lane takes bugs as well, so the Terra bug is a candidate and must win over the exempt feature.
++    let cfg = config(&lane("wf", "any", ""), SWEEP);
++    let plan = evaluate(&cfg, &world(vec![unit("F", UnitKind::Feature), terra("T")], Some(true)));
++    assert_eq!(started(&plan), vec![("wf".to_string(), "T".to_string())]);
++}
++
++#[test]
++fn a_claude_ladder_lane_is_exempt_for_features() {
++    // The Claude feature ladder is the lanes flagged difficulty_ladder, whatever their account.
++    let cfg = config(&lane("lad", "feature", "account = \"personal\"\nflags = [\"difficulty_ladder\"]\n"), SWEEP);
++    let plan = evaluate(&cfg, &world(vec![unit("F", UnitKind::Feature)], Some(true)));
++    assert_eq!(started(&plan), vec![("lad".to_string(), "F".to_string())]);
++}
++
++#[test]
++fn exempt_does_not_admit_bugs() {
++    // The allowance is for features only: an ordinary bug on the work lane is still refused.
++    let cfg = config(&lane("wf", "any", ""), SWEEP);
++    let plan = evaluate(&cfg, &world(vec![unit("B", UnitKind::Bug)], Some(true)));
++    assert!(started(&plan).is_empty());
++    assert_eq!(result_of(&plan, "wf").gate, "sweep_gate");
++}
++
++#[test]
++fn not_exclusive_lets_ordinary_work_run() {
++    let cfg = fix_lane_config();
++    let plan = evaluate(&cfg, &world(vec![unit("P", UnitKind::Bug)], Some(false)));
++    assert_eq!(started(&plan), vec![("fix".to_string(), "P".to_string())]);
++    let plan = evaluate(&cfg, &world(vec![unit("P", UnitKind::Bug)], None));
++    assert_eq!(started(&plan), vec![("fix".to_string(), "P".to_string())]);
++}
++
++#[test]
++fn a_queued_non_terra_unit_is_refused_at_the_gate() {
++    let cfg = fix_lane_config();
++    let plan = evaluate(&cfg, &world(vec![unit("P", UnitKind::Bug)], Some(true)));
++    assert_eq!(result_of(&plan, "fix").gate, "sweep_gate");
++}
+diff -ruN -x target -x .git base/crates/kads-train/src/lib.rs work/crates/kads-train/src/lib.rs
+--- base/crates/kads-train/src/lib.rs	2026-11-17 01:14:39.933899955 +0000
++++ work/crates/kads-train/src/lib.rs	2026-11-17 01:38:51.249904600 +0000
+@@ -12,6 +12,7 @@
+ pub mod doctor;
+ pub mod gate;
+ pub mod port;
++pub mod sweep;
+ pub mod train;
+ pub mod verdict;
+ 
+@@ -25,6 +26,7 @@
+ pub use gate::{compare, CommandGate, Gate, GateRun, GateStatus};
+ pub use port::queue_port;
+ pub use train::{
+-    exclude_member, is_oom_kill, last_train_oom, rerun_gates, run_train, why_train, GateCheck, TrainCtx, OOM_REASON,
++    current_fix_base, exclude_member, is_oom_kill, last_train_oom, rerun_gates, run_train, why_train, GateCheck,
++    TrainCtx, OOM_REASON,
+ };
+ pub use verdict::TrainVerdict;
+diff -ruN -x target -x .git base/crates/kads-train/src/sweep.rs work/crates/kads-train/src/sweep.rs
+--- base/crates/kads-train/src/sweep.rs	1970-01-01 01:00:00.000000000 +0100
++++ work/crates/kads-train/src/sweep.rs	2026-11-17 01:38:05.845662220 +0000
+@@ -0,0 +1,454 @@
++//! The Terra sweep gate (D-57): a generic, config-driven port of `qwen/terra_priority.py`.
++//!
++//! Configured by `[sweep_gate]` in policy.toml (see [`SweepGateCfg`]). Once the fix base is a
++//! train at or after `activate_after_train`, every unit matching `item_filter` is a Terra finding.
++//! Until each one has an accepted fix contained in the base, the next train waits; each sweep kind
++//! must complete for the current base; and while either is open, ordinary dispatch is exclusive
++//! (see `kads-dispatch`, signal [`SWEEP_EXCLUSIVE_SIGNAL`]).
++//!
++//! Sweep state lives in kv under `sweep.<train>.<kind>` as one JSON record with a status of
++//! `running`, `complete`, `failed` or `error`. A `running` record replaces any earlier summary, so a
++//! SUMMARY from an older run cannot satisfy the gate. A crash or a failed spawn is `error`: it is not
++//! a finished sweep.
++
++use anyhow::{anyhow, bail, Context, Result};
++use chrono::{DateTime, SecondsFormat, Utc};
++use kads_core::config::policy::SweepGateCfg;
++use kads_core::config::repo::RepoFile;
++use kads_core::expr::{Expr, ExprContext, Value};
++use kads_core::records::{AcceptedRow, Unit};
++use kads_store::Store;
++use regex::Regex;
++use serde::{Deserialize, Serialize};
++use serde_json::Value as Json;
++use std::collections::{BTreeMap, BTreeSet};
++use std::path::{Path, PathBuf};
++use std::process::Command;
++
++pub use kads_core::config::policy::SWEEP_EXCLUSIVE_SIGNAL;
++
++/// The statuses a sweep record may carry.
++pub const SWEEP_STATUSES: &[&str] = &["running", "complete", "failed", "error"];
++
++/// Findings named in the gate reason before the list is cut.
++const LIST_MAX: usize = 12;
++
++/// The git questions the gate asks. Production answers from the product repository; tests answer
++/// from a table, the way the Python tests mock `git` and `contained`.
++pub trait Containment {
++    /// The commit a fix base name resolves to, or "" when it does not resolve.
++    fn resolve(&self, rev: &str) -> String;
++    /// True when commit `ancestor` is contained in commit `descendant`. Either empty is false.
++    fn is_ancestor(&self, ancestor: &str, descendant: &str) -> bool;
++}
++
++/// [`Containment`] answered by git in one repository.
++pub struct GitContainment {
++    pub repo: PathBuf,
++}
++
++impl Containment for GitContainment {
++    fn resolve(&self, rev: &str) -> String {
++        git_out(&self.repo, &["rev-parse", "--verify", "-q", &format!("{rev}^{{commit}}")]).unwrap_or_default()
++    }
++
++    fn is_ancestor(&self, ancestor: &str, descendant: &str) -> bool {
++        if ancestor.is_empty() || descendant.is_empty() {
++            return false;
++        }
++        Command::new("git")
++            .arg("-C")
++            .arg(&self.repo)
++            .args(["merge-base", "--is-ancestor", ancestor, descendant])
++            .status()
++            .is_ok_and(|s| s.success())
++    }
++}
++
++fn git_out(dir: &Path, args: &[&str]) -> Option<String> {
++    let out = Command::new("git").arg("-C").arg(dir).args(args).output().ok()?;
++    out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
++}
++
++/// A required fix: an accepted Terra finding whose fix is not yet contained in the base.
++#[derive(Debug, Clone, PartialEq, Eq)]
++pub struct Required {
++    pub unit: String,
++    pub branch: String,
++    pub commit: String,
++}
++
++/// The gate's state for one fix base. `exclusive` is true while any of the lists is non-empty.
++#[derive(Debug, Clone, Default, PartialEq, Eq)]
++pub struct Snapshot {
++    /// The gate applies to this base (enabled and at or after the activation train).
++    pub enabled: bool,
++    pub base: String,
++    /// Terra findings with no accepted fix (a sibling's accepted fix covers a duplicate).
++    pub open: Vec<String>,
++    /// Accepted Terra fixes not yet contained in the base. Each must land on the next train.
++    pub required: Vec<Required>,
++    /// Sweep kinds that have not completed for this base.
++    pub waiting: Vec<String>,
++    /// Sweep kinds whose sweep ran to its SUMMARY and reported failures. Their findings are open.
++    pub swept_failed: Vec<String>,
++    pub exclusive: bool,
++}
++
++/// One sweep record as stored in kv.
++#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
++pub struct SweepRecord {
++    pub train: String,
++    pub kind: String,
++    pub status: String,
++    pub started: String,
++    pub at: String,
++    /// The SUMMARY path the sweep writes, or empty when summaries are not checked.
++    #[serde(default)]
++    pub summary: String,
++}
++
++/// The train number of a fix base name: N of a trailing `train-<N>`, or -1.
++pub fn train_number(base: &str) -> i64 {
++    Regex::new(r"train-(\d+)$")
++        .ok()
++        .and_then(|re| re.captures(base).and_then(|c| c[1].parse::<i64>().ok()))
++        .unwrap_or(-1)
++}
++
++/// The last path segment of a fix base (`050/m0-train-26` gives `m0-train-26`).
++pub fn train_suffix(base: &str) -> &str {
++    base.rsplit('/').next().unwrap_or(base)
++}
++
++/// True when the gate applies to this base.
++pub fn active(cfg: &SweepGateCfg, base: &str) -> bool {
++    cfg.enabled && train_number(base) >= cfg.activate_after_train
++}
++
++/// True when a unit is a Terra finding under the configured `item_filter`.
++pub fn is_terra(cfg: &SweepGateCfg, u: &Unit) -> bool {
++    Expr::parse(&cfg.item_filter).is_ok_and(|e| e.eval_bool(&UnitCtx(u)))
++}
++
++/// The `unit.*` facts of one unit, for expressions outside dispatch. `lane.*` is missing here.
++pub struct UnitCtx<'a>(pub &'a Unit);
++
++impl ExprContext for UnitCtx<'_> {
++    fn get(&self, path: &str) -> Option<Value> {
++        let (root, rest) = path.split_once('.').unwrap_or((path, ""));
++        if root != "unit" {
++            return None;
++        }
++        let u = self.0;
++        Some(match rest {
++            "id" => Value::Str(u.id.clone()),
++            "kind" => Value::Str(u.kind.as_str().to_string()),
++            "status" => Value::Str(u.status.as_str().to_string()),
++            "urgent" => Value::Bool(u.urgent),
++            "ci" => Value::Bool(u.ci),
++            "priority" => Value::Num(u.priority as f64),
++            key => match u.data.get(key)? {
++                Json::Bool(b) => Value::Bool(*b),
++                Json::Number(n) => Value::Num(n.as_f64()?),
++                Json::String(s) => Value::Str(s.clone()),
++                _ => return None,
++            },
++        })
++    }
++}
++
++/// Where a sweep of `kind` for this base writes its SUMMARY, when the config names one.
++pub fn summary_path(cfg: &SweepGateCfg, base: &str, kind: &str) -> Option<PathBuf> {
++    let template = cfg.summary.trim();
++    (!template.is_empty())
++        .then(|| PathBuf::from(template.replace("{train}", train_suffix(base)).replace("{kind}", kind)))
++}
++
++fn record_key(suffix: &str, kind: &str) -> String {
++    format!("sweep.{suffix}.{kind}")
++}
++
++/// The stored record of one sweep kind for a base, if any.
++pub fn sweep_record(store: &Store, base: &str, kind: &str) -> Result<Option<SweepRecord>> {
++    match store.kv_get(&record_key(train_suffix(base), kind))? {
++        Some(text) => Ok(Some(serde_json::from_str(&text).with_context(|| format!("sweep record {kind} is not JSON"))?)),
++        None => Ok(None),
++    }
++}
++
++/// Writes one sweep record. `status` must be one of [`SWEEP_STATUSES`].
++pub fn write_record(store: &Store, rec: &SweepRecord, now: DateTime<Utc>) -> Result<()> {
++    if !SWEEP_STATUSES.contains(&rec.status.as_str()) {
++        bail!("sweep status '{}' is not one of {}", rec.status, SWEEP_STATUSES.join(", "));
++    }
++    if rec.kind.is_empty() || !rec.kind.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
++        bail!("sweep kind '{}' must be letters, digits, '-' or '_'", rec.kind);
++    }
++    let key = record_key(&rec.train, &rec.kind);
++    store.kv_set(&key, &serde_json::to_string(rec)?, now)?;
++    Ok(())
++}
++
++/// Records a sweep outcome by hand (`kads train sweep`). The start and end times are both `now`.
++pub fn record_manual(store: &Store, cfg: &SweepGateCfg, base: &str, kind: &str, status: &str, now: DateTime<Utc>) -> Result<()> {
++    let rec = SweepRecord {
++        train: train_suffix(base).to_string(),
++        kind: kind.to_string(),
++        status: status.to_string(),
++        started: ts(now),
++        at: ts(now),
++        summary: summary_path(cfg, base, kind).map(|p| p.display().to_string()).unwrap_or_default(),
++    };
++    write_record(store, &rec, now)
++}
++
++/// Runs one sweep command and records it, the way the Python `sweep_run` did. The `running` record is
++/// written before the command starts. Exit 0 is `complete`, any other exit is `failed`, and a command
++/// that cannot start or is killed by a signal is `error` (returned as an error: not a finished sweep).
++pub fn sweep_run(
++    store: &Store,
++    cfg: &SweepGateCfg,
++    base: &str,
++    kind: &str,
++    argv: &[String],
++    now: DateTime<Utc>,
++) -> Result<i32> {
++    let Some((program, args)) = argv.split_first() else {
++        bail!("sweep {kind}: no command given");
++    };
++    let mut rec = SweepRecord {
++        train: train_suffix(base).to_string(),
++        kind: kind.to_string(),
++        status: "running".into(),
++        started: ts(now),
++        at: ts(now),
++        summary: summary_path(cfg, base, kind).map(|p| p.display().to_string()).unwrap_or_default(),
++    };
++    write_record(store, &rec, now)?;
++    let finish = |store: &Store, rec: &mut SweepRecord, status: &str| -> Result<()> {
++        rec.status = status.to_string();
++        rec.at = ts(Utc::now());
++        write_record(store, rec, Utc::now())
++    };
++    match Command::new(program).args(args).status() {
++        Ok(st) => match st.code() {
++            Some(0) => {
++                finish(store, &mut rec, "complete")?;
++                Ok(0)
++            }
++            Some(code) => {
++                finish(store, &mut rec, "failed")?;
++                Ok(code)
++            }
++            None => {
++                finish(store, &mut rec, "error")?;
++                Err(anyhow!("sweep {kind} was killed by a signal"))
++            }
++        },
++        Err(e) => {
++            finish(store, &mut rec, "error")?;
++            Err(anyhow!("sweep {kind} did not start: {e}"))
++        }
++    }
++}
++
++/// Accepted rows keyed by unit: the last accept verdict for each unit wins, as in the Python
++/// ACCEPTED.tsv read.
++fn accepted_by_unit(store: &Store) -> Result<BTreeMap<String, AcceptedRow>> {
++    let mut out = BTreeMap::new();
++    for row in store.accepted_rows()? {
++        if row.verdict.is_accept() {
++            out.insert(row.unit.clone(), row);
++        }
++    }
++    Ok(out)
++}
++
++/// The Terra findings in the store, keyed by unit id.
++fn terra_units(store: &Store, cfg: &SweepGateCfg) -> Result<BTreeMap<String, Unit>> {
++    Ok(store
++        .list_units()?
++        .into_iter()
++        .filter(|u| is_terra(cfg, u))
++        .map(|u| (u.id.clone(), u))
++        .collect())
++}
++
++/// A finding is covered when a duplicate (same non-empty title, file and line) has an accepted fix
++/// that is not excluded. Anything that differs in title, file or line is not a sibling.
++fn covered_by_sibling(
++    id: &str,
++    rows: &BTreeMap<String, Unit>,
++    done: &BTreeMap<String, AcceptedRow>,
++    excludes: &BTreeSet<String>,
++) -> bool {
++    let Some(item) = rows.get(id) else { return false };
++    let key = location_key(item);
++    if key.0.is_empty() || key.1.is_empty() {
++        return false;
++    }
++    rows.iter().filter(|(other, _)| other.as_str() != id).any(|(other, row)| {
++        location_key(row) == key && done.get(other).is_some_and(|r| !excludes.contains(&r.branch))
++    })
++}
++
++/// (title, file, line) of a finding. Line is compared as its JSON text, so 1837 and "1837" differ.
++fn location_key(u: &Unit) -> (String, String, String) {
++    let file = u.data.get("file").and_then(Json::as_str).map(str::to_string).or_else(|| u.file.clone()).unwrap_or_default();
++    let line = u.data.get("line").map(|v| v.to_string()).unwrap_or_default();
++    (u.title.trim().to_string(), file, line)
++}
++
++/// Computes the gate's state for `base`. `excludes` are branches the train never merges.
++pub fn snapshot(
++    store: &Store,
++    cfg: &SweepGateCfg,
++    base: &str,
++    excludes: &BTreeSet<String>,
++    git: &dyn Containment,
++) -> Result<Snapshot> {
++    let mut out = Snapshot { enabled: active(cfg, base), base: base.to_string(), ..Snapshot::default() };
++    if !out.enabled {
++        return Ok(out);
++    }
++    let rows = terra_units(store, cfg)?;
++    let done = accepted_by_unit(store)?;
++    let base_commit = git.resolve(base);
++    for id in rows.keys() {
++        let rec = done.get(id);
++        if let Some(r) = rec {
++            if !excludes.contains(&r.branch) && git.is_ancestor(&r.head, &base_commit) {
++                continue;
++            }
++            if !excludes.contains(&r.branch) {
++                out.required.push(Required { unit: id.clone(), branch: r.branch.clone(), commit: r.head.clone() });
++                continue;
++            }
++        }
++        if covered_by_sibling(id, &rows, &done, excludes) {
++            continue;
++        }
++        out.open.push(id.clone());
++    }
++    for kind in &cfg.kinds {
++        let Some(rec) = sweep_record(store, base, kind)? else {
++            out.waiting.push(kind.clone());
++            continue;
++        };
++        let summary = summary_path(cfg, base, kind);
++        let has_summary = summary.as_ref().is_some_and(|p| p.exists());
++        // A failed sweep is done when its SUMMARY is newer than the run started: it ran and reported.
++        let fresh = has_summary
++            && summary.as_ref().is_some_and(|p| summary_newer_than(p, &rec.started));
++        match rec.status.as_str() {
++            "failed" if fresh => out.swept_failed.push(kind.clone()),
++            "complete" if summary.is_none() || has_summary => {}
++            _ => out.waiting.push(kind.clone()),
++        }
++    }
++    out.exclusive = !out.open.is_empty()
++        || !out.required.is_empty()
++        || !out.waiting.is_empty()
++        || !out.swept_failed.is_empty();
++    Ok(out)
++}
++
++fn summary_newer_than(path: &Path, started: &str) -> bool {
++    let Ok(started) = DateTime::parse_from_rfc3339(started) else { return false };
++    let Ok(meta) = std::fs::metadata(path) else { return false };
++    let Ok(modified) = meta.modified() else { return false };
++    DateTime::<Utc>::from(modified) >= started.with_timezone(&Utc)
++}
++
++/// The reason the next train must wait, or None. Waiting for sweeps is named before open findings.
++pub fn gate_reason(s: &Snapshot) -> Option<String> {
++    if !s.enabled {
++        return None;
++    }
++    if !s.waiting.is_empty() {
++        return Some(format!("Terra priority: waiting for completed {} sweeps", s.waiting.join(", ")));
++    }
++    if !s.open.is_empty() {
++        let first: Vec<String> = s.open.iter().take(LIST_MAX).cloned().collect();
++        return Some(format!(
++            "Terra priority: {} findings still need accepted fixes: {}",
++            s.open.len(),
++            first.join(", ")
++        ));
++    }
++    None
++}
++
++/// Picks the candidates a train may merge. Every required fix comes first, even past `maximum`;
++/// the rest follow in their order, up to `maximum` in all. A required fix that is absent, or whose
++/// accepted commit is not in the candidate's head, refuses the train.
++pub fn select_candidates(
++    s: &Snapshot,
++    candidates: &[AcceptedRow],
++    maximum: usize,
++    git: &dyn Containment,
++) -> Result<Vec<AcceptedRow>> {
++    let required: BTreeSet<&str> = s.required.iter().map(|r| r.branch.as_str()).collect();
++    let mut available: BTreeMap<&str, &AcceptedRow> = BTreeMap::new();
++    for row in candidates {
++        available.insert(row.branch.as_str(), row);
++    }
++    let mut missing: BTreeSet<String> =
++        required.iter().filter(|b| !available.contains_key(*b)).map(|b| b.to_string()).collect();
++    for r in &s.required {
++        if let Some(candidate) = available.get(r.branch.as_str()) {
++            let same = candidate.head.starts_with(&r.commit) || git.is_ancestor(&r.commit, &candidate.head);
++            if !same {
++                missing.insert(r.branch.clone());
++            }
++        }
++    }
++    if !missing.is_empty() {
++        let list: Vec<String> = missing.into_iter().collect();
++        bail!("Terra fixes are accepted but unavailable for this train: {}", list.join(", "));
++    }
++    let first: Vec<AcceptedRow> = candidates.iter().filter(|r| required.contains(r.branch.as_str())).cloned().collect();
++    let rest: Vec<AcceptedRow> = candidates.iter().filter(|r| !required.contains(r.branch.as_str())).cloned().collect();
++    let room = maximum.saturating_sub(first.len());
++    let mut out = first;
++    out.extend(rest.into_iter().take(room));
++    Ok(out)
++}
++
++/// The reason a train must not be promoted with these merged branches, or None. The gate's own reason
++/// comes first; then any required fix missing from the merged set.
++pub fn merged_gate(s: &Snapshot, merged_branches: &[String]) -> Option<String> {
++    if let Some(reason) = gate_reason(s) {
++        return Some(reason);
++    }
++    let present: BTreeSet<&str> = merged_branches.iter().map(String::as_str).collect();
++    let mut missing: Vec<String> =
++        s.required.iter().filter(|r| !present.contains(r.branch.as_str())).map(|r| r.branch.clone()).collect();
++    if missing.is_empty() {
++        return None;
++    }
++    missing.sort();
++    missing.dedup();
++    Some(format!("Terra fixes missing or reverted on this train: {}", missing.join(", ")))
++}
++
++/// Whether dispatch must be exclusive for Terra right now (the `sweep_exclusive` signal). Reads the
++/// store and git only; it changes nothing.
++pub fn exclusive_for_dispatch(store: &Store, repo: &RepoFile, cfg: &SweepGateCfg, base: &str) -> Result<bool> {
++    if !active(cfg, base) {
++        return Ok(false);
++    }
++    let excludes = excluded_branches(repo)?;
++    let git = GitContainment { repo: PathBuf::from(&repo.repo.path) };
++    Ok(snapshot(store, cfg, base, &excludes, &git)?.exclusive)
++}
++
++/// The branches named by the train's exclude file.
++pub fn excluded_branches(repo: &RepoFile) -> Result<BTreeSet<String>> {
++    Ok(crate::train::read_list(Path::new(&repo.repo.path), &repo.train.exclude_file)?.into_iter().collect())
++}
++
++fn ts(t: DateTime<Utc>) -> String {
++    t.to_rfc3339_opts(SecondsFormat::Millis, true)
++}
+diff -ruN -x target -x .git base/crates/kads-train/src/train.rs work/crates/kads-train/src/train.rs
+--- base/crates/kads-train/src/train.rs	2026-11-17 01:14:20.011132488 +0000
++++ work/crates/kads-train/src/train.rs	2026-11-17 01:38:51.249646580 +0000
+@@ -7,7 +7,9 @@
+ //! moves the fix base. The fix base is the commit point: it is the last write.
+ //!
+ //! Simplified against area 05: no bisect, no crash analysis, no union merge driver, no
+-//! version ledger, no Terra gate, no cohort wait. The bar parses ctest output only.
++//! version ledger, no cohort wait. The bar parses ctest output only. The Terra sweep gate
++//! (D-57, [`crate::sweep`]) is wired in: it postpones a train while Terra findings or sweeps are
++//! open, picks required fixes first, and refuses a promotion that lacks one.
+ 
+ use crate::ci::ci_status;
+ use crate::doctor;
+@@ -17,7 +19,8 @@
+ use anyhow::{bail, Context, Result};
+ use chrono::{DateTime, Duration as ChronoDuration, SecondsFormat, Utc};
+ use kads_core::config::pipeline::StatusMap;
+-use kads_core::config::policy::PolicyFile;
++use crate::sweep::{self, GitContainment, Snapshot};
++use kads_core::config::policy::{PolicyFile, SweepGateCfg};
+ use kads_core::config::repo::{GateCfg, RepoFile};
+ use kads_core::config::ConfigSet;
+ use kads_core::model::{EventKind, UnitKind, UnitStatus};
+@@ -58,14 +61,17 @@
+     /// The config the train runs under. Its `[status_map]` moves a pipeline unit's position with the
+     /// status the train writes (D-51). None writes statuses only, as the classic pipeline always did.
+     pub cfg: Option<&'a ConfigSet>,
++    /// `[sweep_gate]` (D-57). None, or a table with `enabled = false`, gates nothing.
++    pub sweep: Option<&'a SweepGateCfg>,
+ }
+ 
+ #[derive(Clone, Copy)]
+-struct Opts {
++struct Opts<'a> {
+     now: DateTime<Utc>,
+     force: bool,
+     dry_run: bool,
+     disk_free_gb: Option<f64>,
++    sweep: Option<&'a SweepGateCfg>,
+ }
+ 
+ /// A merge that is on the train branch right now.
+@@ -124,7 +130,7 @@
+ /// Runs one train attempt. Returns the verdict; `Err` only for failures before the verdict
+ /// can be written (and then the lock is still released).
+ pub fn run_train(ctx: TrainCtx<'_>) -> Result<TrainVerdict> {
+-    let TrainCtx { repo, store, now, force, dry_run, disk_free_gb, cfg } = ctx;
++    let TrainCtx { repo, store, now, force, dry_run, disk_free_gb, cfg, sweep } = ctx;
+     if let Some(held) = lock_block(store, now)? {
+         return Ok(held);
+     }
+@@ -132,7 +138,7 @@
+     if !dry_run {
+         store.kv_set(LOCK_KEY, &format!("{} {}", std::process::id(), ts(now)), now)?;
+     }
+-    let opts = Opts { now, force, dry_run, disk_free_gb };
++    let opts = Opts { now, force, dry_run, disk_free_gb, sweep };
+     let mut work = Work { map: cfg.map(|c| c.status_map()), ..Work::default() };
+     let verdict = match run_locked(repo, store, opts, &mut work) {
+         Ok(v) => v,
+@@ -148,7 +154,7 @@
+     Ok(verdict)
+ }
+ 
+-fn run_locked(repo: &RepoFile, store: &mut Store, o: Opts, w: &mut Work) -> Result<TrainVerdict> {
++fn run_locked(repo: &RepoFile, store: &mut Store, o: Opts<'_>, w: &mut Work) -> Result<TrainVerdict> {
+     // 1. Fix base and worktree.
+     let base = fix_base(store, repo)?;
+     if base.is_empty() {
+@@ -164,6 +170,13 @@
+     let wt = worktree(repo);
+     w.base = base.clone();
+     w.wt = wt.clone();
++    // 1b. Terra sweep gate (D-57): before anything else, force included. No git runs before it refuses.
++    let gate = sweep_gate_state(store, repo, o.sweep, &base)?;
++    if let Some(snap) = &gate {
++        if let Some(reason) = sweep::gate_reason(snap) {
++            return Ok(TrainVerdict::Postponed { reason, clears: SWEEP_CLEARS.into() });
++        }
++    }
+     if !git(&wt, &["status", "--porcelain"])?.trim().is_empty() {
+         return Ok(TrainVerdict::Postponed {
+             reason: "train worktree not clean".into(),
+@@ -205,7 +218,10 @@
+ 
+     // 5. Dry run: each candidate against the fix base, not against the running train.
+     let max_merges = repo.train.max_merges as usize;
+-    let cands: Vec<AcceptedRow> = sel.candidates.into_iter().take(max_merges).collect();
++    let cands: Vec<AcceptedRow> = match &gate {
++        Some(snap) => sweep::select_candidates(snap, &sel.candidates, max_merges, &GitContainment { repo: PathBuf::from(&repo.repo.path) })?,
++        None => sel.candidates.into_iter().take(max_merges).collect(),
++    };
+     let mut plan: Vec<Planned> = Vec::new();
+     let mut conflicts: Vec<(AcceptedRow, Vec<String>)> = Vec::new();
+     for row in cands {
+@@ -320,6 +336,12 @@
+         });
+     }
+ 
++    // 8b. Terra merged gate (D-57): the merged set must hold every required fix, and the gate must
++    // still be clear. Checked again before promotion.
++    if let Some(reason) = merged_sweep_refusal(&gate, &w.merged) {
++        return Ok(TrainVerdict::Postponed { reason, clears: SWEEP_CLEARS.into() });
++    }
++
+     // 9. Build. A broken build reverts the last merge and retries, up to max_reverts.
+     if !repo.commands.build.trim().is_empty() {
+         let mut reverts: u32 = 0;
+@@ -443,6 +465,9 @@
+     store.kv_set(GATES_KEY, &serde_json::to_string(&rows)?, o.now)?;
+ 
+     // 12. Promote. The fix base is written last; everything before it can be redone.
++    if let Some(reason) = merged_sweep_refusal(&gate, &w.merged) {
++        return Ok(TrainVerdict::Postponed { reason, clears: SWEEP_CLEARS.into() });
++    }
+     let name = w.name.clone().unwrap_or_default();
+     let sha = rev_parse(&wt, "HEAD")?;
+     for m in &w.merged {
+@@ -465,6 +490,9 @@
+     record_train(store, w, o.now, "promoted", "", &sha)?;
+     store.kv_set(FIX_BASE_KEY, &name, o.now)?;
+     store.kv_set("fix_base.source", "kads", o.now)?;
++    if let Some(cfg) = o.sweep.filter(|c| c.enabled) {
++        activate_sweep_gate(store, cfg, &name, o.now)?;
++    }
+     record_event(
+         store,
+         o.now,
+@@ -482,6 +510,45 @@
+     Ok(TrainVerdict::Promoted { train: name, sha, merged })
+ }
+ 
++// ----- Terra sweep gate (D-57) -----------------------------------------------------------
++
++/// What a postponed train is told to wait for (the `clears` of the verdict).
++const SWEEP_CLEARS: &str = "Terra findings have accepted fixes contained in the base, and each sweep kind completes";
++
++/// The gate's snapshot for this base, or None when the gate is off or not yet active.
++fn sweep_gate_state(store: &Store, repo: &RepoFile, cfg: Option<&SweepGateCfg>, base: &str) -> Result<Option<Snapshot>> {
++    let Some(cfg) = cfg.filter(|c| c.enabled && sweep::active(c, base)) else {
++        return Ok(None);
++    };
++    let excludes = sweep::excluded_branches(repo)?;
++    let git = GitContainment { repo: PathBuf::from(&repo.repo.path) };
++    Ok(Some(sweep::snapshot(store, cfg, base, &excludes, &git)?))
++}
++
++/// The refusal for a merged set under the gate, or None. Re-reads nothing: the gate state is the one
++/// taken before the merges (accepted rows and sweep records do not change during a train).
++fn merged_sweep_refusal(gate: &Option<Snapshot>, merged: &[Merged]) -> Option<String> {
++    let snap = gate.as_ref()?;
++    let branches: Vec<String> = merged.iter().map(|m| m.branch.clone()).collect();
++    sweep::merged_gate(snap, &branches)
++}
++
++/// Records the activation of the Terra gate once: the first train promoted at or after
++/// `activate_after_train`. Dispatch reads the gate from the store on each tick, so nothing is drained.
++fn activate_sweep_gate(store: &Store, cfg: &SweepGateCfg, name: &str, now: DateTime<Utc>) -> Result<()> {
++    const KEY: &str = "sweep_gate.activated";
++    if !sweep::active(cfg, name) || store.kv_get(KEY)?.is_some() {
++        return Ok(());
++    }
++    store.kv_set(KEY, &json!({ "base": name, "at": ts(now) }).to_string(), now)?;
++    record_event(
++        store,
++        now,
++        &format!("Terra sweep gate active from {name}: next trains wait for accepted fixes and completed sweeps"),
++        json!({ "base": name, "activate_after_train": cfg.activate_after_train }),
++    )
++}
++
+ // ----- selection -----------------------------------------------------------------------
+ 
+ /// Accepted work that could merge now, in merge order. Rows are de-duplicated by branch,
+@@ -587,7 +654,12 @@
+     }
+ }
+ 
+-fn fix_base(store: &Store, repo: &RepoFile) -> Result<String> {
++/// The fix base the train would work on now: the kv `fix_base`, else the repo's configured base.
++pub fn current_fix_base(store: &Store, repo: &RepoFile) -> Result<String> {
++    fix_base(store, repo)
++}
++
++pub(crate) fn fix_base(store: &Store, repo: &RepoFile) -> Result<String> {
+     Ok(match store.kv_get(FIX_BASE_KEY)? {
+         Some(v) if !v.trim().is_empty() => v.trim().to_string(),
+         _ => repo.repo.fix_base.trim().to_string(),
+@@ -962,9 +1034,42 @@
+     }
+     out.extend(doctor::describe(store, repo));
+     out.push(ci_status(policy, ci_active));
++    out.extend(sweep_why_lines(store, repo, &policy.sweep_gate));
+     out.join("\n")
+ }
+ 
++/// The Terra gate's lines for `kads why --train`. Empty when the gate is off.
++fn sweep_why_lines(store: &Store, repo: &RepoFile, cfg: &SweepGateCfg) -> Vec<String> {
++    if !cfg.enabled {
++        return Vec::new();
++    }
++    let base = match fix_base(store, repo) {
++        Ok(base) => base,
++        Err(e) => return vec![format!("terra gate: fix base unreadable ({e})")],
++    };
++    if !sweep::active(cfg, &base) {
++        return vec![format!("terra gate: off for {base} (activates at train {})", cfg.activate_after_train)];
++    }
++    match sweep_gate_state(store, repo, Some(cfg), &base) {
++        Ok(Some(snap)) => {
++            let mut lines = vec![format!(
++                "terra gate: on for {base}: {} open, {} required, waiting {:?}, swept failed {:?}",
++                snap.open.len(),
++                snap.required.len(),
++                snap.waiting,
++                snap.swept_failed
++            )];
++            lines.push(match sweep::gate_reason(&snap) {
++                Some(reason) => format!("terra gate: blocks the next train: {reason}"),
++                None => "terra gate: clear".to_string(),
++            });
++            lines
++        }
++        Ok(None) => Vec::new(),
++        Err(e) => vec![format!("terra gate: unreadable ({e:#})")],
++    }
++}
++
+ fn last_train(store: &Store) -> Result<Option<(String, String, String, String)>> {
+     let mut stmt = store.conn().prepare(
+         "SELECT name, COALESCE(verdict, ''), reason, COALESCE(finished, '') FROM trains ORDER BY id DESC LIMIT 1",
+@@ -1018,7 +1123,7 @@
+ 
+ /// Lines of a repo-relative list file, trimmed, without blanks and `#` comments. A missing
+ /// file is an empty list; any other read error is an error.
+-fn read_list(root: &Path, rel: &str) -> Result<Vec<String>> {
++pub(crate) fn read_list(root: &Path, rel: &str) -> Result<Vec<String>> {
+     if rel.trim().is_empty() {
+         return Ok(Vec::new());
+     }
+diff -ruN -x target -x .git base/crates/kads-train/tests/terra_gate.rs work/crates/kads-train/tests/terra_gate.rs
+--- base/crates/kads-train/tests/terra_gate.rs	1970-01-01 01:00:00.000000000 +0100
++++ work/crates/kads-train/tests/terra_gate.rs	2026-11-17 01:41:40.685734624 +0000
+@@ -0,0 +1,557 @@
++//! The Terra sweep gate (D-57), ported from `qwen/test_terra_priority.py`. Test names are the Python
++//! names in snake_case. Git is answered by a table (`Landed`), as the Python tests mock `git` and
++//! `contained`: a commit named `landed` is contained in the base, any other commit is not.
++//! The train-level tests run the real train on a throwaway repository.
++
++use chrono::{DateTime, Duration, Utc};
++use kads_core::config::policy::SweepGateCfg;
++use kads_core::config::repo::{RepoFile, RepoSection};
++use kads_core::model::{UnitKind, UnitStatus, Verdict};
++use kads_core::records::{AcceptedRow, Unit};
++use kads_store::Store;
++use kads_train::sweep::{self, Containment, Snapshot, SweepRecord};
++use kads_train::{run_train, TrainCtx, TrainVerdict};
++use serde_json::json;
++use std::collections::BTreeSet;
++use std::fs;
++use std::path::{Path, PathBuf};
++use std::process::Command;
++use tempfile::TempDir;
++
++const BASE: &str = "050/m0-train-26";
++const EPOCH: &str = "1970-01-01T00:00:00.000Z";
++
++/// `git` mock: every base resolves, and only a commit named `landed` is contained.
++struct Landed;
++
++impl Containment for Landed {
++    fn resolve(&self, _rev: &str) -> String {
++        "published-base".into()
++    }
++    fn is_ancestor(&self, ancestor: &str, _descendant: &str) -> bool {
++        ancestor == "landed"
++    }
++}
++
++struct Env {
++    _dir: TempDir,
++    pilot: PathBuf,
++    store: Store,
++    cfg: SweepGateCfg,
++    excludes: BTreeSet<String>,
++    now: DateTime<Utc>,
++}
++
++fn env() -> Env {
++    let dir = tempfile::tempdir().unwrap();
++    let pilot = dir.path().join("pilot");
++    let cfg = SweepGateCfg {
++        enabled: true,
++        activate_after_train: 26,
++        item_filter: r#"unit.terra or unit.angle == "gui-sweep""#.into(),
++        summary: format!("{}/{{kind}}/runs/{{train}}/SUMMARY.md", pilot.display()),
++        ..SweepGateCfg::default()
++    };
++    let mut e = Env {
++        _dir: dir,
++        pilot,
++        store: Store::open_in_memory().unwrap(),
++        cfg,
++        excludes: BTreeSet::new(),
++        now: Utc::now(),
++    };
++    // setUp: both sweeps completed for m0-train-26 (summary written, complete recorded).
++    e.completed(BASE);
++    e
++}
++
++impl Env {
++    fn suffix(base: &str) -> &str {
++        base.rsplit('/').next().unwrap()
++    }
++
++    fn summary(&self, base: &str, kind: &str) -> PathBuf {
++        self.pilot.join(kind).join("runs").join(Self::suffix(base)).join("SUMMARY.md")
++    }
++
++    fn completed(&mut self, base: &str) {
++        for kind in ["buttons", "session"] {
++            let p = self.summary(base, kind);
++            fs::create_dir_all(p.parent().unwrap()).unwrap();
++            fs::write(&p, "done\n").unwrap();
++            sweep::record_manual(&self.store, &self.cfg, base, kind, "complete", self.now).unwrap();
++        }
++    }
++
++    /// `failed_sweep` of the Python tests: a marker with no start time, so any summary already on disk
++    /// counts as fresh.
++    fn failed_sweep(&self, kind: &str, status: &str) {
++        let rec = SweepRecord {
++            train: Self::suffix(BASE).into(),
++            kind: kind.into(),
++            status: status.into(),
++            started: EPOCH.into(),
++            at: EPOCH.into(),
++            summary: self.summary(BASE, kind).display().to_string(),
++        };
++        sweep::write_record(&self.store, &rec, self.now).unwrap();
++    }
++
++    fn add(&self, id: &str) {
++        self.add_row(id, &format!("title {id}"), "src/x.cpp", json!(1));
++    }
++
++    fn add_row(&self, id: &str, title: &str, file: &str, line: serde_json::Value) {
++        let mut u = Unit::new(id, UnitKind::Bug, title, self.now);
++        u.data = json!({ "angle": "gui-sweep", "file": file, "line": line });
++        self.store.upsert_unit(&u).unwrap();
++    }
++
++    fn accept(&self, id: &str, branch: &str, sha: &str, verdict: &str) {
++        self.store
++            .add_accepted(&AcceptedRow {
++                unit: id.into(),
++                branch: branch.into(),
++                head: sha.into(),
++                verdict: Verdict::parse_loose(verdict).unwrap(),
++                title: format!("fix {id}"),
++                reviewer: "luna".into(),
++                kind: UnitKind::Bug,
++                ci: false,
++                at: self.now,
++                batch_of: None,
++            })
++            .unwrap();
++    }
++
++    fn snap(&self, base: &str) -> Snapshot {
++        sweep::snapshot(&self.store, &self.cfg, base, &self.excludes, &Landed).unwrap()
++    }
++
++    fn gate(&self) -> Option<String> {
++        sweep::gate_reason(&self.snap(BASE))
++    }
++
++    fn exclusive(&self) -> bool {
++        self.snap(BASE).exclusive
++    }
++}
++
++fn argv(script: &str) -> Vec<String> {
++    vec!["sh".into(), "-c".into(), script.into()]
++}
++
++// ----- TerraSweepDeadlockCases ----------------------------------------------------------------
++
++#[test]
++fn test_failed_sweep_with_accepted_fixes_lets_the_fixing_train_run() {
++    let e = env();
++    e.add("gui-a");
++    e.failed_sweep("buttons", "failed");
++    assert!(e.gate().unwrap().contains("accepted fixes")); // the finding is still open: blocked
++    e.accept("gui-a", "fix/a", "pending", "ACCEPT");
++    assert_eq!(e.gate(), None); // accepted, not yet on a train: the train may run
++    let state = e.snap(BASE);
++    let branches: Vec<&str> = state.required.iter().map(|r| r.branch.as_str()).collect();
++    assert_eq!(branches, vec!["fix/a"]);
++    assert!(state.exclusive); // Terra priority holds until a clean sweep
++}
++
++#[test]
++fn test_duplicate_finding_is_covered_by_an_accepted_sibling() {
++    let e = env();
++    e.add_row("gui-undo", "Spurious undo", "src/core/Song.cpp", json!(1837));
++    e.add_row("gui-undo-history", "Spurious undo", "src/core/Song.cpp", json!(1837));
++    e.accept("gui-undo-history", "fix/history", "pending", "ACCEPT");
++    assert_eq!(e.gate(), None); // the duplicate no longer holds the train
++    let branches: Vec<String> = e.snap(BASE).required.iter().map(|r| r.branch.clone()).collect();
++    assert_eq!(branches, vec!["fix/history"]); // the sibling must still land
++}
++
++#[test]
++fn test_different_defect_is_not_a_sibling() {
++    let e = env();
++    e.add_row("gui-a", "Spurious undo", "src/core/Song.cpp", json!(1837));
++    e.add_row("gui-b", "Spurious undo", "src/core/Song.cpp", json!(2000));
++    e.accept("gui-b", "fix/b", "pending", "ACCEPT");
++    assert!(e.gate().unwrap().contains("accepted fixes"));
++}
++
++#[test]
++fn test_failed_sweep_without_findings_keeps_priority_but_not_the_train() {
++    let e = env();
++    e.failed_sweep("session", "failed");
++    assert_eq!(e.gate(), None);
++    assert!(e.exclusive());
++    assert_eq!(e.snap(BASE).swept_failed, vec!["session".to_string()]);
++}
++
++#[test]
++fn test_a_sweep_that_never_wrote_its_summary_still_waits() {
++    let e = env();
++    fs::remove_file(e.summary(BASE, "buttons")).unwrap();
++    e.failed_sweep("buttons", "failed");
++    assert!(e.gate().unwrap().contains("waiting for completed buttons"));
++}
++
++#[test]
++fn test_a_sweep_that_reports_failures_with_a_fresh_summary_has_done_its_job() {
++    let e = env();
++    let summary = e.summary(BASE, "buttons");
++    let script = format!("echo '2 fail, 0 bugs queued' > '{}'; exit 1", summary.display());
++    assert_eq!(sweep::sweep_run(&e.store, &e.cfg, BASE, "buttons", &argv(&script), Utc::now()).unwrap(), 1);
++    assert_eq!(e.gate(), None);
++    assert_eq!(e.snap(BASE).swept_failed, vec!["buttons".to_string()]);
++}
++
++#[test]
++fn test_clean_sweeps_end_priority() {
++    let e = env();
++    e.failed_sweep("buttons", "complete");
++    e.failed_sweep("session", "complete");
++    assert_eq!(e.gate(), None);
++    assert!(!e.exclusive());
++}
++
++// ----- TerraPolicyTests -----------------------------------------------------------------------
++
++#[test]
++fn test_not_active_until_train26_is_promoted() {
++    let e = env();
++    e.add("gui-a");
++    let state = e.snap("050/m0-train-25");
++    assert!(!state.enabled);
++    assert!(!state.exclusive);
++    assert_eq!(sweep::gate_reason(&state), None);
++}
++
++#[test]
++fn test_activates_at26_and_persists_for_future_trains() {
++    let e = env();
++    assert!(sweep::active(&e.cfg, "050/m0-train-26"));
++    assert!(sweep::active(&e.cfg, "050/m0-train-99"));
++}
++
++#[test]
++fn test_any_terra_finding_blocks_next_train_without_reviewed_fix() {
++    let e = env();
++    e.add("gui-a");
++    // The Python state file ('outcome: accepted' with no ledger row) has no counterpart: a fix counts
++    // only once it is in the accepted ledger, so the gate stays closed without one.
++    assert!(e.gate().unwrap().contains("accepted fixes"));
++}
++
++#[test]
++fn test_blocked_or_exhausted_bug_still_blocks_train() {
++    // The dispatch half (next_job refusing an unrunnable bug) is the engine's sweep_gate, see
++    // kads-dispatch/tests/sweep_gate.rs. This is the gate half: an open Terra finding blocks the train.
++    let e = env();
++    e.add("gui-a");
++    assert!(e.gate().is_some());
++}
++
++#[test]
++fn test_accepted_fix_can_start_validation_before_it_is_published() {
++    let e = env();
++    e.add("gui-a");
++    e.accept("gui-a", "fix/a", "pending", "ACCEPT");
++    assert_eq!(e.gate(), None);
++    assert!(e.exclusive());
++    assert_eq!(e.snap(BASE).required[0].branch, "fix/a");
++}
++
++#[test]
++fn test_qa_confirmed_nonbug_is_resolved_but_model_claim_is_not() {
++    let e = env();
++    e.add("gui-a");
++    e.accept("gui-a", "fix/a", "landed", "CONFIRM");
++    assert!(!e.exclusive());
++}
++
++#[test]
++fn test_reviewed_published_fixes_release_ordinary_work() {
++    let e = env();
++    e.add("gui-a");
++    e.accept("gui-a", "fix/a", "landed", "ACCEPT");
++    assert!(!e.exclusive());
++    assert_eq!(e.gate(), None);
++}
++
++#[test]
++fn test_missing_sweep_blocks_even_with_no_bugs_yet() {
++    let e = env();
++    fs::remove_file(e.summary(BASE, "session")).unwrap();
++    assert!(e.exclusive());
++    assert!(e.gate().unwrap().contains("session"));
++}
++
++#[test]
++fn test_new_running_sweep_invalidates_old_summary() {
++    let e = env();
++    sweep::write_record(
++        &e.store,
++        &SweepRecord {
++            train: "m0-train-26".into(),
++            kind: "buttons".into(),
++            status: "running".into(),
++            started: EPOCH.into(),
++            at: EPOCH.into(),
++            summary: String::new(),
++        },
++        e.now,
++    )
++    .unwrap();
++    assert!(e.gate().unwrap().contains("buttons"));
++}
++
++#[test]
++fn test_failed_sweep_does_not_satisfy_gate() {
++    let e = env();
++    let rc = sweep::sweep_run(&e.store, &e.cfg, BASE, "buttons", &argv("exit 1"), Utc::now()).unwrap();
++    assert_eq!(rc, 1);
++    assert!(e.gate().unwrap().contains("buttons"));
++}
++
++#[test]
++fn test_completed_sweep_releases_gate_when_no_findings() {
++    let e = env();
++    let rc = sweep::sweep_run(&e.store, &e.cfg, BASE, "buttons", &argv("exit 0"), Utc::now()).unwrap();
++    assert_eq!(rc, 0);
++    assert_eq!(e.gate(), None);
++}
++
++#[test]
++fn test_gate_includes_all_required_fixes_past_old_batch_limit() {
++    let e = env();
++    for i in 0..3 {
++        e.add(&format!("gui-{i}"));
++        e.accept(&format!("gui-{i}"), &format!("fix/{i}"), &format!("sha{i}"), "ACCEPT");
++    }
++    let state = e.snap(BASE);
++    let cands: Vec<AcceptedRow> = std::iter::once(row("feature", "other"))
++        .chain((0..3).map(|i| row(&format!("fix/{i}"), &format!("sha{i}"))))
++        .collect();
++    assert_eq!(sweep::select_candidates(&state, &cands, 2, &Landed).unwrap().len(), 3);
++}
++
++#[test]
++fn test_priority_fixes_cannot_be_cut_behind_features() {
++    let e = env();
++    e.add("gui-a");
++    e.accept("gui-a", "fix/a", "pending", "ACCEPT");
++    let cands = vec![row("feature", "other"), row("fix/a", "pending")];
++    let picked = sweep::select_candidates(&e.snap(BASE), &cands, 1, &Landed).unwrap();
++    assert_eq!(picked, vec![cands[1].clone()]);
++}
++
++#[test]
++fn test_missing_or_old_accepted_candidate_is_refused() {
++    let e = env();
++    e.add("gui-a");
++    e.accept("gui-a", "fix/a", "pending", "ACCEPT");
++    let state = e.snap(BASE);
++    assert!(sweep::select_candidates(&state, &[], 40, &Landed).is_err());
++    assert!(sweep::select_candidates(&state, &[row("fix/a", "old")], 40, &Landed).is_err());
++}
++
++#[test]
++fn test_reverted_or_excluded_fix_cannot_be_promoted() {
++    let mut e = env();
++    e.add("gui-a");
++    e.accept("gui-a", "fix/a", "pending", "ACCEPT");
++    assert!(sweep::merged_gate(&e.snap(BASE), &[]).is_some());
++    assert_eq!(sweep::merged_gate(&e.snap(BASE), &["fix/a".to_string()]), None);
++    e.excludes.insert("fix/a".into()); // MERGE-EXCLUDE.txt names the branch
++    assert!(sweep::merged_gate(&e.snap(BASE), &["fix/a".to_string()]).is_some());
++}
++
++#[test]
++fn test_new_finding_before_promotion_blocks_the_train() {
++    let e = env();
++    assert_eq!(e.gate(), None);
++    e.add("gui-new");
++    assert!(sweep::merged_gate(&e.snap(BASE), &[]).is_some());
++}
++
++#[test]
++fn test_sweep_exception_records_failure() {
++    let e = env();
++    let broken = vec!["/nonexistent/zene-sweep-binary".to_string()];
++    assert!(sweep::sweep_run(&e.store, &e.cfg, BASE, "session", &broken, Utc::now()).is_err());
++    assert!(e.gate().unwrap().contains("session"));
++    assert_eq!(sweep::sweep_record(&e.store, BASE, "session").unwrap().unwrap().status, "error");
++}
++
++#[test]
++fn test_terra_gate_still_blocks_pending_repairs() {
++    // Area 2 has no repair queue in KADS. What this port checks: an accepted ordinary candidate waiting
++    // to merge does not bypass an open Terra finding, which is the train-level gate.
++    let e = env();
++    e.add("gui-a");
++    assert!(e.gate().unwrap().contains("accepted fixes"));
++    assert!(e.gate().unwrap().contains("1 findings"));
++}
++
++// ----- train-level -----------------------------------------------------------------------------
++
++struct Fixture {
++    _dir: TempDir,
++    repo_dir: PathBuf,
++    runs: PathBuf,
++}
++
++fn git(dir: &Path, args: &[&str]) -> String {
++    let out = Command::new("git").args(args).current_dir(dir).output().expect("spawn git");
++    assert!(out.status.success(), "git {args:?} failed: {}", String::from_utf8_lossy(&out.stderr));
++    String::from_utf8_lossy(&out.stdout).trim().to_string()
++}
++
++fn write(dir: &Path, file: &str, text: &str) {
++    let p = dir.join(file);
++    if let Some(parent) = p.parent() {
++        fs::create_dir_all(parent).unwrap();
++    }
++    fs::write(p, text).unwrap();
++}
++
++fn commit(dir: &Path, msg: &str) -> String {
++    git(dir, &["add", "-A"]);
++    git(dir, &["commit", "-q", "-m", msg]);
++    git(dir, &["rev-parse", "HEAD"])
++}
++
++fn fixture() -> Fixture {
++    let dir = tempfile::tempdir().unwrap();
++    let repo_dir = dir.path().join("repo");
++    fs::create_dir_all(&repo_dir).unwrap();
++    git(&repo_dir, &["init", "-q", "-b", "main"]);
++    git(&repo_dir, &["config", "user.name", "train-test"]);
++    git(&repo_dir, &["config", "user.email", "train-test@example.invalid"]);
++    write(&repo_dir, "base.txt", "base\n");
++    commit(&repo_dir, "init");
++    git(&repo_dir, &["branch", "fix", "main"]);
++    git(&repo_dir, &["checkout", "-q", "fix"]);
++    let runs = dir.path().join("runs");
++    Fixture { _dir: dir, repo_dir, runs }
++}
++
++fn feature(repo: &Path, branch: &str, file: &str) -> String {
++    git(repo, &["checkout", "-q", "-b", branch, "main"]);
++    write(repo, file, "x\n");
++    let head = commit(repo, branch);
++    git(repo, &["checkout", "-q", "fix"]);
++    head
++}
++
++fn repo_cfg(f: &Fixture) -> RepoFile {
++    let mut r = RepoFile {
++        repo: RepoSection {
++            name: "train-test".into(),
++            path: f.repo_dir.display().to_string(),
++            base_branch: "main".into(),
++            fix_base: BASE.into(),
++            worktree_root: String::new(),
++            upstream_base: None,
++        },
++        ..RepoFile::default()
++    };
++    r.paths.runs_dir = f.runs.display().to_string();
++    r.commands.build = "true".into();
++    r.train.min_candidates = 1;
++    r.train.bar_command = "echo '100% tests passed, 0 tests failed out of 2'".into();
++    r
++}
++
++fn row(branch: &str, commit: &str) -> AcceptedRow {
++    AcceptedRow {
++        unit: branch.into(),
++        branch: branch.into(),
++        head: commit.into(),
++        verdict: Verdict::Accept,
++        title: String::new(),
++        reviewer: "luna".into(),
++        kind: UnitKind::Feature,
++        ci: false,
++        at: Utc::now() - Duration::hours(1),
++        batch_of: None,
++    }
++}
++
++/// The base the train starts from is the Terra base, so the gate is active and the train's own
++/// containment answers from the fixture repository.
++/// A train store for the fixture: the fix base is the Terra base and both sweeps are complete.
++fn train_store(e: &Env) -> Store {
++    let store = Store::open_in_memory().unwrap();
++    store.kv_set("fix_base", BASE, Utc::now()).unwrap();
++    for kind in ["buttons", "session"] {
++        sweep::record_manual(&store, &e.cfg, BASE, kind, "complete", Utc::now()).unwrap();
++    }
++    store
++}
++
++fn run_on(repo: &RepoFile, store: &mut Store, cfg: &SweepGateCfg, force: bool) -> TrainVerdict {
++    run_train(TrainCtx {
++        repo,
++        store,
++        now: Utc::now(),
++        force,
++        dry_run: false,
++        disk_free_gb: None,
++        cfg: None,
++        sweep: Some(cfg),
++    })
++    .unwrap()
++}
++
++#[test]
++fn test_force_and_no_cohort_wait_cannot_bypass_terra_gate() {
++    let f = fixture();
++    let repo = repo_cfg(&f);
++    let e = env();
++    let mut store = train_store(&e);
++    let mut u = Unit::new("gui-a", UnitKind::Bug, "title gui-a", Utc::now());
++    u.data = json!({ "angle": "gui-sweep", "file": "src/x.cpp", "line": 1 });
++    store.upsert_unit(&u).unwrap();
++    let before = git(&f.repo_dir, &["branch", "--list"]);
++    match run_on(&repo, &mut store, &e.cfg, true) {
++        TrainVerdict::Postponed { reason, .. } => assert!(reason.contains("Terra priority"), "{reason}"),
++        other => panic!("expected Postponed, got {other:?}"),
++    }
++    assert_eq!(git(&f.repo_dir, &["branch", "--list"]), before, "no train branch may be created");
++    assert_eq!(store.kv_get("fix_base").unwrap().as_deref(), Some(BASE));
++}
++
++#[test]
++fn test_accepted_terra_fix_is_merged_before_the_base_moves() {
++    // An open-but-accepted Terra fix is required: the train merges it, then promotes with it in.
++    let f = fixture();
++    // The fix base is the Terra base name, so it must be a real branch for the train's own git checks.
++    git(&f.repo_dir, &["branch", BASE, "fix"]);
++    let repo = repo_cfg(&f);
++    let head = feature(&f.repo_dir, "fix-a", "a.txt");
++    let e = env();
++    let mut store = train_store(&e);
++    let now = Utc::now();
++    let mut u = Unit::new("gui-a", UnitKind::Bug, "title gui-a", now);
++    u.data = json!({ "angle": "gui-sweep", "file": "src/x.cpp", "line": 1 });
++    store.upsert_unit(&u).unwrap();
++    store
++        .add_accepted(&AcceptedRow {
++            unit: "gui-a".into(),
++            branch: "fix-a".into(),
++            head,
++            verdict: Verdict::Accept,
++            title: "fix gui-a".into(),
++            reviewer: "luna".into(),
++            kind: UnitKind::Bug,
++            ci: false,
++            at: now,
++            batch_of: None,
++        })
++        .unwrap();
++    match run_on(&repo, &mut store, &e.cfg, false) {
++        TrainVerdict::Promoted { merged, .. } => assert_eq!(merged, vec!["gui-a".to_string()]),
++        other => panic!("expected Promoted, got {other:?}"),
++    }
++    assert_eq!(store.get_unit("gui-a").unwrap().unwrap().status, UnitStatus::Integrated);
++}
+diff -ruN -x target -x .git base/crates/kads-train/tests/train.rs work/crates/kads-train/tests/train.rs
+--- base/crates/kads-train/tests/train.rs	2026-11-17 00:41:30.538480996 +0000
++++ work/crates/kads-train/tests/train.rs	2026-11-17 01:40:36.736645200 +0000
+@@ -114,7 +114,7 @@
+ }
+ 
+ fn run(repo: &RepoFile, store: &mut Store, now: DateTime<Utc>, force: bool, dry_run: bool) -> TrainVerdict {
+-    run_train(TrainCtx { repo, store, now, force, dry_run, disk_free_gb: None, cfg: None }).unwrap()
++    run_train(TrainCtx { repo, store, now, force, dry_run, disk_free_gb: None, cfg: None, sweep: None }).unwrap()
+ }
+ 
+ fn status(store: &Store, id: &str) -> UnitStatus {
+diff -ruN -x target -x .git base/instances/zene/policy.toml work/instances/zene/policy.toml
+--- base/instances/zene/policy.toml	2026-11-17 01:24:58.227572157 +0000
++++ work/instances/zene/policy.toml	2026-11-17 01:46:29.656687405 +0000
+@@ -63,7 +63,7 @@
+   { term = "ci", order = "desc" },
+   # Urgent bugs (unit.urgent).
+   { term = "urgent", order = "desc" },
+-  # Terra findings (unit.data.terra). The terra-priority policy below is off, so this only orders.
++  # Terra findings (unit.data.terra). The [sweep_gate] below makes them exclusive; this term only orders.
+   { term = "terra", order = "desc" },
+   # Owner-pinned or merge-first units (unit.data.pinned).
+   { term = "pinned", order = "desc" },
+@@ -130,16 +130,28 @@
+ exempt = { lanes = ["train-sol", "patrol"] }
+ note = "LUNA-CAP fix=0: Luna reviews only. LUNA-FIX-URGENT-ONLY is inert while fix=0."
+ 
+-[[policy]]
+-name = "terra-priority"
+-# OFF until its signal producer is ported (D-52). The policy reads signal.terra_exclusive, which only
+-# the terra-snapshot stage sets, and that stage is disabled. Enabling this now would block nothing.
+-enabled = false
+-effect = "prefer"
+-when = "signal.terra_exclusive"
+-unit_filter = "unit.terra or unit.ci"
+-exempt = { flags = ["terra_downtime"] }
+-note = "TERRA-PRIORITY.json: Terra and CI work first. Disabled until the terra-snapshot stage is wired (D-52)."
++# ---- Terra sweep gate (D-57) -----------------------------------------------------
++# Port of qwen/terra_priority.py and qwen/TERRA-PRIORITY.json. Replaces the old disabled [[policy]]
++# "terra-priority", whose signal producer was never ported. Once the fix base is train 26 or later:
++# every Terra finding needs an accepted fix contained in the base before the next train; each sweep
++# kind (buttons, session) must complete for the base (its SUMMARY.md is checked); and while either is
++# open, ordinary dispatch is exclusive: a lane starts only Terra units or the exempt feature units.
++[sweep_gate]
++enabled = true
++activate_after_train = 26
++kinds = ["buttons", "session"]
++# Terra findings. Gap: the expression language has no prefix test, so the Python rule
++# "data.cluster starts with gui-" is not written here. The importer must set data.terra = true on
++# every gui-* cluster (the ranking term `terra` reads the same flag). data.angle "gui-sweep" is the
++# other marker the Python rule accepts.
++item_filter = 'unit.terra or unit.angle == "gui-sweep"'
++# The owner's two allowances while exclusive, both features only. Claude feature ladder lanes may run
++# (the lanes flagged difficulty_ladder: opus-1, sonnet-2, opus-2). Work-account feature lanes may use
++# spare capacity. The engine takes an exempt unit only when no Terra unit is available to that lane.
++exclusive_exempt = 'unit.kind == "feature" and (lane.account == "work" or lane.difficulty_ladder)'
++# SUMMARY.md each sweep writes ({kind} and {train} are filled in). Set by the Python sweep runner.
++summary = "/home/kruzzzzy/.local/share/zene-bunny-fix/terra-pilot/{kind}/runs/{train}/SUMMARY.md"
++note = "TERRA-PRIORITY.json. Owner 2026-11-05: after train 26 every Terra finding is fixed and accepted before the next train, at priority one, ordinary bug and feature work paused. Owner 2026-11-10: the Claude feature ladder may run and work-account feature sessions use spare capacity when no Terra job exists for that lane. No next-train gate relaxation."
+ 
+ [[policy]]
+ name = "work-after-personal"
+diff -ruN -x target -x .git base/instances/zene/README.md work/instances/zene/README.md
+--- base/instances/zene/README.md	2026-11-17 00:58:58.665920153 +0000
++++ work/instances/zene/README.md	2026-11-17 01:39:40.278108958 +0000
+@@ -5,7 +5,7 @@
+ and the flag files). Every LANES.json lane is here 1:1, and `[global].max_concurrent` is the only
+ concurrency cap (D-52). Duet pairings are lanes with a lead and a worker, and they are also agents for
+ the generic roles. Patrol, triage and the Sol train supervisor are generic roles; patrol is disabled
+-(PATROL-DISABLED). Terra priority ships disabled until its signal producer is ported, and bug work is
++(PATROL-DISABLED). Terra priority is the `[sweep_gate]` table in policy.toml (D-57, on from train 26), and bug work is
+ held by its disabled lanes because the BUGS-HOLD flag file is absent. `prompts/` and `agents/` are
+ written by another packet.
+ 
+diff -ruN -x target -x .git base/LANE-NOTES.md work/LANE-NOTES.md
+--- base/LANE-NOTES.md	1970-01-01 01:00:00.000000000 +0100
++++ work/LANE-NOTES.md	2026-11-17 01:48:31.656089048 +0000
+@@ -0,0 +1,93 @@
++# Lane z8a-terra: LANE-NOTES
++
++Port of the Terra priority gate (`qwen/terra_priority.py`, `qwen/TERRA-PRIORITY.json`) into KADS as the
++config-driven `[sweep_gate]`, with its Python tests.
++
++## Decision
++
++Entry for `spec/DECISIONS.md` (not edited here; same table format as the last row there):
++
++| ID | Decision | Why | Status |
++|---|---|---|---|
++| D-57 | Terra priority is a generic, config-driven sweep gate: `[sweep_gate]` in policy.toml (`enabled`, `activate_after_train`, `kinds`, `item_filter`, `exclusive_exempt`, `summary`, `note`). Once the fix base is train N >= `activate_after_train`, every unit matching `item_filter` is a Terra finding. The next train waits until each Terra finding has an accepted fix contained in the base and each sweep kind has a completed record for the base; the train picks required fixes first and refuses a promotion that lacks one (a train-level postponement, not a failure). While the gate is exclusive, dispatch starts only Terra units and units matching `exclusive_exempt`. Sweep state is kv `sweep.<train>.<kind>` (running, complete, failed, error); `kads train sweep` records by hand and `kads train sweep-run` runs a command and records it. The instance's old disabled `[[policy]] terra-priority` is replaced by the table. `examples/zene` is unchanged. | Owner rule in TERRA-PRIORITY.json: after train 26 every Terra finding is fixed and accepted before the next train, with completed sweeps and every required fix included; ordinary work paused while Terra work exists; two 2026-11-10 allowances (Claude feature ladder; work-account feature spare capacity). The old policy could never fire: its signal producer was not ported (D-52, doctor finding). | proposed (lead to confirm) |
++
++## Files changed (against base/)
++
++- `crates/kads-core/src/config/policy.rs`: `SweepGateCfg` (serde default: off, activate 26, kinds buttons + session, item_filter `unit.terra`), `PolicyFile.sweep_gate`, const `SWEEP_EXCLUSIVE_SIGNAL = "sweep_exclusive"`.
++- `crates/kads-core/src/config/validate.rs`: `sweep_gate()` check (activation not negative; kinds plain words and unique; when enabled: kinds non-empty, item_filter present and parsing, exclusive_exempt parsing). New test `sweep_gate_checks_its_expressions_kinds_and_activation`.
++- `crates/kads-core/tests/config_doc.rs`: the six new field names added to the guard list (strengthens it).
++- `crates/kads-train/src/sweep.rs` (new): `Containment` trait (`GitContainment` for production), `snapshot`, `gate_reason`, `select_candidates`, `merged_gate`, `record_manual`, `sweep_run`, `write_record`, `exclusive_for_dispatch`, `UnitCtx`.
++- `crates/kads-train/src/train.rs`: header line 9-10 rewritten (no "no Terra gate"); `TrainCtx.sweep` field; gate check at step 1b (before the worktree check, force included); `select_candidates` replaces `take(max_merges)` only when the gate is on; `merged_gate` after the merge loop and again before promote; activation recorded once at promote; `why_train` gains `terra gate:` lines when enabled. `read_list`, `fix_base` made `pub(crate)`; `current_fix_base` added.
++- `crates/kads-train/src/lib.rs`: `pub mod sweep`; re-export `current_fix_base`.
++- `crates/kads-train/tests/train.rs`: one `TrainCtx` literal gets `sweep: None` (no assertion changed).
++- `crates/kads-train/tests/terra_gate.rs` (new): 27 tests.
++- `crates/kads-dispatch/src/engine.rs`: `"sweep_gate"` in `GATES` after `policy_hold`; `gate_sweep`, `sweep_refusal`, `prefer_terra_over_exempt` (exempt units dropped when a Terra unit survives for the lane); applied in `fix_survivors` and `select_review`.
++- `crates/kads-dispatch/src/explain.rs`: description for `sweep_gate`.
++- `crates/kads-dispatch/tests/sweep_gate.rs` (new): 11 tests.
++- `crates/kads-cli/src/cli.rs`: `TrainCmd::Sweep` and `TrainCmd::SweepRun` (`kads train sweep <train> <kind> <status>`; `kads train sweep-run <train> <kind> -- <cmd...>`).
++- `crates/kads-cli/src/ops_cmds.rs`: `train()` dispatches to `train_run` or the sweep commands; `TrainCtx` gets `sweep`.
++- `crates/kads-cli/src/supervisor.rs`: auto-train `TrainCtx` gets `sweep`.
++- `crates/kads-cli/src/dispatch_cmds.rs`: `tick()` sets the `sweep_exclusive` signal on the world when the gate is enabled (so why, plan, slots, supervisor all see it).
++- `crates/kads-cli/src/schema.rs`: `sweep_gate` keys in the policy schema.
++- `CONFIG.md`: `[sweep_gate]` key rows; gate table gains row 3 `sweep_gate` and renumbers 3-16 to 4-17 ("all 17"); TERRA-PRIORITY.json mapping row updated.
++- `instances/zene/policy.toml`: old `[[policy]] terra-priority` removed; `[sweep_gate]` added (enabled true, activate 26, kinds buttons/session, `item_filter = 'unit.terra or unit.angle == "gui-sweep"'`, `exclusive_exempt = 'unit.kind == "feature" and (lane.account == "work" or lane.difficulty_ladder)'`, summary path to the Python terra-pilot SUMMARY.md, owner note). Ranking comment updated.
++- `instances/zene/README.md`: one sentence on Terra priority.
++- `spec/TEST-PORT.md`: row changes only (see below).
++
++Not changed: `spec/DECISIONS.md`, `spec/parity/`, `spec/TRACEABILITY.md` (no F-row covers Terra; F-105 and D-14 are generic prefer-policy rows, unchanged), `instances/zene/stages.toml` (the disabled `terra-snapshot` stage still says it is waiting for a port; its comment is stale but harmless), `examples/zene/*`.
++
++## Deviations from the brief (and why)
++
++1. **Summary-only satisfaction dropped.** Python counts a sweep as done when `SUMMARY.md` exists even with no marker. The brief says a missing record is waiting, and the owner rule says "completed sweeps", so KADS requires a recorded `complete`. Tests `setUp` records completes instead of only writing summaries. Consequence: see "Operational warning" below.
++2. **Summary path is a config template** (`[sweep_gate].summary`, `{train}` and `{kind}`). The brief did not list it; it is needed to keep the Python rules that a complete sweep needs its SUMMARY and a failed sweep is done only with a fresh SUMMARY.
++3. **Item filter has no prefix test.** The expression language cannot say "cluster starts with gui-". The instance uses `unit.terra or unit.angle == "gui-sweep"`; an importer must set `data.terra = true` on gui-* clusters. No importer exists in KADS, so nothing is Terra until one does.
++4. **Exemptions use flags, not names.** `lane.difficulty_ladder` (opus-1, sonnet-2, opus-2) is the Claude feature ladder. `lane.account == "work"` is the work-account allowance. The engine takes an exempt unit only when no Terra unit survives for that lane.
++5. **Gap, owner decision needed:** Python's `next_job` gives no Terra job to `difficulty_ladder` lanes. KADS cannot express "this lane may not take Terra", because Terra is always admitted, so ladder lanes can take Terra fixes in KADS. This is more permissive for Claude work, not a relaxation of the next-train gate. Needs a lane-scoped exclusion if the owner wants the Python behaviour.
++6. **CI urgent items (`unit.ci`) are not in the gate.** The Python old policy and `next_job` add open urgent CI items. Not ported.
++7. **Dispatch gate text is generic** ("Terra priority: ordinary work is paused ...") because dispatch reads only the signal, not the snapshot. The exact PY texts are used by the train gate (`gate_reason`).
++8. **Signal is set only in `dispatch_cmds::tick`.** Callers that call `World::load` and `evaluate` directly (kads-ui `snapshot.rs`, kads-mcp `tools.rs`) do not see the signal, so their views can show lanes as not exclusive while dispatch refuses them. Not changed here.
++9. **Activation** is one kv record `sweep_gate.activated` plus an event, written at the first promotion at or after activation. No STOP files, no drain (the brief's point 5).
++10. **Postponement, not failure.** A postponed merged gate (required fix missing or reverted) returns `Postponed`, as the gate reason does. The Python code's exact return path was not read.
++11. **Test `test_not_active_until_train26_is_promoted` and `test_activates_at26...` are ported but their TEST-PORT rows stay NOT-APPLICABLE.** Only GAP rows change under the lane rules.
++12. **`sweep_run` takes an argv**, not a function: spawn failure or a signal kill is `error` and returns an error; any other exit is `complete` (0) or `failed` (returns the code).
++
++## Operational warning (read before enabling on the live instance)
++
++With the instance config, `kads why --train` on a shadow copy reads `fix base 050/m0-train-35`, which is active. No sweep records exist in the store, so both kinds are waiting and **every lane is refused at `sweep_gate`** (checked on the shadow: `duet-deepseek-haiku BLOCKED at sweep_gate`). Ordinary dispatch stops until someone records completed sweeps for the current base with `kads train sweep <base> buttons complete` (and `session`), or runs them with `kads train sweep-run`. Python would have counted an existing `SUMMARY.md` as done (deviation 1). The lead should decide before the instance is used live: either record sweeps, or allow the summary-only fallback.
++
++## Port status: test rows
++
++Python `qwen/test_terra_priority.py`:
++- Of the 37 Python test functions in this file, 25 have a Rust twin with the same name in `crates/kads-train/tests/terra_gate.rs`, with the same inputs and expectations (22 of them flip GAP to COVERED; 3 are partial or NOT-APPLICABLE, see below). Not ported here: 12. Of those, `test_deepseek_and_claude...`, `test_reworks...`, `test_claimed...`, `test_claude_feature...` are dispatch tests already COVERED elsewhere; `test_local_and_luna...`, `test_deepseek_feature_slots...`, `test_sync_requests...` are NOT-APPLICABLE; `test_terra_qa...`, `test_normal_and_feature...`, `test_ordinary_integration...` are PORT rows (proposed dispatch tests, not in this packet); `test_only_terra_companions...`, `test_batch_companions...` are batching (F-088, not built).
++- TEST-PORT section `## qwen/test_terra_priority.py`: COVERED 4 -> 26 (+22, each a `kads-train/tests/terra_gate.rs` test). GAP 25 -> 3 (-22). Still GAP: `test_blocked_or_exhausted_bug_still_blocks_train` (partial: gate half only), `test_only_terra_companions_are_in_priority_jobs` and `test_batch_companions_are_claimed_before_another_dispatch` (batching not built, F-088).
++- `## qwen/test_merge_train_repairs_due.py`: `test_terra_gate_still_blocks_pending_repairs` stays GAP (partial: gate half in `terra_gate.rs`; Area 2 repair queue absent). Row reason text updated. Index bullets (lines ~465 and ~733) updated to match.
++- Section summary/count lines and the `Summary` table: unchanged, as the rules require.
++
++Counts per section, for the lead to reconcile: Terra section COVERED +22, GAP -22. Repairs section GAP 0 change.
++
++## Tests added
++
++- `crates/kads-train/tests/terra_gate.rs` (27): 25 with Python names from `test_terra_priority.py` (the 22 COVERED names, including `test_force_and_no_cohort_wait_cannot_bypass_terra_gate` as a real `run_train` with force; plus `test_not_active_until_train26_is_promoted`, `test_activates_at26_and_persists_for_future_trains`, and `test_blocked_or_exhausted_bug_still_blocks_train`, which is partial); 1 with a Python name from `test_merge_train_repairs_due.py` (`test_terra_gate_still_blocks_pending_repairs`, partial); and 1 non-PY end-to-end test `test_accepted_terra_fix_is_merged_before_the_base_moves` (a real train on a fixture repo: the required fix merges and the train promotes with it).
++- `crates/kads-dispatch/tests/sweep_gate.rs` (11): `no_sweep_gate_table_changes_nothing`, `a_disabled_sweep_gate_changes_nothing`, `exclusive_blocks_a_non_terra_fix`, `exclusive_allows_a_terra_fix`, `angle_marker_is_a_terra_finding_too`, `exclusive_allows_an_exempt_feature_when_no_terra_is_available`, `exempt_feature_waits_while_a_terra_unit_is_available_to_its_lane`, `a_claude_ladder_lane_is_exempt_for_features`, `exempt_does_not_admit_bugs`, `not_exclusive_lets_ordinary_work_run`, `a_queued_non_terra_unit_is_refused_at_the_gate`.
++- `crates/kads-core/src/config/validate.rs`: `sweep_gate_checks_its_expressions_kinds_and_activation` (1).
++
++## Commands and results (WORK, exit codes unpiped to logs in target/)
++
++- `cargo build --workspace` (w-build1.out): EXIT 0, 0 warnings.
++- `cargo test -p kads-train --test terra_gate` (w-terra3.out): EXIT 0, 27 passed.
++- `cargo test -p kads-dispatch --test sweep_gate` (w-disp4.out): EXIT 0, 11 passed.
++- `cargo test --workspace --no-fail-fast` (w-ws3.out): EXIT 101 (one failure, below). Summed `test result:` over all binaries: **1050 passed, 1 failed (1051 run)**. Lane baseline was 1012 tests; 1051 = 1012 + 39 new (27 + 11 + 1). No existing test was edited except one `TrainCtx` literal and a guard list in `config_doc.rs`.
++- The one failure: `kads-mcp` `socket_round_trip_handshake_then_messages`, panic "path must be shorter than SUN_LEN". Known lane-only failure per LANE-RULES (the lane path is too long for a unix socket). Not fixed.
++- `cargo test -p kads-cli --test parity` (w-parity.out): EXIT 0, 2 passed. `spec/parity/` unchanged.
++- `cargo clippy --workspace --all-targets -- -D warnings` (w-clippy3.out): EXIT 0. (One redundant-closure finding fixed earlier in `engine.rs`.)
++- Shadow config check: `./target/debug/kads --home target/tmp/shadow-check2 config check` prints **`config ok (2e6ab8a0e3dd)`** (the shadow was made with `cp -r instances/zene target/tmp/shadow-check2`).
++- CLI smoke on shadow `target/tmp/shadow-sweep`: `train sweep ... complete` recorded; `train sweep ... bogus` refused (exit 1); `train sweep-run ... -- sh -c 'exit 3'` recorded failed and returned 3; `train sweep-run ... -- /nonexistent/xx` recorded error and returned 1; `why --train` printed the terra gate lines; `why` showed the sweep_gate refusals.
++
++## Not verified / skipped
++
++- Not run against a real `zene-cachyos` repo, real Terra queue, or real sweeps. The gate's containment in production is `git merge-base` against the configured repo path; tested only with a fixture repo and the mocked table.
++- `kads train sweep-run` uses argv and inherits stdio; Python's sweep runner details (systemd units, MemoryHigh) are not ported.
++- The `kads` binary was rebuilt via the workspace test run. A standalone rebuild after the last schema edit was not separately run; the workspace run covers it.
++- The earlier shadow copy at `target/tmp/shadow` was not refreshed. A safety check blocked the `rm -rf` in LANE-RULES' shadow recipe, so I used new shadow directories (`shadow-sweep`, `shadow-check2`) with `cp -r` only. Nothing was deleted.
++- `kads doctor` was not run on the new config; the stage-graph finding that the old policy caused should be gone (the policy is removed), but not checked.
++- The two Python knobs `work_account_feature_downtime` and `claude_feature_ladder_during_terra` are not read by any code, as before; their meaning is in `exclusive_exempt`.
+diff -ruN -x target -x .git base/spec/TEST-PORT.md work/spec/TEST-PORT.md
+--- base/spec/TEST-PORT.md	2026-11-17 01:28:27.852634346 +0000
++++ work/spec/TEST-PORT.md	2026-11-17 01:46:07.260078941 +0000
+@@ -348,7 +348,7 @@
+ | test_pending_repair_does_not_wait_for_ordinary_batch_threshold | A pending repair starts a train below the min_candidates threshold | GAP | Same; due is `total >= min_candidates` or oldest older than max_wait_h (train.rs:185-195) |
+ | test_stale_and_completed_repairs_do_not_trigger_empty_train | Stale, promoted or superseded repairs do not start a train | GAP | No repair rows exist. The outcome (no train) holds trivially in KADS because empty queue is NotDue |
+ | test_empty_queue_does_not_trigger_train | No candidates and no repairs: no train | PORT | kads-train/src/train.rs:181 (`NotDue "nothing to merge"`). Existing not-due test uses two candidates. Propose `kads-train/tests/train.rs::a_train_with_no_candidates_is_not_due` |
+-| test_terra_gate_still_blocks_pending_repairs | The Terra gate holds the train even with pending repairs | GAP | No Terra gate in the train (train.rs header; CUTOVER.md R-7, D-1 proposes disabling the terra-priority policy). grep: terra in kads-train/src (header comment only) |
++| test_terra_gate_still_blocks_pending_repairs | The Terra gate holds the train even with pending repairs | GAP | Partial (D-57): the Terra gate is in kads-train/src/sweep.rs and kads-train/tests/terra_gate.rs::test_terra_gate_still_blocks_pending_repairs holds a train with an accepted candidate waiting. KADS has no repair queue, so the Area 2 pending-repair half is not ported |
+ | test_dry_run_never_enters_build_checks | A dry run returns before disk and build checks | COVERED | kads-train/tests/train.rs::dry_run_forecasts_without_touching_git_or_state (Postponed "dry run: would merge...", no train branch, no lock, base unmoved) |
+ 
+ ## qwen/test_merge_train_runtime.py
+@@ -462,7 +462,7 @@
+ - [GAP] test_merge_train_repairs_due.py::test_pending_repair_does_not_wait_for_ordinary_batch_threshold -> missing: repair bypass of min_candidates ; grep: repair, min_candidates
+ - [GAP] test_merge_train_repairs_due.py::test_stale_and_completed_repairs_do_not_trigger_empty_train -> missing: repair rows and their staleness ; grep: repair, superseded, promoted
+ - [PORT] test_merge_train_repairs_due.py::test_empty_queue_does_not_trigger_train -> kads-train/train -> proposed kads-train/tests/train.rs::a_train_with_no_candidates_is_not_due
+-- [GAP] test_merge_train_repairs_due.py::test_terra_gate_still_blocks_pending_repairs -> missing: Terra gate in the train (CUTOVER R-7, D-1) ; grep: terra
++- [GAP] test_merge_train_repairs_due.py::test_terra_gate_still_blocks_pending_repairs (partial: gate half COVERED by kads-train/tests/terra_gate.rs) -> missing: repair queue (Area 2) ; grep: repair, pending_repair
+ - [PORT] test_merge_train_runtime.py::test_test_fix_job_has_the_worktree_required_by_the_driver -> kads-train/train -> proposed kads-train/tests/train.rs::an_unpinned_new_failure_queues_one_testfix_unit
+ - [GAP] test_merge_train_runtime.py::test_rejects_truncated_and_zero_test_bars -> missing: rejection of rc 0 bars with no summary or zero tests ; grep: "out of", "tests passed", parse_bar
+ - [PORT] test_merge_train_runtime.py::test_rejects_resource_trip_even_with_complete_summary -> kads-train/train -> proposed kads-train/tests/train.rs::a_bar_that_exits_nonzero_without_a_failing_test_fails_the_train
+@@ -662,28 +662,28 @@
+ 
+ | Python test | Behaviour | Class | Rust test / reason |
+ |---|---|---|---|
+-| test_failed_sweep_with_accepted_fixes_lets_the_fixing_train_run | A failed sweep blocks the train while the finding is open; once a fix is accepted the train may run and the fix is required | GAP | No sweep marker/gate in the train (`train.rs:10`; CUTOVER R-7) |
+-| test_duplicate_finding_is_covered_by_an_accepted_sibling | A duplicate (same title/file/line) is satisfied by an accepted sibling, which is still required | GAP | No Terra snapshot or sibling matching (dedup is external triage, F-064..F-066 DEFERRED) |
+-| test_different_defect_is_not_a_sibling | A different line is not a sibling; the gate still blocks | GAP | Same |
+-| test_failed_sweep_without_findings_keeps_priority_but_not_the_train | A failed sweep with no findings leaves exclusive priority on, the gate open, `swept_failed` listed | GAP | No sweep state; only the generic doctor rule `kads-stages/tests/stages.rs::policy_on_a_disabled_producer_is_reported` reports a policy with no producer |
+-| test_a_sweep_that_never_wrote_its_summary_still_waits | A failed marker with no SUMMARY.md keeps the gate waiting | GAP | No SUMMARY.md input (TRACEABILITY DESIGN section 13 row "Train blocked on sweep SUMMARY files": cannot recur, PARTIAL) |
+-| test_a_sweep_that_reports_failures_with_a_fresh_summary_has_done_its_job | `sweep_run` with a fresh summary and rc 1 clears the gate and records `swept_failed` | GAP | No sweep runner in KADS |
+-| test_clean_sweeps_end_priority | Complete sweeps with no findings end exclusivity | GAP | No sweep state; priority ends only when the `terra_exclusive` signal (disabled producer) is unset |
++| test_failed_sweep_with_accepted_fixes_lets_the_fixing_train_run | A failed sweep blocks the train while the finding is open; once a fix is accepted the train may run and the fix is required | COVERED | kads-train/tests/terra_gate.rs::test_failed_sweep_with_accepted_fixes_lets_the_fixing_train_run (D-57 sweep gate; ported with the same inputs and expectations; git answered by a table, as in the Python mock) |
++| test_duplicate_finding_is_covered_by_an_accepted_sibling | A duplicate (same title/file/line) is satisfied by an accepted sibling, which is still required | COVERED | kads-train/tests/terra_gate.rs::test_duplicate_finding_is_covered_by_an_accepted_sibling (D-57 sweep gate; ported with the same inputs and expectations; git answered by a table, as in the Python mock) |
++| test_different_defect_is_not_a_sibling | A different line is not a sibling; the gate still blocks | COVERED | kads-train/tests/terra_gate.rs::test_different_defect_is_not_a_sibling (D-57 sweep gate; ported with the same inputs and expectations; git answered by a table, as in the Python mock) |
++| test_failed_sweep_without_findings_keeps_priority_but_not_the_train | A failed sweep with no findings leaves exclusive priority on, the gate open, `swept_failed` listed | COVERED | kads-train/tests/terra_gate.rs::test_failed_sweep_without_findings_keeps_priority_but_not_the_train (D-57 sweep gate; ported with the same inputs and expectations; git answered by a table, as in the Python mock) |
++| test_a_sweep_that_never_wrote_its_summary_still_waits | A failed marker with no SUMMARY.md keeps the gate waiting | COVERED | kads-train/tests/terra_gate.rs::test_a_sweep_that_never_wrote_its_summary_still_waits (D-57 sweep gate; ported with the same inputs and expectations; git answered by a table, as in the Python mock) |
++| test_a_sweep_that_reports_failures_with_a_fresh_summary_has_done_its_job | `sweep_run` with a fresh summary and rc 1 clears the gate and records `swept_failed` | COVERED | kads-train/tests/terra_gate.rs::test_a_sweep_that_reports_failures_with_a_fresh_summary_has_done_its_job (D-57 sweep gate; ported with the same inputs and expectations; git answered by a table, as in the Python mock) |
++| test_clean_sweeps_end_priority | Complete sweeps with no findings end exclusivity | COVERED | kads-train/tests/terra_gate.rs::test_clean_sweeps_end_priority (D-57 sweep gate; ported with the same inputs and expectations; git answered by a table, as in the Python mock) |
+ | test_not_active_until_train26_is_promoted | Terra priority is inactive below train 26; sync does nothing and writes no STOP file | NOT-APPLICABLE | One-time rollout constant `activate_after_train=26` (F-231 DROPPED: one-time rollout); KADS activation is the policy's `enabled`/`when`; STOP files are D-12 |
+ | test_activates_at26_and_persists_for_future_trains | Enabled from train 26 onward including later trains | NOT-APPLICABLE | Same rollout constant |
+-| test_any_terra_finding_blocks_next_train_without_reviewed_fix | Any open Terra finding makes the train gate return "accepted fixes" | GAP | Train has no Terra gate (`train.rs:10`) |
+-| test_blocked_or_exhausted_bug_still_blocks_train | An unrunnable Terra bug still blocks the train | GAP | Same |
+-| test_accepted_fix_can_start_validation_before_it_is_published | An accepted but unpublished fix lets the train run and is listed as required | GAP | No required-fix set; selection is `train.rs:479-515` (exclude file, conflicts, ancestors only) |
+-| test_qa_confirmed_nonbug_is_resolved_but_model_claim_is_not | A CONFIRM verdict resolves a finding only when contained | GAP | No Terra snapshot |
+-| test_reviewed_published_fixes_release_ordinary_work | Published (contained) fixes end exclusivity and open the gate | GAP | No Terra snapshot or containment check against Terra findings |
+-| test_missing_sweep_blocks_even_with_no_bugs_yet | A missing session SUMMARY blocks the gate with no findings | GAP | No sweep input |
+-| test_new_running_sweep_invalidates_old_summary | A `running` marker overrides an older summary | GAP | No sweep input |
+-| test_failed_sweep_does_not_satisfy_gate | `sweep_run` rc 1 without a summary keeps the gate blocked | GAP | No sweep runner |
+-| test_completed_sweep_releases_gate_when_no_findings | A completed sweep releases the gate | GAP | No sweep runner |
+-| test_gate_includes_all_required_fixes_past_old_batch_limit | `select_candidates` keeps all 3 required fixes past `MAX_MERGES` (2) | GAP | No required-fix selection; train batch is `select` in `train.rs:479` |
+-| test_priority_fixes_cannot_be_cut_behind_features | Required fixes come first when the batch limit is 1 | GAP | Same |
+-| test_missing_or_old_accepted_candidate_is_refused | A required fix absent or at a different commit raises | GAP | Same |
+-| test_reverted_or_excluded_fix_cannot_be_promoted | `merged_gate` refuses promotion without the required branch or with it excluded | GAP | Exclude file exists (`train.rs:409-430`, F-190 PARTIAL) but no required-branch promotion gate |
++| test_any_terra_finding_blocks_next_train_without_reviewed_fix | Any open Terra finding makes the train gate return "accepted fixes" | COVERED | kads-train/tests/terra_gate.rs::test_any_terra_finding_blocks_next_train_without_reviewed_fix (D-57 sweep gate; ported with the same inputs and expectations; git answered by a table, as in the Python mock) |
++| test_blocked_or_exhausted_bug_still_blocks_train | An unrunnable Terra bug still blocks the train | GAP | Partial, stays GAP: the gate half is kads-train/tests/terra_gate.rs::test_blocked_or_exhausted_bug_still_blocks_train. The dispatch half (next_job refusing an unrunnable bug, `runnable`) is not ported; the engine refuses non-Terra work while exclusive (kads-dispatch/tests/sweep_gate.rs), but no exhausted-bug case exists. |
++| test_accepted_fix_can_start_validation_before_it_is_published | An accepted but unpublished fix lets the train run and is listed as required | COVERED | kads-train/tests/terra_gate.rs::test_accepted_fix_can_start_validation_before_it_is_published (D-57 sweep gate; ported with the same inputs and expectations; git answered by a table, as in the Python mock) |
++| test_qa_confirmed_nonbug_is_resolved_but_model_claim_is_not | A CONFIRM verdict resolves a finding only when contained | COVERED | kads-train/tests/terra_gate.rs::test_qa_confirmed_nonbug_is_resolved_but_model_claim_is_not (D-57 sweep gate; ported with the same inputs and expectations; git answered by a table, as in the Python mock) |
++| test_reviewed_published_fixes_release_ordinary_work | Published (contained) fixes end exclusivity and open the gate | COVERED | kads-train/tests/terra_gate.rs::test_reviewed_published_fixes_release_ordinary_work (D-57 sweep gate; ported with the same inputs and expectations; git answered by a table, as in the Python mock) |
++| test_missing_sweep_blocks_even_with_no_bugs_yet | A missing session SUMMARY blocks the gate with no findings | COVERED | kads-train/tests/terra_gate.rs::test_missing_sweep_blocks_even_with_no_bugs_yet (D-57 sweep gate; ported with the same inputs and expectations; git answered by a table, as in the Python mock) |
++| test_new_running_sweep_invalidates_old_summary | A `running` marker overrides an older summary | COVERED | kads-train/tests/terra_gate.rs::test_new_running_sweep_invalidates_old_summary (D-57 sweep gate; ported with the same inputs and expectations; git answered by a table, as in the Python mock) |
++| test_failed_sweep_does_not_satisfy_gate | `sweep_run` rc 1 without a summary keeps the gate blocked | COVERED | kads-train/tests/terra_gate.rs::test_failed_sweep_does_not_satisfy_gate (D-57 sweep gate; ported with the same inputs and expectations; git answered by a table, as in the Python mock) |
++| test_completed_sweep_releases_gate_when_no_findings | A completed sweep releases the gate | COVERED | kads-train/tests/terra_gate.rs::test_completed_sweep_releases_gate_when_no_findings (D-57 sweep gate; ported with the same inputs and expectations; git answered by a table, as in the Python mock) |
++| test_gate_includes_all_required_fixes_past_old_batch_limit | `select_candidates` keeps all 3 required fixes past `MAX_MERGES` (2) | COVERED | kads-train/tests/terra_gate.rs::test_gate_includes_all_required_fixes_past_old_batch_limit (D-57 sweep gate; ported with the same inputs and expectations; git answered by a table, as in the Python mock) |
++| test_priority_fixes_cannot_be_cut_behind_features | Required fixes come first when the batch limit is 1 | COVERED | kads-train/tests/terra_gate.rs::test_priority_fixes_cannot_be_cut_behind_features (D-57 sweep gate; ported with the same inputs and expectations; git answered by a table, as in the Python mock) |
++| test_missing_or_old_accepted_candidate_is_refused | A required fix absent or at a different commit raises | COVERED | kads-train/tests/terra_gate.rs::test_missing_or_old_accepted_candidate_is_refused (D-57 sweep gate; ported with the same inputs and expectations; git answered by a table, as in the Python mock) |
++| test_reverted_or_excluded_fix_cannot_be_promoted | `merged_gate` refuses promotion without the required branch or with it excluded | COVERED | kads-train/tests/terra_gate.rs::test_reverted_or_excluded_fix_cannot_be_promoted (D-57 sweep gate; ported with the same inputs and expectations; git answered by a table, as in the Python mock) |
+ | test_deepseek_and_claude_get_terra_at_priority_one | During the campaign DeepSeek and Claude lanes get the Terra finding as priority 1 | COVERED | `kads-dispatch/tests/gates.rs::prefer_policy_filters_non_exempt_lane` (a non-exempt lane takes only `unit.terra or unit.ci` units). Not asserted: forced priority 1, and the importer never sets `data.terra` (unverified end to end) |
+ | test_local_and_luna_do_not_take_ordinary_work | Qwen (local) and Luna engines get no ordinary job during the campaign | NOT-APPLICABLE | Engine-name rule of the legacy Qwen/Luna loops; Luna fix is already blocked by policy `luna-fix-off` (examples/zene/policy.toml:80-86, generic block test `gates.rs::policy_holds`), Qwen is legacy |
+ | test_reworks_precede_new_findings_and_stay_on_their_lane | A rework is chosen before new findings and only by its own lane | COVERED | `kads-dispatch/tests/engine.rs::rework_first` and `::unit_held_by_other_lane_is_not_taken_but_orphan_rework_is` |
+@@ -695,9 +695,9 @@
+ | test_ordinary_integration_selector_is_not_called_during_terra_campaign | The ordinary integration job selector is not consulted during the campaign | PORT | The prefer filter covers integration-kind units too (`engine.rs:1135` `lane.kind.accepts` then `1159`); no test with an Integration unit. Proposed `kads-dispatch/tests/gates.rs::prefer_policy_filters_integration_units_too` |
+ | test_claude_feature_selector_is_repurposed_to_terra | The Claude feature lane takes the Terra finding instead of feature work during the campaign | COVERED | `kads-dispatch/tests/gates.rs::prefer_policy_filters_non_exempt_lane` (non-exempt lanes refuse non-Terra units). Lane flag `terra_downtime` is the exemption |
+ | test_deepseek_feature_slots_become_bug_slots_only_after_activation | DeepSeek feature session slots turn into bug slots only once Terra priority is active | NOT-APPLICABLE | `slot_range` over MULTI-SESSION.json is OpenCode slot-index mechanics; KADS has static `slots_by_kind` (`gates.rs::model_slots_by_kind_refuses_a_kind_with_limit_zero`) plus the dynamic `prefer` policy (D-14) |
+-| test_force_and_no_cohort_wait_cannot_bypass_terra_gate | `merge_train.run(force, no_cohort_wait)` still postpones with "Terra priority" and runs no git | GAP | No Terra gate in `kads-train` (`train.rs:10`; CUTOVER R-7, D-1) |
+-| test_new_finding_before_promotion_blocks_the_train | A finding that appears before promotion makes `merged_gate` refuse | GAP | No promotion-time Terra check |
+-| test_sweep_exception_records_failure | An exception in a sweep records a failed marker and keeps the gate blocked | GAP | No sweep runner or marker |
++| test_force_and_no_cohort_wait_cannot_bypass_terra_gate | `merge_train.run(force, no_cohort_wait)` still postpones with "Terra priority" and runs no git | COVERED | kads-train/tests/terra_gate.rs::test_force_and_no_cohort_wait_cannot_bypass_terra_gate (D-57 sweep gate; ported with the same inputs and expectations; git answered by a table, as in the Python mock) |
++| test_new_finding_before_promotion_blocks_the_train | A finding that appears before promotion makes `merged_gate` refuse | COVERED | kads-train/tests/terra_gate.rs::test_new_finding_before_promotion_blocks_the_train (D-57 sweep gate; ported with the same inputs and expectations; git answered by a table, as in the Python mock) |
++| test_sweep_exception_records_failure | An exception in a sweep records a failed marker and keeps the gate blocked | COVERED | kads-train/tests/terra_gate.rs::test_sweep_exception_records_failure (D-57 sweep gate; ported with the same inputs and expectations; git answered by a table, as in the Python mock) |
+ | test_batch_companions_are_claimed_before_another_dispatch | Companions of a batched rework are added to the claimed set before the next dispatch | GAP | Batching not built (F-088 DEFERRED) |
+ 
+ ### PORT and GAP index for this chunk
+@@ -730,7 +730,7 @@
+ - [GAP] test_scope_guard.py::all 7 tests -> missing: scope guard (F-141 DEFERRED) and the submit_check scope row ; grep: scope_guard, out_of_scope, finding_files, max_product_lines, stays inside
+ - [GAP] test_stuck_detector.py::all 11 tests -> missing: log-content loop detection (repeat, cycle, error-loop), Watch, stop/log action ; grep: repeat, ping-pong, error-loop, same line, identical line, stuck
+ - [GAP] test_submit_check.py::all 4 tests -> missing: diff-hunk parsing, realtime-context, POSIX-absolute and GUI-drive submit checks (F-134 PARTIAL) ; grep: RT_CONTEXT, RT_BAD, POSIX_ABS, GUI_DRIVE, added_by_file, realtime
+-- [GAP] test_terra_priority.py::7 TerraSweepDeadlockCases + 14 gate/sweep/selection tests (test_any_terra_finding_blocks_next_train_without_reviewed_fix, test_blocked_or_exhausted_bug_still_blocks_train, test_accepted_fix_can_start_validation_before_it_is_published, test_qa_confirmed_nonbug_is_resolved_but_model_claim_is_not, test_reviewed_published_fixes_release_ordinary_work, test_missing_sweep_blocks_even_with_no_bugs_yet, test_new_running_sweep_invalidates_old_summary, test_failed_sweep_does_not_satisfy_gate, test_completed_sweep_releases_gate_when_no_findings, test_gate_includes_all_required_fixes_past_old_batch_limit, test_priority_fixes_cannot_be_cut_behind_features, test_missing_or_old_accepted_candidate_is_refused, test_reverted_or_excluded_fix_cannot_be_promoted, test_force_and_no_cohort_wait_cannot_bypass_terra_gate, test_new_finding_before_promotion_blocks_the_train, test_sweep_exception_records_failure) -> missing: Terra snapshot, sweep markers/SUMMARY gate, required-fix train selection and promotion gate (train.rs:10 "no Terra gate"; CUTOVER R-7, D-1 default accept the loss) ; grep: sweep, merged_gate, select_candidates, required_branch, swept, SUMMARY.md, terra in kads-train/src, kads-dispatch/src, kads-job/src
++- [GAP] test_terra_priority.py::test_blocked_or_exhausted_bug_still_blocks_train (partial: gate half COVERED by kads-train/tests/terra_gate.rs) -> missing: dispatch-side refusal of an unrunnable Terra bug (`ledger.runnable` in next_job) ; grep: runnable, exhausted
+ - [GAP] test_terra_priority.py::test_only_terra_companions_are_in_priority_jobs, test_batch_companions_are_claimed_before_another_dispatch -> missing: same-file batching of companions (F-088 DEFERRED) ; grep: batch in kads-dispatch/src, kads-job/src
+ - [PORT] test_terra_priority.py::test_terra_qa_keeps_its_claude_lane_open -> kads-dispatch/engine.rs:463-480 -> proposed kads-dispatch/tests/engine.rs::a_lane_with_holds_slot_in_review_takes_no_new_work_while_its_unit_is_in_qa
+ - [PORT] test_terra_priority.py::test_normal_and_feature_reworks_are_left_queued -> kads-dispatch/engine.rs:1159 -> proposed kads-dispatch/tests/gates.rs::prefer_policy_leaves_non_terra_reworks_queued

@@ -1,0 +1,20 @@
+# LEGACY PROMPT patrol.classify-contracts (verbatim copy)
+# source: classify.py:22-33
+# builder: module constant classify.CONTRACTS; sent as state['contracts'] by classify.py:279, difficulty.py:119, difficulty_v2.py:46, difficulty_review_recheck.py:42, triage_new.py:784, triage_new.py:812
+# dynamic inputs (python names, as they appear as {placeholders} in the body): none (static text; sha256 is pinned in metadata.json 'contracts_sha256' at classify.py:213)
+# output goes to: not parsed; it is the 'contracts' field of the Clef state in every realness/difficulty call
+# receiver: local Clef (clef-flash via Ollama, custom endpoint http://127.0.0.1:11434/v1/systemone); request body {model, state, questions}
+# composition: static module constant, one Python string literal with implicit concatenation; the body below is the source lines including the CONTRACTS = and closing quotes
+# ---- verbatim body follows ----
+CONTRACTS = """Zene verified intended contracts: saves append a provenance journal;
+undo coalesces commands and reports undone_commands; mastering.run/render ACK then
+complete asynchronously; boolean parameters reject fractional values invalid_args;
+first save to a new path is irreversible; empty-active tempo maps persist; effect
+IDs renumber after unload/undo; malformed wire lines reply with id -1. CMake requires
+C++20 in both src/ and plugins/ at all five sweep revisions and the current tip;
+C++17 compatibility was never required. Mixer channel
+count is an unbounded vector. ALSA and JACK capture exist; PortAudio/SDL capture do
+not. Offline stem separation is intentional. A missing local code excerpt cannot
+prove a false positive or an already-fixed bug. Do not assume a race is reachable
+without checking callers/thread ownership. Do not assume a raw pointer is unsafe
+without checking its owner's lifetime. This is triage, not runtime verification."""

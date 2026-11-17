@@ -1,0 +1,9 @@
+# LEGACY PROMPT misc.priority-recovery-plan (verbatim copy)
+# source: priority_recovery.py:104 (one string appended to job['notes'])
+# builder: recover(dry=False) in priority_recovery.py:54, called from autopilot.py:208
+# dynamic inputs (python names, as they appear as {placeholders} in the body): none
+# output goes to: the implementer's normal report and verdict
+# receiver: the single priority-recovery integration session (one attempt only)
+# composition: appended to the integration job notes (integration-jobs-note) with job['notes'] += ...
+# ---- verbatim body follows ----
+            job['notes'] += '\nRECOVERY PLAN: Preserve BOTH accepted contracts. Reconcile interval geometry, subpixel visibility, clipped/offscreen handles, drag hit-testing, toolbar/menu behavior and undo. Retain all existing behavioral assertions from the cumulative target and accepted source; do not replace either side wholesale. Reproduce disagreements first on rebuilt affected tests, integrate or minimally remake only the proven defect, then rerun targeted tests, negative control and all required gates. Independent QA is mandatory. One recovery attempt only; do not invent a new issue or reset budgets.\n'

@@ -1,0 +1,51 @@
+{
+  "Q050-035": {
+    "tier": "muse",
+    "round_base": 4,
+    "notes": "This unit was attempted by another model (opencode-go/deepseek-v4.1-flash) for 4 round(s) and did not pass review. Its commits are already on this branch; keep what is right, fix what the review asks.\nLast review verdict: REWORK\nThe documentation, default configuration, command registration, and tested one-step undo behavior check out. Rework is needed because the newly shared GUI path sends native Windows paths to a validator that rejects every path not beginning with `/`, preventing stem separation from starting on Windows.\n\nWhat to do:\nUpdate stemRequireAbsolutePath to accept platform-native absolute paths while continuing to reject relative paths. Add coverage for Windows drive and UNC paths, including the GUI-to-stem.job_start route, then rebuild and rerun the focused tests and gates.\nFull review: /home/kruzzzzy/.local/share/zene-bunny-fix/qwen/qa/reviews/Q050-035.r4.code.md",
+    "history": [
+      {
+        "from": "free",
+        "to": "muse",
+        "at": "2026-10-16T09:09",
+        "outcome": "parked-rework",
+        "model": "opencode-go/deepseek-v4.1-flash"
+      }
+    ]
+  },
+  "Q050-014": {
+    "tier": "muse",
+    "round_base": 2,
+    "notes": "This unit was attempted by another model (opencode/mimo-v2.6-flash-free) for 2 round(s) and did not pass review. Its commits are already on this branch; keep what is right, fix what the review asks.\nLast review verdict: REWORK\nThe documentation and Linux gate pass, and reversing the README changes makes the gate fail as intended. The self-test unconditionally creates symlinks in its temporary mirror, which can fail on the Windows ARM CTest job when symlink privileges or Developer Mode are unavailable.\n\nWhat to do:\nIn tests/plugin-formats-docs-gate.py, replace the unconditional os.symlink in mirror_inputs with file copies (for example shutil.copy2), or provide a privilege-free copy fallback. Rerun the direct self-test and both PluginFormatsDocsGate CTests, and confirm the self-test passes on the Windows ARM and MSVC runners.\nFull review: /home/kruzzzzy/.local/share/zene-bunny-fix/qwen/qa/reviews/Q050-014.r2.code.md",
+    "history": [
+      {
+        "from": "free",
+        "to": "muse",
+        "at": "2026-10-16T09:35",
+        "outcome": "parked-rework",
+        "model": "opencode/mimo-v2.6-flash-free"
+      }
+    ]
+  },
+  "Q050-022": {
+    "tier": "sonnet",
+    "round_base": 6,
+    "notes": "This unit was attempted by another model (opencode-go/deepseek-v4.1-flash) for 6 round(s) and did not pass review. Its commits are already on this branch; keep what is right, fix what the review asks.\nLast review verdict: REWORK\nThe implementation and focused tests pass, the GUI and agent paths use the same registered TrueInverse command, and the requested gates add no new complexity or file-length violations. Rework is needed because the bundled user manual omits the new workflow, legacy projects without autolanes are not exercised by a test, and the fold GUI control itself is wired but not clicked by the GUI test.\n\nWhat to do:\nDocument child automation lanes and their fold/unfold behavior in data/manual/index.html. Add a regression test loading a legacy owner without autolanes and verify its lane is visible. Add a GUI test that triggers folding through the button or context menu and verifies state plus one-step undo/redo.\nFull review: /home/kruzzzzy/.local/share/zene-bunny-fix/qwen/qa/reviews/Q050-022.r6.feature.md",
+    "history": [
+      {
+        "from": "free",
+        "to": "muse",
+        "at": "2026-10-16T10:36",
+        "outcome": "parked-rework",
+        "model": "opencode-go/deepseek-v4.1-flash"
+      },
+      {
+        "from": "muse",
+        "to": "sonnet",
+        "at": "2026-10-16T14:55",
+        "outcome": "parked-rework",
+        "model": "opencode-go/deepseek-v4.1-flash"
+      }
+    ]
+  }
+}

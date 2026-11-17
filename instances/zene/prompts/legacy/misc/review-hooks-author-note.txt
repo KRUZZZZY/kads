@@ -1,0 +1,25 @@
+# LEGACY PROMPT misc.review-hooks-author-note (verbatim copy)
+# source: review_hooks.py:44-60 (return f""" ... """ in author_note(), the return line is the first line of the range)
+# builder: author_note(wt, base, folder, unit) in review_hooks.py:41, called at qwenfix.py:1694
+# dynamic inputs (python names, as they appear as {placeholders} in the body): folder, command (shlex-joined 'python3 <ROOT>/workflow_capture.py init <folder> --repo <wt> --base <base> --label <unit>'), ROOT
+# output goes to: advisory evidence bundle on disk (workflow_capture), not parsed for a verdict
+# receiver: the implementer session (fix brief) of a bug or feature unit
+# composition: returned string is inserted into the fix brief as evidence_note (qwenfix.py:1694); the file shows ROOT / 'workflow_capture.py' as the expression it is in the source
+# ---- verbatim body follows ----
+    return f"""
+## Reachable workflow proof and prevention
+Read the program's plans/REVIEW-EVIDENCE.md. For the affected behaviour, map user intent to
+the real widget/command, state transition and observable assertion. Reuse the existing Qt
+or control harness. A handler call does not prove GUI wiring; a screenshot does not prove
+audio correctness, undo or realtime safety. Use artifacts appropriate to the claim.
+After your final source changes are committed, you can capture a reusable evidence bundle
+outside git at {folder}. Start with `{command}` (add --build and --binary for the actual
+build inputs), then use `python3 {ROOT / 'workflow_capture.py'} --help` and its record/run
+commands. Preserve raw logs, unpiped exit codes and limitations; use a fresh bundle if
+source/build inputs change. Keep the existing red/green proof and independent QA.
+For a confirmed correction, inspect sibling paths and record the narrow prevention:
+existing/new API, regression or static check with controls, or a concrete follow-up.
+Do not invent a global ban or expand the fix to implement unrelated prevention work.
+The bundle is advisory: absent historical evidence or report wording alone is not a new
+pre-submit failure or rework category. Integrity of a file is not semantic proof.
+"""

@@ -1,0 +1,2 @@
+# pairings.toml: old-style duet pairings and model profiles. None in this example: the duet is
+# an agent with a partner subagent (agents.toml), which is the form new work uses.

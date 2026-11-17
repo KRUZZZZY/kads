@@ -1,0 +1,12 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Supervisor report",
+  "description": "What the supervisor saw and did. Its outcome completes the unit.",
+  "type": "object",
+  "required": ["outcome", "summary"],
+  "additionalProperties": false,
+  "properties": {
+    "outcome": {"enum": ["done"]},
+    "summary": {"type": "string", "description": "What the train looked like and what was done about it."}
+  }
+}

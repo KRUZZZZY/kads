@@ -1,0 +1,17 @@
+# LEGACY PROMPT train.test-fix-job (verbatim copy)
+# source: merge_train.py:598-606
+# builder: text = (...) inside test_job(t, kind, why, evidence, train) in merge_train.py:592, called from merge_train.py:640, 883 and 886
+# dynamic inputs (python names, as they appear as {placeholders} in the body): t (test name), kind, train, why, src (test source path, optional), evidence
+# output goes to: written to rework/<test-slug>.json as item['text'] and notes ('TEST FIX JOB: ' + text); the fix pipeline (qwenfix.py) builds the actual fixer brief around it; verdict BLOCKED is read by the fix pipeline, not here
+# receiver: the fix loop's fixer for a kind=test-fix item (lane core, angle tests, clef_tier new:needs_context)
+# composition: adjacent string literals in parentheses, joined; the f-string parts are 598-600, the rest are plain literals; {src}-dependent fragment is a conditional expression on line 599; the item wrapper (title 'Broken test {t} ({kind}) on {train}', file, lane) is data, not prompt text
+# ---- verbatim body follows ----
+    text = (f"BROKEN TEST {t} ({kind}) on merge train {train}: {why}.\n"
+            f"Test: ctest -R '^{t}$' from build/tests" + (f"; source {src}" if src else "") + ".\n"
+            f"Failure output:\n{evidence}\n\n"
+            "Find out whether the PRODUCT or the TEST is wrong and fix the cause. A product bug is fixed in the product "
+            "(the test then proves it). A test bug (a race, a timing assumption, a stale expectation, a fixture "
+            "problem) is fixed in the test - deterministically: latches, injected clocks or seams, never sleeps or "
+            "retries. Never weaken, skip, delete or loosen an assertion, never raise a tolerance or a timeout to make "
+            "it pass, never add it to a skip list. If it only fails because of this machine's environment (a missing "
+            "device, network, package), report BLOCKED with the evidence instead of changing anything.")

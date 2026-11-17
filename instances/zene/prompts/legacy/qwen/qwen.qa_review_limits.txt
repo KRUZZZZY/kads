@@ -1,0 +1,14 @@
+# LEGACY PROMPT qwen.qa_review_limits (verbatim copy)
+# source: qwen/qwenfix.py:2382-2387
+# builder: REVIEW_LIMITS (module constant) qwen/qwenfix.py:2382-2387
+# dynamic inputs (python names, as they appear as {placeholders} in the body): none
+# output goes to: constrains the reviewer's verdict; parsed with the rest of the review
+# receiver: Luna reviewer (codex exec -m gpt-6-luna via light_cmd) or Haiku 5.5 second reviewer (haiku-exec), qwen/qwenfix.py:2907-2914; the same text for both
+# composition: string constant interpolated as {REVIEW_LIMITS} in qwen.qa_brief and qwen.qa_feature_brief (immediately followed by the qwen.qa_commit_rule text or by 'For a claim: ...')
+# ---- verbatim body follows ----
+REVIEW_LIMITS = """NEVER BLOCKING: (a) problems only in the report - a stale log path, an abbreviated or placeholder command, format
+or wording - never block a fix whose code and tests you verified: correct the report yourself if small fixes are allowed
+below, otherwise list them under ACCEPT-NOTE. (b) This machine is Linux only: never require a run on macOS, Windows or a
+Qt 5 build. Check portability by reading the code - a compile error you can point to (file:line, API) still blocks;
+hosted CI runs the other platforms.
+"""

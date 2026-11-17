@@ -1,0 +1,16 @@
+# LEGACY PROMPT qwen.qa_blocking_text (verbatim copy)
+# source: qwen/qwenfix.py:2452-2459
+# builder: blocking_text(qa) qwen/qwenfix.py:2452-2459
+# dynamic inputs (python names, as they appear as {placeholders} in the body): qa['blocking'] (category, what, evidence), qa['notes'], qa['dropped_reasons']
+# output goes to: embedded in qwen.qa_rework_notes / qwen.qa_escalate_notes
+# receiver: the builder (fixer)
+# composition: returns bullet lines for the blocking entries plus an optional 'Non-blocking notes' block
+# ---- verbatim body follows ----
+def blocking_text(qa):
+    out = "".join(f"- [{b['category']}] {b['what']} (evidence: {b['evidence']})\n" for b in qa.get("blocking") or [])
+    notes = [str(n) for n in (qa.get("notes") or []) if str(n).strip()] + [
+        f"[{b['category'] or 'uncategorised'}] {b['what']}" for b in qa.get("dropped_reasons") or [] if b.get("what")]
+    if notes:
+        out += "\nNon-blocking notes (not why it was sent back; act on them only if it is free):\n" + "".join(f"- {n}\n" for n in notes)
+    return out
+

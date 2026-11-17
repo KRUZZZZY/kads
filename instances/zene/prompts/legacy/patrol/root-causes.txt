@@ -1,0 +1,14 @@
+# LEGACY PROMPT patrol.root-causes (verbatim copy)
+# source: patrol/root_cause_eval.py:32-37 (CTX, Q_SAME) - the PRODUCTION judge text; root_causes.py has no prompt text of its own and imports root_cause_eval as E (patrol/root_causes.py:222)
+# builder: root_cause_eval.m_noul(a, b, extra=None) (patrol/root_cause_eval.py:53-55) posts state {context: CTX, bug_a, bug_b, **extra} with question {same:{type:'noul', instructions:Q_SAME}}; called twice per pair from root_causes.confirm() at patrol/root_causes.py:251-252: plain (no extra) and coded (extra={code_a: E.code_around(A), code_b: E.code_around(B)}, 2500 chars of source around each bug's line via classify.source_context)
+# dynamic inputs (python names, as they appear as {placeholders} in the body): none in the text; state keys bug_a=bug_text(A) (title. text, BUG n: prefixes removed, [:1500], root_causes.py:74-75), bug_b likewise, optional code_a/code_b
+# output goes to: Clef question type 'noul' named 'same': answers['same']['noul'] = P(share one root cause) 0..1; score = mean(plain, coded); pairs >= JUDGE_THRESHOLD 0.25 are joined into qwen/ROOT-CAUSE-GROUPS.json
+# receiver: local Clef (clef-flash, /v1/systemone)
+# composition: CTX is state['context'], Q_SAME is the question instructions
+# ---- verbatim body follows ----
+CTX = ("Context: Zene Studio, a large C++20/Qt digital audio workstation (an LMMS fork with realtime audio threads, "
+       "plug-in hosting, undo journal, project files and an agent control API). Two independent bug reports follow.")
+Q_SAME = ("Do bug_a and bug_b share ONE underlying root cause, so that a single code change - in one shared function, "
+          "helper, data structure, or one piece of duplicated logic - would fix both? Being in the same file, the same "
+          "subsystem, or the same general category (e.g. both are races, both are overflows) is NOT enough: answer yes "
+          "only if fixing one cause fixes both.")

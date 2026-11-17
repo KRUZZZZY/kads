@@ -1,0 +1,9 @@
+# LEGACY PROMPT qwen.fix_brief_task_packet (verbatim copy)
+# source: qwenfix.py:1432-1432
+# builder: fix_brief() task-packet scoping override (qwenfix.py:1431-1432)
+# dynamic inputs (python names, as they appear as {placeholders} in the body): json.dumps(feature_ladder.read(item[task_packet]), indent=1)
+# output goes to: the model reads it; no parser
+# receiver: fix-loop builder session (Qwen via mcode, OpenCode free models, Claude lane via haiku-exec, or Luna), one fresh session per fix round (bug units with a prepared packet)
+# composition: string concatenation '\n## Verified task packet (...)\n' + json; replaces {scoping}
+# ---- verbatim body follows ----
+        scoping = "\n## Verified task packet (problem and constraints; choose your own fix)\n" + json.dumps(feature_ladder.read(item["task_packet"]), indent=1)

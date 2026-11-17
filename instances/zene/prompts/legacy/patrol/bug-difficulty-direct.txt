@@ -1,0 +1,30 @@
+# LEGACY PROMPT patrol.bug-difficulty-direct (verbatim copy)
+# source: bug_difficulty_direct.py:31-43,46-48,51-54 and bug_urgency_sort.py:49-50 (CTX, appended last)
+# builder: QUESTIONS (bug_difficulty_direct.py:31-41), text(item) (:46-48) and features(item) (:51-54); posted via clef_client.post at bug_difficulty_direct.py:53. CTX is imported from bug_urgency_sort.py:49-50 (appended below, lines 49-50 of that file)
+# dynamic inputs (python names, as they appear as {placeholders} in the body): item['title'], item['file'], item['text'] (collapsed to one line, 'BUG <n>:' prefix removed, whole bug string cut to TEXT_CHARS=900); CTX
+# output goes to: score(f) at bug_difficulty_direct.py:57-59: mean of the five answers[n]['noul'] with n_simple inverted (1 - p); 0 = easy, 1 = hard; ranked into a percentile per root-cause group (max of members) and written to qwen/BUG-RANK-DIRECT.json. Clef answers JSON {answers:{<key>:{noul:<probability 0..1>}}}; score questions answer {score:<index 0..4 into criteria>}; the client raises if the answer keys differ from the question keys
+# receiver: local Clef (clef-flash via Ollama, custom endpoint http://127.0.0.1:11434/v1/systemone); request body {model, state, questions}
+# composition: state {context: CTX, bug: text(item)}; questions n_hard, n_simple, n_conc, n_multi, n_test, each wrapped as {type: noul, instructions: <text>}; the body below is the QUESTIONS dict, INVERTED, TEXT_CHARS, text() and features(), then CTX
+# ---- verbatim body follows ----
+QUESTIONS = {
+    "n_hard": "Is this bug HARD to fix correctly: it needs deep reasoning, realtime/concurrency or audio-DSP correctness, "
+              "changes across several subsystems, or subtle edge cases, so a weaker coding agent would likely fail? Judge "
+              "the difficulty of a correct fix with a regression test, not importance.",
+    "n_simple": "Is the correct fix a small local change (a guard, a missing check, a one-line type or constant) in one "
+                "function that a weak coding agent can make and test easily?",
+    "n_conc": "Does fixing this bug require reasoning about threads, locks, lifetimes, ownership or realtime constraints?",
+    "n_multi": "Would a correct fix touch several files or subsystems, or need a design decision about behaviour?",
+    "n_test": "Is it difficult to write a deterministic automated regression test for this bug (needs audio devices, GUI, "
+              "timing, plug-ins or a race)?",
+}
+INVERTED = {"n_simple"}
+TEXT_CHARS = 900
+def text(item):
+    body = re.sub(r"\s+", " ", re.sub(r"^BUG \d+:\s*", "", str(item.get("text") or "")))
+    return f"{item.get('title', '')}. File: {item.get('file', '?')}. {body}"[:TEXT_CHARS]
+def features(item, post_fn=None):
+    qs = {n: {"type": "noul", "instructions": q} for n, q in QUESTIONS.items()}
+    ans = C.post({"context": CTX, "bug": text(item)}, qs, post_fn=post_fn)
+    return {n: float(ans[n]["noul"]) for n in QUESTIONS}
+CTX = ("Zene Studio is a large C++20/Qt digital audio workstation (an LMMS fork with realtime audio threads, plug-in "
+       "hosting, undo, project files and an agent control API). One bug report follows.")

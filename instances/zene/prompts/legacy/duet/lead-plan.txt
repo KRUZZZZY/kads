@@ -1,0 +1,19 @@
+# LEGACY PROMPT duet.lead_plan (verbatim copy)
+# source: duet/prompts/lead-plan.md:1-11
+# builder: render('lead-plan') in duet/duet.py:91-95 (plain file read; each {{NAME}} is replaced with str.replace), called from duet/duet.py:226
+# dynamic inputs (python names, as they appear as {{PLACEHOLDERS}} in the body): ROLE (rendered lead-role), BRIEF, MAX_PACKETS (limits.max_packets_per_plan, default 6)
+# output goes to: extract_json() (duet.py:98-111): last fenced json block, else outermost {...}; keys verdict ('plan'|'blocked'), summary, packets, blocked_reason; plan.json in the run folder; retried once on parse failure (limits.json_retries)
+# receiver: the LEAD model, first call of a run (stdin via adapters._stream, write=False)
+# composition: duet.py:226-231: this text, with 'A new round: the brief below supersedes your earlier instructions where they differ (it usually carries the review of your team's last round).' + two newlines prepended when the lead session is resumed (see duet.plan_resumed_prefix)
+# ---- verbatim body follows ----
+{{ROLE}}
+
+The task brief:
+<brief>
+{{BRIEF}}
+</brief>
+
+Read what you need, then plan. Include as packets the verification the brief demands (regression first where it asks for RED/GREEN evidence, tests, gates, evidence for the report). Testing rules (Luna sent work back as test-proves-nothing or not-fixed-because-untested on Q050-356, Q050-155.3, Q050-505 in one day): every new or changed test must fail with the product change reversed, so plan a packet that reverses the change and shows the test RED (record the command and exit code); a checker must be run against a deliberately mutated input for each acceptance detail it claims to enforce; a test for a race or threading fix must force the interleaving deterministically (no sleeps or luck); a test must go through the surface the acceptance criterion names (the real UI/edit path, display-rate polling that checks the values change), not a side door that only shares the same name. Later packets can be added after each review, so plan only as far as you can see clearly; at most {{MAX_PACKETS}} packets now.
+
+Reply with exactly one JSON object and nothing else:
+{"verdict": "plan" | "blocked", "summary": "<= 3 sentences: the approach", "packets": [ ...packets... ], "blocked_reason": "only if blocked"}

@@ -1,0 +1,5 @@
+{# OPTIMISED (step 2) of qwen.fix_resume_luna. Faithful port: prompts/faithful/qwen-fix-resume-luna.md. Change log: spec/PROMPT-PORT.md "Optimisation notes: qwen-fix-resume-luna". -#}
+{# PORT-GAP: this text REPLACES the full brief for a resumed Luna light-engine session; python decides that. issue_ledger.issue_id(item) is the issue id (cluster id for a plain bug, the ledger's own id for batches and integration jobs); the port uses unit.id. After it, python appends the evidence note (qwen-fix-evidence-note.md). -#}
+{# PORT-GAP: notes = unit.data.notes (guarded): Luna's QA rework text, a merge-train or loop note, or owner feedback. prior.<role> is not used because the producing role is not fixed. -#}
+{% if unit.data.notes is defined %}{% set notes = unit.data.notes %}{% else %}{% set notes = "" %}{% endif %}Continue issue {{ unit.id }} on the existing branch, and keep the correct work. Your session still holds the earlier context, so re-read only what the blockers below point at. Address all evidenced blockers together, rebuild the focused targets, and update the same report.
+{{ notes }}

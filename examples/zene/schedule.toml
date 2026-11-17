@@ -1,0 +1,68 @@
+# schedule.toml: recurring and one-off jobs. Each [[job]] runs a named task.
+#   task  : dispatch | review | quota-probe | train | autopilot | digest | ci | backup | doctor,
+#           or "stage:<name>" to run a stage from stages.toml.
+#   every : a duration (s, m, h, d, w). Set exactly one of `every` or `at`.
+#   at    : a time of day, HH:MM (24-hour clock).
+#   days  : which days it runs, e.g. "Mon-Fri". Empty means every day.
+#   jitter_s: delay in seconds applied to each run (schema field; default 0).
+
+[[job]]
+name = "dispatch"
+# Hands ready units to free lanes.
+task = "dispatch"
+every = "15s"
+
+[[job]]
+name = "review"
+# Picks up units waiting for review.
+task = "review"
+every = "15s"
+
+[[job]]
+name = "quota-probe"
+# Reads the usage probes in quotas.toml so admission decisions use fresh numbers.
+task = "quota-probe"
+every = "10m"
+
+[[job]]
+name = "merge-train"
+# Cuts and runs a merge train (see [train] in repo.toml).
+task = "train"
+every = "3h"
+
+[[job]]
+name = "autopilot"
+# Self-recovery and housekeeping pass.
+task = "autopilot"
+every = "1h"
+
+[[job]]
+name = "digest"
+# Daily digest, sent at 09:00.
+task = "digest"
+at = "09:00"
+
+[[job]]
+name = "doctor"
+# Health check of the queue.
+task = "doctor"
+every = "1h"
+
+[[job]]
+name = "backup"
+# Backs up the queue state.
+task = "backup"
+every = "6h"
+
+[[job]]
+name = "ci-watch"
+task = "ci"
+every = "5m"
+# Off: owner stop 2026-10-29. CI watching needs policy.ci.enabled, which is also off.
+enabled = false
+
+[[job]]
+name = "benchmark"
+# Runs the benchmark stage from stages.toml at 06:00.
+task = "stage:benchmark"
+at = "06:00"

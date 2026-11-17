@@ -1,0 +1,314 @@
+# Zene instance, translated from the live Python knobs on 2026-11-17; source: duet/duet.json (one agent per pairing), qwen/LUNA-CAP, qwen/CLAUDE-ACCOUNT-LIMITS.json and examples/pipelines/code-review/agents.toml
+# agents.toml: the "who". An agent is a model or a pairing, with an account, an effort, prompt files,
+# the tools it may call, a sandbox and optional subagents. Roles pick agents by name.
+#
+# Duet agents (one per pairing in pairings.toml): the runner is the LEAD profile's model and effort,
+# and the single subagent "partner" is the WORKER profile (mode delegate, max_calls = limits.max_cycles
+# = 12, budget tokens = the worker's context_cap or 400000). The classic duet lanes use runner.pairing
+# directly (lanes.toml); these agents serve generic roles that name them.
+# Account: the account of the lane that uses the pairing, and "work" when no lane uses it. When a
+# pairing is used by lanes on both work and personal, personal is chosen (opus-haiku: duet-bugs).
+# Prompt files: agents/duet-lead.md and agents/duet-worker.md are the standing role texts. duet_prompts
+# (D-61) names the minijinja turn templates a duet renders instead of its built-in text. They take
+# effect only when the agent's runner names a pairing (D-65: the pairing's own duet_prompts apply when the
+# agent names none); these agents run their lead's model with a partner
+# subagent, so the duet runner reads them only where a lane or agent names the pairing (lanes.toml).
+
+# ---- duet agents, one per pairing ----------------------------------------------------
+
+[[agent]]
+name = "duet-opus-haiku"
+runner = { model = "claude-opus-5-5", effort = "medium" }
+account = "personal"
+prompt = "agents/duet-lead.md"
+duet_prompts = { plan = "prompts/duet-lead-plan.md", review = "prompts/duet-lead-review.md", retry = "prompts/duet-lead-retry.md", final = "prompts/duet-lead-final.md", worker = "agents/duet-worker.md" }
+tools = ["kads.*"]
+sandbox = "worktree-rw"
+note = "Lead Opus medium, worker Haiku high (context 100K). Used by duet-features (work) and duet-bugs (personal)."
+
+  [[agent.subagent]]
+  name = "partner"
+  runner = { model = "claude-haiku-5-5", effort = "high" }
+  prompt = "agents/duet-worker.md"
+  mode = "delegate"
+  max_calls = 12
+  budget = { tokens = 100000 }
+
+[[agent]]
+name = "duet-opus-haikumax"
+runner = { model = "claude-opus-5-5", effort = "medium" }
+account = "work"
+prompt = "agents/duet-lead.md"
+duet_prompts = { plan = "prompts/duet-lead-plan.md", review = "prompts/duet-lead-review.md", retry = "prompts/duet-lead-retry.md", final = "prompts/duet-lead-final.md", worker = "agents/duet-worker.md" }
+tools = ["kads.*"]
+sandbox = "worktree-rw"
+note = "Lead Opus medium, worker Haiku max. No lane uses it."
+
+  [[agent.subagent]]
+  name = "partner"
+  runner = { model = "claude-haiku-5-5", effort = "max" }
+  prompt = "agents/duet-worker.md"
+  mode = "delegate"
+  max_calls = 12
+  budget = { tokens = 100000 }
+
+[[agent]]
+name = "duet-opus-sonnet"
+runner = { model = "claude-opus-5-5", effort = "medium" }
+account = "work"
+prompt = "agents/duet-lead.md"
+duet_prompts = { plan = "prompts/duet-lead-plan.md", review = "prompts/duet-lead-review.md", retry = "prompts/duet-lead-retry.md", final = "prompts/duet-lead-final.md", worker = "agents/duet-worker.md" }
+tools = ["kads.*"]
+sandbox = "worktree-rw"
+note = "Lead Opus medium, worker Sonnet high. No lane uses it."
+
+  [[agent.subagent]]
+  name = "partner"
+  runner = { model = "claude-sonnet-5-5", effort = "high" }
+  prompt = "agents/duet-worker.md"
+  mode = "delegate"
+  max_calls = 12
+  budget = { tokens = 400000 }
+
+[[agent]]
+name = "duet-opus-deepseek"
+runner = { model = "claude-opus-5-5", effort = "medium" }
+account = "work"
+prompt = "agents/duet-lead.md"
+duet_prompts = { plan = "prompts/duet-lead-plan.md", review = "prompts/duet-lead-review.md", retry = "prompts/duet-lead-retry.md", final = "prompts/duet-lead-final.md", worker = "agents/duet-worker.md" }
+tools = ["kads.*"]
+sandbox = "worktree-rw"
+note = "Lead Opus medium, worker DeepSeek V4.1 Flash. Used by duet-opus-deepseek (work)."
+
+  [[agent.subagent]]
+  name = "partner"
+  runner = { model = "opencode-go/deepseek-v4.1-flash" }
+  prompt = "agents/duet-worker.md"
+  mode = "delegate"
+  max_calls = 12
+  budget = { tokens = 400000 }
+
+[[agent]]
+name = "duet-deepseek-opus"
+runner = { model = "opencode-go/deepseek-v4.1-flash" }
+# Lead profile deepseek-flash caps requests per session at 90.
+max_requests = 90
+account = "work"
+prompt = "agents/duet-lead.md"
+duet_prompts = { plan = "prompts/duet-lead-plan.md", review = "prompts/duet-lead-review.md", retry = "prompts/duet-lead-retry.md", final = "prompts/duet-lead-final.md", worker = "agents/duet-worker.md" }
+tools = ["kads.*"]
+sandbox = "worktree-rw"
+note = "Lead DeepSeek V4.1 Flash, worker Opus medium. No lane uses it."
+
+  [[agent.subagent]]
+  name = "partner"
+  runner = { model = "claude-opus-5-5", effort = "medium" }
+  prompt = "agents/duet-worker.md"
+  mode = "delegate"
+  max_calls = 12
+  budget = { tokens = 400000 }
+
+[[agent]]
+name = "duet-sonnet-haiku"
+runner = { model = "claude-sonnet-5-5", effort = "high" }
+account = "work"
+prompt = "agents/duet-lead.md"
+duet_prompts = { plan = "prompts/duet-lead-plan.md", review = "prompts/duet-lead-review.md", retry = "prompts/duet-lead-retry.md", final = "prompts/duet-lead-final.md", worker = "agents/duet-worker.md" }
+tools = ["kads.*"]
+sandbox = "worktree-rw"
+note = "Lead Sonnet high, worker Haiku high. Used by duet-sonnet-haiku (work)."
+
+  [[agent.subagent]]
+  name = "partner"
+  runner = { model = "claude-haiku-5-5", effort = "high" }
+  prompt = "agents/duet-worker.md"
+  mode = "delegate"
+  max_calls = 12
+  budget = { tokens = 100000 }
+
+[[agent]]
+name = "duet-haiku-haiku"
+runner = { model = "claude-haiku-5-5", effort = "high" }
+context_cap = 100000
+account = "work"
+prompt = "agents/duet-lead.md"
+duet_prompts = { plan = "prompts/duet-lead-plan.md", review = "prompts/duet-lead-review.md", retry = "prompts/duet-lead-retry.md", final = "prompts/duet-lead-final.md", worker = "agents/duet-worker.md" }
+tools = ["kads.*"]
+sandbox = "worktree-rw"
+note = "Control pairing: no frontier lead. No lane uses it."
+
+  [[agent.subagent]]
+  name = "partner"
+  runner = { model = "claude-haiku-5-5", effort = "high" }
+  prompt = "agents/duet-worker.md"
+  mode = "delegate"
+  max_calls = 12
+  budget = { tokens = 100000 }
+
+[[agent]]
+name = "duet-deepseek-haiku"
+runner = { model = "opencode-go/deepseek-v4.1-flash" }
+# Lead profile deepseek-flash caps requests per session at 90.
+max_requests = 90
+account = "work"
+prompt = "agents/duet-lead.md"
+duet_prompts = { plan = "prompts/duet-lead-plan.md", review = "prompts/duet-lead-review.md", retry = "prompts/duet-lead-retry.md", final = "prompts/duet-lead-final.md", worker = "agents/duet-worker.md" }
+tools = ["kads.*"]
+sandbox = "worktree-rw"
+note = "Lead DeepSeek V4.1 Flash, worker Haiku high. Used by duet-deepseek-haiku (work)."
+
+  [[agent.subagent]]
+  name = "partner"
+  runner = { model = "claude-haiku-5-5", effort = "high" }
+  prompt = "agents/duet-worker.md"
+  mode = "delegate"
+  max_calls = 12
+  budget = { tokens = 100000 }
+
+[[agent]]
+name = "duet-sol-luna"
+runner = { model = "gpt-6.1-sol", effort = "medium" }
+account = "codex"
+prompt = "agents/duet-lead.md"
+duet_prompts = { plan = "prompts/duet-lead-plan.md", review = "prompts/duet-lead-review.md", retry = "prompts/duet-lead-retry.md", final = "prompts/duet-lead-final.md", worker = "agents/duet-worker.md" }
+tools = ["kads.*"]
+sandbox = "worktree-rw"
+note = "OpenAI-only pair: lead Sol medium, worker Luna high. No lane uses it."
+
+  [[agent.subagent]]
+  name = "partner"
+  runner = { model = "gpt-6-luna", effort = "high" }
+  prompt = "agents/duet-worker.md"
+  mode = "delegate"
+  max_calls = 12
+  budget = { tokens = 400000 }
+
+[[agent]]
+name = "duet-fable-haiku"
+runner = { model = "claude-fable-5-2", effort = "low" }
+account = "work"
+prompt = "agents/duet-lead.md"
+duet_prompts = { plan = "prompts/duet-lead-plan.md", review = "prompts/duet-lead-review.md", retry = "prompts/duet-lead-retry.md", final = "prompts/duet-lead-final.md", worker = "agents/duet-worker.md" }
+tools = ["kads.*"]
+sandbox = "worktree-rw"
+note = "Lead Fable low, worker Haiku high. Fable was removed from the ladder 2026-11-10; no lane uses it."
+
+  [[agent.subagent]]
+  name = "partner"
+  runner = { model = "claude-haiku-5-5", effort = "high" }
+  prompt = "agents/duet-worker.md"
+  mode = "delegate"
+  max_calls = 12
+  budget = { tokens = 100000 }
+
+[[agent]]
+name = "duet-sonnet-deepseek"
+runner = { model = "claude-sonnet-5-5", effort = "high" }
+account = "work"
+prompt = "agents/duet-lead.md"
+duet_prompts = { plan = "prompts/duet-lead-plan.md", review = "prompts/duet-lead-review.md", retry = "prompts/duet-lead-retry.md", final = "prompts/duet-lead-final.md", worker = "agents/duet-worker.md" }
+tools = ["kads.*"]
+sandbox = "worktree-rw"
+note = "Lead Sonnet high, worker DeepSeek V4.1 Flash. Used by duet-sonnet-deepseek (work)."
+
+  [[agent.subagent]]
+  name = "partner"
+  runner = { model = "opencode-go/deepseek-v4.1-flash" }
+  prompt = "agents/duet-worker.md"
+  mode = "delegate"
+  max_calls = 12
+  budget = { tokens = 400000 }
+
+[[agent]]
+name = "duet-opus-terra"
+runner = { model = "claude-opus-5-5", effort = "high" }
+account = "personal"
+prompt = "agents/duet-lead.md"
+duet_prompts = { plan = "prompts/duet-lead-plan.md", review = "prompts/duet-lead-review.md", retry = "prompts/duet-lead-retry.md", final = "prompts/duet-lead-final.md", worker = "agents/duet-worker.md" }
+tools = ["kads.*"]
+sandbox = "worktree-rw"
+note = "Lead Opus high, worker GPT-6.1 Terra high. Used by duet-opus-terra (personal)."
+
+  [[agent.subagent]]
+  name = "partner"
+  runner = { model = "gpt-6.1-terra", effort = "high" }
+  prompt = "agents/duet-worker.md"
+  mode = "delegate"
+  max_calls = 12
+  budget = { tokens = 400000 }
+
+[[agent]]
+name = "duet-opus-high-deepseek"
+runner = { model = "claude-opus-5-5", effort = "high" }
+account = "personal"
+prompt = "agents/duet-lead.md"
+duet_prompts = { plan = "prompts/duet-lead-plan.md", review = "prompts/duet-lead-review.md", retry = "prompts/duet-lead-retry.md", final = "prompts/duet-lead-final.md", worker = "agents/duet-worker.md" }
+tools = ["kads.*"]
+sandbox = "worktree-rw"
+note = "Lead Opus high, worker DeepSeek V4.1 Flash. Used by duet-hard (personal)."
+
+  [[agent.subagent]]
+  name = "partner"
+  runner = { model = "opencode-go/deepseek-v4.1-flash" }
+  prompt = "agents/duet-worker.md"
+  mode = "delegate"
+  max_calls = 12
+  budget = { tokens = 400000 }
+
+[[agent]]
+name = "duet-opus-high-deepseek-free"
+runner = { model = "claude-opus-5-5", effort = "high" }
+account = "work"
+prompt = "agents/duet-lead.md"
+duet_prompts = { plan = "prompts/duet-lead-plan.md", review = "prompts/duet-lead-review.md", retry = "prompts/duet-lead-retry.md", final = "prompts/duet-lead-final.md", worker = "agents/duet-worker.md" }
+tools = ["kads.*"]
+sandbox = "worktree-rw"
+note = "Lead Opus high, worker free DeepSeek (Zen). Used by duet-work-deepseek-free (work)."
+
+  [[agent.subagent]]
+  name = "partner"
+  runner = { model = "opencode/deepseek-v4.1-flash-free" }
+  prompt = "agents/duet-worker.md"
+  mode = "delegate"
+  max_calls = 12
+  budget = { tokens = 190000 }
+
+# ---- generic agents for the non-duet roles ----------------------------------------------
+
+[[agent]]
+# Luna scans for bugs in the patrol-scan role. Read-only: a scan never changes the repository.
+name = "luna-patrol"
+runner = { model = "gpt-6-luna", effort = "max" }
+account = "codex"
+tools = ["kads.*"]
+sandbox = "read-only-scan"
+note = "Patrol scanner (Luna max). PATROL-DISABLED: the patrol lane is off."
+
+[[agent]]
+# Clef is a local decision model. It reads findings and records its decision; no file or shell access.
+# UNVERIFIED: the clef-run command behind its provider has not been run.
+name = "clef"
+runner = { model = "clef-flash" }
+account = "ollama-local"
+tools = ["kads_task_get", "kads_findings_list", "kads_decision_submit"]
+sandbox = "read-only-scan"
+note = "Triage decision model (Clef flash on the local model server). UNVERIFIED."
+
+[[agent]]
+# Luna reviews a fix and submits its verdict. No edits.
+name = "luna-qa"
+runner = { model = "gpt-6-luna", effort = "max" }
+account = "codex"
+tools = ["kads_task_get", "kads_evidence_attach", "kads_result_submit"]
+sandbox = "read-only-scan"
+note = "Review agent (Luna max), used by the generic review path. The classic review role uses the luna-qa lane runner."
+
+[[agent]]
+# Sol watches the merge train. It acts only through the train tools below; no train action is allowed
+# until [actions].train names one (policy.toml).
+name = "sol-train"
+runner = { model = "gpt-6.1-sol", effort = "medium" }
+account = "codex"
+tools = ["kads_train_status", "kads_train_action", "kads_why", "kads_unit_query", "kads_progress", "kads_result_submit", "kads_hold", "kads_ask_human"]
+sandbox = "read-only-scan"
+note = "Persistent train supervisor (Sol medium). Supervision session; see role train-supervise."

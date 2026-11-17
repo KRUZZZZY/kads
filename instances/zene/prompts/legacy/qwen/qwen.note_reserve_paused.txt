@@ -1,0 +1,9 @@
+# LEGACY PROMPT qwen.note_reserve_paused (verbatim copy)
+# source: qwenfix.py:1866-1866
+# builder: fix_one() (qwenfix.py:1866), appended to job[notes] when a provider was paused by the 96% banked-reset reserve
+# dynamic inputs (python names, as they appear as {placeholders} in the body): job[notes]
+# output goes to: inlined into {notes}
+# receiver: fix-loop builder session (resumed later)
+# composition: a note: job[notes] = previous notes + this text
+# ---- verbatim body follows ----
+        job["notes"] = str(job.get("notes") or "") + "\nProvider paused by the 96% banked-reset reserve. Continue the SAME checkout and preserve existing uncommitted edits."

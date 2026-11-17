@@ -1,0 +1,152 @@
+# providers.toml: how to reach each provider and which models it serves.
+#   [[provider]] = one CLI or API endpoint (adapter picks the driver code).
+#   [[model]]    = one model id served by a provider, with its capacity and cost limits.
+# Model ids are what lanes, profiles and tiers refer to.
+
+# ---- providers -------------------------------------------------------------
+#
+# Command templates. A provider's `command` is the argv that starts one session.
+#   - Placeholders: {model} {effort} {cwd} {out} {mode} {mode_sandbox} {readonly_flag}
+#     {session_out} {resume}. {mode} is "write" or "read-only"; {mode_sandbox} is
+#     danger-full-access or read-only; {readonly_flag} is --read-only or nothing.
+#   - Dropping: an element containing {resume} is removed when there is no resume id,
+#     together with a "--flag" element directly before it, so ["--session", "{resume}"]
+#     vanishes cleanly. An element that expands to nothing is removed too, and so is a
+#     "--flag" directly before it (for example "--effort" with no effort set).
+#   - Default tails, used only when `command` has no "{" at all:
+#       claude:   ["-C", "{cwd}", "-o", "{out}", "-s", "{mode_sandbox}", "-"]
+#       opencode: ["--format", "json", "--model", "{model}", "--session", "{resume}"]
+#       codex:    ["-C", "{cwd}", "-o", "{out}", "--effort", "{effort}", "{readonly_flag}", "-"]
+#     A command that does carry placeholders is used exactly as written.
+#   - The prompt always goes on stdin.
+
+[[provider]]
+# Name referenced by accounts, models and policy scopes.
+name = "anthropic"
+# Driver: claude | opencode | codex | fake | command.
+adapter = "claude"
+# Command that starts one session. The haiku-exec wrapper runs Claude Haiku under the jail.
+command = ["python3", "/home/kruzzzzy/Documents/AI_KOS_PROJECT/projects/zene-studio-program/tools/haiku/haiku-exec"]
+
+[[provider]]
+name = "opencode-go"
+# opencode adapter drives the `opencode run` CLI.
+adapter = "opencode"
+command = ["opencode", "run", "--format", "json", "--model", "{model}", "--session", "{resume}"]
+# Seconds with no output before a session counts as quiet (stuck) and is restarted.
+quiet_s = 1500
+# Seconds to rest after the provider reports a limit, before the next session.
+limited_rest_s = 1800
+
+[[provider]]
+name = "opencode-zen"
+adapter = "opencode"
+command = ["opencode", "run", "--format", "json", "--model", "{model}", "--session", "{resume}"]
+quiet_s = 1500
+
+[[provider]]
+name = "openai-codex"
+adapter = "codex"
+# The luna-exec wrapper runs the Codex CLI for review sessions.
+command = ["python3", "/home/kruzzzzy/Documents/AI_KOS_PROJECT/projects/zene-studio-program/tools/luna/luna-exec"]
+# false: a Codex session cannot be resumed after a restart; each review starts fresh.
+resumable = false
+
+# ---- models ----------------------------------------------------------------
+
+[[model]]
+# Id as the lanes and profiles refer to it.
+id = "claude-opus-5-5"
+provider = "anthropic"
+# family groups models for diversity and cost reporting.
+family = "anthropic"
+
+[[model]]
+id = "claude-sonnet-5-5"
+provider = "anthropic"
+family = "anthropic"
+
+[[model]]
+id = "claude-fable-5-2"
+provider = "anthropic"
+family = "anthropic"
+
+[[model]]
+id = "claude-haiku-5-5"
+provider = "anthropic"
+# Largest prompt (tokens) sent to this model. Above it Haiku costs about 5x; see profiles.
+context_cap = 100000
+family = "anthropic"
+
+[[model]]
+id = "opencode-go/deepseek-v4.1-flash"
+provider = "opencode-go"
+# Paid model: spend is tracked against cost_cap_usd.
+paid = true
+# Session slots on this model (concurrency limit).
+slots = 4
+# Per-kind slot limits. feature = 0 means no feature work on this model (bugs only).
+slots_by_kind = { feature = 0 }
+# USD budget for a paid model (cost_cap_usd). Set per model.
+cost_cap_usd = 3.0
+family = "deepseek"
+# Minutes of lead time before a block window (schema field; runtime use not in this workspace yet).
+lead_min = 45
+# Block windows: no new sessions inside these. Times are in tz.
+[[model.block]]
+days = "Mon-Fri"
+from = "01:00"
+to = "04:00"
+tz = "UTC"
+why = "DeepSeek peak hours"
+
+[[model.block]]
+days = "Mon-Fri"
+from = "06:00"
+to = "10:00"
+tz = "UTC"
+why = "DeepSeek peak hours"
+
+[[model]]
+id = "opencode-go/beam-free"
+provider = "opencode-go"
+# Concurrent sessions on this model.
+slots = 5
+# feature = 0: this free model takes bug work only.
+slots_by_kind = { feature = 0 }
+
+[[model]]
+id = "opencode/deepseek-v4.1-flash-free"
+provider = "opencode-zen"
+context_cap = 190000
+# Label for a shared quota pool: models with the same label draw from one allowance.
+shared_channel = "zen-free"
+family = "deepseek"
+
+[[model]]
+id = "longcat-2.5-free"
+provider = "opencode-zen"
+slots = 2
+slots_by_kind = { feature = 0 }
+
+[[model]]
+id = "crouton-alpha-free"
+provider = "opencode-zen"
+slots = 2
+slots_by_kind = { feature = 0 }
+
+[[model]]
+# Codex review model (Luna). Used as reviewer only; see the luna-fix-off policy.
+id = "gpt-6-luna"
+provider = "openai-codex"
+family = "openai"
+
+[[model]]
+id = "gpt-6.1-sol"
+provider = "openai-codex"
+family = "openai"
+
+[[model]]
+id = "gpt-6.1-terra"
+provider = "openai-codex"
+family = "openai"

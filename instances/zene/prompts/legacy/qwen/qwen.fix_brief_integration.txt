@@ -1,0 +1,15 @@
+# LEGACY PROMPT qwen.fix_brief_integration (verbatim copy)
+# source: qwenfix.py:1385-1391
+# builder: fix_brief() rework for an integration job (qwenfix.py:1383-1391)
+# dynamic inputs (python names, as they appear as {placeholders} in the body): notes [the INTEGRATION JOB text built by integration_jobs.py:44-54]
+# output goes to: inlined as {rework} of qwen.fix_brief
+# receiver: fix-loop builder session (Qwen via mcode, OpenCode free models, Claude lane via haiku-exec, or Luna), one fresh session per fix round (bug units that integrate an already accepted patch onto a pinned target)
+# composition: chosen first when item[integration] is truthy (this branch wins over the next two)
+# ---- verbatim body follows ----
+        rework = f"""
+## FIRST: accepted-patch integration on the pinned target
+This is a new target checkout with the accepted source patch applied. It is not
+a QA rejection of that source, and earlier source commits need not be ancestors
+of this checkout. Use the exact source/target pins below and resolve their conflicts.
+{notes or ''}
+"""

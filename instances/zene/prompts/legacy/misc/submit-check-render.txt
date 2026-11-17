@@ -1,0 +1,17 @@
+# LEGACY PROMPT misc.submit-check-render (verbatim copy)
+# source: submit_check.py:224-232
+# builder: render(res, asks, unit) in submit_check.py:224; also printed by 'submit_check.py <worktree> <unit>' the brief tells builders to run (qwenfix.py:1479)
+# dynamic inputs (python names, as they appear as {placeholders} in the body): unit, res (list of (state, label, detail) rows, state in PASS/FAIL/WARN), asks, fails (count of FAIL rows)
+# output goes to: plain text; the same session reads it
+# receiver: the implementer session (via the pre-submit bounce and via its own run of the script)
+# composition: lines joined with newline; header, one row per check, the ASK header, one '  ?     <ask>' per ask, the RESULT line
+# ---- verbatim body follows ----
+def render(res, asks, unit):
+    lines = [f"PRE-SUBMIT CHECK for {unit}"]
+    for state, label, detail in res:
+        lines.append(f"  {state:4}  {label}" + (f" - {detail}" if detail else ""))
+    lines.append("ASK (answer each in the report's 'Self-check' section, with the evidence):")
+    lines += [f"  ?     {a}" for a in asks]
+    fails = sum(1 for r in res if r[0] == "FAIL")
+    lines.append("RESULT: " + ("PASS - submit" if not fails else f"FAIL - {fails} item(s) to fix before submitting"))
+    return "\n".join(lines)

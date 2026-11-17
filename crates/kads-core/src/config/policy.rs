@@ -1,0 +1,692 @@
+//! policy.toml: global dispatch limits, budgets, review settings, `[[policy]]` rules, CI and
+//! notification settings.
+
+use chrono::Duration;
+use serde::{Deserialize, Serialize};
+
+use crate::model::{LaneKind, LaneRole, Severity};
+use crate::timeutil::parse_duration;
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields, default)]
+pub struct PolicyFile {
+    pub global: Global,
+    pub budgets: Budgets,
+    pub review: ReviewCfg,
+    pub policy: Vec<Policy>,
+    pub ci: CiCfg,
+    pub notify: NotifyCfg,
+    pub reliability: Reliability,
+    /// `[actions]`: external or train actions an agent may request over MCP (DESIGN-ROLES §10.9).
+    pub actions: ActionsCfg,
+    /// `[ranking]` (D-48): the order of ready fix units within a selection class. `None` (the table
+    /// absent) keeps the D-15 order, and the ranking is then not shown in explanations.
+    pub ranking: Option<Ranking>,
+    /// `[any_tier]` (D-49): the tiers a lane with `any_tier = true` may take past its tier list.
+    /// `None` (the table absent) or a table without `tiers` uses [`default_any_tier`].
+    pub any_tier: Option<AnyTierCfg>,
+    /// `[[pace]]` (D-54): one table per paced account. Empty (no table) means nothing is paced.
+    pub pace: Vec<PaceCfg>,
+    /// `[sweep_gate]` (D-57): the Terra priority gate. Off by default; with the table absent nothing
+    /// is gated and no unit is refused.
+    pub sweep_gate: SweepGateCfg,
+}
+
+/// The `signal` the dispatch engine reads while the sweep gate is exclusive (kv `signal.<name>`).
+/// The train store does not hold it: `kads` sets it on each tick from the gate's snapshot.
+pub const SWEEP_EXCLUSIVE_SIGNAL: &str = "sweep_exclusive";
+
+/// `[sweep_gate]` (D-57): a port of the Python Terra priority gate (`qwen/terra_priority.py`). Once
+/// the fix base is a train at or after `activate_after_train`, the findings that match `item_filter`
+/// are "Terra": every one needs an accepted fix contained in the base before the next train, each
+/// sweep kind in `kinds` must have completed for the current base, and while any of that is open
+/// ordinary dispatch is exclusive (only Terra units, and units matching `exclusive_exempt`, start).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields, default)]
+pub struct SweepGateCfg {
+    /// Off switch. False gates nothing.
+    pub enabled: bool,
+    /// The gate applies to a fix base whose name ends `train-<N>` with N at or above this number.
+    pub activate_after_train: i64,
+    /// Sweep kinds that must each complete for the current base before the next train.
+    pub kinds: Vec<String>,
+    /// Expression over `unit.*` selecting the Terra findings (e.g. `unit.terra`).
+    pub item_filter: String,
+    /// Expression over `lane.*` and `unit.*`: units allowed to start while the gate is exclusive
+    /// (the owner's feature allowances). Empty: none.
+    pub exclusive_exempt: String,
+    /// Path template of a sweep's SUMMARY file, with `{train}` (the fix base's last segment) and
+    /// `{kind}`. Empty: summaries are not checked.
+    pub summary: String,
+    /// Why the gate is in force; shown with the gate's reasons.
+    pub note: String,
+}
+
+impl Default for SweepGateCfg {
+    fn default() -> Self {
+        SweepGateCfg {
+            enabled: false,
+            activate_after_train: 26,
+            kinds: vec!["buttons".into(), "session".into()],
+            item_filter: "unit.terra".into(),
+            exclusive_exempt: String::new(),
+            summary: String::new(),
+            note: String::new(),
+        }
+    }
+}
+
+/// `[[pace]]` (D-54): weekly-usage pacing of one account, a port of the Python Luna pacing
+/// (`qwen/luna_pace.py`). The account's weekly (`seven_day`) usage sets a level: 0 everything as
+/// the ceiling says, 1 scan roles paused, 2 fix ceiling halved, 3 no fix, 4 review qa capped at 1.
+/// The level only ever lowers a ceiling. Durations are validated; `kads-quota` parses them.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields, default)]
+pub struct PaceCfg {
+    /// Account to pace. Must be defined in accounts.toml.
+    pub account: String,
+    /// Off switch for this table. A disabled table paces nothing.
+    pub enabled: bool,
+    /// Percent of the weekly window held back as a reserve. Used at or above `100 - reserve_pct`
+    /// forces level 4.
+    pub reserve_pct: f64,
+    /// Look-back for the burn rate (`"2h"`).
+    pub burn_window: String,
+    /// Level goes up one when burn exceeds budget times this.
+    pub up: f64,
+    /// Level goes down one when burn is below budget times this.
+    pub down: f64,
+    /// Minimum time between two level-up steps (`"30m"`).
+    pub up_every: String,
+    /// Minimum time between two level-down steps (`"60m"`).
+    pub down_every: String,
+    /// A pace or weekly sample older than this is ignored: the ceilings apply (`"1h"`).
+    pub stale: String,
+    /// Kinds that are never paced: `fix`, `review` or `scan`. A review kind keeps the ceiling
+    /// (no qa cap), as LUNA-QA-UNPACED did.
+    pub unpaced: Vec<String>,
+    /// Fix ceiling is 0 while any account in `others` is admitted (Python FIX_ONLY_WHEN_OTHERS_OUT).
+    pub fix_only_when_others_out: bool,
+    /// Accounts whose availability counts for `fix_only_when_others_out`.
+    pub others: Vec<String>,
+}
+
+impl Default for PaceCfg {
+    fn default() -> Self {
+        PaceCfg {
+            account: String::new(),
+            enabled: true,
+            reserve_pct: 5.0,
+            burn_window: "2h".into(),
+            up: 1.2,
+            down: 0.7,
+            up_every: "30m".into(),
+            down_every: "60m".into(),
+            stale: "1h".into(),
+            unpaced: Vec::new(),
+            fix_only_when_others_out: false,
+            others: Vec::new(),
+        }
+    }
+}
+
+/// The kinds a `[[pace]].unpaced` entry may name.
+pub const PACE_KINDS: &[&str] = &["fix", "review", "scan"];
+
+/// The term names a `[ranking]` may use (D-48). See `kads_dispatch::rank` for their meaning.
+pub const RANK_TERMS: &[&str] = &[
+    "ci", "urgent", "terra", "pinned", "priority", "pct", "tier_rank", "escalation", "rework", "age", "kind", "round",
+];
+
+/// The order D-15 applies: urgent first, then priority, pct (easiest first) and age. Used when no
+/// `[ranking]` is written, through the same machinery as a configured ranking.
+pub const DEFAULT_RANK_TERMS: &[(&str, &str)] =
+    &[("urgent", "desc"), ("priority", "asc"), ("pct", "asc"), ("age", "asc")];
+
+/// `[ranking]` (D-48): the terms of a lexicographic order over ready fix units. Each term is
+/// applied in turn; a later term only decides a tie of the earlier ones.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields, default)]
+pub struct Ranking {
+    pub terms: Vec<RankTerm>,
+    /// The order of unit kinds for the `kind` term. A kind not listed ranks after every listed one.
+    pub kind_order: Vec<String>,
+}
+
+/// One `{ term = "...", order = "asc|desc" }` entry of `[ranking].terms`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct RankTerm {
+    pub term: String,
+    #[serde(default = "asc_order")]
+    pub order: String,
+}
+
+fn asc_order() -> String {
+    "asc".into()
+}
+
+/// `[any_tier]` (D-49).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields, default)]
+pub struct AnyTierCfg {
+    /// Tier names. Absent: the default set.
+    pub tiers: Option<Vec<String>>,
+}
+
+/// Tiers outside tiers.toml's feature tiers that the default `any_tier` set names: the Claude bug
+/// tiers (D-49).
+pub const DEFAULT_ANY_TIER_BUGS: &[&str] = &["bug", "bug-hard", "bug-easy", "bug-urgent"];
+
+/// `[actions]`: the train actions a supervisor may request over MCP. Default: none. Off by
+/// default and never promoting by itself (D-47); enabling any action needs an owner note and an
+/// expiry date (validation).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields, default)]
+pub struct ActionsCfg {
+    /// Allowed names from `rerun-gate`, `drop-member`, `promote-request`, `bisect`, `repair-queue`.
+    /// `bisect` is declared but refused until it is implemented.
+    pub train: Vec<String>,
+    /// Why these actions are allowed. Required when `train` is not empty.
+    pub owner_note: String,
+    /// `YYYY-MM-DD`. After this date every train action is refused. Required when `train` is not
+    /// empty.
+    pub expires: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields, default)]
+pub struct Global {
+    pub max_concurrent: u32,
+    pub max_reviews: u32,
+    pub reserved: std::collections::BTreeMap<String, u32>,
+    pub max_rounds_bug: u32,
+    pub feature_max_rounds: u32,
+    pub features_on: bool,
+    pub tick: String,
+}
+
+impl Default for Global {
+    fn default() -> Self {
+        Global {
+            max_concurrent: 5,
+            max_reviews: 3,
+            reserved: std::collections::BTreeMap::new(),
+            max_rounds_bug: 2,
+            feature_max_rounds: 2,
+            features_on: true,
+            tick: "15s".into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields, default)]
+pub struct Budgets {
+    pub enabled: bool,
+    pub max_new_sessions: u32,
+    pub implementation_attempts_per_checkpoint: u32,
+    pub max_diagnostics: u32,
+    pub max_integration_sessions: u32,
+    pub max_auto_revives: u32,
+    pub diagnostic_retry_after_h: f64,
+}
+
+impl Default for Budgets {
+    fn default() -> Self {
+        Budgets {
+            enabled: true,
+            max_new_sessions: 8,
+            implementation_attempts_per_checkpoint: 2,
+            max_diagnostics: 2,
+            max_integration_sessions: 2,
+            max_auto_revives: 2,
+            diagnostic_retry_after_h: 6.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields, default)]
+pub struct ReviewCfg {
+    pub two_stage_features: bool,
+    pub evidence_regex: String,
+    pub small_fix: SmallFix,
+    pub diversity: Diversity,
+    pub platform_note: String,
+}
+
+impl Default for ReviewCfg {
+    fn default() -> Self {
+        ReviewCfg {
+            two_stage_features: true,
+            evidence_regex: r"(?i)([\w./+-]+\.[A-Za-z0-9]+:\d+|\b(exit|rc|ctest)\b\D{0,12}\d+)".into(),
+            small_fix: SmallFix::default(),
+            diversity: Diversity::default(),
+            platform_note: String::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields, default)]
+pub struct SmallFix {
+    pub enabled: bool,
+    pub product_lines: u32,
+    pub product_files: u32,
+    pub test_lines: u32,
+    pub test_files: u32,
+    pub commits: u32,
+}
+
+impl Default for SmallFix {
+    fn default() -> Self {
+        SmallFix {
+            enabled: true,
+            product_lines: 40,
+            product_files: 3,
+            test_lines: 120,
+            test_files: 4,
+            commits: 2,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields, default)]
+pub struct Diversity {
+    pub enabled: bool,
+    pub mode: String,
+    pub max_wait_h: f64,
+}
+
+impl Default for Diversity {
+    fn default() -> Self {
+        Diversity { enabled: false, mode: "require".into(), max_wait_h: 6.0 }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Policy {
+    pub name: String,
+    #[serde(default = "yes")]
+    pub enabled: bool,
+    /// "block" or "prefer".
+    #[serde(default = "block_effect")]
+    pub effect: String,
+    #[serde(default = "always")]
+    pub when: String,
+    #[serde(default)]
+    pub blocks: Scope,
+    #[serde(default)]
+    pub exempt: Scope,
+    #[serde(default)]
+    pub unit_filter: String,
+    #[serde(default)]
+    pub note: String,
+    #[serde(default)]
+    pub owner: String,
+    /// YYYY-MM-DD.
+    #[serde(default)]
+    pub expires: Option<String>,
+}
+
+/// Which lanes a policy applies to. An empty dimension does not constrain.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields, default)]
+pub struct Scope {
+    pub kinds: Vec<LaneKind>,
+    pub roles: Vec<LaneRole>,
+    pub tiers: Vec<String>,
+    pub providers: Vec<String>,
+    pub lanes: Vec<String>,
+    pub flags: Vec<String>,
+    pub accounts: Vec<String>,
+}
+
+/// The facts about one lane that a [`Scope`] is matched against.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LaneView<'a> {
+    pub name: &'a str,
+    pub kind: LaneKind,
+    pub role: LaneRole,
+    pub tiers: &'a [String],
+    pub providers: Vec<String>,
+    pub flags: &'a [String],
+    pub account: Option<&'a str>,
+}
+
+impl Scope {
+    pub fn is_empty(&self) -> bool {
+        self.kinds.is_empty()
+            && self.roles.is_empty()
+            && self.tiers.is_empty()
+            && self.providers.is_empty()
+            && self.lanes.is_empty()
+            && self.flags.is_empty()
+            && self.accounts.is_empty()
+    }
+
+    /// One entry per non-empty dimension: whether the lane hits that dimension.
+    fn hits(&self, lane: &LaneView) -> Vec<bool> {
+        let mut out = Vec::new();
+        if !self.kinds.is_empty() {
+            out.push(self.kinds.contains(&lane.kind));
+        }
+        if !self.roles.is_empty() {
+            out.push(self.roles.contains(&lane.role));
+        }
+        if !self.tiers.is_empty() {
+            out.push(overlap(&self.tiers, lane.tiers));
+        }
+        if !self.providers.is_empty() {
+            out.push(overlap(&self.providers, &lane.providers));
+        }
+        if !self.lanes.is_empty() {
+            out.push(self.lanes.iter().any(|n| n.as_str() == lane.name));
+        }
+        if !self.flags.is_empty() {
+            out.push(overlap(&self.flags, lane.flags));
+        }
+        if !self.accounts.is_empty() {
+            out.push(lane.account.is_some_and(|a| self.accounts.iter().any(|x| x.as_str() == a)));
+        }
+        out
+    }
+
+    /// True iff every non-empty dimension matches. An empty scope matches every lane.
+    pub fn matches_all(&self, lane: &LaneView) -> bool {
+        self.hits(lane).into_iter().all(|h| h)
+    }
+
+    /// True iff some non-empty dimension matches. An empty scope matches nothing.
+    pub fn matches_any(&self, lane: &LaneView) -> bool {
+        self.hits(lane).into_iter().any(|h| h)
+    }
+}
+
+fn overlap(scope: &[String], lane_values: &[String]) -> bool {
+    lane_values.iter().any(|v| scope.contains(v))
+}
+
+/// `[ci]`: hosted CI for the train's fix base (port of `qwen/train_ci.py`). Off by default.
+///
+/// `enabled` gates everything. `push_policy` gates the submit step, the only one that pushes
+/// (`command`). `watch_policy` gates the poll step, which only reads (`runs_command`,
+/// `failed_log_command`, `run_log_command`). Each one must also name a `[[policy]]` that is active.
+/// Every command is an argv with no shell. Placeholders are listed in [`CI_PLACEHOLDERS`]. CONFIG.md
+/// documents the output shape each read command must produce.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields, default)]
+pub struct CiCfg {
+    /// Master switch. False runs no CI command of any kind.
+    pub enabled: bool,
+    /// Named `[[policy]]` that must be active for the submit step (the push).
+    pub push_policy: String,
+    /// Named `[[policy]]` that must be active for the poll step (read-only GitHub calls).
+    pub watch_policy: String,
+    /// Submit argv that pushes the candidate (for example `git push product HEAD:refs/heads/{remote_ref}`).
+    /// Runs in the CI checkout at the train's sha. KADS never runs `git push` itself.
+    pub command: Vec<String>,
+    /// Secret scan argv, run in the CI checkout before the push. Non-zero exit (or no argv) means no
+    /// push. Fail closed.
+    pub secret_scan: Vec<String>,
+    /// argv that prints the workflow runs for the sha as JSON (`workflow_runs[]`, see CONFIG.md).
+    pub runs_command: Vec<String>,
+    /// argv that prints the failed-job log of one run (`{run_id}`).
+    pub failed_log_command: Vec<String>,
+    /// argv that prints the whole log of one run (`{run_id}`). Used to verify green test evidence.
+    pub run_log_command: Vec<String>,
+    /// Lower-cased substrings that mark a failed log as infrastructure. Empty: every failure needs a
+    /// reproduction. The instance supplies the list.
+    pub infra_markers: Vec<String>,
+    /// Template for the pushed branch name. Placeholders: `{train_short}`, `{sha12}`, `{train}`, `{sha}`.
+    pub ref_template: String,
+    /// Checkout that holds the candidate. Created with `git worktree add --detach` when missing.
+    pub worktree: String,
+    /// Ref of the public base. The secret scan covers `merge-base(sha, public_ref)..HEAD`.
+    pub public_ref: String,
+    /// Only runs whose `head_branch` starts with this prefix are CI runs for the candidate.
+    pub branch_prefix: String,
+    /// Workflow names that must all succeed for a green verdict. Empty: every run must succeed.
+    pub required_runs: Vec<String>,
+    /// Pattern that starts CI. Parsed only; nothing reads it.
+    pub trigger_pattern: String,
+}
+
+impl Default for CiCfg {
+    fn default() -> Self {
+        CiCfg {
+            enabled: false,
+            push_policy: String::new(),
+            watch_policy: String::new(),
+            command: Vec::new(),
+            secret_scan: Vec::new(),
+            runs_command: Vec::new(),
+            failed_log_command: Vec::new(),
+            run_log_command: Vec::new(),
+            infra_markers: Vec::new(),
+            ref_template: "ci/{train_short}-{sha12}".into(),
+            worktree: String::new(),
+            public_ref: "refs/remotes/product/main".into(),
+            branch_prefix: "ci/".into(),
+            required_runs: Vec::new(),
+            trigger_pattern: String::new(),
+        }
+    }
+}
+
+/// The placeholders a `[ci]` argv or `ref_template` may use. Any other `{name}` is refused.
+/// `{run_id}` is only filled for the run commands, and `{base}` only for `secret_scan`.
+pub const CI_PLACEHOLDERS: &[&str] = &["train", "train_short", "sha", "sha12", "remote_ref", "base", "run_id"];
+
+/// The `{name}` placeholders in one argv element. A brace group whose content is not a plain
+/// lower-case identifier is ordinary text and is not returned.
+pub fn placeholders_in(arg: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut rest = arg;
+    while let Some(open) = rest.find('{') {
+        let after = &rest[open + 1..];
+        let Some(close) = after.find('}') else { break };
+        let name = &after[..close];
+        if !name.is_empty() && name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_') {
+            out.push(name.to_string());
+        }
+        rest = &after[close + 1..];
+    }
+    out
+}
+
+/// The notification categories a Notify event may carry in `data.category` (DESIGN-ROLES §10.5).
+/// An event without a category counts as `pipeline`.
+pub const NOTIFY_CATEGORIES: &[&str] = &["stall", "recovered", "human", "train", "ceiling", "pipeline"];
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields, default)]
+pub struct NotifyCfg {
+    /// The single notify command, used when `targets` is empty.
+    pub command: Vec<String>,
+    pub min_severity: Severity,
+    /// Per-category targets. Empty means one implicit target: `command`, for every category.
+    pub targets: Vec<NotifyTarget>,
+}
+
+impl Default for NotifyCfg {
+    fn default() -> Self {
+        NotifyCfg { command: Vec::new(), min_severity: Severity::Pipeline, targets: Vec::new() }
+    }
+}
+
+/// One `[[notify.targets]]` entry: a command that receives the notices of the listed categories.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct NotifyTarget {
+    pub name: String,
+    pub command: Vec<String>,
+    /// Categories this target receives. Each is one of [`NOTIFY_CATEGORIES`].
+    #[serde(default = "all_categories")]
+    pub events: Vec<String>,
+    /// A notice below this severity is not sent here. Unset means the `[notify]` threshold.
+    #[serde(default)]
+    pub min_severity: Option<Severity>,
+}
+
+fn all_categories() -> Vec<String> {
+    NOTIFY_CATEGORIES.iter().map(|c| c.to_string()).collect()
+}
+
+/// `[reliability]`: stall detection, heartbeats and the lane-idle rule (D-45). Durations are
+/// strings such as `20m`, `2h`, `3d`; each one must parse (validation).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields, default)]
+pub struct Reliability {
+    /// Ready work, a free enabled lane, and no session start for this long: a stall.
+    pub stall_after: String,
+    /// `false` writes the stall and recovery events but sends no notice for them.
+    pub notify_stalls: bool,
+    pub heartbeat: HeartbeatCfg,
+    /// `doctor` reports an enabled lane that has started nothing for this many days.
+    pub lane_idle_days: u32,
+    /// A rise in a window's used percentage above this, between two samples that no KADS session
+    /// explains, is recorded as outside usage (D-46).
+    pub external_usage_pct: f64,
+    /// A session whose owner process is gone is lost once it is older than this when it has no
+    /// pid, and a pipeline unit Running with no session row is released after it (D-46).
+    pub session_lost_after: String,
+    /// `[reliability.loop_guard]`: the log-content loop detector (PY stuck_detector.py, D-68).
+    pub loop_guard: LoopGuardCfg,
+}
+
+/// `[reliability.loop_guard]`: a running session whose recent log lines repeat (one line again and
+/// again, a short block repeated, or one error line again and again among other work) gets one
+/// `[kads]` line in session.log. `action = "stop"` also ends the session, as a cap does. Off unless
+/// `enabled`; the other keys have the Python defaults.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields, default)]
+pub struct LoopGuardCfg {
+    pub enabled: bool,
+    /// `"log"` writes the line only; `"stop"` also ends the session.
+    pub action: String,
+    /// Log lines read from the end of the session.
+    pub window_lines: usize,
+    /// Lines shorter than this after normalising are ignored.
+    pub min_line_len: usize,
+    /// Identical lines in a row that make a repeat.
+    pub repeat_single: usize,
+    /// Back-to-back repeats of a block of two or more lines that make a cycle.
+    pub repeat_cycle: usize,
+    /// The longest block a cycle may have.
+    pub max_period: usize,
+    /// The same error line this many times in the window makes an error loop.
+    pub repeat_error: usize,
+    /// Seconds between two checks of the log.
+    pub check_every_s: u64,
+    /// Bytes read from the end of the log per check.
+    pub tail_bytes: usize,
+}
+
+impl Default for LoopGuardCfg {
+    fn default() -> Self {
+        LoopGuardCfg {
+            enabled: false,
+            action: "log".into(),
+            window_lines: 600,
+            min_line_len: 14,
+            repeat_single: 12,
+            repeat_cycle: 6,
+            max_period: 6,
+            repeat_error: 8,
+            check_every_s: 120,
+            tail_bytes: 262_144,
+        }
+    }
+}
+
+/// `[reliability.heartbeat]`: how old each heartbeat may be before it is stale.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields, default)]
+pub struct HeartbeatCfg {
+    /// Supervisor cycle (`kv supervisor.tick`).
+    pub tick: String,
+    /// Newest session start.
+    pub session: String,
+    /// Newest accepted unit.
+    pub accept: String,
+    /// Newest finished merge train.
+    pub train: String,
+    /// Newest quota sample.
+    pub quota: String,
+}
+
+impl Default for Reliability {
+    fn default() -> Self {
+        Reliability {
+            stall_after: "20m".into(),
+            notify_stalls: true,
+            heartbeat: HeartbeatCfg::default(),
+            lane_idle_days: 3,
+            external_usage_pct: 5.0,
+            session_lost_after: "30m".into(),
+            loop_guard: LoopGuardCfg::default(),
+        }
+    }
+}
+
+impl Default for HeartbeatCfg {
+    fn default() -> Self {
+        HeartbeatCfg {
+            tick: "5m".into(),
+            session: "2h".into(),
+            accept: "24h".into(),
+            train: "72h".into(),
+            quota: "30m".into(),
+        }
+    }
+}
+
+/// Parse a duration setting, falling back to `default` when it does not parse. Validation
+/// refuses a file whose durations do not parse, so the fallback is only for code that runs
+/// on a config built without validation.
+fn dur_or(text: &str, default: &str) -> Duration {
+    parse_duration(text).or_else(|_| parse_duration(default)).unwrap_or_else(|_| Duration::zero())
+}
+
+impl Reliability {
+    pub fn stall_after(&self) -> Duration {
+        dur_or(&self.stall_after, "20m")
+    }
+    pub fn session_lost_after(&self) -> Duration {
+        dur_or(&self.session_lost_after, "30m")
+    }
+}
+
+impl HeartbeatCfg {
+    pub fn tick(&self) -> Duration {
+        dur_or(&self.tick, "5m")
+    }
+    pub fn session(&self) -> Duration {
+        dur_or(&self.session, "2h")
+    }
+    pub fn accept(&self) -> Duration {
+        dur_or(&self.accept, "24h")
+    }
+    pub fn train(&self) -> Duration {
+        dur_or(&self.train, "72h")
+    }
+    pub fn quota(&self) -> Duration {
+        dur_or(&self.quota, "30m")
+    }
+}
+
+fn yes() -> bool {
+    true
+}
+
+fn block_effect() -> String {
+    "block".into()
+}
+
+fn always() -> String {
+    "true".into()
+}

@@ -1,0 +1,37 @@
+# LEGACY PROMPT qwen.qa_commit_rule (verbatim copy)
+# source: qwen/qwenfix.py:2571-2599
+# builder: qa_commit_rule(rec, reviewer) qwen/qwenfix.py:2571-2599 (with QA-FIX.json via qa_fix_cfg() qwen/qwenfix.py:2547-2557)
+# dynamic inputs (python names, as they appear as {placeholders} in the body): when, cfg max_lines/max_files/max_test_lines/max_test_files (QA-FIX.json, defaults 40/3/120/4), kind
+# output goes to: ACCEPT-FIXED verdict + fix_commit/focused_tests/fix_summary are checked by verify_qa_fix() qwen/qwenfix.py:2600 (size limits, protected files, assertion counts, no new skips, rebuild + focused tests; for a bug the red proof)
+# receiver: Luna reviewer (codex exec -m gpt-6-luna via light_cmd) or Haiku 5.5 second reviewer (haiku-exec), qwen/qwenfix.py:2907-2914; the same text for both (the small-fix text only when reviewer is luna and QA-FIX.json is enabled)
+# composition: interpolated as {qa_commit_rule(rec, reviewer)}; returns a one-line 'must NOT commit' text when small fixes are off, else the SMALL FIXES rule with {when} chosen by rec['kind'] (fix / claim / other)
+# ---- verbatim body follows ----
+def qa_commit_rule(rec, reviewer):
+    cfg = qa_fix_cfg() if reviewer == "luna" else None
+    if not cfg:
+        return "You must NOT commit, amend, or leave any change: `git status` must be clean when you finish."
+    kind = rec.get("kind")
+    when = {
+        # owner 2026-10-20 (2nd): bug fixes may be repaired even when they would otherwise be rejected
+        "fix": ("whenever what stands between this attempt and ACCEPT is small - even if the focused tests fail as\n"
+                "submitted - fix it yourself instead of REWORK/REJECT. After your fix the focused tests must PASS and the\n"
+                "regression must FAIL with the product change reversed (and PASS restored)."),
+        "claim": ("the fixer says the bug is not real. If you find it IS real (you would DISPUTE) and the fix is small, fix it\n"
+                  "yourself instead: write a deterministic regression test first and see it FAIL, make the fix at the cause,\n"
+                  "see it PASS, and prove it FAILS again with only the product change reversed. Register a new test file."),
+    }.get(kind, "only if the focused tests (the tests this work adds or changes, plus those its report names) PASS on the\n"
+                "branch as submitted - run them first; if they fail, REWORK.")
+    return f"""SMALL FIXES (owner rule): you may fix a SMALL blocking problem yourself instead of sending the work back: {when}
+Small means: at most {cfg.get('max_lines', 40)} changed product lines in at most {cfg.get('max_files', 3)} product files, plus at most
+{cfg.get('max_test_lines', 120)} test lines in {cfg.get('max_test_files', 4)} test/registration files (reports excluded), within the same design, nothing new to
+invent - e.g. an overflow or null guard, a missed count or assertion update, a Qt 5 / MSVC guard, a wrong doc sentence, a
+duplicated report row, a missing registration, a one-function bug fix. NOT small (send those back): a missing GUI or agent
+path, a test that must be redesigned around a new seam, a race or threading change, realtime-path logic beyond a one-line
+guard, or anything you are unsure of. Never weaken, skip, disable or delete a test, assertion, gate, ratchet or baseline.
+How: make the change, rebuild, rerun the focused tests (all must PASS). Commit once on top of the branch (`git add` new
+files; `git commit -m "qa-fix(<id>): <what>"`); never amend or rebase the builder's commits; leave `git status` clean. Then
+answer ACCEPT-FIXED with fix_commit, focused_tests and fix_summary, and still fill blocking and rework_instructions as if
+you had not fixed it. The loop checks your fix itself (size, protected files, no fewer assertions, no new skips, then it rebuilds and
+reruns your focused tests{', and for a bug the regression must fail with the product change reversed' if kind != 'feature' else ''}). If any check fails your
+commit is dropped and your rework_instructions go back to the builder. If you fix nothing, you must NOT commit or leave any
+change: `git status` clean."""

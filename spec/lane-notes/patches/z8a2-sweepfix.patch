@@ -1,0 +1,606 @@
+diff -ruN -x target -x .git base/Cargo.lock work/Cargo.lock
+--- base/Cargo.lock	2026-11-16 23:28:12.311360860 +0000
++++ work/Cargo.lock	2026-11-17 01:56:40.272614667 +0000
+@@ -715,6 +715,7 @@
+  "chrono",
+  "kads-adapters",
+  "kads-core",
++ "kads-dispatch",
+  "kads-job",
+  "kads-store",
+  "regex",
+@@ -735,6 +736,7 @@
+  "kads-job",
+  "kads-quota",
+  "kads-store",
++ "kads-train",
+  "ratatui",
+  "serde_json",
+  "tempfile",
+diff -ruN -x target -x .git base/CONFIG.md work/CONFIG.md
+--- base/CONFIG.md	2026-11-17 01:49:02.070266567 +0000
++++ work/CONFIG.md	2026-11-17 01:56:16.373531413 +0000
+@@ -630,9 +630,9 @@
+ | `[sweep_gate].enabled` | bool | `false` | Turns the Terra sweep gate on (D-57, a port of `qwen/terra_priority.py`). Off, nothing is gated and no unit is refused. |
+ | `[sweep_gate].activate_after_train` | integer | `26` | The gate applies to a fix base whose name ends `train-<N>` with N at or above this. A negative value is refused. |
+ | `[sweep_gate].kinds` | [string] | `["buttons", "session"]` | Sweep kinds that must each complete for the current base before the next train. Letters, digits, `-` and `_`; listed once. |
+-| `[sweep_gate].item_filter` | expression | `"unit.terra"` | Selects the Terra findings: a unit matching it is a Terra finding. Required when enabled; each name must have a known root. The instance uses `unit.terra or unit.angle == "gui-sweep"`. Gap: there is no prefix test, so the Python rule "cluster starts with `gui-`" must be written as the flag `data.terra`. |
++| `[sweep_gate].item_filter` | expression | `"unit.terra"` | Selects the Terra findings: a unit matching it is a Terra finding. Required when enabled; each name must have a known root. The instance uses `unit.cluster starts_with "gui-" or unit.angle == "gui-sweep"`, the Python `is_terra` rule (see `starts_with` under **Condition expressions**). |
+ | `[sweep_gate].exclusive_exempt` | expression | `""` | Units allowed to start while the gate is exclusive. Evaluated with `lane.*` and `unit.*`. Empty: none. A lane takes an exempt unit only when no Terra unit is available to it. |
+-| `[sweep_gate].summary` | path template | `""` | SUMMARY file each sweep writes, with `{train}` (the base's last segment) and `{kind}`. When set, a `complete` sweep needs its summary, and a `failed` sweep counts as done only with a summary written after it started. Empty: summaries are not checked. |
++| `[sweep_gate].summary` | path template | `""` | SUMMARY file each sweep writes, with `{train}` (the base's last segment) and `{kind}`. When set, a `complete` sweep needs its summary, and a `failed` sweep counts as done only with a summary written after it started. With no record for a kind, a SUMMARY on disk satisfies it and a missing one makes it wait (the Python marker-less case). A `running` or `error` record waits. Empty: summaries are not checked, and a kind with no record waits. |
+ | `[sweep_gate].note` | string | `""` | Why the gate is in force. Shown with the gate's reasons in `kads why`. |
+ | `[[pace]].account` | account name | required | The account to pace (D-54). Must be defined in accounts.toml, once per table. Its weekly (`seven_day`) usage sets the level. |
+ | `[[pace]].enabled` | bool | `true` | Off switch for this table. A disabled table paces nothing. |
+@@ -872,7 +872,7 @@
+ or      := and ( "or" and )*
+ and     := not ( "and" not )*
+ not     := "not" not | cmp
+-cmp     := atom ( ( "==" | "!=" | "<" | "<=" | ">" | ">=" | "in" ) atom )?
++cmp     := atom ( ( "==" | "!=" | "<" | "<=" | ">" | ">=" | "in" | "starts_with" ) atom )?
+ atom    := name | "string" | 'string' | number | "true" | "false"
+          | "(" expr ")" | "[" atom ( "," atom )* "]"
+ ```
+@@ -885,6 +885,12 @@
+ - An **empty** expression is true.
+ - `not` applies to the comparison that follows it: `not a == b` is `not (a == b)`.
+ - `in` with a list tests membership. `in` with a string tests whether the string contains the value.
++- `starts_with` is a string prefix test: `unit.cluster starts_with "gui-"` is true when the left string
++  begins with the right one. It is case-sensitive (as Python `startswith`), so `"GUI-menu"` does not
++  start with `"gui-"`. The empty prefix matches every string. It is a keyword, so a name cannot be
++  `starts_with`. When either side is not a string, the test is false: a number, a boolean, a list or
++  a missing name (`unit.cluster` on a unit with no `cluster` key) never has a prefix. Its negation is
++  true, as for any false comparison.
+ - `==` and `!=` compare strings without regard to ASCII case, numbers by value, and booleans
+   directly. A missing name equals only another missing name.
+ - `<`, `<=`, `>` and `>=` apply to numbers. A string or boolean is read as a number when it can be.
+diff -ruN -x target -x .git base/crates/kads-cli/src/dispatch_cmds.rs work/crates/kads-cli/src/dispatch_cmds.rs
+--- base/crates/kads-cli/src/dispatch_cmds.rs	2026-11-17 01:49:02.072379570 +0000
++++ work/crates/kads-cli/src/dispatch_cmds.rs	2026-11-17 01:55:09.957297169 +0000
+@@ -56,13 +56,8 @@
+ 
+ /// The world at `now`, and the plan a tick would make on it. Reads only.
+ pub(crate) fn tick(set: &ConfigSet, store: &Store, now: DateTime<Utc>) -> Result<(World, Plan)> {
+-    let mut w = World::load(store, now, kads_ui::live_resources(set))?;
+-    // The Terra sweep gate (D-57) is read from the store here and handed to dispatch as a signal.
+-    if set.policy.sweep_gate.enabled {
+-        let base = kads_train::current_fix_base(store, &set.repo)?;
+-        let exclusive = kads_train::sweep::exclusive_for_dispatch(store, &set.repo, &set.policy.sweep_gate, &base)?;
+-        w.signals.insert(kads_core::config::policy::SWEEP_EXCLUSIVE_SIGNAL.to_string(), exclusive);
+-    }
++    // The Terra sweep gate (D-57) reaches dispatch as a signal set by the shared world loader (D-60).
++    let w = kads_train::sweep::dispatch_world(set, store, now, kads_ui::live_resources(set))?;
+     let plan = evaluate(set, &w);
+     Ok((w, plan))
+ }
+@@ -117,7 +112,7 @@
+ pub fn rank(ctx: &Ctx, now_arg: Option<&str>, lane: Option<&str>, limit: usize) -> Result<i32> {
+     let (set, store) = open(ctx)?;
+     let now = parse_now(now_arg)?;
+-    let w = World::load(&store, now, kads_ui::live_resources(&set))?;
++    let w = kads_train::sweep::dispatch_world(&set, &store, now, kads_ui::live_resources(&set))?;
+     if let Some(name) = lane {
+         if set.lane(name).is_none() {
+             eprintln!("no lane named '{name}' in lanes.toml");
+diff -ruN -x target -x .git base/crates/kads-core/src/expr.rs work/crates/kads-core/src/expr.rs
+--- base/crates/kads-core/src/expr.rs	2026-11-16 19:43:12.846650063 +0000
++++ work/crates/kads-core/src/expr.rs	2026-11-17 01:54:37.318180374 +0000
+@@ -82,6 +82,8 @@
+     Gt,
+     Ge,
+     In,
++    /// `a starts_with b`: both sides strings, and `a` begins with `b` (case-sensitive).
++    StartsWith,
+ }
+ 
+ #[derive(Debug, Clone, PartialEq)]
+@@ -170,6 +172,7 @@
+                     "true" => Tok::True,
+                     "false" => Tok::False,
+                     "in" => Tok::Op(CmpOp::In),
++                    "starts_with" => Tok::Op(CmpOp::StartsWith),
+                     _ => Tok::Ident(w),
+                 });
+                 continue;
+@@ -294,6 +297,9 @@
+                         Value::Str(s) => matches!(&x, Value::Str(n) if s.contains(n.as_str())),
+                         _ => false,
+                     },
++                    CmpOp::StartsWith => {
++                        matches!((&x, &y), (Value::Str(s), Value::Str(p)) if s.starts_with(p.as_str()))
++                    }
+                     _ => match (num(&x), num(&y)) {
+                         (Some(p), Some(q)) => match op {
+                             CmpOp::Lt => p < q,
+@@ -384,4 +390,50 @@
+         assert!(Expr::parse("a b").is_err());
+         assert_eq!(Expr::parse("x and not y.z").unwrap().names(), vec!["x", "y.z"]);
+     }
++
++    fn strs(p: &str) -> Option<Value> {
++        match p {
++            "unit.cluster" => Some(Value::Str("gui-menu-undo".into())),
++            "unit.bare" => Some(Value::Str("gui".into())),
++            "unit.upper" => Some(Value::Str("GUI-menu".into())),
++            "unit.num" => Some(Value::Num(5.0)),
++            "unit.flag" => Some(Value::Bool(true)),
++            "unit.angle" => Some(Value::Str("gui-sweep".into())),
++            _ => None,
++        }
++    }
++
++    #[test]
++    fn starts_with_is_a_case_sensitive_string_prefix() {
++        let yes = |s: &str| Expr::parse(s).unwrap().eval_bool(&strs);
++        assert!(yes(r#"unit.cluster starts_with "gui-""#));
++        assert!(yes(r#"unit.cluster starts_with 'gui-menu-undo'"#)); // a string starts with itself
++        assert!(yes(r#"unit.cluster starts_with """#)); // every string starts with the empty string
++        assert!(!yes(r#"unit.cluster starts_with "menu""#)); // a substring is not a prefix
++        assert!(!yes(r#"unit.bare starts_with "gui-""#)); // shorter than the prefix
++        assert!(!yes(r#"unit.upper starts_with "gui-""#)); // case-sensitive, as Python startswith
++    }
++
++    #[test]
++    fn starts_with_on_a_non_string_or_missing_name_is_false() {
++        let yes = |s: &str| Expr::parse(s).unwrap().eval_bool(&strs);
++        assert!(!yes(r#"unit.missing starts_with "gui-""#)); // a missing name is no prefix
++        assert!(!yes(r#"unit.num starts_with "5""#)); // a number is not a string
++        assert!(!yes(r#"unit.flag starts_with "tru""#)); // nor is a boolean
++        assert!(!yes(r#"unit.cluster starts_with unit.num"#)); // the prefix must be a string
++        assert!(!yes(r#"unit.missing starts_with unit.missing"#));
++        // The negation of a false prefix test is true, as for any other false comparison.
++        assert!(Expr::parse(r#"not unit.missing starts_with "gui-""#).unwrap().eval_bool(&strs));
++    }
++
++    #[test]
++    fn starts_with_combines_with_the_other_operators() {
++        let e = Expr::parse(r#"unit.cluster starts_with "gui-" or unit.angle == "gui-sweep""#).unwrap();
++        assert!(e.eval_bool(&strs));
++        assert!(Expr::parse(r#"unit.bare starts_with "x" or unit.angle == "gui-sweep""#).unwrap().eval_bool(&strs));
++        assert!(!Expr::parse(r#"unit.cluster starts_with "gui-" and unit.num == 6"#).unwrap().eval_bool(&strs));
++        assert_eq!(Expr::parse(r#"unit.cluster starts_with "gui-""#).unwrap().names(), vec!["unit.cluster"]);
++        // A missing right side is a parse error, as for every other operator.
++        assert!(Expr::parse("unit.cluster starts_with").is_err());
++    }
+ }
+diff -ruN -x target -x .git base/crates/kads-dispatch/tests/sweep_gate.rs work/crates/kads-dispatch/tests/sweep_gate.rs
+--- base/crates/kads-dispatch/tests/sweep_gate.rs	2026-11-17 01:49:02.078667792 +0000
++++ work/crates/kads-dispatch/tests/sweep_gate.rs	2026-11-17 01:55:55.595458598 +0000
+@@ -222,3 +222,46 @@
+     let plan = evaluate(&cfg, &world(vec![unit("P", UnitKind::Bug)], Some(true)));
+     assert_eq!(result_of(&plan, "fix").gate, "sweep_gate");
+ }
++
++/// The instance's item filter (policy.toml, D-60): the Python is_terra rule, a cluster starting with
++/// `gui-` or the `gui-sweep` angle.
++fn python_rule_policy() -> String {
++    let policy = SWEEP.replace(
++        "item_filter = 'unit.terra or unit.angle == \"gui-sweep\"'",
++        "item_filter = 'unit.cluster starts_with \"gui-\" or unit.angle == \"gui-sweep\"'",
++    );
++    assert_ne!(policy, SWEEP, "the replacement must hit the item_filter line");
++    policy
++}
++
++fn clustered(id: &str, cluster: &str) -> Unit {
++    let mut u = unit(id, UnitKind::Bug);
++    u.data = json!({ "cluster": cluster });
++    u
++}
++
++#[test]
++fn a_gui_cluster_is_a_terra_finding_under_the_python_rule() {
++    let cfg = config(&lane("fix", "any", "priority = 10\n"), &python_rule_policy());
++    let units = vec![unit("P", UnitKind::Bug), clustered("C", "gui-menu-undo")];
++    let plan = evaluate(&cfg, &world(units, Some(true)));
++    assert_eq!(started(&plan), vec![("fix".to_string(), "C".to_string())]);
++}
++
++#[test]
++fn a_cluster_that_only_contains_gui_or_differs_in_case_is_not_terra() {
++    let cfg = config(&lane("fix", "any", "priority = 10\n"), &python_rule_policy());
++    let units = vec![clustered("M", "menu-gui"), clustered("U", "GUI-menu"), clustered("N", "gui")];
++    let plan = evaluate(&cfg, &world(units, Some(true)));
++    assert!(started(&plan).is_empty(), "{:?}", started(&plan));
++    assert_eq!(result_of(&plan, "fix").gate, "sweep_gate");
++}
++
++#[test]
++fn a_gui_sweep_angle_is_terra_under_the_python_rule_without_a_cluster() {
++    let cfg = config(&lane("fix", "any", "priority = 10\n"), &python_rule_policy());
++    let mut g = unit("G", UnitKind::Bug);
++    g.data = json!({ "angle": "gui-sweep" });
++    let plan = evaluate(&cfg, &world(vec![unit("P", UnitKind::Bug), g], Some(true)));
++    assert_eq!(started(&plan), vec![("fix".to_string(), "G".to_string())]);
++}
+diff -ruN -x target -x .git base/crates/kads-mcp/src/tools.rs work/crates/kads-mcp/src/tools.rs
+--- base/crates/kads-mcp/src/tools.rs	2026-11-16 23:10:09.561488303 +0000
++++ work/crates/kads-mcp/src/tools.rs	2026-11-17 01:55:15.712317643 +0000
+@@ -11,7 +11,7 @@
+ use kads_core::jsonschema;
+ use kads_core::model::{EventKind, Severity};
+ use kads_core::records::{ChannelRecord, EventRecord, RunRecord, Unit};
+-use kads_dispatch::{evaluate, render_unit, render_why, World};
++use kads_dispatch::{evaluate, render_unit, render_why};
+ use kads_store::{EventFilter, Store};
+ use kads_train::train::LOCK_KEY;
+ use serde_json::{json, Map, Value};
+@@ -695,7 +695,7 @@
+     let text = if train {
+         kads_train::why_train(store, &cfg.repo, &cfg.policy, &|_| false, now)
+     } else {
+-        let w = World::load(store, now, kads_ui::live_resources(cfg)).map_err(internal)?;
++        let w = kads_train::sweep::dispatch_world(cfg, store, now, kads_ui::live_resources(cfg)).map_err(internal)?;
+         let plan = evaluate(cfg, &w);
+         match (unit, lane) {
+             (Some(u), _) => render_unit(cfg, &w, &plan, u),
+diff -ruN -x target -x .git base/crates/kads-train/Cargo.toml work/crates/kads-train/Cargo.toml
+--- base/crates/kads-train/Cargo.toml	2026-11-16 18:44:30.751902424 +0000
++++ work/crates/kads-train/Cargo.toml	2026-11-17 01:56:38.142607268 +0000
+@@ -10,6 +10,7 @@
+ chrono.workspace = true
+ kads-adapters.workspace = true
+ kads-core.workspace = true
++kads-dispatch.workspace = true
+ kads-job.workspace = true
+ kads-store.workspace = true
+ regex.workspace = true
+diff -ruN -x target -x .git base/crates/kads-train/src/sweep.rs work/crates/kads-train/src/sweep.rs
+--- base/crates/kads-train/src/sweep.rs	2026-11-17 01:49:02.078943362 +0000
++++ work/crates/kads-train/src/sweep.rs	2026-11-17 01:54:58.753257208 +0000
+@@ -15,8 +15,10 @@
+ use chrono::{DateTime, SecondsFormat, Utc};
+ use kads_core::config::policy::SweepGateCfg;
+ use kads_core::config::repo::RepoFile;
++use kads_core::config::ConfigSet;
+ use kads_core::expr::{Expr, ExprContext, Value};
+ use kads_core::records::{AcceptedRow, Unit};
++use kads_dispatch::world::{Resources, World};
+ use kads_store::Store;
+ use regex::Regex;
+ use serde::{Deserialize, Serialize};
+@@ -332,18 +334,23 @@
+         out.open.push(id.clone());
+     }
+     for kind in &cfg.kinds {
++        let summary = summary_path(cfg, base, kind);
++        let has_summary = summary.as_ref().is_some_and(|p| p.exists());
++        // qwen/terra_priority.py snapshot(): with no record, a SUMMARY on disk satisfies the kind and a
++        // missing one waits. A record decides by its status below.
+         let Some(rec) = sweep_record(store, base, kind)? else {
+-            out.waiting.push(kind.clone());
++            if !has_summary {
++                out.waiting.push(kind.clone());
++            }
+             continue;
+         };
+-        let summary = summary_path(cfg, base, kind);
+-        let has_summary = summary.as_ref().is_some_and(|p| p.exists());
+         // A failed sweep is done when its SUMMARY is newer than the run started: it ran and reported.
+         let fresh = has_summary
+             && summary.as_ref().is_some_and(|p| summary_newer_than(p, &rec.started));
+         match rec.status.as_str() {
+             "failed" if fresh => out.swept_failed.push(kind.clone()),
+             "complete" if summary.is_none() || has_summary => {}
++            // running, error, a failed run without a fresh SUMMARY, and complete without its SUMMARY wait.
+             _ => out.waiting.push(kind.clone()),
+         }
+     }
+@@ -444,6 +451,26 @@
+     Ok(snapshot(store, cfg, base, &excludes, &git)?.exclusive)
+ }
+ 
++/// The `sweep_exclusive` value dispatch reads for this store, or None when the gate is off. Reads only.
++pub fn dispatch_signal(store: &Store, repo: &RepoFile, cfg: &SweepGateCfg) -> Result<Option<bool>> {
++    if !cfg.enabled {
++        return Ok(None);
++    }
++    let base = crate::train::current_fix_base(store, repo)?;
++    Ok(Some(exclusive_for_dispatch(store, repo, cfg, &base)?))
++}
++
++/// [`World::load`] with the sweep signal set (D-60). Every dispatch view (a tick, `kads rank`, the
++/// status snapshot, the MCP `why` tool) judges lanes on this world, so none of them shows a lane as
++/// runnable while the tick refuses it. Reads only.
++pub fn dispatch_world(set: &ConfigSet, store: &Store, now: DateTime<Utc>, resources: Resources) -> Result<World> {
++    let mut w = World::load(store, now, resources)?;
++    if let Some(on) = dispatch_signal(store, &set.repo, &set.policy.sweep_gate)? {
++        w.signals.insert(SWEEP_EXCLUSIVE_SIGNAL.to_string(), on);
++    }
++    Ok(w)
++}
++
+ /// The branches named by the train's exclude file.
+ pub fn excluded_branches(repo: &RepoFile) -> Result<BTreeSet<String>> {
+     Ok(crate::train::read_list(Path::new(&repo.repo.path), &repo.train.exclude_file)?.into_iter().collect())
+diff -ruN -x target -x .git base/crates/kads-train/tests/terra_gate.rs work/crates/kads-train/tests/terra_gate.rs
+--- base/crates/kads-train/tests/terra_gate.rs	2026-11-17 01:49:02.080072041 +0000
++++ work/crates/kads-train/tests/terra_gate.rs	2026-11-17 01:55:36.456391157 +0000
+@@ -213,6 +213,82 @@
+     assert!(!e.exclusive());
+ }
+ 
++// ----- waiting rule of terra_priority.snapshot() (D-60) -----------------------------------------
++// The summaries that env() writes stay on disk; only the kv records are dropped.
++
++fn without_records() -> Env {
++    let mut e = env();
++    e.store = Store::open_in_memory().unwrap();
++    e
++}
++
++/// A record for `kind` on BASE with a start time far in the future, so any SUMMARY on disk predates it.
++fn record_started_later(e: &Env, kind: &str, status: &str) {
++    sweep::write_record(
++        &e.store,
++        &SweepRecord {
++            train: "m0-train-26".into(),
++            kind: kind.into(),
++            status: status.into(),
++            started: "2999-01-01T00:00:00.000Z".into(),
++            at: "2999-01-01T00:00:00.000Z".into(),
++            summary: e.summary(BASE, kind).display().to_string(),
++        },
++        e.now,
++    )
++    .unwrap();
++}
++
++#[test]
++fn test_no_marker_with_a_summary_is_not_waiting() {
++    let e = without_records();
++    assert!(sweep::sweep_record(&e.store, BASE, "buttons").unwrap().is_none());
++    let state = e.snap(BASE);
++    assert!(state.waiting.is_empty(), "{:?}", state.waiting);
++    assert!(state.swept_failed.is_empty());
++    assert!(!state.exclusive);
++    assert_eq!(e.gate(), None);
++}
++
++#[test]
++fn test_no_marker_and_no_summary_is_waiting() {
++    let e = without_records();
++    fs::remove_file(e.summary(BASE, "session")).unwrap();
++    let state = e.snap(BASE);
++    assert_eq!(state.waiting, vec!["session".to_string()]);
++    assert!(state.exclusive);
++    assert!(e.gate().unwrap().contains("waiting for completed session"));
++}
++
++#[test]
++fn test_running_marker_with_an_old_summary_is_waiting() {
++    let e = env();
++    record_started_later(&e, "buttons", "running");
++    let state = e.snap(BASE);
++    assert_eq!(state.waiting, vec!["buttons".to_string()]);
++    assert!(state.swept_failed.is_empty());
++    assert!(e.gate().unwrap().contains("buttons"));
++}
++
++#[test]
++fn test_failed_marker_with_an_old_summary_is_waiting_not_done() {
++    // Only a SUMMARY written after the run started makes a failed sweep "has done its job".
++    let e = env();
++    record_started_later(&e, "session", "failed");
++    let state = e.snap(BASE);
++    assert_eq!(state.waiting, vec!["session".to_string()]);
++    assert!(state.swept_failed.is_empty());
++}
++
++#[test]
++fn test_complete_marker_with_a_summary_is_not_waiting() {
++    let e = env();
++    let state = e.snap(BASE);
++    assert!(state.waiting.is_empty(), "{:?}", state.waiting);
++    assert!(state.swept_failed.is_empty());
++    assert!(!state.exclusive);
++}
++
+ // ----- TerraPolicyTests -----------------------------------------------------------------------
+ 
+ #[test]
+diff -ruN -x target -x .git base/crates/kads-ui/Cargo.toml work/crates/kads-ui/Cargo.toml
+--- base/crates/kads-ui/Cargo.toml	2026-11-16 23:28:12.207262761 +0000
++++ work/crates/kads-ui/Cargo.toml	2026-11-17 01:56:38.157607320 +0000
+@@ -11,6 +11,7 @@
+ kads-quota.workspace = true
+ kads-dispatch.workspace = true
+ kads-job.workspace = true
++kads-train.workspace = true
+ anyhow.workspace = true
+ chrono.workspace = true
+ crossterm.workspace = true
+diff -ruN -x target -x .git base/crates/kads-ui/src/snapshot.rs work/crates/kads-ui/src/snapshot.rs
+--- base/crates/kads-ui/src/snapshot.rs	2026-11-16 19:25:56.559801707 +0000
++++ work/crates/kads-ui/src/snapshot.rs	2026-11-17 01:58:00.216889597 +0000
+@@ -14,7 +14,7 @@
+ use chrono::{DateTime, Utc};
+ use kads_core::config::ConfigSet;
+ use kads_dispatch::world::Resources;
+-use kads_dispatch::{evaluate, World};
++use kads_dispatch::evaluate;
+ use kads_quota::resources::{available_ram_gb, free_disk_gb, gaming_active};
+ use kads_store::Store;
+ use serde_json::Value;
+@@ -127,7 +127,8 @@
+         .with_context(|| format!("cannot open store {}", db.display()))?;
+     let event_id = store.max_event_id().context("cannot read the event log position")?;
+     let now = now.unwrap_or_else(Utc::now);
+-    let world = World::load(&store, now, live_resources(&cfg)).context("cannot load the world")?;
++    let world = kads_train::sweep::dispatch_world(&cfg, &store, now, live_resources(&cfg))
++        .context("cannot load the world")?;
+     let plan = evaluate(&cfg, &world);
+     let vm = viewmodel::build(&cfg, &store, &world, &plan, now);
+     Ok(Snapshot { vm, event_id, built_at: now, build_ms: started.elapsed().as_millis() })
+diff -ruN -x target -x .git base/crates/kads-ui/tests/snapshot.rs work/crates/kads-ui/tests/snapshot.rs
+--- base/crates/kads-ui/tests/snapshot.rs	2026-11-16 18:41:27.350106016 +0000
++++ work/crates/kads-ui/tests/snapshot.rs	2026-11-17 01:56:06.274496073 +0000
+@@ -5,8 +5,11 @@
+ use std::path::{Path, PathBuf};
+ 
+ use chrono::{TimeZone, Utc};
++use kads_core::model::UnitKind;
++use kads_core::records::Unit;
+ use kads_store::Store;
+ use kads_ui::snapshot;
++use serde_json::json;
+ 
+ /// The 29 top-level keys of the old Zene Status view model, in emitted order.
+ const KEYS: [&str; 29] = [
+@@ -98,3 +101,47 @@
+     let disk = Path::new(&cfg.repo.resources.disk_path);
+     assert_eq!(res.disk_free_gb, kads_quota::resources::free_disk_gb(disk));
+ }
++
++/// The example home with the `haiku-bugs` lane enabled and a `[sweep_gate]` that is in force: the
++/// example repo's fix base is train 35, past activation (D-60).
++fn home_with_sweep_gate() -> tempfile::TempDir {
++    let home = home_with_example_config();
++    let lanes_path = home.path().join("lanes.toml");
++    let lanes = fs::read_to_string(&lanes_path).unwrap();
++    let off = "name = \"haiku-bugs\"\nkind = \"bug\"\nenabled = false";
++    assert_eq!(lanes.matches(off).count(), 1, "the example lane block changed");
++    fs::write(&lanes_path, lanes.replace(off, "name = \"haiku-bugs\"\nkind = \"bug\"\nenabled = true")).unwrap();
++    let policy_path = home.path().join("policy.toml");
++    let mut policy = fs::read_to_string(&policy_path).unwrap();
++    policy.push_str(
++        "\n[sweep_gate]\nenabled = true\nactivate_after_train = 26\nitem_filter = 'unit.cluster starts_with \"gui-\"'\n",
++    );
++    fs::write(&policy_path, policy).unwrap();
++    home
++}
++
++/// The status view model must show the sweep gate's refusal while the gate is exclusive. The
++/// snapshot judges lanes on the same world the tick does, so the lane reads blocked, not free.
++#[test]
++fn status_snapshot_shows_the_sweep_gate_refusal_while_exclusive() {
++    let home = home_with_sweep_gate();
++    let store = Store::open(&home.path().join("state").join("kads.db")).unwrap();
++    // An open Terra finding in a tier the lane does not take: the gate is exclusive.
++    let mut terra = Unit::new("1101", UnitKind::Bug, "menu undo", fixed_now());
++    terra.tier = Some("bug-hard".into());
++    terra.data = json!({ "cluster": "gui-menu" });
++    store.upsert_unit(&terra).unwrap();
++    // An ordinary bug on the lane's tier, which the lane would take were the gate off.
++    let mut ordinary = Unit::new("1102", UnitKind::Bug, "ordinary bug", fixed_now());
++    ordinary.tier = Some("bug-easy".into());
++    store.upsert_unit(&ordinary).unwrap();
++    drop(store);
++
++    let snap = snapshot::snapshot(home.path(), Some(fixed_now())).unwrap();
++    let lanes = snap.vm["lanes"].as_array().expect("lanes rows");
++    let row = lanes.iter().find(|r| r["name"] == "haiku-bugs").expect("the enabled lane row");
++    assert_eq!(row["gate"], "sweep_gate", "{row}");
++    assert_eq!(row["level"], "warn", "{row}");
++    assert!(row["state"].as_str().unwrap().starts_with("blocked: sweep_gate"), "{row}");
++    assert!(row["reason"].as_str().unwrap().starts_with("Terra priority: ordinary work is paused"), "{row}");
++}
+diff -ruN -x target -x .git base/instances/zene/policy.toml work/instances/zene/policy.toml
+--- base/instances/zene/policy.toml	2026-11-17 01:49:02.081115929 +0000
++++ work/instances/zene/policy.toml	2026-11-17 01:55:20.091333199 +0000
+@@ -140,11 +140,10 @@
+ enabled = true
+ activate_after_train = 26
+ kinds = ["buttons", "session"]
+-# Terra findings. Gap: the expression language has no prefix test, so the Python rule
+-# "data.cluster starts with gui-" is not written here. The importer must set data.terra = true on
+-# every gui-* cluster (the ranking term `terra` reads the same flag). data.angle "gui-sweep" is the
+-# other marker the Python rule accepts.
+-item_filter = 'unit.terra or unit.angle == "gui-sweep"'
++# Terra findings: the Python is_terra rule (qwen/terra_priority.py), cluster starts with "gui-" or
++# angle is "gui-sweep". `starts_with` is case-sensitive, as Python startswith is. The ranking term
++# `terra` still reads data.terra, which is not part of this rule.
++item_filter = 'unit.cluster starts_with "gui-" or unit.angle == "gui-sweep"'
+ # The owner's two allowances while exclusive, both features only. Claude feature ladder lanes may run
+ # (the lanes flagged difficulty_ladder: opus-1, sonnet-2, opus-2). Work-account feature lanes may use
+ # spare capacity. The engine takes an exempt unit only when no Terra unit is available to that lane.
+diff -ruN -x target -x .git base/LANE-NOTES.md work/LANE-NOTES.md
+--- base/LANE-NOTES.md	1970-01-01 01:00:00.000000000 +0100
++++ work/LANE-NOTES.md	2026-11-17 01:58:54.079072036 +0000
+@@ -0,0 +1,86 @@
++# Lane z8a2-sweepfix: Terra sweep gate fidelity (D-60)
++
++## Decision entry (for spec/DECISIONS.md; not edited in this lane)
++
++| ID | Decision | Why | Status |
++|---|---|---|---|
++| D-60 | Three fidelity fixes to the D-57 Terra gate. (a) The waiting rule is the Python `terra_priority.snapshot()` rule: with no kv record for a kind, a SUMMARY on disk satisfies it and a missing SUMMARY makes it wait; a `running` or `error` record waits; a `failed` record is done only with a SUMMARY written after its start; a `complete` record needs its SUMMARY when `[sweep_gate].summary` is set. (b) The expression language has a `starts_with` operator: a case-sensitive string prefix, false for a non-string or missing operand. The instance `item_filter` is the Python `is_terra` rule, `unit.cluster starts_with "gui-" or unit.angle == "gui-sweep"`; `unit.terra` is no longer in it. (c) Every dispatch view (the tick, `kads rank`, the `kads-ui` status snapshot, the MCP `why` tool) loads its world through `kads_train::sweep::dispatch_world`, which sets the `sweep_exclusive` signal exactly as the tick does. | (a) With the D-57 rule a policy with no kv records stopped all dispatch, although the Python runner had left the SUMMARY files on disk. (b) The instance could not express the Python rule and relied on an importer flag. (c) The status view showed lanes as runnable that the tick refused, because only the tick set the signal. | proposed (lead to confirm) |
++
++## Changes (all under WORK)
++
++- `crates/kads-core/src/expr.rs`: `CmpOp::StartsWith`, keyword `starts_with`, eval arm, three unit tests.
++- `crates/kads-train/src/sweep.rs`: waiting rule rewritten to the PY rule (no-record branch only checks the
++  SUMMARY; record branch unchanged in meaning); new `dispatch_signal` and `dispatch_world`.
++- `crates/kads-train/Cargo.toml`: new dependency `kads-dispatch` (no cycle: dispatch depends on core, store, quota only).
++- `crates/kads-ui/Cargo.toml`: new dependency `kads-train` (no cycle: train does not depend on ui).
++- `crates/kads-cli/src/dispatch_cmds.rs`: `tick` and `rank` load through `dispatch_world` (the inline signal code moved out of `tick`).
++- `crates/kads-ui/src/snapshot.rs`: `snapshot()` loads through `dispatch_world`; `World` import dropped.
++- `crates/kads-mcp/src/tools.rs`: MCP `why` loads through `dispatch_world`; `World` import dropped.
++- `instances/zene/policy.toml`: `[sweep_gate].item_filter` set to the PY rule; the Gap comment replaced.
++- `CONFIG.md`: grammar and operator bullet for `starts_with`; `[sweep_gate].item_filter` and `.summary` rows updated.
++
++## Existing tests
++
++No existing test was changed. Checked: every existing terra_gate test that reaches the waiting rule has a
++record for the kind (env() and train_store() always record), so none encoded "no record = waiting" in a way
++the new rule breaks. The one that touches a missing summary (`test_missing_sweep_blocks_even_with_no_bugs_yet`,
++`test_a_sweep_that_never_wrote_its_summary_still_waits`) keeps its meaning under the PY rule.
++
++## Tests added (12)
++
++- `crates/kads-core/src/expr.rs` (unit tests):
++  - `starts_with_is_a_case_sensitive_string_prefix`
++  - `starts_with_on_a_non_string_or_missing_name_is_false`
++  - `starts_with_combines_with_the_other_operators`
++- `crates/kads-train/tests/terra_gate.rs` (PY waiting-rule cases):
++  - `test_no_marker_with_a_summary_is_not_waiting`
++  - `test_no_marker_and_no_summary_is_waiting`
++  - `test_running_marker_with_an_old_summary_is_waiting`
++  - `test_failed_marker_with_an_old_summary_is_waiting_not_done`
++  - `test_complete_marker_with_a_summary_is_not_waiting`
++- `crates/kads-dispatch/tests/sweep_gate.rs` (instance item filter, PY rule):
++  - `a_gui_cluster_is_a_terra_finding_under_the_python_rule`
++  - `a_cluster_that_only_contains_gui_or_differs_in_case_is_not_terra`
++  - `a_gui_sweep_angle_is_terra_under_the_python_rule_without_a_cluster`
++- `crates/kads-ui/tests/snapshot.rs` (visibility):
++  - `status_snapshot_shows_the_sweep_gate_refusal_while_exclusive`
++
++## TEST-PORT and TRACEABILITY
++
++No row changed. The new tests cover PY cases that have no `def test_` of their own in
++`qwen/test_terra_priority.py` (the waiting rule is inside `snapshot()`), so no TEST-PORT row becomes fully
++covered. No count line changed. Count delta per section: none.
++
++## Red checks
++
++- Visibility: with `snapshot.rs` temporarily reverted to a bare `World::load`, `status_snapshot_shows_the_sweep_gate_refusal_while_exclusive`
++  fails (`left: "quota_window"`, `right: "sweep_gate"`). The file was restored and compared byte-for-byte.
++- Waiting rule: not run in red. Under the old code a kind with no record always waits, so
++  `test_no_marker_with_a_summary_is_not_waiting` fails by construction; this was reasoned, not executed.
++
++## Commands and results
++
++- `cargo test --workspace --no-fail-fast` (log `target/w-test2.out`): EXIT=101 because of the one known
++  lane-only failure. Totals: 1101 passed, 1 failed. The failure is `kads-mcp` `socket_round_trip_handshake_then_messages`
++  (`path must be shorter than SUN_LEN`), which LANE-RULES names as lane-only; not touched.
++  The same count with the 12 new tests removed is 1090, matching the lead's stated lane-start count.
++- `cargo test --workspace` without `--no-fail-fast` (log `target/w-test1.out`): stops at the same kads-mcp binary, EXIT=101.
++- `cargo clippy --workspace --all-targets -- -D warnings` (log `target/w-clippy.out`): EXIT=0.
++- `cargo test -p kads-cli --test parity` (log `target/w-parity.out`): EXIT=0, 2 passed. `spec/parity/` not changed.
++- Shadow config check: `cp -r instances/zene target/tmp/shadow-<ts>`, then `target/debug/kads --home <shadow> config check`:
++  `config ok (de1e217ef3b7)`, EXIT=0. It also printed seven warnings about lanes and tiers with no enabled lane
++  and a `max_open 0` note on `train-sol`. None names the sweep gate, and none came from this change as far as the
++  diff shows; not compared against a base run.
++
++## Not verified or assumed
++
++- The item filter's `unit.cluster` depends on the store's unit data carrying `cluster`. `bug_row` in
++  `kads-cli/src/import.rs` sets `u.data = row.clone()` (line 605), so a bug-inventory row with `cluster` keeps it.
++  Whether the Terra queue (`research/reviews/terra-gui/queue`) is imported at all, and with which fields, is not verified.
++- `unit.terra` was dropped from the filter because the PY `is_terra` has no such flag (PY sets `terra_priority` on
++  queue rows, not `terra`). If the owner wants data.terra units kept as Terra findings, add it back as one more `or` term.
++- The ranking term `terra` still reads `data.terra`; that is unchanged.
++- `World::load` callers in `kads-job` (`pipeline.rs:504`, `subagent.rs:94`) were not changed. They judge pipeline steps,
++  not lane starts; not checked further.
++- The shadow config check did not run a real tick on a populated store, so the gate's live behaviour on the instance is
++  covered only by the unit and snapshot tests, not by a run against the instance data.

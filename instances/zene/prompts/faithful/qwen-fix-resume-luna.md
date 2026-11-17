@@ -1,0 +1,5 @@
+{# PORT qwen.fix_resume_luna from prompts/legacy/qwen/qwen.fix_resume_luna.txt #}
+{# PORT-GAP: replaces the full brief for a resumed Luna light-engine session; python decides that. issue_ledger.issue_id(item) is the issue id (cluster id for a plain bug, the ledger's own id for batches/integration jobs): the port uses unit.id. After it python appends the evidence note (qwen-fix-evidence-note.md). #}
+{# PORT-GAP: notes = unit.data.notes (guarded): Luna's QA rework text (legacy qa-rework-notes), merge-train/loop notes (legacy qwen.note_*), or owner feedback (qa-control-feedback). prior.<role> is not used because the producing role is not fixed. #}
+{% if unit.data.notes is defined %}{% set notes = unit.data.notes %}{% else %}{% set notes = "" %}{% endif %}Continue issue {{ unit.id }} on the existing branch; preserve correct work. Address all evidenced blockers together, rebuild the focused targets, and update the same report.
+{{ notes }}

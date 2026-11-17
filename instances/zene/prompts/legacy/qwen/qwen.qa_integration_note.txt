@@ -1,0 +1,15 @@
+# LEGACY PROMPT qwen.qa_integration_note (verbatim copy)
+# source: qwen/qwenfix.py:2517-2523
+# builder: integration_note(rec) qwen/qwenfix.py:2517-2523
+# dynamic inputs (python names, as they appear as {placeholders} in the body): len(extra), extra[:20], ' ...' if more than 20
+# output goes to: constrains the reviewer's verdict
+# receiver: Luna reviewer (codex exec -m gpt-6-luna via light_cmd) or Haiku 5.5 second reviewer (haiku-exec), qwen/qwenfix.py:2907-2914; the same text for both
+# composition: interpolated as {integration_note(rec)}; '' unless rec['integration_outside_patch'] is non-empty
+# ---- verbatim body follows ----
+def integration_note(rec):
+    extra = rec.get("integration_outside_patch") or []
+    if not extra:
+        return ""
+    return (f"\nINTEGRATION SCOPE: this integration changed {len(extra)} file(s) the accepted patch did not touch: "
+            f"{', '.join(extra[:20])}{' ...' if len(extra) > 20 else ''}. Each must be a conflict resolution or the fix "
+            f"of a demonstrated regression; anything else is REWORK.\n")

@@ -1,0 +1,1694 @@
+diff -ruN -x target -x .git base/CONFIG.md work/CONFIG.md
+--- base/CONFIG.md	2026-11-17 01:27:58.558284581 +0000
++++ work/CONFIG.md	2026-11-17 01:41:38.063884987 +0000
+@@ -75,6 +75,24 @@
+ 
+ ---
+ 
++## Session accounts (D-56)
++
++A session runs under one account, and quota admission, the pace gate and the Start record all
++judge that account. It is resolved the same way for every session of a lane:
++
++1. the lane's own `account` (lanes.toml), if set;
++2. else the `account` of the agent the lane's role picks for the unit (agents.toml). A lane's
++   own runner counts as the implicit agent `lane:<name>`. For a pairing agent, the lead's model;
++3. else the `default_account` of the provider that serves that agent's model (providers.toml). For
++   a pairing, the lead's model.
++
++The lane's own account always wins. A lane with no account of its own is judged on the account of
++the unit it would start, so the agent is chosen first (the same rule the job uses at launch). When no
++unit is picked, every account the lane's agents may run under is judged. `kads doctor` reports
++rule `lane-account` (info) for each enabled lane whose sessions resolve to no account at all. A
++refusal on a lane without an account of its own names where the account came from, for example
++`(account codex from agent sol-train)`.
++
+ ## repo.toml
+ 
+ The repository the queue works on: branch naming, the commands that build and test it, the gates a
+@@ -192,7 +210,7 @@
+ | `[[lane]]`.runner.pairing | string | unset | Name of a `[pairing.<name>]` in pairings.toml. The lane runs a lead and a worker. |
+ | `[[lane]]`.runner.model | string | unset | Id of a `[[model]]` in providers.toml. The lane runs one model. |
+ | `[[lane]]`.runner.effort | enum | unset | `low`, `medium`, `high`, `xhigh`, `max`. Used with `model` only. |
+-| `[[lane]]`.account | string | unset | Account the lane runs under (accounts.toml). Required when any of the lane's models is served by a `claude` adapter. Must be on the provider that serves the lane's models. |
++| `[[lane]]`.account | string | unset | Account the lane runs under (accounts.toml). Required when any of the lane's models is served by a `claude` adapter. Must be on the provider that serves the lane's models. Unset: the session account is resolved from the agent and provider (D-56, see **Session accounts**). |
+ | `[[lane]]`.tiers | [string] | `[]` | Tier names (tiers.toml) this lane takes. Empty means any tier. A unit with no tier is taken only by a lane that sets `max_pct` or `urgent_only` (D-17). |
+ | `[[lane]]`.slot_group | string | `""` | Lanes that share a non-empty value share one slot budget (gate `slot_group`). |
+ | `[[lane]]`.max_open | u32 | `1` | Most units this lane may hold open at once (gate `max_open`). `0` means unlimited: the lane has no per-lane cap and only the global caps apply (D-50). `kads doctor` reports the lanes that still have a per-lane cap (rule `per-lane-caps`). |
+@@ -416,11 +434,15 @@
+ | `[defaults].poll_s` | u64 | `300` | Minimum seconds between two polls of a probe. **parsed only.** |
+ | `[defaults].max_age_s` | u64 | `600` | Samples older than this are dropped. **parsed only.** |
+ | `[[probe]]`.name | string | **required** | Probe name. Unique. Referenced by `[[window]].probe`. |
+-| `[[probe]]`.kind | enum | **required** | `command` runs a program that prints usage JSON. `file` reads a JSON status file. `session_log` parses rate-limit events from session logs. There is no built-in OAuth or HTTP probe (D-04). |
++| `[[probe]]`.kind | enum | **required** | `command` runs a program that prints usage JSON. `file` reads a JSON status file. `session_log` parses rate-limit events from session logs. `json-file` reads one window's usage from a JSON status file by pointers (D-56, below). There is no built-in OAuth or HTTP probe (D-04). |
+ | `[[probe]]`.command | [string] | `[]` | argv for kind `command`. Required when kind is `command`. |
+ | `[[probe]]`.path | string | `""` | File for kind `file`. Required when kind is `file`. |
+ | `[[probe]]`.account | string | unset | Account this probe describes. Must exist. |
+ | `[[probe]]`.every | duration | `"10m"` | How often the probe is read. |
++| `[[probe]]`.window | enum | unset | kind `json-file` only. The window the sample is for: `five_hour`, `seven_day`, `rolling`, `weekly` or `monthly`. Required for `json-file`. Pacing reads `seven_day`. |
++| `[[probe]]`.used_pointer | string | `""` | kind `json-file` only. JSON pointer (RFC 6901, starts with `/`) to the percent used, 0 to 100. Set this or `remaining_pointer`, not both. |
++| `[[probe]]`.remaining_pointer | string | `""` | kind `json-file` only. JSON pointer to the percent remaining, 0 to 100. The sample's used percent is 100 minus this. |
++| `[[probe]]`.resets_at_pointer | string | `""` | kind `json-file` only, optional. JSON pointer to the window's reset: epoch seconds (a number) or an RFC 3339 string with a zone offset (for example `2026-11-20T10:00:00Z`). A zone-less timestamp is refused. |
+ | `[[window]]`.account | string | **required** | Account the window belongs to. Must exist. |
+ | `[[window]]`.window | enum | **required** | `five_hour`, `seven_day`, `rolling`, `weekly` or `monthly`. |
+ | `[[window]]`.probe | string | `""` | Probe that feeds this window. Must exist when set. |
+@@ -437,12 +459,25 @@
+ 
+ **Validation**
+ 
+-- Probe names are unique. `kind` must be `command`, `file` or `session_log`.
++- Probe names are unique. `kind` must be `command`, `file`, `session_log` or `json-file`.
++- A `json-file` probe needs a non-empty `path`, an `account`, a `window` that is a window kind, and exactly one of `used_pointer` or `remaining_pointer`. Each pointer is empty or starts with `/`. The `window` and `*_pointer` keys are refused on other kinds.
+ - A `command` probe needs a non-empty `command`. A `file` probe needs a non-empty `path`.
+ - `every` must parse as a duration. A probe's `account` must exist.
+ - A window's `account` must exist. Its `probe` must exist when set.
+ - `brake_pct` and `limit_pct` must be within 0..=100.
+ 
++**`json-file` probe (D-56)**
++
++Reads one usage sample for one account and window from a JSON status file, for example the file a
++watcher keeps current. `~/` at the start of `path` is `$HOME`. The used percent is `used_pointer`, or
++100 minus `remaining_pointer`. The reset is `resets_at_pointer` when set. A missing file, a pointer
++that resolves to nothing, a value that is not a number in 0 to 100, or a reset that is neither epoch
++seconds nor an RFC 3339 string is a probe error, and no sample is stored: the probe never guesses a
++value. The sample's `observed_at` is the file's modification time, so a file its writer stops
++rewriting goes stale (`[defaults].stale_after_s`). A sample alone blocks nothing: admission reads only
++the samples of a `[[window]]` that names the probe. A weekly (`seven_day`) sample also feeds the
++account's pace (`[[pace]]`, D-54), which reads the sample whether or not a window names the probe.
++
+ **Example**
+ 
+ ```toml
+diff -ruN -x target -x .git base/crates/kads-cli/src/doctor.rs work/crates/kads-cli/src/doctor.rs
+--- base/crates/kads-cli/src/doctor.rs	2026-11-17 01:29:05.140150421 +0000
++++ work/crates/kads-cli/src/doctor.rs	2026-11-17 01:39:35.343330782 +0000
+@@ -148,6 +148,7 @@
+     out.extend(lane_ready_rule(set, store, now)?);
+     out.extend(slot_group_rule(set));
+     out.extend(per_lane_caps_rule(set));
++    out.extend(lane_account_rule(set));
+     out.extend(unverified_provider_rule(set));
+     out.extend(unread_rule(set));
+     out.extend(sandbox_rule(set));
+@@ -887,6 +888,26 @@
+     )]
+ }
+ 
++/// Rule `lane-account` (D-56): an enabled lane whose sessions resolve to no account at all. The
++/// lane's own account, each candidate agent's account and each agent's provider default are all
++/// unset, so quota admission and pacing never see its sessions. Info only, one line per lane.
++fn lane_account_rule(set: &ConfigSet) -> Vec<Finding> {
++    set.lanes
++        .lane
++        .iter()
++        .filter(|l| l.enabled)
++        .filter(|lane| set.lane_agents(lane).iter().all(|agent| set.session_account(lane, Some(agent)).is_none()))
++        .map(|lane| {
++            finding(
++                Severity::Info,
++                "lane-account",
++                format!("lane {}: sessions run under no account, so quota and pacing do not apply", lane.name),
++                "set account on the lane (lanes.toml), on its agent (agents.toml), or default_account on the provider (providers.toml)",
++            )
++        })
++        .collect()
++}
++
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+@@ -999,4 +1020,35 @@
+         assert!(findings[0].message.starts_with("1 enabled lane(s) carry a per-lane cap"), "{}", findings[0].message);
+         assert!(findings[0].message.contains(&format!("{name} (max_open 2)")), "{}", findings[0].message);
+     }
++
++    /// A lane that no account reaches: its only agent has no account, and its provider no default.
++    #[test]
++    fn lane_account_names_a_lane_no_account_reaches() {
++        let mut set = instance_zene();
++        for agent in &mut set.agents.agent {
++            if agent.name == "sol-train" {
++                agent.account = None;
++            }
++        }
++        for provider in &mut set.providers.provider {
++            if provider.name == "openai-codex" {
++                provider.default_account = None;
++            }
++        }
++        let findings = lane_account_rule(&set);
++        assert_eq!(findings.len(), 1, "{findings:#?}");
++        let f = &findings[0];
++        assert_eq!((f.rule, f.severity), ("lane-account", Severity::Info));
++        assert_eq!(
++            f.message,
++            "lane train-sol: sessions run under no account, so quota and pacing do not apply"
++        );
++    }
++
++    /// On the instance every enabled lane resolves an account (its own, its agent's, or a provider's
++    /// default), so the rule has nothing to say.
++    #[test]
++    fn lane_account_is_silent_when_every_lane_resolves_one() {
++        assert!(lane_account_rule(&instance_zene()).is_empty());
++    }
+ }
+diff -ruN -x target -x .git base/crates/kads-cli/src/supervisor.rs work/crates/kads-cli/src/supervisor.rs
+--- base/crates/kads-cli/src/supervisor.rs	2026-11-17 01:24:40.957852598 +0000
++++ work/crates/kads-cli/src/supervisor.rs	2026-11-17 01:39:09.944292656 +0000
+@@ -731,11 +731,14 @@
+         .ok_or_else(|| anyhow!("role '{}' names no agent that fits unit {}", role.name, unit.id))?;
+     let view = set.agent_view(&agent).ok_or_else(|| anyhow!("agent '{agent}' is not declared in agents.toml"))?;
+     let built = build_runner_for(set, &view.runner, &format!("agent '{agent}'"))?;
++    // The start's account is the engine's pick (D-56). Without one, the agent's own resolution.
+     let account = start
+         .account
+         .clone()
+-        .or_else(|| view.account.clone())
+-        .or_else(|| lane.and_then(|l| l.account.clone()));
++        .or_else(|| match lane {
++            Some(l) => set.session_account(l, Some(&agent)),
++            None => view.account.clone(),
++        });
+     Ok((built, GenericPick { agent, account }))
+ }
+ 
+diff -ruN -x target -x .git base/crates/kads-core/src/config/mod.rs work/crates/kads-core/src/config/mod.rs
+--- base/crates/kads-core/src/config/mod.rs	2026-11-17 00:36:15.149170646 +0000
++++ work/crates/kads-core/src/config/mod.rs	2026-11-17 01:37:47.724448033 +0000
+@@ -109,6 +109,36 @@
+ }
+ 
+ /// A fully parsed and validated configuration directory.
++/// Where a session's account came from (D-56). Shown by `kads why` and the doctor.
++#[derive(Debug, Clone, PartialEq, Eq)]
++pub enum AccountSource {
++    /// The lane's own `account` (lanes.toml).
++    Lane,
++    /// The agent's `account` (agents.toml), or the lane's own runner read as `lane:<name>`.
++    Agent(String),
++    /// The default account of the provider that serves the agent's model. For a pairing, the lead's model.
++    Provider { provider: String, model: String },
++}
++
++impl std::fmt::Display for AccountSource {
++    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++        match self {
++            AccountSource::Lane => write!(f, "lane account"),
++            AccountSource::Agent(agent) => write!(f, "agent {agent}"),
++            AccountSource::Provider { provider, model } => {
++                write!(f, "provider {provider} default for model {model}")
++            }
++        }
++    }
++}
++
++/// A session's account and its source (D-56).
++#[derive(Debug, Clone, PartialEq, Eq)]
++pub struct SessionAccount {
++    pub account: String,
++    pub source: AccountSource,
++}
++
+ #[derive(Debug, Clone)]
+ pub struct ConfigSet {
+     pub dir: PathBuf,
+@@ -356,6 +386,62 @@
+         self.agent(name).cloned()
+     }
+ 
++    /// The account a session of `lane` runs under when the agent `agent` runs it (D-56), and where
++    /// that account came from. Order: the lane's own `account`; else the agent's `account`; else the
++    /// default account of the provider that serves the agent's model (a pairing's lead model).
++    /// `agent` is any name [`ConfigSet::agent_view`] resolves. None means the lane's own runner, the
++    /// implicit agent `lane:<name>`. None: the session runs under no account at all.
++    pub fn resolve_session_account(&self, lane: &Lane, agent: Option<&str>) -> Option<SessionAccount> {
++        if let Some(account) = &lane.account {
++            return Some(SessionAccount { account: account.clone(), source: AccountSource::Lane });
++        }
++        let name = agent.map_or_else(|| format!("lane:{}", lane.name), str::to_string);
++        let view = self.agent_view(&name)?;
++        if let Some(account) = &view.account {
++            return Some(SessionAccount { account: account.clone(), source: AccountSource::Agent(name) });
++        }
++        let model = self.runner_model(&view.runner)?;
++        let provider = self.model_provider(&model)?;
++        let account = provider.default_account.clone()?;
++        Some(SessionAccount {
++            account,
++            source: AccountSource::Provider { provider: provider.name.clone(), model },
++        })
++    }
++
++    /// The account name of [`ConfigSet::resolve_session_account`], without its source.
++    pub fn session_account(&self, lane: &Lane, agent: Option<&str>) -> Option<String> {
++        self.resolve_session_account(lane, agent).map(|r| r.account)
++    }
++
++    /// The model a runner block serves: its `model`, or a pairing's lead model.
++    fn runner_model(&self, runner: &Runner) -> Option<String> {
++        runner.model.clone().or_else(|| {
++            let pairing = self.pairing(runner.pairing.as_deref()?)?;
++            Some(self.profile(&pairing.lead)?.model.clone())
++        })
++    }
++
++    /// The agents a lane's sessions may run as, before a unit is picked (D-56): for each role the
++    /// lane serves, the role's agents, or `lane:<name>` (the lane's own runner) when the role names
++    /// none. Deduplicated, in role order.
++    pub fn lane_agents(&self, lane: &Lane) -> Vec<String> {
++        let own = format!("lane:{}", lane.name);
++        let mut out: Vec<String> = Vec::new();
++        for role in self.lane_roles(lane).iter().filter_map(|r| self.role(r)) {
++            let names = if role.agents.is_empty() { vec![own.clone()] } else { role.agents.clone() };
++            for name in names {
++                if !out.contains(&name) {
++                    out.push(name);
++                }
++            }
++        }
++        if out.is_empty() {
++            out.push(own);
++        }
++        out
++    }
++
+     /// Expand a pairing into a lead agent (the lead profile's model and effort) with one
+     /// `partner` subagent (the worker profile).
+     fn pairing_agent(&self, name: &str, pairing: &str) -> Option<Agent> {
+diff -ruN -x target -x .git base/crates/kads-core/src/config/quotas.rs work/crates/kads-core/src/config/quotas.rs
+--- base/crates/kads-core/src/config/quotas.rs	2026-11-16 17:10:58.082748758 +0000
++++ work/crates/kads-core/src/config/quotas.rs	2026-11-17 01:37:17.084769975 +0000
+@@ -41,7 +41,7 @@
+ #[serde(deny_unknown_fields)]
+ pub struct Probe {
+     pub name: String,
+-    /// One of command | file | session_log.
++    /// One of command | file | session_log | json-file.
+     pub kind: String,
+     #[serde(default)]
+     pub command: Vec<String>,
+@@ -51,6 +51,20 @@
+     pub account: Option<String>,
+     #[serde(default = "every_ten_minutes")]
+     pub every: String,
++    /// kind `json-file` only (D-56): the window the sample is for (`five_hour`, `seven_day`, ...).
++    #[serde(default)]
++    pub window: String,
++    /// kind `json-file` only: JSON pointer to the percent used (0..=100). One of this or
++    /// `remaining_pointer` is required.
++    #[serde(default)]
++    pub used_pointer: String,
++    /// kind `json-file` only: JSON pointer to the percent remaining (0..=100); used = 100 - remaining.
++    #[serde(default)]
++    pub remaining_pointer: String,
++    /// kind `json-file` only, optional: JSON pointer to the reset, as epoch seconds or an RFC 3339
++    /// (ISO-8601 with a zone) string.
++    #[serde(default)]
++    pub resets_at_pointer: String,
+ }
+ 
+ #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+diff -ruN -x target -x .git base/crates/kads-core/src/config/validate.rs work/crates/kads-core/src/config/validate.rs
+--- base/crates/kads-core/src/config/validate.rs	2026-11-17 01:26:40.148605368 +0000
++++ work/crates/kads-core/src/config/validate.rs	2026-11-17 01:37:28.846785003 +0000
+@@ -11,10 +11,11 @@
+ use super::pipeline::{Step, StatusMap, PSEUDO_STEPS};
+ use super::policy::{NOTIFY_CATEGORIES, PACE_KINDS, RANK_TERMS};
+ use super::roles::{RoleKind, Select};
++use super::quotas::Probe;
+ use super::{ConfigError, ConfigSet, FailoverEdge, Lane, Provider, Runner, Scope};
+ use crate::expr::{Expr, KNOWN_ROOTS};
+ use crate::jsonschema;
+-use crate::model::{LaneKind, UnitKind};
++use crate::model::{LaneKind, UnitKind, WindowKind};
+ use crate::prompt::PromptContext;
+ use crate::timeutil::{parse_days, parse_duration, parse_hhmm, parse_zone, TimeWindow};
+ 
+@@ -40,7 +41,7 @@
+ const TRIGGER_PREFIXES: &[&str] = &["schedule:", "event:", "git:"];
+ 
+ const ADAPTERS: &[&str] = &["claude", "opencode", "codex", "fake", "command"];
+-const PROBE_KINDS: &[&str] = &["command", "file", "session_log"];
++const PROBE_KINDS: &[&str] = &["command", "file", "session_log", "json-file"];
+ const STAGE_KINDS: &[&str] = &["finder", "triage", "classifier", "check", "metric", "notifier", "other"];
+ const ON_FAIL: &[&str] = &["log", "hold", "notify"];
+ const EFFECTS: &[&str] = &["block", "prefer"];
+@@ -415,6 +416,41 @@
+         }
+     }
+ 
++    /// The keys of a `json-file` probe (D-56): a path, an account, a window the sample is for, and
++    /// exactly one of `used_pointer` or `remaining_pointer`. Each pointer is empty or a JSON pointer
++    /// (starts with `/`).
++    fn json_file_probe(&mut self, p: &Probe, n: &[String], who: &str) {
++        if p.path.trim().is_empty() {
++            self.err(QUOTAS, n, format!("{who}: kind json-file needs a non-empty path"));
++        }
++        if p.account.is_none() {
++            self.err(QUOTAS, n, format!("{who}: kind json-file needs an account"));
++        }
++        if WindowKind::from_str(&p.window).is_err() {
++            self.err(
++                QUOTAS,
++                &kv("window", &p.window),
++                format!("{who}: window '{}' is not one of five_hour, seven_day, rolling, weekly, monthly", p.window),
++            );
++        }
++        match (p.used_pointer.is_empty(), p.remaining_pointer.is_empty()) {
++            (true, true) => self.err(QUOTAS, n, format!("{who}: kind json-file needs used_pointer or remaining_pointer")),
++            (false, false) => {
++                self.err(QUOTAS, n, format!("{who}: set used_pointer or remaining_pointer, not both"))
++            }
++            _ => {}
++        }
++        for (key, pointer) in [
++            ("used_pointer", &p.used_pointer),
++            ("remaining_pointer", &p.remaining_pointer),
++            ("resets_at_pointer", &p.resets_at_pointer),
++        ] {
++            if !pointer.is_empty() && !pointer.starts_with('/') {
++                self.err(QUOTAS, &kv(key, pointer), format!("{who}: {key} must be a JSON pointer starting with '/'"));
++            }
++        }
++    }
++
+     fn quotas(&mut self) {
+         let set = self.set;
+         let f = &set.quotas;
+@@ -431,6 +467,19 @@
+             if p.kind == "file" && p.path.trim().is_empty() {
+                 self.err(QUOTAS, &n, format!("{who}: kind file needs a non-empty path"));
+             }
++            if p.kind == "json-file" {
++                self.json_file_probe(p, &n, &who);
++            } else if !(p.window.is_empty()
++                && p.used_pointer.is_empty()
++                && p.remaining_pointer.is_empty()
++                && p.resets_at_pointer.is_empty())
++            {
++                self.err(
++                    QUOTAS,
++                    &n,
++                    format!("{who}: window and the *_pointer keys are for kind json-file only"),
++                );
++            }
+             if let Err(e) = parse_duration(&p.every) {
+                 self.err(QUOTAS, &kv("every", &p.every), format!("{who}: every: {e}"));
+             }
+diff -ruN -x target -x .git base/crates/kads-core/tests/quota_json_probe.rs work/crates/kads-core/tests/quota_json_probe.rs
+--- base/crates/kads-core/tests/quota_json_probe.rs	1970-01-01 01:00:00.000000000 +0100
++++ work/crates/kads-core/tests/quota_json_probe.rs	2026-11-17 01:41:23.486468525 +0000
+@@ -0,0 +1,58 @@
++//! Validation of the `json-file` probe keys in quotas.toml (D-56).
++
++use std::collections::BTreeMap;
++use std::path::Path;
++
++use kads_core::config::from_sources;
++
++const ACCOUNTS: &str = "[[account]]\nname = \"codex\"\nprovider = \"openai\"\ncheck_config_dir = false\n";
++const PROVIDERS: &str = "[[provider]]\nname = \"openai\"\nadapter = \"fake\"\n";
++
++/// The config with `probe` as its quotas.toml, or the rejection text.
++fn check(probe: &str) -> Result<(), String> {
++    let mut sources = BTreeMap::new();
++    sources.insert("repo.toml".to_string(), "[repo]\nname = \"x\"\npath = \"x\"\n".to_string());
++    sources.insert("providers.toml".to_string(), PROVIDERS.to_string());
++    sources.insert("accounts.toml".to_string(), ACCOUNTS.to_string());
++    sources.insert("quotas.toml".to_string(), probe.to_string());
++    from_sources(Path::new("."), &sources).map(|_| ()).map_err(|e| format!("{e:?}"))
++}
++
++fn json_file(extra: &str) -> String {
++    format!(
++        "[[probe]]\nname = \"p\"\nkind = \"json-file\"\npath = \"/tmp/state.json\"\naccount = \"codex\"\nwindow = \"seven_day\"\n{extra}\n"
++    )
++}
++
++#[test]
++fn a_complete_json_file_probe_is_accepted() {
++    let text = json_file("remaining_pointer = \"/last_usage/weekly_remaining_percent\"\nresets_at_pointer = \"/last_usage/weekly_resets_at\"\n");
++    assert_eq!(check(&text), Ok(()));
++    assert_eq!(check(&json_file("used_pointer = \"/used\"\n")), Ok(()));
++}
++
++#[test]
++fn a_json_file_probe_needs_an_account_a_known_window_and_one_pointer() {
++    let no_account = json_file("used_pointer = \"/used\"\n").replace("account = \"codex\"\n", "");
++    assert!(check(&no_account).unwrap_err().contains("kind json-file needs an account"));
++
++    let bad_window = json_file("used_pointer = \"/used\"\n").replace("seven_day", "daily");
++    assert!(check(&bad_window).unwrap_err().contains("window 'daily' is not one of"));
++
++    assert!(check(&json_file("")).unwrap_err().contains("needs used_pointer or remaining_pointer"));
++    assert!(check(&json_file("used_pointer = \"/a\"\nremaining_pointer = \"/b\"\n"))
++        .unwrap_err()
++        .contains("set used_pointer or remaining_pointer, not both"));
++}
++
++#[test]
++fn pointers_start_with_a_slash() {
++    let text = json_file("remaining_pointer = \"last_usage/weekly\"\n");
++    assert!(check(&text).unwrap_err().contains("must be a JSON pointer starting with '/'"));
++}
++
++#[test]
++fn the_json_file_keys_are_for_that_kind_only() {
++    let text = "[[probe]]\nname = \"c\"\nkind = \"command\"\ncommand = [\"true\"]\nwindow = \"seven_day\"\n";
++    assert!(check(text).unwrap_err().contains("window and the *_pointer keys are for kind json-file only"));
++}
+diff -ruN -x target -x .git base/crates/kads-core/tests/session_account.rs work/crates/kads-core/tests/session_account.rs
+--- base/crates/kads-core/tests/session_account.rs	1970-01-01 01:00:00.000000000 +0100
++++ work/crates/kads-core/tests/session_account.rs	2026-11-17 01:41:10.086036198 +0000
+@@ -0,0 +1,168 @@
++//! Session account resolution (D-56): the lane's account, else the agent's, else the default of the
++//! provider that serves the agent's model (a pairing's lead model for a pairing).
++
++use std::collections::BTreeMap;
++use std::path::Path;
++
++use kads_core::config::{from_sources, AccountSource, ConfigSet};
++
++const ACCOUNTS: &str = r#"
++[[account]]
++name = "codex"
++provider = "openai"
++check_config_dir = false
++
++[[account]]
++name = "work"
++provider = "anthropic"
++check_config_dir = false
++"#;
++
++const PROVIDERS: &str = r#"
++[[provider]]
++name = "openai"
++adapter = "fake"
++default_account = "codex"
++
++[[provider]]
++name = "anthropic"
++adapter = "fake"
++
++[[model]]
++id = "gpt-x"
++provider = "openai"
++
++[[model]]
++id = "claude-x"
++provider = "anthropic"
++"#;
++
++const PAIRINGS: &str = r#"
++[profile.lead]
++model = "gpt-x"
++
++[profile.worker]
++model = "claude-x"
++
++[pairing.p]
++lead = "lead"
++worker = "worker"
++"#;
++
++const AGENTS: &str = r#"
++[[agent]]
++name = "with-account"
++runner = { model = "claude-x" }
++account = "work"
++unsandboxed = true
++
++[[agent]]
++name = "provider-default"
++runner = { model = "gpt-x" }
++unsandboxed = true
++
++[[agent]]
++name = "pair-agent"
++runner = { pairing = "p" }
++unsandboxed = true
++
++[[agent]]
++name = "no-account"
++runner = { model = "claude-x" }
++unsandboxed = true
++"#;
++
++const LANES: &str = r#"
++[[lane]]
++name = "owned"
++role = "fix"
++runner = { model = "claude-x" }
++account = "work"
++
++[[lane]]
++name = "bare-openai"
++role = "fix"
++runner = { model = "gpt-x" }
++
++[[lane]]
++name = "bare-anthropic"
++role = "fix"
++runner = { model = "claude-x" }
++"#;
++
++fn config() -> ConfigSet {
++    let mut sources = BTreeMap::new();
++    sources.insert("repo.toml".to_string(), "[repo]\nname = \"x\"\npath = \"x\"\n".to_string());
++    sources.insert("providers.toml".to_string(), PROVIDERS.to_string());
++    sources.insert("accounts.toml".to_string(), ACCOUNTS.to_string());
++    sources.insert("pairings.toml".to_string(), PAIRINGS.to_string());
++    sources.insert("agents.toml".to_string(), AGENTS.to_string());
++    sources.insert("lanes.toml".to_string(), LANES.to_string());
++    from_sources(Path::new("."), &sources).unwrap_or_else(|e| panic!("config rejected: {e:?}"))
++}
++
++#[test]
++fn the_lane_account_wins_over_the_agent_and_the_provider() {
++    let cfg = config();
++    let lane = cfg.lane("owned").unwrap();
++    // The agent names codex and its provider's default is codex, yet the lane's own account is work.
++    let r = cfg.resolve_session_account(lane, Some("with-account")).unwrap();
++    assert_eq!((r.account.as_str(), &r.source), ("work", &AccountSource::Lane));
++    assert_eq!(cfg.session_account(lane, Some("provider-default")).as_deref(), Some("work"));
++}
++
++#[test]
++fn a_lane_without_an_account_takes_the_agents_account() {
++    let cfg = config();
++    let lane = cfg.lane("bare-anthropic").unwrap();
++    let r = cfg.resolve_session_account(lane, Some("with-account")).unwrap();
++    assert_eq!(r.account, "work");
++    assert_eq!(r.source, AccountSource::Agent("with-account".to_string()));
++}
++
++#[test]
++fn an_agent_without_an_account_takes_its_providers_default() {
++    let cfg = config();
++    let lane = cfg.lane("bare-openai").unwrap();
++    let r = cfg.resolve_session_account(lane, Some("provider-default")).unwrap();
++    assert_eq!(r.account, "codex");
++    assert_eq!(
++        r.source,
++        AccountSource::Provider { provider: "openai".to_string(), model: "gpt-x".to_string() }
++    );
++    assert_eq!(r.source.to_string(), "provider openai default for model gpt-x");
++}
++
++#[test]
++fn a_pairing_agent_resolves_through_the_lead_model() {
++    let cfg = config();
++    let lane = cfg.lane("bare-anthropic").unwrap();
++    // The lead is gpt-x on openai, whose default is codex. The worker's anthropic model is ignored.
++    let r = cfg.resolve_session_account(lane, Some("pair-agent")).unwrap();
++    assert_eq!(r.account, "codex");
++    assert_eq!(
++        r.source,
++        AccountSource::Provider { provider: "openai".to_string(), model: "gpt-x".to_string() }
++    );
++}
++
++#[test]
++fn no_agent_names_means_the_lanes_own_runner_and_no_account_when_nothing_resolves() {
++    let cfg = config();
++    // The implicit agent lane:<name> of a runner lane: its model's provider has no default here.
++    let anthropic = cfg.lane("bare-anthropic").unwrap();
++    assert_eq!(cfg.session_account(anthropic, None), None);
++    // An agent with no account and no provider default has no account at all.
++    assert_eq!(cfg.session_account(anthropic, Some("no-account")), None);
++    // The openai lane's implicit agent reaches the provider default.
++    let openai = cfg.lane("bare-openai").unwrap();
++    assert_eq!(cfg.session_account(openai, None).as_deref(), Some("codex"));
++}
++
++#[test]
++fn lane_agents_lists_the_role_agents_or_the_lanes_own_runner() {
++    let cfg = config();
++    // No role of this config names agents, so the lane falls back to its own runner.
++    let lane = cfg.lane("bare-openai").unwrap();
++    assert_eq!(cfg.lane_agents(lane), vec!["lane:bare-openai".to_string()]);
++}
+diff -ruN -x target -x .git base/crates/kads-dispatch/src/engine.rs work/crates/kads-dispatch/src/engine.rs
+--- base/crates/kads-dispatch/src/engine.rs	2026-11-17 01:24:33.950361127 +0000
++++ work/crates/kads-dispatch/src/engine.rs	2026-11-17 01:39:02.102427351 +0000
+@@ -9,7 +9,7 @@
+ use kads_core::config::lanes::Lane;
+ use kads_core::config::policy::Policy;
+ use kads_core::config::roles::RoleKind;
+-use kads_core::config::ConfigSet;
++use kads_core::config::{ConfigSet, SessionAccount};
+ use kads_core::expr::Expr;
+ use kads_core::model::{LaneKind, LaneRole, PacketVerdict, UnitStatus};
+ use kads_core::records::{GateResult, Unit};
+@@ -17,6 +17,7 @@
+ use kads_quota::autoscale::{fixer_factor, scale};
+ use kads_quota::pace::{self, PaceParams};
+ use kads_quota::{admit, choose_account, AccountChoice, Admit};
++use crate::select::select_agent;
+ use serde::Serialize;
+ use serde_json::{json, Map, Value};
+ 
+@@ -601,28 +602,93 @@
+ }
+ 
+ /// Admission verdicts for the lane: the account it would start on (as `choose_account` resolves
+-/// it, failover included), then every other account its models run on.
++/// it, failover included), then every other account its sessions may run on.
++///
++/// A lane with an account of its own is judged on that account, as before. A lane without one is
++/// judged on the account of the unit it would start (D-56). With no unit picked there is no single
++/// account yet, so every account the lane's agents may run under is judged (conservative: a
++/// refusal on any of them holds the lane).
+ fn account_verdicts(ctx: &Ctx<'_>) -> Vec<(String, Admit)> {
+-    let mut out = Vec::new();
+-    if let Some(choice) = lane_choice(ctx, None) {
+-        out.push((choice.account, choice.admit));
++    let mut out: Vec<(String, Admit)> = Vec::new();
++    let unit = if ctx.lane.account.is_none() { picked_unit(ctx) } else { None };
++    let primary = lane_choice(ctx, unit);
++    if let Some(choice) = &primary {
++        out.push((choice.account.clone(), choice.admit.clone()));
++    }
++    if ctx.lane.account.is_none() && unit.is_none() {
++        for agent in ctx.cfg.lane_agents(ctx.lane) {
++            let Some(account) = ctx.cfg.session_account(ctx.lane, Some(&agent)) else {
++                continue;
++            };
++            if !out.iter().any(|(a, _)| *a == account) {
++                let verdict = admit(ctx.cfg, &ctx.w.quota, &account, ctx.lane.urgent_only, ctx.w.now);
++                out.push((account, verdict));
++            }
++        }
+     }
+-    for account in side_accounts(ctx.cfg, ctx.lane) {
++    let primary_name = primary.as_ref().map(|c| c.primary.as_str());
++    for account in side_accounts(ctx.cfg, ctx.lane, primary_name) {
++        if out.iter().any(|(a, _)| *a == account) {
++            continue;
++        }
+         let verdict = admit(ctx.cfg, &ctx.w.quota, &account, ctx.lane.urgent_only, ctx.w.now);
+         out.push((account, verdict));
+     }
+     out
+ }
+ 
+-/// The lane's own account, resolved for `unit` (None: the lane's view before unit selection).
++/// The account a session of the lane runs under for `unit` (D-56), with its source. The lane's own
++/// account wins. Without one, a unit's session runs as the agent its role selects for the unit, and
++/// that agent's account (or its provider's default) is the account. None: no account, or no unit to
++/// resolve it for.
++fn lane_primary(ctx: &Ctx<'_>, unit: Option<&Unit>) -> Option<SessionAccount> {
++    if ctx.lane.account.is_some() {
++        return ctx.cfg.resolve_session_account(ctx.lane, None);
++    }
++    let agent = picked_agent(ctx.cfg, ctx.w, ctx.lane, unit?);
++    ctx.cfg.resolve_session_account(ctx.lane, agent.as_deref())
++}
++
++/// The agent a unit's session runs as on the lane, when the unit's step is a generic step: the
++/// agent the role's selection picks for the unit (`kads_dispatch::select_agent`, the rule the job
++/// uses at launch). None for a classic step, which runs the lane's own runner.
++fn picked_agent(cfg: &ConfigSet, w: &World, lane: &Lane, unit: &Unit) -> Option<String> {
++    if cfg.classic_default {
++        return None;
++    }
++    let step = position(cfg, unit).0;
++    let role = cfg.step(&step).and_then(|s| cfg.role(&s.role))?;
++    if role.engine != "generic" {
++        return None;
++    }
++    select_agent(cfg, role, unit, Some(lane), w)
++}
++
++/// The account a session of the lane starts on for `unit`, with the failover choice (D-02).
++/// None when the lane has no account for the unit (no account at all, or no unit to resolve it
++/// for).
+ fn lane_choice(ctx: &Ctx<'_>, unit: Option<&Unit>) -> Option<AccountChoice> {
+-    let primary = ctx.lane.account.as_deref()?;
+-    Some(choose_account(ctx.cfg, &ctx.w.quota, primary, unit, ctx.lane.urgent_only, ctx.w.now))
++    let primary = lane_primary(ctx, unit)?;
++    Some(choose_account(ctx.cfg, &ctx.w.quota, &primary.account, unit, ctx.lane.urgent_only, ctx.w.now))
+ }
+ 
+-/// The account each model of the lane resolves to: the lane's account when that account is on
+-/// the model's provider, else the provider's default account. The lane's own account is excluded.
+-fn side_accounts(cfg: &ConfigSet, lane: &Lane) -> Vec<String> {
++/// The note a refusal carries when the lane has no account of its own: which account was judged,
++/// and where it came from (D-56). Empty for a lane with its own account, so their reasons are
++/// unchanged.
++fn account_source_note(ctx: &Ctx<'_>, account: &str) -> String {
++    if ctx.lane.account.is_some() {
++        return String::new();
++    }
++    match lane_primary(ctx, picked_unit(ctx)).filter(|p| p.account == account) {
++        Some(p) => format!(" (account {account} from {})", p.source),
++        None => String::new(),
++    }
++}
++
++/// The accounts the lane's models run on, other than `primary`: the lane's own account when it is
++/// on the model's provider, else the provider's default account. These are the accounts of the
++/// subagents and workers a lane runs (D-02, D-54).
++fn side_accounts(cfg: &ConfigSet, lane: &Lane, primary: Option<&str>) -> Vec<String> {
+     let mut out: Vec<String> = Vec::new();
+     for (_, model, _) in cfg.lane_models(lane) {
+         let Some(provider) = cfg.model_provider(&model) else {
+@@ -634,7 +700,7 @@
+             .filter(|a| cfg.account(a).is_some_and(|acc| acc.provider == provider.name));
+         let account = on_provider.map(str::to_string).or_else(|| provider.default_account.clone());
+         if let Some(a) = account {
+-            if lane.account.as_deref() != Some(a.as_str()) && !out.contains(&a) {
++            if primary != Some(a.as_str()) && !out.contains(&a) {
+                 out.push(a);
+             }
+         }
+@@ -651,7 +717,7 @@
+     for (account, verdict) in account_verdicts(ctx) {
+         if matches!(verdict, Admit::Unknown | Admit::Disabled | Admit::Identity { .. } | Admit::Manual { .. }) {
+             return Err(verdict_block(
+-                verdict.explain_with(&account, &ctx.w.quota, ctx.w.now),
++                format!("{}{}", verdict.explain_with(&account, &ctx.w.quota, ctx.w.now), account_source_note(ctx, &account)),
+                 &verdict,
+                 json!({ "account": account, "admit": verdict }),
+                 format!("accounts.toml: account '{account}'"),
+@@ -665,7 +731,7 @@
+     for (account, verdict) in account_verdicts(ctx) {
+         if matches!(verdict, Admit::Brake { .. }) {
+             return Err(verdict_block(
+-                verdict.explain_with(&account, &ctx.w.quota, ctx.w.now),
++                format!("{}{}", verdict.explain_with(&account, &ctx.w.quota, ctx.w.now), account_source_note(ctx, &account)),
+                 &verdict,
+                 json!({ "account": account, "admit": verdict, "urgent": ctx.lane.urgent_only }),
+                 "accounts.toml brake_five_hour_pct / quotas.toml [[window]] brake_pct",
+@@ -680,7 +746,7 @@
+         if matches!(verdict, Admit::Limit { .. } | Admit::Stale { .. } | Admit::Infra { .. } | Admit::Reserve { .. }) {
+             let hint = quota_hint(&account, &verdict);
+             return Err(verdict_block(
+-                verdict.explain_with(&account, &ctx.w.quota, ctx.w.now),
++                format!("{}{}", verdict.explain_with(&account, &ctx.w.quota, ctx.w.now), account_source_note(ctx, &account)),
+                 &verdict,
+                 json!({ "account": account, "admit": verdict }),
+                 hint,
+@@ -772,7 +838,7 @@
+             return Ok(());
+         }
+         return Err(block(
+-            format!("pace {account} level {level}: scan sessions paused ({detail})"),
++            format!("pace {account} level {level}: scan sessions paused ({detail}){}", account_source_note(ctx, &account)),
+             json!({ "account": account, "kind": kind, "level": level, "why": live.why, "burn_pct_h": live.burn_pct_h, "budget_pct_h": live.budget_pct_h }),
+             fix,
+         ));
+@@ -790,7 +856,10 @@
+         return Ok(());
+     }
+     Err(block(
+-        format!("pace {account} level {level}: {kind} sessions capped at {limit} ({detail})"),
++        format!(
++            "pace {account} level {level}: {kind} sessions capped at {limit} ({detail}){}",
++            account_source_note(ctx, &account)
++        ),
+         json!({
+             "account": account,
+             "kind": kind,
+diff -ruN -x target -x .git base/crates/kads-dispatch/src/lib.rs work/crates/kads-dispatch/src/lib.rs
+--- base/crates/kads-dispatch/src/lib.rs	2026-11-17 00:38:04.122919960 +0000
++++ work/crates/kads-dispatch/src/lib.rs	2026-11-17 01:38:18.004085055 +0000
+@@ -5,6 +5,7 @@
+ pub mod expr_ctx;
+ pub mod position;
+ pub mod rank;
++pub mod select;
+ pub mod world;
+ 
+ pub use engine::{any_tier_takes, evaluate, ranked_candidates, Candidate, Plan, Start, GATES};
+diff -ruN -x target -x .git base/crates/kads-dispatch/src/select.rs work/crates/kads-dispatch/src/select.rs
+--- base/crates/kads-dispatch/src/select.rs	1970-01-01 01:00:00.000000000 +0100
++++ work/crates/kads-dispatch/src/select.rs	2026-11-17 01:38:18.006982170 +0000
+@@ -0,0 +1,44 @@
++//! Agent selection for a generic role (DESIGN-ROLES §2.3). Moved here from `kads-job` (D-56) so
++//! the dispatch engine can resolve the account a start will run under, with the same rule the job
++//! uses when it runs the session.
++
++use kads_core::config::{ConfigSet, Lane, Role, Select};
++use kads_core::expr::{Expr, Value as ExprValue};
++use kads_core::prompt::fnv1a;
++use kads_core::records::Unit;
++
++use crate::expr_ctx::EvalCtx;
++use crate::world::World;
++
++/// The agent a role runs for a unit on a lane (DESIGN-ROLES §2.3). A role that names agents
++/// selects among them: `ladder` uses the agent for the unit's round (the last one once the rounds
++/// run out), `round-robin` hashes the unit id, `cheapest-available` takes the first, and `expr`
++/// evaluates `select_expr` to an agent name. A role that names none takes the lane's own runner as
++/// the implicit agent `lane:<name>`. `None` when nothing matches.
++///
++/// The role's agents come first on purpose: a lane's runner used to hide them, and then their
++/// subagents and MCP tool allowlist were never reachable from the session.
++pub fn select_agent(cfg: &ConfigSet, role: &Role, unit: &Unit, lane: Option<&Lane>, world: &World) -> Option<String> {
++    let n = role.agents.len();
++    if n == 0 {
++        let lane = lane?;
++        let runner = lane.runner.as_ref()?;
++        return (runner.pairing.is_some() || runner.model.is_some()).then(|| format!("lane:{}", lane.name));
++    }
++    match role.select {
++        Select::Ladder => {
++            let round = unit.round.max(1) as usize;
++            Some(role.agents[(round - 1).min(n - 1)].clone())
++        }
++        Select::RoundRobin => Some(role.agents[(fnv1a(unit.id.as_bytes()) % n as u64) as usize].clone()),
++        Select::CheapestAvailable => Some(role.agents[0].clone()),
++        Select::Expr => {
++            let expr = Expr::parse(&role.select_expr).ok()?;
++            let ctx = EvalCtx { cfg, world, lane, unit: Some(unit), depth: 0, facts: None };
++            match expr.eval(&ctx) {
++                ExprValue::Str(name) => Some(name),
++                _ => None,
++            }
++        }
++    }
++}
+diff -ruN -x target -x .git base/crates/kads-dispatch/tests/accounts.rs work/crates/kads-dispatch/tests/accounts.rs
+--- base/crates/kads-dispatch/tests/accounts.rs	1970-01-01 01:00:00.000000000 +0100
++++ work/crates/kads-dispatch/tests/accounts.rs	2026-11-17 01:40:38.339285224 +0000
+@@ -0,0 +1,282 @@
++//! Session accounts (D-56): a lane with no account of its own runs its sessions under the account
++//! of the agent its role picks, else that agent's provider default. Quota admission and the pace
++//! gate judge that account, and the Start names it. A lane with its own account keeps it.
++
++use std::collections::BTreeMap;
++use std::path::Path;
++
++use chrono::{DateTime, Duration, TimeZone, Utc};
++use kads_core::config::{from_sources, ConfigSet};
++use kads_core::model::{BlockKind, StepState, UnitKind, UnitStatus, WindowKind};
++use kads_core::records::{AccountBlock, GateResult, QuotaSample, Unit};
++use kads_dispatch::engine::{evaluate, Plan};
++use kads_dispatch::explain::render_why;
++use kads_dispatch::world::{Resources, World};
++use kads_quota::pace::Pace;
++use kads_quota::QuotaView;
++
++/// `fakep` is the provider. Its default account is codex, so an agent or lane on `m2` with no
++/// account of its own reaches codex through the provider.
++const PROVIDERS: &str = r#"
++[[provider]]
++name = "fakep"
++adapter = "fake"
++default_account = "codex"
++
++[[model]]
++id = "m1"
++provider = "fakep"
++
++[[model]]
++id = "m2"
++provider = "fakep"
++"#;
++
++const ACCOUNTS: &str = r#"
++[[account]]
++name = "codex"
++provider = "fakep"
++check_config_dir = false
++
++[[account]]
++name = "work"
++provider = "fakep"
++check_config_dir = false
++"#;
++
++/// `agent-a` names codex itself. `agent-b` names no account, so its account is the provider's.
++const AGENTS: &str = r#"
++[[agent]]
++name = "agent-a"
++runner = { model = "m1" }
++account = "codex"
++unsandboxed = true
++
++[[agent]]
++name = "agent-b"
++runner = { model = "m2" }
++unsandboxed = true
++"#;
++
++/// Two generic work roles, one per agent. Each role names only its agent.
++const ROLES: &str = r#"
++[[role]]
++name = "pick-a"
++kind = "work"
++engine = "generic"
++agents = ["agent-a"]
++checks = []
++
++[[role]]
++name = "pick-b"
++kind = "work"
++engine = "generic"
++agents = ["agent-b"]
++checks = []
++"#;
++
++const PIPELINE: &str = r#"
++[pipeline]
++name = "agent-accounts"
++version = 1
++entry = ["pick-a", "pick-b"]
++
++[[step]]
++name = "pick-a"
++role = "pick-a"
++next = { pass = "complete", "*" = "hold:stuck" }
++
++[[step]]
++name = "pick-b"
++role = "pick-b"
++next = { pass = "complete", "*" = "hold:stuck" }
++"#;
++
++fn now() -> DateTime<Utc> {
++    Utc.with_ymd_and_hms(2026, 11, 17, 12, 0, 0).unwrap()
++}
++
++/// A config with the agents above and the given lanes and policy text.
++fn config(lanes: &str, policy: &str) -> ConfigSet {
++    let mut sources = BTreeMap::new();
++    sources.insert("repo.toml".to_string(), "[repo]\nname = \"x\"\npath = \"x\"\n".to_string());
++    sources.insert("providers.toml".to_string(), PROVIDERS.to_string());
++    sources.insert("accounts.toml".to_string(), ACCOUNTS.to_string());
++    sources.insert("agents.toml".to_string(), AGENTS.to_string());
++    sources.insert("roles.toml".to_string(), ROLES.to_string());
++    sources.insert("pipeline.toml".to_string(), PIPELINE.to_string());
++    sources.insert("lanes.toml".to_string(), lanes.to_string());
++    sources.insert("policy.toml".to_string(), policy.to_string());
++    from_sources(Path::new("."), &sources).unwrap_or_else(|e| panic!("config rejected: {e:?}"))
++}
++
++/// A lane table. `roles` is the TOML list body, `extra` holds further keys of the table.
++fn lane(name: &str, roles: &str, extra: &str) -> String {
++    format!("[[lane]]\nname = \"{name}\"\nroles = [{roles}]\nkind = \"any\"\n{extra}\n")
++}
++
++/// A fix unit waiting at `step`.
++fn unit_at(id: &str, step: &str) -> Unit {
++    let mut u = Unit::new(id, UnitKind::Feature, format!("title {id}"), now());
++    u.status = UnitStatus::Queued;
++    u.step = Some(step.to_string());
++    u.state = Some(StepState::Waiting);
++    u
++}
++
++/// A world with the given units and quota. Nothing runs.
++fn world(units: Vec<Unit>, quota: QuotaView) -> World {
++    World {
++        now: now(),
++        units,
++        running: Vec::new(),
++        quota,
++        rests: Vec::new(),
++        signals: BTreeMap::new(),
++        resources: Resources { ram_avail_gb: Some(64.0), disk_free_gb: Some(500.0), gaming: false },
++        lane_runtime: BTreeMap::new(),
++    }
++}
++
++/// A block that limits `account` now (a limit with no end is active).
++fn limited(account: &str) -> QuotaView {
++    QuotaView {
++        blocks: vec![AccountBlock {
++            account: account.to_string(),
++            kind: BlockKind::Limit,
++            window: Some(WindowKind::SevenDay),
++            until: None,
++            reason: "test limit".to_string(),
++            source: "test".to_string(),
++            set_at: now(),
++        }],
++        ..Default::default()
++    }
++}
++
++fn result_of<'a>(plan: &'a Plan, lane: &str) -> &'a GateResult {
++    plan.results.iter().find(|r| r.lane == lane).unwrap_or_else(|| panic!("no result for lane {lane}"))
++}
++
++fn started(plan: &Plan) -> Vec<(String, String, Option<String>)> {
++    plan.starts.iter().map(|s| (s.lane.clone(), s.unit.clone(), s.account.clone())).collect()
++}
++
++/// A pace at level 3: no fix starts. The pace is stored under its account's name in the view.
++fn level3() -> Pace {
++    Pace {
++        level: 3,
++        changed: now() - Duration::hours(1),
++        why: "burn 2.4%/h > budget 0.7%/h".to_string(),
++        used: 60.0,
++        hours_left: Some(100.0),
++        budget_pct_h: Some(0.7),
++        burn_pct_h: Some(2.4),
++        scope: false,
++        fix_factor: 0.0,
++        qa_max: None,
++        others_available: false,
++        at: now(),
++    }
++}
++
++fn sample_codex(used: f64) -> QuotaSample {
++    QuotaSample {
++        account: "codex".to_string(),
++        window: WindowKind::SevenDay,
++        used_pct: used,
++        resets_at: Some(now() + Duration::days(3)),
++        observed_at: now(),
++        source: "test".to_string(),
++    }
++}
++
++#[test]
++fn lane_without_account_starts_under_its_agents_account_and_a_limit_on_it_blocks_the_lane() {
++    let cfg = config(&lane("gen", "\"pick-a\"", ""), "");
++    let w = world(vec![unit_at("U1", "pick-a")], limited("codex"));
++    let plan = evaluate(&cfg, &w);
++
++    assert!(started(&plan).is_empty(), "{plan:?}");
++    let r = result_of(&plan, "gen");
++    assert_eq!(r.gate, "quota_window", "{}", r.reason);
++    assert!(r.reason.contains("account codex"), "{}", r.reason);
++    assert!(r.reason.ends_with("(account codex from agent agent-a)"), "{}", r.reason);
++
++    // With the account free, the start names it.
++    let plan = evaluate(&cfg, &world(vec![unit_at("U1", "pick-a")], QuotaView::default()));
++    assert_eq!(started(&plan), vec![("gen".into(), "U1".into(), Some("codex".into()))]);
++}
++
++#[test]
++fn lane_with_its_own_account_keeps_it_and_ignores_its_agents_account() {
++    // The lane names work; agent-a names codex. codex is limited, work is not: the lane starts on work.
++    let cfg = config(&lane("own", "\"pick-a\"", "account = \"work\"\n"), "");
++    let plan = evaluate(&cfg, &world(vec![unit_at("U1", "pick-a")], limited("codex")));
++    assert_eq!(started(&plan), vec![("own".into(), "U1".into(), Some("work".into()))]);
++
++    // Limited work does block it, and the reason names work with no agent source note.
++    let plan = evaluate(&cfg, &world(vec![unit_at("U1", "pick-a")], limited("work")));
++    let r = result_of(&plan, "own");
++    assert_eq!(r.gate, "quota_window");
++    assert!(r.reason.contains("account work"), "{}", r.reason);
++    assert!(!r.reason.contains("from agent"), "{}", r.reason);
++}
++
++#[test]
++fn lane_without_account_whose_agent_has_none_uses_the_provider_default() {
++    // agent-b names no account: its model m2 is on fakep, whose default account is codex.
++    let cfg = config(&lane("prov", "\"pick-b\"", ""), "");
++    let plan = evaluate(&cfg, &world(vec![unit_at("U1", "pick-b")], QuotaView::default()));
++    assert_eq!(started(&plan), vec![("prov".into(), "U1".into(), Some("codex".into()))]);
++
++    let plan = evaluate(&cfg, &world(vec![unit_at("U1", "pick-b")], limited("codex")));
++    let r = result_of(&plan, "prov");
++    assert_eq!(r.gate, "quota_window");
++    assert!(r.reason.ends_with("(account codex from provider fakep default for model m2)"), "{}", r.reason);
++}
++
++#[test]
++fn pace_gate_applies_to_a_codex_agent_on_a_lane_without_an_account() {
++    // Level 3 on codex stops fix starts. Both lanes run codex sessions: one through its agent, one
++    // through its agent's provider default. Neither has an account of its own.
++    let policy = "[[pace]]\naccount = \"codex\"\n";
++    let cfg = config(
++        &format!("{}{}", lane("gen", "\"pick-a\"", ""), lane("prov", "\"pick-b\"", "")),
++        policy,
++    );
++    let mut quota = QuotaView::default();
++    quota.paces.insert("codex".to_string(), level3());
++    let plan = evaluate(&cfg, &world(vec![unit_at("U1", "pick-a"), unit_at("U2", "pick-b")], quota));
++
++    assert!(started(&plan).is_empty(), "{plan:?}");
++    let r = result_of(&plan, "gen");
++    assert_eq!(r.gate, "pace");
++    assert!(r.reason.starts_with("pace codex level 3: fix sessions capped at 0"), "{}", r.reason);
++    assert!(r.reason.ends_with("(account codex from agent agent-a)"), "{}", r.reason);
++    assert_eq!(result_of(&plan, "prov").gate, "pace");
++
++    // `kads why` names the blocked gate and the reason.
++    let text = render_why(&cfg, &world(vec![unit_at("U1", "pick-a")], QuotaView::default()), &plan, Some("gen"), false);
++    assert!(text.contains("BLOCKED at pace"), "{text}");
++    assert!(text.contains("pace codex level 3"), "{text}");
++}
++
++#[test]
++fn with_no_pace_table_the_codex_agent_lane_starts_as_before() {
++    let cfg = config(&lane("gen", "\"pick-a\"", ""), "");
++    let mut quota = QuotaView::default();
++    quota.paces.insert("codex".to_string(), level3());
++    let plan = evaluate(&cfg, &world(vec![unit_at("U1", "pick-a")], quota));
++    assert_eq!(started(&plan), vec![("gen".into(), "U1".into(), Some("codex".into()))]);
++}
++
++#[test]
++fn a_codex_sample_without_a_window_does_not_block_the_lane() {
++    // Admission reads [[window]] entries only, so a weekly sample alone blocks nothing (pacing reads it).
++    let cfg = config(&lane("gen", "\"pick-a\"", ""), "");
++    let mut quota = QuotaView::default();
++    quota.samples.push(sample_codex(100.0));
++    let plan = evaluate(&cfg, &world(vec![unit_at("U1", "pick-a")], quota));
++    assert_eq!(started(&plan).len(), 1, "{plan:?}");
++}
+diff -ruN -x target -x .git base/crates/kads-job/src/agent_run.rs work/crates/kads-job/src/agent_run.rs
+--- base/crates/kads-job/src/agent_run.rs	2026-11-16 23:39:31.133748194 +0000
++++ work/crates/kads-job/src/agent_run.rs	2026-11-17 01:38:28.249517936 +0000
+@@ -17,15 +17,12 @@
+ use kads_adapters::sandbox::{git_config_path, git_write_paths, scan_violations, wrap as wrap_sandbox, writes_worktree, SandboxCtx, Wrapper};
+ use kads_adapters::{write_mcp_config, AccountSpec, AdapterError, Caps, CancelToken, Outcome, SessionRequest, SessionResult, Usage};
+ use kads_core::config::sandboxes::Sandbox;
+-use kads_core::config::{ConfigSet, Lane, OnInvalid, Role, RoleKind, Select};
+-use kads_core::expr::{Expr, Value as ExprValue};
++use kads_core::config::{ConfigSet, OnInvalid, Role, RoleKind};
+ use kads_core::jsonschema;
+ use kads_core::model::{BlockKind, EventKind, LaneRole, StepState};
+-use kads_core::prompt::{compose_detailed, fnv1a, render_composition};
++use kads_core::prompt::{compose_detailed, render_composition};
+ use kads_core::records::{AccountBlock, EventRecord, SessionRecord, Unit};
+-use kads_dispatch::expr_ctx::EvalCtx;
+ use kads_dispatch::position::waits_for_children;
+-use kads_dispatch::world::World;
+ use kads_quota::resources::free_disk_gb;
+ use kads_store::token;
+ use kads_store::Store;
+@@ -103,38 +100,9 @@
+     cfg.step(step)?.next.get(key).map(|text| pipeline::parse_target(text))
+ }
+ 
+-/// The agent a role runs for a unit on a lane (DESIGN-ROLES §2.3). A role that names agents
+-/// selects among them: `ladder` uses the agent for the unit's round (the last one once the rounds
+-/// run out), `round-robin` hashes the unit id, `cheapest-available` takes the first, and `expr`
+-/// evaluates `select_expr` to an agent name. A role that names none takes the lane's own runner as
+-/// the implicit agent `lane:<name>`. `None` when nothing matches.
+-///
+-/// The role's agents come first on purpose: a lane's runner used to hide them, and then their
+-/// subagents and MCP tool allowlist were never reachable from the session.
+-pub fn select_agent(cfg: &ConfigSet, role: &Role, unit: &Unit, lane: Option<&Lane>, world: &World) -> Option<String> {
+-    let n = role.agents.len();
+-    if n == 0 {
+-        let lane = lane?;
+-        let runner = lane.runner.as_ref()?;
+-        return (runner.pairing.is_some() || runner.model.is_some()).then(|| format!("lane:{}", lane.name));
+-    }
+-    match role.select {
+-        Select::Ladder => {
+-            let round = unit.round.max(1) as usize;
+-            Some(role.agents[(round - 1).min(n - 1)].clone())
+-        }
+-        Select::RoundRobin => Some(role.agents[(fnv1a(unit.id.as_bytes()) % n as u64) as usize].clone()),
+-        Select::CheapestAvailable => Some(role.agents[0].clone()),
+-        Select::Expr => {
+-            let expr = Expr::parse(&role.select_expr).ok()?;
+-            let ctx = EvalCtx { cfg, world, lane, unit: Some(unit), depth: 0, facts: None };
+-            match expr.eval(&ctx) {
+-                ExprValue::Str(name) => Some(name),
+-                _ => None,
+-            }
+-        }
+-    }
+-}
++/// The agent a role runs for a unit on a lane (DESIGN-ROLES §2.3): see `kads_dispatch::select_agent`,
++/// which the dispatch engine also calls to resolve a start's account (D-56).
++pub use kads_dispatch::select::select_agent;
+ 
+ /// Run the generic step for `job.unit`. See the module comment for the order of events.
+ pub fn run_step(job: StepJob<'_>) -> Result<StepOutcome> {
+diff -ruN -x target -x .git base/crates/kads-job/src/run.rs work/crates/kads-job/src/run.rs
+--- base/crates/kads-job/src/run.rs	2026-11-17 00:59:33.457005512 +0000
++++ work/crates/kads-job/src/run.rs	2026-11-17 01:39:06.399397401 +0000
+@@ -582,7 +582,9 @@
+     let Some(target) = account.map(|a| a.name.as_str()) else {
+         return Ok(());
+     };
+-    let Some(from) = cfg.lane(lane).and_then(|l| l.account.as_deref()) else {
++    // The fix path runs the lane's own runner, so its session account is the lane's account, else the
++    // account of that runner's provider (D-56).
++    let Some(from) = cfg.lane(lane).and_then(|l| cfg.session_account(l, None)) else {
+         return Ok(());
+     };
+     let via_edge = target != from && cfg.accounts.failover.iter().any(|e| e.from == from && e.to == target);
+diff -ruN -x target -x .git base/crates/kads-quota/src/lib.rs work/crates/kads-quota/src/lib.rs
+--- base/crates/kads-quota/src/lib.rs	2026-11-17 01:24:08.653138861 +0000
++++ work/crates/kads-quota/src/lib.rs	2026-11-17 01:38:07.758058595 +0000
+@@ -9,7 +9,9 @@
+ 
+ pub use admit::{admit, choose_account, AccountChoice, Admit, ExternalUsage, QuotaView};
+ pub use limits::{apply_sample, clear_limits};
+-pub use probe::{build_probes, parse_probe_json, should_poll, CommandProbe, FileProbe, QuotaProbe, SessionLogProbe};
++pub use probe::{
++    build_probes, parse_probe_json, should_poll, CommandProbe, FileProbe, JsonFileProbe, QuotaProbe, SessionLogProbe,
++};
+ 
+ #[derive(Debug, thiserror::Error)]
+ pub enum QuotaError {
+diff -ruN -x target -x .git base/crates/kads-quota/src/probe.rs work/crates/kads-quota/src/probe.rs
+--- base/crates/kads-quota/src/probe.rs	2026-11-17 00:56:50.186607838 +0000
++++ work/crates/kads-quota/src/probe.rs	2026-11-17 01:38:07.757858250 +0000
+@@ -263,6 +263,90 @@
+     }
+ }
+ 
++/// Reads a JSON status file and takes one usage sample for one account and window (kind
++/// `json-file`, D-56). The percent used comes from `used_pointer`, or as 100 minus
++/// `remaining_pointer`. The reset comes from `resets_at_pointer` when set: epoch seconds, or an
++/// RFC 3339 (ISO-8601 with a zone offset) string. The sample is dated by the file's modification
++/// time, so a file its writer has stopped rewriting goes stale. A missing file, pointer or bad
++/// value is an error and no sample is made: nothing is guessed.
++pub struct JsonFileProbe {
++    pub name: String,
++    pub path: PathBuf,
++    pub account: String,
++    pub window: WindowKind,
++    pub used_pointer: Option<String>,
++    pub remaining_pointer: Option<String>,
++    pub resets_at_pointer: Option<String>,
++}
++
++impl QuotaProbe for JsonFileProbe {
++    fn name(&self) -> &str {
++        &self.name
++    }
++
++    fn probe(&self, now: DateTime<Utc>) -> Result<Vec<QuotaSample>, String> {
++        let text = fs::read_to_string(&self.path).map_err(|e| format!("cannot read {}: {e}", self.path.display()))?;
++        let observed_at = fs::metadata(&self.path)
++            .and_then(|m| m.modified())
++            .map(DateTime::<Utc>::from)
++            .unwrap_or(now);
++        let v: Value = serde_json::from_str(&text).map_err(|e| format!("{} is not JSON: {e}", self.path.display()))?;
++        let used_pct = match (&self.used_pointer, &self.remaining_pointer) {
++            (Some(pointer), None) => percent_at(&v, pointer, "used_pointer")?,
++            (None, Some(pointer)) => 100.0 - percent_at(&v, pointer, "remaining_pointer")?,
++            _ => return Err("json-file probe needs exactly one of used_pointer or remaining_pointer".to_string()),
++        };
++        let resets_at = match &self.resets_at_pointer {
++            Some(pointer) => Some(reset_at(&v, pointer)?),
++            None => None,
++        };
++        Ok(vec![QuotaSample {
++            account: self.account.clone(),
++            window: self.window,
++            used_pct,
++            resets_at,
++            observed_at,
++            source: "json-file".to_string(),
++        }])
++    }
++}
++
++/// The value at a JSON pointer. A pointer that resolves to nothing is an error, not a default.
++fn value_at<'a>(v: &'a Value, pointer: &str, key: &str) -> Result<&'a Value, String> {
++    v.pointer(pointer).ok_or_else(|| format!("{key} {pointer} is not in the file"))
++}
++
++/// A percentage in 0..=100 at a JSON pointer.
++fn percent_at(v: &Value, pointer: &str, key: &str) -> Result<f64, String> {
++    value_at(v, pointer, key)?
++        .as_f64()
++        .filter(|x| x.is_finite() && (0.0..=100.0).contains(x))
++        .ok_or_else(|| format!("{key} {pointer} is not a number in 0..=100"))
++}
++
++/// The reset instant at a JSON pointer: epoch seconds or an RFC 3339 string.
++fn reset_at(v: &Value, pointer: &str) -> Result<DateTime<Utc>, String> {
++    match value_at(v, pointer, "resets_at_pointer")? {
++        Value::Number(n) => n
++            .as_f64()
++            .and_then(epoch_to_utc)
++            .ok_or_else(|| format!("resets_at_pointer {pointer} is not a usable epoch time")),
++        Value::String(s) => parse_rfc3339(s),
++        _ => Err(format!("resets_at_pointer {pointer} is neither epoch seconds nor a string")),
++    }
++}
++
++/// `~/` at the start of a path is `$HOME`.
++fn expand_home(path: &str) -> PathBuf {
++    match path.strip_prefix("~/") {
++        Some(rest) => match std::env::var_os("HOME") {
++            Some(home) => PathBuf::from(home).join(rest),
++            None => PathBuf::from(path),
++        },
++        None => PathBuf::from(path),
++    }
++}
++
+ /// One probe per `[[probe]]` entry of quotas.toml, by kind. Unknown kinds are skipped.
+ pub fn build_probes(cfg: &ConfigSet) -> Vec<Box<dyn QuotaProbe>> {
+     let mut out: Vec<Box<dyn QuotaProbe>> = Vec::new();
+@@ -284,6 +368,23 @@
+                 path: PathBuf::from(&p.path),
+                 account,
+             })),
++            "json-file" => {
++                // Validation (kads-core) requires an account and a window; a config that skipped it
++                // gets no probe, so no sample is made.
++                let (Some(account), Ok(window)) = (account, WindowKind::from_str(&p.window)) else {
++                    continue;
++                };
++                let text = |t: &String| (!t.is_empty()).then(|| t.clone());
++                out.push(Box::new(JsonFileProbe {
++                    name: p.name.clone(),
++                    path: expand_home(&p.path),
++                    account,
++                    window,
++                    used_pointer: text(&p.used_pointer),
++                    remaining_pointer: text(&p.remaining_pointer),
++                    resets_at_pointer: text(&p.resets_at_pointer),
++                }));
++            }
+             _ => {}
+         }
+     }
+diff -ruN -x target -x .git base/crates/kads-quota/tests/json_probe.rs work/crates/kads-quota/tests/json_probe.rs
+--- base/crates/kads-quota/tests/json_probe.rs	1970-01-01 01:00:00.000000000 +0100
++++ work/crates/kads-quota/tests/json_probe.rs	2026-11-17 01:41:23.483798239 +0000
+@@ -0,0 +1,204 @@
++//! The `json-file` quota probe (D-56): one usage sample for an account and window, from JSON
++//! pointers in a status file. A missing file, pointer or bad value is an error and no sample.
++
++use std::collections::BTreeMap;
++use std::fs;
++use std::path::{Path, PathBuf};
++
++use chrono::{DateTime, Duration, TimeZone, Utc};
++use kads_core::config::{from_sources, ConfigSet};
++use kads_core::model::WindowKind;
++use kads_quota::pace::{load_paces, step_paces};
++use kads_quota::{apply_sample, build_probes, JsonFileProbe, QuotaProbe};
++use kads_store::Store;
++use tempfile::TempDir;
++
++const ACCOUNTS: &str = r#"
++[[account]]
++name = "codex"
++provider = "openai"
++check_config_dir = false
++"#;
++
++const PROVIDERS: &str = r#"
++[[provider]]
++name = "openai"
++adapter = "fake"
++"#;
++
++/// A `json-file` probe at `path`, reading the weekly remaining percent and the epoch reset.
++fn probe_at(path: &Path) -> JsonFileProbe {
++    JsonFileProbe {
++        name: "codex-weekly".to_string(),
++        path: path.to_path_buf(),
++        account: "codex".to_string(),
++        window: WindowKind::SevenDay,
++        used_pointer: None,
++        remaining_pointer: Some("/last_usage/weekly_remaining_percent".to_string()),
++        resets_at_pointer: Some("/last_usage/weekly_resets_at".to_string()),
++    }
++}
++
++fn now() -> DateTime<Utc> {
++    Utc.with_ymd_and_hms(2026, 11, 17, 12, 0, 0).unwrap()
++}
++
++/// A temp dir holding one status file with `text`.
++fn status_file(text: &str) -> (TempDir, PathBuf) {
++    let dir = TempDir::new().unwrap();
++    let path = dir.path().join("state.json");
++    fs::write(&path, text).unwrap();
++    (dir, path)
++}
++
++#[test]
++fn remaining_70_is_used_30_with_the_iso_reset_stored() {
++    let (_dir, path) = status_file(
++        r#"{"last_usage": {"weekly_remaining_percent": 70, "weekly_resets_at": "2026-11-20T10:00:00Z"}}"#,
++    );
++    let samples = probe_at(&path).probe(now()).unwrap();
++    assert_eq!(samples.len(), 1);
++    let s = &samples[0];
++    assert_eq!((s.account.as_str(), s.window, s.source.as_str()), ("codex", WindowKind::SevenDay, "json-file"));
++    assert_eq!(s.used_pct, 30.0);
++    assert_eq!(s.resets_at, Some(Utc.with_ymd_and_hms(2026, 11, 20, 10, 0, 0).unwrap()));
++}
++
++#[test]
++fn an_epoch_reset_is_read_as_seconds() {
++    let epoch = Utc.with_ymd_and_hms(2026, 11, 20, 10, 0, 0).unwrap().timestamp();
++    let (_dir, path) = status_file(&format!(
++        r#"{{"last_usage": {{"weekly_remaining_percent": 70, "weekly_resets_at": {epoch}}}}}"#
++    ));
++    let s = &probe_at(&path).probe(now()).unwrap()[0];
++    assert_eq!(s.used_pct, 30.0);
++    assert_eq!(s.resets_at, Some(Utc.with_ymd_and_hms(2026, 11, 20, 10, 0, 0).unwrap()));
++}
++
++#[test]
++fn a_fractional_epoch_reset_keeps_its_fraction() {
++    let (_dir, path) = status_file(r#"{"last_usage": {"weekly_remaining_percent": 50, "weekly_resets_at": 1795000000.5}}"#);
++    let s = &probe_at(&path).probe(now()).unwrap()[0];
++    assert_eq!(s.resets_at.map(|t| t.timestamp_millis()), Some(1_795_000_000_500));
++}
++
++#[test]
++fn used_pointer_is_read_as_is() {
++    let (_dir, path) = status_file(r#"{"usage": {"seven": 42.5}}"#);
++    let probe = JsonFileProbe {
++        used_pointer: Some("/usage/seven".to_string()),
++        remaining_pointer: None,
++        resets_at_pointer: None,
++        ..probe_at(&path)
++    };
++    let s = &probe.probe(now()).unwrap()[0];
++    assert_eq!((s.used_pct, s.resets_at), (42.5, None));
++}
++
++#[test]
++fn a_missing_file_is_an_error_not_a_sample() {
++    let dir = TempDir::new().unwrap();
++    let err = probe_at(&dir.path().join("absent.json")).probe(now()).unwrap_err();
++    assert!(err.starts_with("cannot read "), "{err}");
++}
++
++#[test]
++fn a_missing_pointer_is_an_error_not_a_default() {
++    // No remaining figure: the old Python default of 100 remaining would have guessed 0 used.
++    let (_dir, path) = status_file(r#"{"last_usage": {"weekly_resets_at": 1795000000}}"#);
++    let err = probe_at(&path).probe(now()).unwrap_err();
++    assert!(err.contains("/last_usage/weekly_remaining_percent is not in the file"), "{err}");
++
++    let (_dir2, path2) = status_file(r#"{"last_usage": {"weekly_remaining_percent": 70}}"#);
++    let err = probe_at(&path2).probe(now()).unwrap_err();
++    assert!(err.contains("/last_usage/weekly_resets_at is not in the file"), "{err}");
++}
++
++#[test]
++fn a_bad_percent_is_an_error() {
++    for text in [
++        r#"{"last_usage": {"weekly_remaining_percent": 150, "weekly_resets_at": 1795000000}}"#,
++        r#"{"last_usage": {"weekly_remaining_percent": -1, "weekly_resets_at": 1795000000}}"#,
++        r#"{"last_usage": {"weekly_remaining_percent": "70", "weekly_resets_at": 1795000000}}"#,
++        r#"{"last_usage": {"weekly_remaining_percent": null, "weekly_resets_at": 1795000000}}"#,
++    ] {
++        let (_dir, path) = status_file(text);
++        let err = probe_at(&path).probe(now()).unwrap_err();
++        assert!(err.contains("remaining_pointer /last_usage/weekly_remaining_percent is not a number in 0..=100"), "{err}");
++    }
++}
++
++#[test]
++fn a_bad_reset_is_an_error() {
++    for text in [
++        r#"{"last_usage": {"weekly_remaining_percent": 70, "weekly_resets_at": true}}"#,
++        r#"{"last_usage": {"weekly_remaining_percent": 70, "weekly_resets_at": null}}"#,
++        r#"{"last_usage": {"weekly_remaining_percent": 70, "weekly_resets_at": "next tuesday"}}"#,
++        // A zone-less timestamp is not guessed to be UTC or local.
++        r#"{"last_usage": {"weekly_remaining_percent": 70, "weekly_resets_at": "2026-11-20T10:00:00"}}"#,
++    ] {
++        let (_dir, path) = status_file(text);
++        assert!(probe_at(&path).probe(now()).is_err(), "{text}");
++    }
++}
++
++#[test]
++fn the_file_must_be_json() {
++    let (_dir, path) = status_file("not json");
++    let err = probe_at(&path).probe(now()).unwrap_err();
++    assert!(err.contains("is not JSON"), "{err}");
++}
++
++/// A config whose only probe is the codex `json-file` probe at `path`, and one pace table.
++fn config_reading(path: &Path) -> ConfigSet {
++    let quotas = format!(
++        "[[probe]]\nname = \"codex-weekly\"\nkind = \"json-file\"\npath = \"{}\"\naccount = \"codex\"\nwindow = \"seven_day\"\nremaining_pointer = \"/last_usage/weekly_remaining_percent\"\nresets_at_pointer = \"/last_usage/weekly_resets_at\"\n",
++        path.display()
++    );
++    let mut sources = BTreeMap::new();
++    sources.insert("repo.toml".to_string(), "[repo]\nname = \"x\"\npath = \"x\"\n".to_string());
++    sources.insert("providers.toml".to_string(), PROVIDERS.to_string());
++    sources.insert("accounts.toml".to_string(), ACCOUNTS.to_string());
++    sources.insert("quotas.toml".to_string(), quotas);
++    sources.insert("policy.toml".to_string(), "[[pace]]\naccount = \"codex\"\n".to_string());
++    from_sources(Path::new("."), &sources).unwrap_or_else(|e| panic!("config rejected: {e:?}"))
++}
++
++#[test]
++fn the_configured_probe_feeds_the_codex_pace() {
++    // A weekly sample from the file, applied as the quota-probe job does, makes step_paces store a
++    // pace for codex. Real time, because the sample is dated by the file's modification time.
++    let now = Utc::now();
++    let (_dir, path) = status_file(&format!(
++        r#"{{"last_usage": {{"weekly_remaining_percent": 70, "weekly_resets_at": {}}}}}"#,
++        (now + Duration::days(3)).timestamp()
++    ));
++    let cfg = config_reading(&path);
++    let probes = build_probes(&cfg);
++    assert_eq!(probes.len(), 1);
++    let mut store = Store::open_in_memory().unwrap();
++    for sample in probes[0].probe(now).unwrap() {
++        apply_sample(&mut store, &cfg, &sample, now).unwrap();
++    }
++    let latest = store.latest_samples().unwrap();
++    assert_eq!(latest.len(), 1);
++    assert_eq!((latest[0].account.as_str(), latest[0].used_pct), ("codex", 30.0));
++
++    // The first step stays at level 0, so it logs no change, but it stores the pace.
++    step_paces(&store, &cfg, now).unwrap();
++    let paces = load_paces(&store).unwrap();
++    assert!(paces.contains_key("codex"), "{paces:?}");
++    assert_eq!(paces["codex"].used, 30.0);
++}
++
++#[test]
++fn a_probe_error_leaves_no_weekly_sample_and_no_pace() {
++    let dir = TempDir::new().unwrap();
++    let cfg = config_reading(&dir.path().join("absent.json"));
++    let store = Store::open_in_memory().unwrap();
++    let probes = build_probes(&cfg);
++    assert!(probes[0].probe(Utc::now()).is_err());
++    assert!(store.latest_samples().unwrap().is_empty());
++    assert!(step_paces(&store, &cfg, Utc::now()).unwrap().is_empty());
++    assert!(load_paces(&store).unwrap().is_empty());
++}
+diff -ruN -x target -x .git base/instances/zene/quotas.toml work/instances/zene/quotas.toml
+--- base/instances/zene/quotas.toml	2026-11-17 00:54:52.308326133 +0000
++++ work/instances/zene/quotas.toml	2026-11-17 01:39:50.509265115 +0000
+@@ -30,6 +30,23 @@
+ account = "work"
+ every = "10m"
+ 
++[[probe]]
++# Codex (Luna, Sol) weekly usage (D-56), read from the banked-reset watcher's state file. The field
++# names are the ones qwen/usage_monitor.py reads: `last_usage.weekly_remaining_percent` (line 199,
++# used = 100 - remaining) and `last_usage.weekly_resets_at` (line 210, passed to luna_pace.step as
++# epoch seconds). A missing file or field is a probe error, so no weekly sample is made from it.
++# `seven_day` is the window kind the pacing reads (pace.rs step_paces); the sample is dated by the
++# file's modification time, so a watcher that stops rewriting it goes stale.
++# No [[window]] below feeds codex, so this probe only drives the Luna pace (admission is unchanged).
++name = "codex-weekly"
++kind = "json-file"
++path = "~/.local/share/codex-banked-reset/state.json"
++account = "codex"
++window = "seven_day"
++remaining_pointer = "/last_usage/weekly_remaining_percent"
++resets_at_pointer = "/last_usage/weekly_resets_at"
++every = "10m"
++
+ # Windows. Each braked account needs a window carrying its brake (the doctor rule). Personal has
+ # no brake (100), so its windows only record usage; on_stale is assume_ok for parity with the
+ # Python, which never checked personal freshness.
+diff -ruN -x target -x .git base/LANE-NOTES.md work/LANE-NOTES.md
+--- base/LANE-NOTES.md	1970-01-01 01:00:00.000000000 +0100
++++ work/LANE-NOTES.md	2026-11-17 01:45:15.820777262 +0000
+@@ -0,0 +1,87 @@
++# Lane w4-accounts: session accounts, json-file quota probe, codex weekly probe
++
++Lane brief: resolve the account a session runs under when the lane has none of its own; a
++`json-file` quota probe; the codex weekly probe on the Zene instance; a doctor finding for lanes
++whose sessions run under no account. Decision D-56 is below, for the lead to copy into spec/DECISIONS.md.
++
++## Decision entry (for spec/DECISIONS.md)
++
++| ID | Decision | Why | Status |
++|---|---|---|---|
++| D-56 | Session accounts. A session's account is resolved the same way for every lane: (1) the lane's own `account`; else (2) the `account` of the agent the lane's role picks for the unit (agents.toml; a lane's own runner is the implicit agent `lane:<name>`; a pairing agent uses its lead's model); else (3) the `default_account` of the provider that serves that agent's model (a pairing's lead model). `ConfigSet::resolve_session_account` / `session_account` (kads-core `config/mod.rs`) implement it. Where it applies: the dispatch gates `account_available`, `account_brake`, `quota_window` and `pace` judge it; the Start and its run record carry it (`Start.account`, set from the engine's pick); the job's failover pin reads it; the supervisor's generic start falls back to it. A lane with its own account is judged exactly as before. A lane without one is judged on the account of the unit it would start: the engine picks the agent with `select_agent`, now in `kads_dispatch::select` (moved from `kads-job`, same code). With no unit picked, every account the lane's agents may run under is judged. A refusal on a lane without its own account names the account and its source, e.g. `(account codex from agent sol-train)`. The `json-file` quota probe (`[[probe]]` kind `json-file`: `path`, `account`, `window`, and `used_pointer` or `remaining_pointer` (used = 100 - remaining), optional `resets_at_pointer` as epoch seconds or an RFC 3339 string with a zone). A missing file, pointer or bad value is a probe error and makes no sample; `observed_at` is the file's mtime. Doctor rule `lane-account` (info): an enabled lane whose sessions resolve to no account at all. | Lanes without `account` (for example train-sol, clef) and generic-role sessions were never admitted by quota, never paced, and their Start had no account, although their agents named one. The Luna pace needed a weekly figure for codex, and no probe read one. | builder |
++
++## Changes by file (under WORK)
++
++- `crates/kads-core/src/config/quotas.rs`: `Probe` gains `window`, `used_pointer`, `remaining_pointer`, `resets_at_pointer` (kind `json-file` only).
++- `crates/kads-core/src/config/validate.rs`: `json-file` in PROBE_KINDS; `json_file_probe` checks path, account, window, one pointer, pointers start with `/`; the json-file keys are refused on other kinds.
++- `crates/kads-core/src/config/mod.rs`: `AccountSource`, `SessionAccount`, `ConfigSet::resolve_session_account`, `session_account`, `lane_agents`, private `runner_model`.
++- `crates/kads-quota/src/probe.rs`: `JsonFileProbe`, pointer and reset parsing, `~/` expansion, wired in `build_probes`. `lib.rs` exports `JsonFileProbe`.
++- `crates/kads-dispatch/src/select.rs` (new): `select_agent`, moved from `crates/kads-job/src/agent_run.rs`. `lib.rs` registers the module.
++- `crates/kads-dispatch/src/engine.rs`: `account_verdicts`, `lane_primary`, `picked_agent`, `lane_choice`, `account_source_note`, `side_accounts(cfg, lane, primary)`; account refusal reasons (`account_available`, `account_brake`, `quota_window`, `pace`) get the source note only on lanes without their own account.
++- `crates/kads-job/src/agent_run.rs`: `select_agent` re-exported from kads-dispatch; unused imports removed.
++- `crates/kads-job/src/run.rs`: `pin_failover_account` reads `session_account(lane, None)` instead of `lane.account`.
++- `crates/kads-cli/src/supervisor.rs`: `generic_pick` falls back to `session_account(lane, agent)`, then the agent's own account when no lane.
++- `crates/kads-cli/src/doctor.rs`: rule `lane-account` (`lane_account_rule`), added to `collect`.
++- `instances/zene/quotas.toml`: probe `codex-weekly` (see below). No `[[window]]` added for codex.
++- `CONFIG.md`: lanes `account` row; `[[probe]]` rows for `window`, `used_pointer`, `remaining_pointer`, `resets_at_pointer`; probe validation list; a `json-file` paragraph; a **Session accounts (D-56)** section.
++- New tests: see the test list below.
++
++## Instance: codex weekly probe
++
++`instances/zene/quotas.toml`: probe `codex-weekly`, kind `json-file`, path `~/.local/share/codex-banked-reset/state.json`, account `codex`, window `seven_day`, `remaining_pointer = "/last_usage/weekly_remaining_percent"`, `resets_at_pointer = "/last_usage/weekly_resets_at"`, every 10m. The field names and units come from `~/.local/share/zene-bunny-fix/qwen/usage_monitor.py`: line 198-199 (`last_usage`, `weekly_remaining_percent`, used = 100 - remaining) and line 210 (`weekly_resets_at` passed to `luna_pace.step`, which computes `hours_left = (reset_ts - now) / 3600`, so it is epoch seconds). The comment in the probe cites those lines. state.json was not opened.
++
++Choices I made that the lead should check:
++
++1. **`seven_day`, not `weekly`.** The brief said "window weekly". `WindowKind::Weekly` is a different kind; `step_paces` reads `WindowKind::SevenDay` only, so `weekly` would never drive the pace. The probe uses `seven_day`.
++2. **No `[[window]]` for codex.** A window would make admission read the codex weekly sample: at 100% it would block codex lanes (`luna-qa`, `train-sol`), and a stale sample would block them too if `on_stale` stayed `assume_limited`. That is an owner decision, so I did not add one. Samples are stored and `step_paces` stores the pace without a window. If the owner wants codex weekly to gate admission, the window is `account = "codex"`, `window = "seven_day"`, `probe = "codex-weekly"`, `on_stale = "assume_ok"`.
++3. **`observed_at` is the file mtime**, not `now`. The Python watcher rewrites state.json each minute; if it stops, the sample goes stale and the pace is dropped after `[[pace]].stale` (1 h). With `now`, a dead watcher would look fresh forever.
++4. **Missing fields are errors.** The Python reads `weekly_remaining_percent` with a default of 100, which would mean "0 used" when the field is absent. The probe refuses instead.
++
++## Effect on the live instance (what changes at runtime)
++
++- `train-sol` (lane, no account; role train-supervise, agent `sol-train`, account `codex`) is now admitted against codex and its Start carries `codex`. codex has no windows, so admission still says ok unless a codex limit block exists. Before this change its run already used codex (`generic_pick` fell back to the agent's account), so the session itself did not change.
++- `clef` (lane, no account; agent `clef`, account `ollama-local`): same story. No windows, so admission ok; the Start now names `ollama-local`.
++- `luna-qa` (account codex): unchanged. Its review is unpaced by LUNA-QA-UNPACED.
++- Pace on codex: once `codex-weekly` samples land, `step_paces` stores a codex pace. Its only effect in the gates is on codex fix starts (`fix_only_when_others_out` etc.). The instance has no live codex fix lane (`patrol` is disabled and its agent `luna-patrol` is codex, so it is not reached either), so no live start changes.
++- If the state file is missing, the `quota-probe` job logs `quota probe 'codex-weekly' failed: cannot read ...` each tick (10 min). No sample, no pace, no block.
++- `duet-sol-luna` is declared in agents.toml but no lane or role uses it, so it is unaffected. The brief's examples "duet-sol-luna, sol-train, luna-patrol" are, on this instance: `sol-train` (train-sol lane, reached), `luna-patrol` (patrol lane, disabled, not reached), `duet-sol-luna` (unused).
++
++## Behaviour when every lane has an account
++
++Unchanged by construction: `resolve_session_account` returns the lane's account first; `account_verdicts` and `side_accounts` take the same inputs; `account_source_note` returns an empty string for a lane with an account, so reasons are byte-identical. `cargo test -p kads-cli --test parity` passes (`classic_parity_2026_11_16`). `WORK/spec/parity/` was not touched.
++
++## Not changed (deliberately, to keep scope)
++
++- `lane_view` for policy expressions (`kads-dispatch/src/expr_ctx.rs:87,230`, `kads-cli/src/policy.rs:136`) still reads `lane.account`. A policy with `blocks = { accounts = [...] }` therefore does not see a lane whose account comes from its agent. The instance's only such policy (`work-after-personal`) is disabled. Follow-up if it is ever enabled.
++- Subagent accounts (`kads-job/src/subagent.rs:123`) still use the subagent model's provider default, not the parent agent's account. Unchanged.
++- The `kads why` / `kads plan` JSON `GateResult.account` stays `None` on refusals (as before). The account is named in the refusal reason instead.
++- TEST-PORT.md and TRACEABILITY.md: no rows changed.
++
++## Tests added
++
++- `crates/kads-core/tests/session_account.rs` (6): lane wins over agent and provider; lane without account takes the agent's; agent without account takes its provider's default; pairing agent resolves through the lead model; implicit `lane:<name>` and no-account cases; `lane_agents` fallback.
++- `crates/kads-core/tests/quota_json_probe.rs` (4): a complete json-file probe is accepted; account, window and one-pointer rules; pointers start with `/`; json-file keys refused on other kinds.
++- `crates/kads-quota/tests/json_probe.rs` (11): remaining 70 gives used 30 with the ISO reset; epoch reset; fractional epoch; used_pointer; missing file is an error; missing pointer is an error; bad percent is an error; bad reset is an error (including zone-less ISO); non-JSON is an error; the configured probe through `build_probes` feeds `step_paces`, which stores a codex pace; a probe error stores no sample and no pace.
++- `crates/kads-dispatch/tests/accounts.rs` (6): lane without account starts under its agent's account, and a limit on it blocks with the source note; lane with its own account keeps it (lane wins); provider-default fallback with its source note; pace gate applies to a codex agent on a lane without an account (and `kads why` text names it); no pace table leaves the start unchanged; a codex sample without a window does not block.
++- `crates/kads-cli/src/doctor.rs` (2): `lane_account_names_a_lane_no_account_reaches` (info, exact message); `lane_account_is_silent_when_every_lane_resolves_one` (instance).
++
++## Verification
++
++Commands run from WORK (exit codes unpiped to the logs):
++
++- `cargo test --workspace --no-fail-fast` → `target/w-test2.out`, EXIT=101. Totals: 1040 passed, 1 failed (1012 at lane start + 29 new tests = 1041 total). The failure is `kads-mcp` test `socket_round_trip_handshake_then_messages` (see below).
++- `cargo clippy --workspace --all-targets -- -D warnings` → `target/w-clippy.out`, EXIT=0, no warnings.
++- `cargo test -p kads-cli --test parity` → passes (inside the workspace run).
++- Shadow config check: `rm -rf target/tmp/shadow && cp -r instances/zene target/tmp/shadow && ./target/debug/kads --home target/tmp/shadow config check` → `config ok (c4182bedb8aa)`, with the same 7 warnings as a shadow copy of the base instance (`target/w-config-check-base.out`), so none is new. Log: `target/w-config-check.out`.
++
++### Failing test: kads-mcp `socket_round_trip_handshake_then_messages`
++
++It panics at `crates/kads-mcp/tests/mcp.rs:753` with `path must be shorter than SUN_LEN`. The test binds a Unix socket at `CARGO_TARGET_TMPDIR/mcp-rt.sock`, which is compile-time: `…/w4-accounts/work/target/tmp/mcp-rt.sock` is 112 bytes, over the 107-byte limit. The baseline most likely passed because the kads-mcp test binary was a pre-seeded artifact built at the shorter ROOT path (`…/zene-queue/target/tmp`, 84 bytes; the baseline build printed no `Compiling` lines, and another pre-seeded `mcp-*` binary embeds that path). This is inferred from the binary strings, not observed directly. My changes to kads-job and kads-dispatch forced kads-mcp to rebuild here, and the rebuilt binary embeds the WORK path. I did not touch kads-mcp. I could not confirm a pass from this WORK path without building outside WORK (not allowed), so this is unverified-green and the lead should run that one test from a shorter target path before merging.
++
++## Not verified
++
++- The `~/` expansion in `JsonFileProbe` (`expand_home`, kads-quota) has no test. The probe reads the path it is given, and the `build_probes` test uses an absolute path.
++- No test on the real state.json (not opened, by instruction). The field names were checked against usage_monitor.py only.
++- `kads plan` / `kads why --unit` were not run on a shadow with units, because submitting units to the shadow was not set up. The refusal text is covered by the dispatch tests and `render_why` in `accounts.rs`.
++- The `kads-job` `select_agent` tests (`crates/kads-job/tests/agent_run.rs`) pass through the re-export; they were in the workspace run.
++- The `lane-account` doctor finding on a config with no accounts at all is not tested beyond the instance cases.

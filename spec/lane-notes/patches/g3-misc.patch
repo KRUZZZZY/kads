@@ -1,0 +1,889 @@
+diff -ruN -x target -x .git base/CONFIG.md work/CONFIG.md
+--- base/CONFIG.md	2026-11-17 02:35:51.830608187 +0000
++++ work/CONFIG.md	2026-11-17 02:44:21.694830262 +0000
+@@ -135,6 +135,7 @@
+ | `[negctl].build_command` | string | `""` | Build for the negative control. `{targets}` is replaced with an empty string (`checks.rs:207`). Empty skips the build. |
+ | `[negctl].test_command` | string | `""` | Test for the negative control. `{regex}` selects the tests and `{junit}` is the report file (`checks.rs:210-212`). Empty means the check is not judged. |
+ | `[negctl].timeout_s` | u64 | `3600` | Seconds allowed for the whole negative-control run. |
++| `[[negctl.submit_rules]]` | [table] | `[]` | Submit-check pattern rules over the added lines of a unit's diff (`checks.rs`, `rule_hits`, `rule_items`). Each rule: `name`; `label` (row label, default `name`); `kinds` (unit kinds, empty = all); `files` (globs of the files it reads, empty = all); `line` (Rust regex on each added line, required); `context` (regex on the hunk's function context, empty = any); `mode`: `forbid` (any hit is a WARN) or `require` (applies when a changed file matches `files`; passes with one matching line); `include_comments` (default false: lines starting `//`, `*` or `/*` are skipped); `hint` (appended to the detail when the rule does not pass); `fail` (FAIL instead of WARN). A rule with no `line` or a bad pattern is a FAIL row. The Zene instance carries the three PY rules (realtime-audio-path, posix-absolute-path, gui-drive) in `instances/zene/repo.toml`. None configured: no rows are added. |
+ | `[train].min_candidates` | u32 | `25` | Accepted candidates needed before a train is cut (`train.rs:178`). |
+ | `[train].max_wait_h` | f64 | `24.0` | Hours a train waits for candidates before it goes anyway (`train.rs:179`). |
+ | `[train].max_merges` | u32 | `40` | Most branches merged in one train (`train.rs:200`). |
+diff -ruN -x target -x .git base/crates/kads-adapters/src/lib.rs work/crates/kads-adapters/src/lib.rs
+--- base/crates/kads-adapters/src/lib.rs	2026-11-17 02:19:27.864187188 +0000
++++ work/crates/kads-adapters/src/lib.rs	2026-11-17 02:42:14.253310520 +0000
+@@ -18,6 +18,7 @@
+ pub mod fake;
+ pub mod mcp_config;
+ pub mod opencode;
++pub mod opencode_free;
+ pub mod sandbox;
+ pub mod script;
+ pub mod template;
+diff -ruN -x target -x .git base/crates/kads-adapters/src/opencode_free.rs work/crates/kads-adapters/src/opencode_free.rs
+--- base/crates/kads-adapters/src/opencode_free.rs	1970-01-01 01:00:00.000000000 +0100
++++ work/crates/kads-adapters/src/opencode_free.rs	2026-11-17 02:42:05.914677692 +0000
+@@ -0,0 +1,152 @@
++//! Free-only OpenCode routing (PY `qwen/opencode_free.py`): the zero-cost catalogue filter, the
++//! isolated OpenCode profile that pins every auxiliary model to the selected free model, and the
++//! final answer taken from the event stream (provider errors are not part of it).
++//!
++//! The nonzero-cost stop itself is the OpenCode adapter's cost cap: a free route sets
++//! `cost_cap_usd = 0.0`, so the first step that reports cost above zero stops the session
++//! (`opencode::apply_step`). The runner then rests the route for [`NONZERO_COST_REST_S`].
++//!
++//! Nothing here touches the network. The catalogue text is whatever `opencode models --verbose`
++//! printed, passed in by the caller.
++
++use std::collections::BTreeMap;
++use std::path::Path;
++
++use regex::Regex;
++use serde_json::{json, Map, Value};
++
++/// Zen model ids a free-only route may run at all (PY `ALLOWED`, the catalogue allowlist).
++pub const ALLOWED: &[&str] = &[
++    "beam-free",
++    "muse-spark-1.3-contributor-free",
++    "space-bunny-free",
++    "mimo-v2.6-flash-free",
++    "ll-alpha-free",
++    "big-pickle",
++    "deepseek-v4.1-flash-free",
++    "glm-5.3-flash-free",
++    "longcat-2.5-preview-free",
++    "longcat-2.5-free",
++    "nemotron-3.5-lightning-free",
++    "nemotron-3.5-super-vl-free",
++    "pulse-alpha-free",
++    "crouton-alpha-free",
++];
++
++/// Seconds a free route rests after a nonzero cost is observed (PY `run_model`: `paused_until` + 3600).
++pub const NONZERO_COST_REST_S: u64 = 3600;
++
++/// True for a number equal to zero. Booleans, strings and null are not zero.
++fn zero(v: Option<&Value>) -> bool {
++    matches!(v, Some(Value::Number(n)) if n.as_f64() == Some(0.0))
++}
++
++/// Whether one catalogue record is a free, tool-capable Zen model on the allowlist (PY `eligible`).
++/// A missing `cache` block counts as zero; a present one must hold only zeros.
++pub fn eligible(model: &Value, allowed: &[&str]) -> bool {
++    let id = model.get("id").and_then(Value::as_str).unwrap_or("");
++    let cost = model.get("cost");
++    let cache_ok = match cost.and_then(|c| c.get("cache")) {
++        None | Some(Value::Null) => true,
++        Some(Value::Object(m)) => m.values().all(|v| zero(Some(v))),
++        Some(_) => false,
++    };
++    allowed.contains(&id)
++        && model.get("providerID").and_then(Value::as_str) == Some("opencode")
++        && model.get("status").and_then(Value::as_str) == Some("active")
++        && model.pointer("/capabilities/toolcall") == Some(&Value::Bool(true))
++        && zero(cost.and_then(|c| c.get("input")))
++        && zero(cost.and_then(|c| c.get("output")))
++        && cache_ok
++}
++
++/// Parses the catalogue text into the eligible records, keyed by model id (PY `parse_catalog`).
++///
++/// Each record starts with an `opencode/<id>` line followed by its JSON. Headers for ids off the
++/// allowlist are skipped. A record that does not parse, or whose `id` differs from its header, is
++/// skipped too: an unverifiable record stays out of the catalogue.
++pub fn parse_catalog(text: &str, allowed: &[&str]) -> BTreeMap<String, Value> {
++    let header = Regex::new(r"(?m)^opencode/([^\n]+)\n").expect("catalogue header pattern");
++    let mut out = BTreeMap::new();
++    for m in header.captures_iter(text) {
++        let id = m[1].trim().to_string();
++        if !allowed.contains(&id.as_str()) {
++            continue;
++        }
++        let rest = text[m.get(0).map_or(0, |h| h.end())..].trim_start();
++        let Some(Ok(model)) = serde_json::Deserializer::from_str(rest).into_iter::<Value>().next() else {
++            continue;
++        };
++        if model.get("id").and_then(Value::as_str) == Some(id.as_str()) && eligible(&model, allowed) {
++            out.insert(id, model);
++        }
++    }
++    out
++}
++
++/// The OpenCode configuration for one free model (PY `profile`). Every agent role and the small
++/// model are the selected model, so no auxiliary call goes elsewhere. Subagent tasks, web fetch and
++/// web search are denied, and git pushes and the other agent CLIs are refused in bash.
++///
++/// `cwd` adds the file-search MCP server rooted there, started with `fff_command`.
++pub fn profile(model: &str, cwd: Option<&Path>, fff_command: &[String]) -> Value {
++    let full = if model.contains('/') { model.to_string() } else { format!("opencode/{model}") };
++    let (provider, name) = full.split_once('/').unwrap_or(("opencode", model));
++    let mut whitelist = Map::new();
++    whitelist.insert(provider.to_string(), json!({ "whitelist": [name] }));
++    let agent: Map<String, Value> = ["build", "title", "summary", "compaction"]
++        .iter()
++        .map(|k| (k.to_string(), json!({ "model": full })))
++        .collect();
++    let mut config = json!({
++        "$schema": "https://opencode.ai/config.json",
++        "model": full,
++        "small_model": full,
++        "enabled_providers": [provider],
++        "agent": agent,
++        "permission": {
++            "*": "allow",
++            "task": "deny",
++            "webfetch": "deny",
++            "websearch": "deny",
++            "bash": {
++                "*": "allow",
++                "opencode*": "deny",
++                "codex*": "deny",
++                "mcode*": "deny",
++                "git push*": "deny",
++                "git * push*": "deny",
++                "gh *": "deny"
++            }
++        },
++        "share": "disabled",
++        "autoupdate": false,
++        "lsp": false,
++        "formatter": false
++    });
++    config["provider"] = Value::Object(whitelist);
++    if let Some(cwd) = cwd {
++        config["mcp"] = json!({
++            "fff": {
++                "type": "local",
++                "enabled": true,
++                "cwd": cwd.display().to_string(),
++                "command": fff_command,
++                "environment": { "FFF_PROXY_MAX_WORKERS": "3", "FFF_MAX_CACHED_FILES": "2000" },
++                "timeout": 30000
++            }
++        });
++    }
++    config
++}
++
++/// The final answer: the text parts of the event stream, joined by blank lines (PY `text_from_events`).
++/// Error events and step records never enter it.
++pub fn text_from_events(events: &[Value]) -> String {
++    events
++        .iter()
++        .filter(|e| e.get("type").and_then(Value::as_str) == Some("text"))
++        .map(|e| e.pointer("/part/text").and_then(Value::as_str).unwrap_or(""))
++        .collect::<Vec<_>>()
++        .join("\n\n")
++}
+diff -ruN -x target -x .git base/crates/kads-adapters/src/opencode.rs work/crates/kads-adapters/src/opencode.rs
+--- base/crates/kads-adapters/src/opencode.rs	2026-11-16 23:39:20.683012490 +0000
++++ work/crates/kads-adapters/src/opencode.rs	2026-11-17 02:42:14.253881099 +0000
+@@ -104,13 +104,14 @@
+ /// `step_finish` (OpenCode) or `step_end` / `turn.completed` (DeepSeek Harness, MiniMax).
+ fn step_of(v: &Value) -> Option<Step> {
+     if v.get("type").and_then(Value::as_str) == Some("step_finish") {
++        // A step without a token record still counts: its cost must reach the cost cap (free routes).
+         let part = v.get("part")?;
+-        let tokens = part.get("tokens")?;
+-        let cache = tokens.get("cache");
++        let tokens = part.get("tokens");
++        let cache = tokens.and_then(|t| t.get("cache"));
+         return Some(Step {
+-            input: u64_field(Some(tokens), "input"),
++            input: u64_field(tokens, "input"),
+             // Reasoning tokens are billed as output.
+-            output: u64_field(Some(tokens), "output").saturating_add(u64_field(Some(tokens), "reasoning")),
++            output: u64_field(tokens, "output").saturating_add(u64_field(tokens, "reasoning")),
+             cache_read: u64_field(cache, "read"),
+             cache_write: u64_field(cache, "write"),
+             cost_usd: part.get("cost").and_then(Value::as_f64).unwrap_or(0.0),
+diff -ruN -x target -x .git base/crates/kads-adapters/tests/opencode_free.rs work/crates/kads-adapters/tests/opencode_free.rs
+--- base/crates/kads-adapters/tests/opencode_free.rs	1970-01-01 01:00:00.000000000 +0100
++++ work/crates/kads-adapters/tests/opencode_free.rs	2026-11-17 02:42:28.210802687 +0000
+@@ -0,0 +1,106 @@
++//! Free-only OpenCode routing, ported from PY `qwen/test_opencode_free.py`. Offline: fixture JSON
++//! only, no CLI, no network.
++
++use kads_adapters::adapter::{Adapter, StreamState};
++use kads_adapters::opencode::OpencodeAdapter;
++use kads_adapters::opencode_free::{eligible, parse_catalog, profile, text_from_events, ALLOWED, NONZERO_COST_REST_S};
++use kads_adapters::types::{Caps, StopReason};
++use serde_json::{json, Value};
++
++fn model(name: &str) -> Value {
++    json!({
++        "id": name,
++        "providerID": "opencode",
++        "status": "active",
++        "name": name,
++        "cost": {"input": 0, "output": 0, "cache": {"read": 0, "write": 0}},
++        "capabilities": {"toolcall": true}
++    })
++}
++
++#[test]
++fn test_paid_or_non_coding_models_are_refused() {
++    assert!(eligible(&model("space-bunny-free"), ALLOWED));
++
++    let mut paid = model("space-bunny-free");
++    paid["cost"]["output"] = json!(0.01);
++    assert!(!eligible(&paid, ALLOWED));
++
++    assert!(!eligible(&model("gpt-6-luna"), ALLOWED));
++
++    let mut cached = model("space-bunny-free");
++    cached["cost"]["cache"]["write"] = json!(1);
++    assert!(!eligible(&cached, ALLOWED));
++
++    let mut unknown = model("space-bunny-free");
++    unknown["cost"]["input"] = json!(false);
++    assert!(!eligible(&unknown, ALLOWED));
++
++    let mut no_tools = model("space-bunny-free");
++    no_tools["capabilities"]["toolcall"] = json!(false);
++    assert!(!eligible(&no_tools, ALLOWED));
++}
++
++#[test]
++fn test_every_auxiliary_model_is_the_selected_free_model() {
++    let temp = tempfile::TempDir::new().unwrap();
++    let config = profile("space-bunny-free", Some(temp.path()), &["fff-proxy".to_string()]);
++    let expected = "opencode/space-bunny-free";
++    assert_eq!(config["model"], expected);
++    assert_eq!(config["small_model"], expected);
++    for role in ["build", "title", "summary", "compaction"] {
++        assert_eq!(config["agent"][role]["model"], expected, "{role}");
++    }
++    assert_eq!(config["provider"]["opencode"]["whitelist"], json!(["space-bunny-free"]));
++    assert_eq!(config["enabled_providers"], json!(["opencode"]));
++    assert_eq!(config["permission"]["task"], "deny");
++    assert_eq!(config["mcp"]["fff"]["cwd"], Value::String(temp.path().display().to_string()));
++}
++
++#[test]
++fn test_catalog_filters_nonzero_cost() {
++    let mut paid = model("mimo-v2.6-flash-free");
++    paid["cost"]["input"] = json!(1);
++    let text = format!(
++        "opencode/space-bunny-free\n{}\nopencode/mimo-v2.6-flash-free\n{}\n",
++        serde_json::to_string_pretty(&model("space-bunny-free")).unwrap(),
++        serde_json::to_string_pretty(&paid).unwrap(),
++    );
++    let keys: Vec<String> = parse_catalog(&text, ALLOWED).keys().cloned().collect();
++    assert_eq!(keys, vec!["space-bunny-free".to_string()]);
++}
++
++#[test]
++fn test_provider_errors_are_not_part_of_final_answer() {
++    let events = vec![
++        json!({"type": "text", "part": {"text": "Done"}}),
++        json!({"type": "error", "error": {"message": "rate limit"}}),
++    ];
++    assert_eq!(text_from_events(&events), "Done");
++}
++
++#[test]
++fn test_catalog_skips_unverifiable_records_and_checks_identity() {
++    let mut text = String::new();
++    text += "opencode/paid-model\n{bad metadata}\n";
++    text += "opencode/space-bunny-free\n{bad metadata}\n";
++    text += &format!("opencode/mimo-v2.6-flash-free\n{}", model("mimo-v2.6-flash-free"));
++    text += &format!("\nopencode/ling-3.1-flash-free\n{}", model("space-bunny-free"));
++    let keys: Vec<String> = parse_catalog(&text, ALLOWED).keys().cloned().collect();
++    assert_eq!(keys, vec!["mimo-v2.6-flash-free".to_string()]);
++}
++
++/// The PY test drains a session whose CLI already exited. In KADS the runner feeds every buffered
++/// line to `on_line` after the child exits, so the cost stop is the adapter's per-step check. The
++/// step here has no token record, as in the PY fixture, and must still count.
++#[test]
++fn test_nonzero_cost_pauses_even_when_cli_already_exited() {
++    let adapter = OpencodeAdapter;
++    let mut st = StreamState::default();
++    let caps = Caps { cost_cap_usd: Some(0.0), ..Caps::default() };
++    let line = json!({"type": "step_finish", "part": {"cost": 0.01}}).to_string();
++    let stop = adapter.on_line(&line, &mut st, &caps);
++    assert_eq!(stop, Some(StopReason::CostCap { usd: 0.01, cap: 0.0 }));
++    assert_eq!(st.usage.cost_usd, 0.01);
++    assert_eq!(NONZERO_COST_REST_S, 3600);
++}
+diff -ruN -x target -x .git base/crates/kads-core/src/config/repo.rs work/crates/kads-core/src/config/repo.rs
+--- base/crates/kads-core/src/config/repo.rs	2026-11-17 02:35:51.838903777 +0000
++++ work/crates/kads-core/src/config/repo.rs	2026-11-17 02:40:47.091153249 +0000
+@@ -172,6 +172,9 @@
+     pub build_command: String,
+     pub test_command: String,
+     pub timeout_s: u64,
++    /// Pattern rules over the added lines of a unit's diff, run by the submit check (`[[negctl.submit_rules]]`).
++    /// Empty: the submit check adds no pattern row.
++    pub submit_rules: Vec<SubmitRule>,
+ }
+ 
+ impl Default for NegctlCfg {
+@@ -183,10 +186,47 @@
+             build_command: String::new(),
+             test_command: String::new(),
+             timeout_s: 3600,
++            submit_rules: Vec::new(),
+         }
+     }
+ }
+ 
++/// Whether a submit rule forbids a pattern in added lines or requires one.
++#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
++#[serde(rename_all = "lowercase")]
++pub enum RuleMode {
++    /// A matching added line is a hit. Any hit gives the row a WARN (or FAIL when `fail` is set).
++    #[default]
++    Forbid,
++    /// The rule applies only when a changed file matches `files`. It passes when one added line
++    /// in those files matches; otherwise the row is a WARN (or FAIL when `fail` is set).
++    Require,
++}
++
++/// One submit-check pattern rule (`[[negctl.submit_rules]]`). Patterns are Rust `regex` syntax.
++#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
++#[serde(deny_unknown_fields, default)]
++pub struct SubmitRule {
++    /// Name of the rule; the row label is `label` when set, else this name.
++    pub name: String,
++    pub label: String,
++    /// Unit kinds the rule applies to. Empty: every kind.
++    pub kinds: Vec<crate::model::UnitKind>,
++    /// Globs of the changed files the rule reads. Empty: every changed file.
++    pub files: Vec<String>,
++    /// Regex on each added line. Required.
++    pub line: String,
++    /// Regex on the function context of the hunk (text after the second `@@`). Empty: any context.
++    pub context: String,
++    pub mode: RuleMode,
++    /// Also read added lines that start with `//`, `*` or `/*`. False (the default) skips C-family comment lines.
++    pub include_comments: bool,
++    /// Text appended to the row detail when the rule does not pass.
++    pub hint: String,
++    /// Report a FAIL instead of a WARN when the rule does not pass.
++    pub fail: bool,
++}
++
+ #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+ #[serde(deny_unknown_fields, default)]
+ pub struct TrainCfg {
+diff -ruN -x target -x .git base/crates/kads-core/tests/config_doc.rs work/crates/kads-core/tests/config_doc.rs
+--- base/crates/kads-core/tests/config_doc.rs	2026-11-17 02:28:05.328309260 +0000
++++ work/crates/kads-core/tests/config_doc.rs	2026-11-17 02:44:21.695674856 +0000
+@@ -41,6 +41,14 @@
+     "row_regex",
+     "ok_exit",
+     "timeout_s",
++    "submit_rules",
++    "include_comments",
++    "hint",
++    "kinds",
++    "mode",
++    "context",
++    "label",
++    "fail",
+     "retry",
+     "exclude",
+     "files",
+diff -ruN -x target -x .git base/crates/kads-job/src/agent_run.rs work/crates/kads-job/src/agent_run.rs
+--- base/crates/kads-job/src/agent_run.rs	2026-11-17 02:19:27.874498226 +0000
++++ work/crates/kads-job/src/agent_run.rs	2026-11-17 02:40:13.210903305 +0000
+@@ -680,6 +680,7 @@
+                 test_globs: &cfg.repo.negctl.test_globs,
+                 product_globs: &cfg.repo.negctl.product_globs,
+                 not_product_globs: &cfg.repo.negctl.not_product_globs,
++                submit_rules: &cfg.repo.negctl.submit_rules,
+                 external_command: &cfg.repo.commands.submit_check,
+                 run_dir: &writer.dir,
+                 timeout: std::time::Duration::from_secs(cfg.repo.negctl.timeout_s),
+diff -ruN -x target -x .git base/crates/kads-job/src/check_run.rs work/crates/kads-job/src/check_run.rs
+--- base/crates/kads-job/src/check_run.rs	2026-11-16 22:49:27.135699063 +0000
++++ work/crates/kads-job/src/check_run.rs	2026-11-17 02:40:13.213353261 +0000
+@@ -216,6 +216,7 @@
+         test_globs: &cfg.repo.negctl.test_globs,
+         product_globs: &cfg.repo.negctl.product_globs,
+         not_product_globs: &cfg.repo.negctl.not_product_globs,
++        submit_rules: &cfg.repo.negctl.submit_rules,
+         external_command: &cfg.repo.commands.submit_check,
+         run_dir,
+         timeout: Duration::from_secs(cfg.repo.negctl.timeout_s),
+diff -ruN -x target -x .git base/crates/kads-job/src/checks.rs work/crates/kads-job/src/checks.rs
+--- base/crates/kads-job/src/checks.rs	2026-11-17 02:05:29.370307999 +0000
++++ work/crates/kads-job/src/checks.rs	2026-11-17 02:40:09.405066155 +0000
+@@ -5,9 +5,11 @@
+ 
+ use crate::glob::any_match;
+ use anyhow::{bail, Context, Result};
+-use kads_core::config::repo::NegctlCfg;
++use kads_core::config::repo::{NegctlCfg, RuleMode, SubmitRule};
+ use kads_core::model::UnitKind;
++use regex::Regex;
+ use serde::Serialize;
++use std::collections::BTreeMap;
+ use std::fs::{self, OpenOptions};
+ use std::io::Write;
+ use std::os::unix::process::CommandExt;
+@@ -560,11 +562,110 @@
+     pub test_globs: &'a [String],
+     pub product_globs: &'a [String],
+     pub not_product_globs: &'a [String],
++    /// `[[negctl.submit_rule]]` pattern rules. Empty: no pattern rows.
++    pub submit_rules: &'a [SubmitRule],
+     pub external_command: &'a str,
+     pub run_dir: &'a Path,
+     pub timeout: Duration,
+ }
+ 
++/// Added lines of a diff: `{file: [(hunk function context, added line)]}`.
++pub type AddedLines = BTreeMap<String, Vec<(String, String)>>;
++
++/// Parses a -U0 diff into the added lines of each file, each with its hunk's function context
++/// (the text after the second `@@`). PY `submit_check.added_by_file`.
++pub fn added_by_file(diff: &str) -> AddedLines {
++    let mut out: AddedLines = BTreeMap::new();
++    let mut cur: Option<String> = None;
++    let mut ctx = String::new();
++    for l in diff.lines() {
++        if let Some(f) = l.strip_prefix("+++ b/") {
++            cur = Some(f.to_string());
++        } else if l.starts_with("@@") {
++            ctx = l.rsplit("@@").next().unwrap_or("").trim().to_string();
++        } else if let Some(f) = cur.as_ref().filter(|_| l.starts_with('+') && !l.starts_with("+++")) {
++            out.entry(f.clone()).or_default().push((ctx.clone(), l[1..].to_string()));
++        }
++    }
++    out
++}
++
++/// Whether `rule` reads the added lines of `file`: its `files` globs, or every file when none are set.
++fn rule_reads(rule: &SubmitRule, file: &str) -> bool {
++    rule.files.is_empty() || any_match(&rule.files, file)
++}
++
++fn truncate_chars(s: &str, n: usize) -> String {
++    s.chars().take(n).collect()
++}
++
++/// The added lines (in the rule's files) that match the rule's line pattern, with the hunk context
++/// filter and the comment filter applied. Each hit is `file [context]: line`. Errors on a bad pattern.
++pub fn rule_hits(rule: &SubmitRule, added: &AddedLines) -> Result<Vec<String>, String> {
++    let line = Regex::new(&rule.line).map_err(|e| format!("rule {}: bad line pattern: {e}", rule.name))?;
++    let context = match rule.context.trim() {
++        "" => None,
++        pat => Some(Regex::new(pat).map_err(|e| format!("rule {}: bad context pattern: {e}", rule.name))?),
++    };
++    let mut hits = Vec::new();
++    for (file, lines) in added.iter().filter(|(f, _)| rule_reads(rule, f)) {
++        for (ctx, text) in lines {
++            let t = text.trim();
++            if !rule.include_comments && (t.starts_with("//") || t.starts_with('*') || t.starts_with("/*")) {
++                continue;
++            }
++            if context.as_ref().is_some_and(|c| !c.is_match(ctx)) {
++                continue;
++            }
++            if line.is_match(t) {
++                hits.push(format!("{file} [{}]: {}", truncate_chars(ctx, 50), truncate_chars(t, 70)));
++            }
++        }
++    }
++    Ok(hits)
++}
++
++/// The pattern rule rows of a submit check (PY `submit_check.check`, realtime/POSIX/GUI rows).
++/// A rule with `kinds` set applies only to those kinds. A forbid rule passes with no hit; a require
++/// rule applies only when a changed file matches its `files` and passes with one hit in them.
++fn rule_items(rules: &[SubmitRule], kind: UnitKind, changed: &[String], diff: &AddedLines) -> Vec<CheckItem> {
++    let mut items = Vec::new();
++    for rule in rules.iter().filter(|r| r.kinds.is_empty() || r.kinds.contains(&kind)) {
++        let label = if rule.label.trim().is_empty() { rule.name.clone() } else { rule.label.clone() };
++        let bad = if rule.fail { Level::Fail } else { Level::Warn };
++        let hint = if rule.hint.trim().is_empty() { String::new() } else { format!(" - {}", rule.hint) };
++        let hits = match rule_hits(rule, diff) {
++            Ok(h) => h,
++            Err(e) => {
++                items.push(item(Level::Fail, &label, e));
++                continue;
++            }
++        };
++        match rule.mode {
++            RuleMode::Forbid => {
++                if hits.is_empty() {
++                    items.push(item(Level::Pass, &label, ""));
++                } else {
++                    let more = if hits.len() > 4 { format!(" (+{} more)", hits.len() - 4) } else { String::new() };
++                    items.push(item(bad, &label, format!("{}{more}{hint}", hits[..hits.len().min(4)].join("; "))));
++                }
++            }
++            RuleMode::Require => {
++                if rule.files.is_empty() || !changed.iter().any(|f| any_match(&rule.files, f)) {
++                    continue;
++                }
++                if hits.is_empty() {
++                    let files = rule.files.iter().take(2).cloned().collect::<Vec<_>>().join(", ");
++                    items.push(item(bad, &label, format!("no matching line in the added lines of {files}{hint}")));
++                } else {
++                    items.push(item(Level::Pass, &label, ""));
++                }
++            }
++        }
++    }
++    items
++}
++
+ fn verdict_words(kind: UnitKind) -> &'static [&'static str] {
+     match kind {
+         UnitKind::Feature => &["IMPLEMENTED", "BLOCKED"],
+@@ -665,6 +766,17 @@
+         Err(e) => items.push(item(Level::Fail, "tests", format!("git diff failed: {e}"))),
+     }
+ 
++    // Pattern rules over the added lines of the diff (none configured: no rows).
++    if !inp.submit_rules.is_empty() {
++        let range = format!("{}..HEAD", inp.base);
++        match (changed_files(wt, inp.base), git(wt, &["diff", "-U0", "--no-renames", range.as_str()])) {
++            (Ok(changed), Ok(diff)) => {
++                items.extend(rule_items(inp.submit_rules, inp.kind, &changed, &added_by_file(&diff)));
++            }
++            (Err(e), _) | (_, Err(e)) => items.push(item(Level::Fail, "submit rules", format!("git diff failed: {e}"))),
++        }
++    }
++
+     // External command.
+     if !inp.external_command.trim().is_empty() {
+         let log = inp.run_dir.join("submit").join("external.log");
+diff -ruN -x target -x .git base/crates/kads-job/src/duet.rs work/crates/kads-job/src/duet.rs
+--- base/crates/kads-job/src/duet.rs	2026-11-17 02:19:27.876221520 +0000
++++ work/crates/kads-job/src/duet.rs	2026-11-17 02:43:24.752618536 +0000
+@@ -627,6 +627,12 @@
+         if let Some(detail) = &work.stopped {
+             values.push(("worker_stopped", detail.clone()));
+         }
++        if resume.is_none() {
++            // PY duet lead-context: a fresh lead session starts from a digest, the plan summary and the
++            // packet history (the brief is already in the shipped review template for a fresh lead).
++            values.push(("plan", or_none(&st.plan_summary)));
++            values.push(("digest", or_none(&st.notes.join("\n"))));
++        }
+         let duet = self.duet_object(req, Side::Lead, resume.is_some(), values);
+         let prompt = self.prompt_text(req, Phase::Review, builtin, duet)?;
+         let ask = LeadAsk {
+diff -ruN -x target -x .git base/crates/kads-job/src/run.rs work/crates/kads-job/src/run.rs
+--- base/crates/kads-job/src/run.rs	2026-11-17 02:19:27.877255020 +0000
++++ work/crates/kads-job/src/run.rs	2026-11-17 02:42:16.616297424 +0000
+@@ -521,6 +521,7 @@
+             test_globs: &cfg.repo.negctl.test_globs,
+             product_globs: &cfg.repo.negctl.product_globs,
+             not_product_globs: &cfg.repo.negctl.not_product_globs,
++            submit_rules: &cfg.repo.negctl.submit_rules,
+             external_command: &cfg.repo.commands.submit_check,
+             run_dir: &run_dir,
+             timeout: Duration::from_secs(cfg.repo.negctl.timeout_s),
+@@ -699,6 +700,10 @@
+                 reason: format!("{reason:?}"),
+             })?;
+         }
++        // A free route (cost cap 0) that reported a nonzero cost is stopped and rests (PY opencode_free: paused 1 h).
++        Outcome::Killed { reason: StopReason::CostCap { cap, .. } } if *cap == 0.0 => {
++            rest_model(store, u.model, kads_adapters::opencode_free::NONZERO_COST_REST_S, "nonzero cost on a free route", now)?;
++        }
+         Outcome::Killed { reason }
+             if !matches!(
+                 reason,
+diff -ruN -x target -x .git base/crates/kads-job/tests/checks.rs work/crates/kads-job/tests/checks.rs
+--- base/crates/kads-job/tests/checks.rs	2026-11-16 17:58:42.084353427 +0000
++++ work/crates/kads-job/tests/checks.rs	2026-11-17 02:40:38.796119279 +0000
+@@ -5,7 +5,9 @@
+ 
+ use kads_core::config::repo::NegctlCfg;
+ use kads_core::model::UnitKind;
+-use kads_job::checks::{failures, git, negctl, sh, submit_check, Level, Negctl, SubmitInput};
++use kads_core::config::repo::SubmitRule;
++use kads_core::config::ConfigSet;
++use kads_job::checks::{added_by_file, failures, git, negctl, rule_hits, sh, submit_check, AddedLines, Level, Negctl, SubmitInput};
+ use tempfile::TempDir;
+ 
+ // ---------- fixtures ----------
+@@ -59,6 +61,7 @@
+         build_command: build_command.into(),
+         test_command: test_command.into(),
+         timeout_s,
++        submit_rules: Vec::new(),
+     }
+ }
+ 
+@@ -312,6 +315,7 @@
+         test_globs,
+         product_globs,
+         not_product_globs: &[],
++        submit_rules: &[],
+         external_command: external,
+         run_dir,
+         timeout: Duration::from_secs(30),
+@@ -425,3 +429,74 @@
+     let items = submit_check(&submit(d, &base, UnitKind::Bug, &tg, &pg, "", run.path()));
+     assert!(fails_with_label(&items, "commits"), "{items:?}");
+ }
++
++// ---------- submit pattern rules (PY qwen/test_submit_check.py) ----------
++// The rules are the Zene instance's [[negctl.submit_rule]] entries, so these tests also prove the
++// instance carries them.
++
++const DIFF: &str = "diff --git a/src/core/Foo.cpp b/src/core/Foo.cpp
+++++ b/src/core/Foo.cpp
++@@ -10,0 +11,4 @@ void Foo::processImpl(SampleFrame* buf)
+++\tQMutexLocker l(&m_lock);
+++\t// new thing here
+++\tm_model.setValue(1); emit changed();
++@@ -50,0 +60,2 @@ void Foo::setLabel(const QString& s)
+++\tm_label = QString(s);
+++++ b/src/gui/Bar.cpp
++@@ -1,0 +2,1 @@ void Bar::open(const QString& p)
+++\tif (p.startsWith('/')) return true;
++";
++
++fn zene_rule(name: &str) -> SubmitRule {
++    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../instances/zene");
++    let cfg = ConfigSet::load(&dir).expect("the zene instance loads");
++    cfg.repo
++        .negctl
++        .submit_rules
++        .into_iter()
++        .find(|r| r.name == name)
++        .unwrap_or_else(|| panic!("zene instance has no submit rule {name}"))
++}
++
++/// True when the rule flags one added line of `file` under hunk context `ctx`.
++fn flags(name: &str, file: &str, ctx: &str, line: &str) -> bool {
++    let mut added = AddedLines::new();
++    added.insert(file.to_string(), vec![(ctx.to_string(), line.to_string())]);
++    !rule_hits(&zene_rule(name), &added).expect("pattern compiles").is_empty()
++}
++
++#[test]
++fn test_hunk_context_and_added_lines() {
++    let d = added_by_file(DIFF);
++    let mut keys: Vec<&str> = d.keys().map(String::as_str).collect();
++    keys.sort();
++    assert_eq!(keys, vec!["src/core/Foo.cpp", "src/gui/Bar.cpp"]);
++    assert!(d["src/core/Foo.cpp"]
++        .iter()
++        .take(3)
++        .all(|(c, _)| c.starts_with("void Foo::processImpl")));
++}
++
++#[test]
++fn test_realtime_flags_only_audio_context() {
++    let hits = rule_hits(&zene_rule("realtime-audio-path"), &added_by_file(DIFF)).expect("pattern compiles");
++    // The mutex and the emit; setLabel is not audio-path, and the comment line is skipped.
++    assert_eq!(hits.len(), 2, "{hits:?}");
++    assert!(hits.iter().all(|h| h.starts_with("src/core/Foo.cpp")));
++}
++
++#[test]
++fn test_posix_absolute() {
++    let rule = "posix-absolute-path";
++    assert!(flags(rule, "src/gui/Bar.cpp", "", "if (p.startsWith('/')) return"));
++    assert!(flags(rule, "src/gui/Bar.cpp", "", "p.startsWith(QLatin1Char('/'))"));
++    assert!(!flags(rule, "src/gui/Bar.cpp", "", "QFileInfo(p).isAbsolute()"));
++}
++
++#[test]
++fn test_gui_drive() {
++    let rule = "gui-drive";
++    assert!(flags(rule, "tests/src/gui/T.cpp", "", "QTest::mouseClick(btn, Qt::LeftButton);"));
++    assert!(flags(rule, "tests/src/gui/T.cpp", "", "action->trigger();"));
++    assert!(!flags(rule, "tests/src/gui/T.cpp", "", "dialog.runAction(\"marker.set\");"));
++}
+diff -ruN -x target -x .git base/crates/kads-job/tests/duet.rs work/crates/kads-job/tests/duet.rs
+--- base/crates/kads-job/tests/duet.rs	2026-11-17 02:19:27.878656830 +0000
++++ work/crates/kads-job/tests/duet.rs	2026-11-17 02:43:49.603977406 +0000
+@@ -819,3 +819,43 @@
+     let finals = prompts_of(&fx.run, "lead-final");
+     assert!(finals[0].contains("The work has stopped: the lead judged the task done."), "{}", finals[0]);
+ }
++
++// ---------- PY duet/test_duet.py: fresh lead digest and lead testing rules ----------
++
++#[test]
++fn test_fresh_lead_gets_the_digest() {
++    // Every lead call is a fresh session (PY: RESUMABLE empty), so each one carries the digest.
++    let fx = fixture();
++    let instance = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../instances/zene");
++    let prompts = DuetPrompts {
++        plan: Some("prompts/duet-lead-plan.md".into()),
++        review: Some("prompts/duet-lead-review.md".into()),
++        retry: Some("prompts/duet-lead-retry.md".into()),
++        final_report: Some("prompts/duet-lead-final.md".into()),
++        worker: Some("agents/duet-worker.md".into()),
++    };
++    let (lead, worker) = two_packet_steps();
++    let mut built = build(lead, worker, DuetLimits::default(), false);
++    built.runner.lead_resumable = false;
++    built.runner.templates = Some(DuetTemplates { dir: instance, files: prompts });
++    let res = built
++        .runner
++        .run(&with_duet(request(&fx, "THE-BRIEF"), None), &CancelToken::default())
++        .expect("the duet returns a result");
++    assert_eq!(res.outcome, Outcome::Completed { rc: 0 });
++
++    let reviews = prompts_of(&fx.run, "lead-review");
++    assert!(reviews[0].contains("THE-BRIEF"), "{}", reviews[0]);
++    assert!(reviews[0].contains("two files"), "{}", reviews[0]);
++    assert!(reviews[0].contains("fresh session"), "{}", reviews[0]);
++}
++
++#[test]
++fn test_lead_prompts_carry_testing_rules() {
++    // 2026-11-16 review: tests that pass with the change reversed were sent back by Luna.
++    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../instances/zene/prompts");
++    for file in ["duet-lead-plan.md", "duet-lead-review.md"] {
++        let text = fs::read_to_string(dir.join(file)).unwrap_or_else(|e| panic!("{file}: {e}"));
++        assert!(text.contains("reversed"), "{file} lacks the reversed-change testing rule");
++    }
++}
+diff -ruN -x target -x .git base/instances/zene/prompts/duet-lead-review.md work/instances/zene/prompts/duet-lead-review.md
+--- base/instances/zene/prompts/duet-lead-review.md	2026-11-17 02:19:27.881020454 +0000
++++ work/instances/zene/prompts/duet-lead-review.md	2026-11-17 02:43:24.753302946 +0000
+@@ -7,6 +7,14 @@
+ {{ duet.brief }}
+ </brief>
+ 
++{% endif %}{% if duet.lead_resumed is not defined and duet.plan is defined %}
++(This is a fresh session: earlier lead turns were in another session. The plan summary and the packet history so far follow.)
++
++Plan summary: {{ duet.plan }}
++
++Packet history:
++{{ duet.digest }}
++
+ {% endif %}Packet {% if duet.packet_id is defined %}{{ duet.packet_id }}{% endif %} came back from the worker.
+ 
+ <packet>
+diff -ruN -x target -x .git base/instances/zene/repo.toml work/instances/zene/repo.toml
+--- base/instances/zene/repo.toml	2026-11-17 02:36:02.801443915 +0000
++++ work/instances/zene/repo.toml	2026-11-17 02:40:47.088450613 +0000
+@@ -70,6 +70,36 @@
+ test_command = "ctest -R '{regex}' --timeout 600 --output-junit {junit}"
+ timeout_s = 3600
+ 
++# Submit-check pattern rules (PY qwen/submit_check.py, 2026-11-13; feature units only). Each added line of the
++# unit's diff is read with its hunk's function context. Regexes use Rust syntax; \x27 is a single quote and
++# \x22 a double quote. A WARN (not a FAIL) unless `fail = true`.
++[[negctl.submit_rules]]
++name = "realtime-audio-path"
++label = "no allocation, lock, signal or I/O added inside audio-path functions"
++kinds = ["feature"]
++files = ["src/**/*.cpp", "src/**/*.h", "src/**/*.hpp", "src/**/*.cc", "include/**/*.cpp", "include/**/*.h", "include/**/*.hpp", "include/**/*.cc", "plugins/**/*.cpp", "plugins/**/*.h", "plugins/**/*.hpp", "plugins/**/*.cc"]
++context = '(?i)processImpl|playImpl|::play\b|::process\b|::tick\b|renderPeriod|processAudioBuffer|RealtimeScope|AudioEngine::|NotePlayHandle|PlayHandle::|Effect::|::renderNextPeriod|::audioCallback|::fillBuffer'
++line = '\b(QMutex|QMutexLocker|QReadWriteLock|QReadLocker|QWriteLocker|std::mutex|lock_guard|unique_lock|make_unique|make_shared|malloc|fopen|qDebug|qWarning|std::cout)\b|\bnew\s+\w|\.resize\(|push_back\(|\.append\(|\bemit\s|\bQString\b|QStringLiteral|std::string\b|\.wait\(|\bQFile\b|\bQTimer::singleShot'
++hint = "the realtime rule: nothing on an audio path allocates, locks, signals or does I/O"
++
++[[negctl.submit_rules]]
++name = "posix-absolute-path"
++label = "no POSIX-only absolute-path test (Windows drive letters / UNC)"
++kinds = ["feature"]
++files = ["src/**/*.cpp", "src/**/*.h", "src/**/*.hpp", "src/**/*.cc", "include/**/*.cpp", "include/**/*.h", "include/**/*.hpp", "include/**/*.cc", "plugins/**/*.cpp", "plugins/**/*.h", "plugins/**/*.hpp", "plugins/**/*.cc"]
++line = 'startsWith\(\s*(QLatin1Char\()?[\x22\x27]/[\x22\x27]\)?\s*\)|\[0\]\s*==\s*\x27/\x27|(front|first)\(\)\s*==\s*\x27/\x27'
++hint = "use QFileInfo::isAbsolute; Windows drive letters and UNC paths are absolute too"
++
++[[negctl.submit_rules]]
++name = "gui-drive"
++label = "the GUI test clicks, triggers or types into the real widget"
++kinds = ["feature"]
++files = ["tests/src/gui/**"]
++mode = "require"
++include_comments = true
++line = 'QTest::(mouse|key|sendKeyEvent|touch)|->trigger\(|\.trigger\(|->click\(|\.click\(|animateClick|->setChecked\(|QTest::qWait.*click|sendEvent\('
++hint = "calling a handler or the registry directly does not prove the GUI is wired to it"
++
+ [train]
+ # Full bar run before a train promotes. {jobs} is replaced by bar_jobs.
+ bar_command = "ctest -j{jobs} --timeout 900"
+diff -ruN -x target -x .git base/LANE-NOTES.md work/LANE-NOTES.md
+--- base/LANE-NOTES.md	1970-01-01 01:00:00.000000000 +0100
++++ work/LANE-NOTES.md	2026-11-17 02:46:57.371522456 +0000
+@@ -0,0 +1,30 @@
++# LANE-NOTES: g3-misc
++
++Lane g3-misc ports three PY test groups: submit-check pattern rules, the OpenCode free-model catalogue,
++and the duet lead digest and testing rules. Haiku tier pricing is not ported.
++
++## Decision (for DECISIONS.md, D-69)
++
++| D-69 | Submit-check pattern rules, OpenCode free-route helpers, duet fresh-lead digest. (a) `[[negctl.submit_rules]]` (`kads-core` `config/repo.rs`, `SubmitRule`, `RuleMode`) carries the PY realtime, POSIX-absolute and GUI-drive checks as configurable rows; `kads-job/src/checks.rs` parses the -U0 diff (`added_by_file`), runs `rule_hits` and adds the rows (`rule_items`) for feature units. The Zene instance (`instances/zene/repo.toml`) carries PY's three rules; with none configured no rows are added. F-134 stays PARTIAL: touched-file gates, registrations, docs and undo are still not Rust checks. (b) `kads-adapters/src/opencode_free.rs` ports PY `eligible`, `parse_catalog`, `profile` and `text_from_events`. A step_finish without a token record now counts as a step, so its cost reaches the cost cap. A `Killed` CostCap with cap 0.0 rests the model for `NONZERO_COST_REST_S` (3600 s) in `run.rs`. (c) The duet lead review call of a fresh (non-resumed) lead carries the plan summary and the packet history (`digest`), rendered by the shipped `instances/zene/prompts/duet-lead-review.md`. The built-in review template is unchanged. Haiku tier pricing is not ported. |
++
++## Count deltas (spec/TEST-PORT.md; summary lines not changed)
++
++- qwen/test_opencode_free.py: 5 rows GAP -> COVERED (test_paid_or_non_coding_models_are_refused, test_every_auxiliary_model_is_the_selected_free_model, test_catalog_filters_nonzero_cost, test_provider_errors_are_not_part_of_final_answer, test_catalog_skips_unverifiable_records_and_checks_identity). Row test_nonzero_cost_pauses_even_when_cli_already_exited stays GAP (see below).
++- qwen/test_submit_check.py: 4 rows GAP -> COVERED (all four).
++- duet/test_duet.py: 2 rows GAP -> COVERED (test_fresh_lead_gets_the_digest, test_lead_prompts_carry_testing_rules). test_haiku_tier_pricing stays GAP.
++- Net: 11 rows GAP -> COVERED.
++
++## Partial or not done (why)
++
++- test_nonzero_cost_pauses_even_when_cli_already_exited stays GAP. KADS covers the stop (cost cap 0 stops on the first nonzero step, drain after exit included). The pause is per model (rest 3600 s on the model), not for all OpenCode models as in PY. KADS does not write PY's `opencode-*-usage.json` record.
++- test_haiku_tier_pricing (GAP): tier pricing needs Price tier fields (`kads-core/src/config/providers.rs`) and per-request pricing. `price_usd` is only called on session totals (`kads-adapters/src/claude.rs:158`).
++- test_rate_limit_falls_back_only_if_tree_has_not_changed (PY, not in the brief's six): not ported.
++- OpenCode helpers are pure functions with no caller yet. No production path fetches the catalogue or refuses a paid model for a lane. `ALLOWED` mirrors PY's allowlist as a constant, not as config.
++- Built-in REVIEW_TEMPLATE (duet.rs, pinned by the sha test at duet.rs:~1288) has no digest. Only the shipped template path gets it. The pin is unchanged.
++- Submit rule regexes are compiled at submit time, not by `config check`. A bad pattern makes a FAIL row ("rule X: bad line pattern").
++- The `[[negctl.submit_rules]]` keys are listed in CONFIG.md and in `CONFIG_FIELDS` (kads-core/tests/config_doc.rs), which gained 10 names.
++
++## Test edits (no assertion changed)
++
++- kads-job/tests/checks.rs: helpers `cfg()` and `submit()` gained the new fields (`submit_rules: Vec::new()` / `&[]`).
++- kads-core/tests/config_doc.rs: `CONFIG_FIELDS` gained submit_rules, include_comments, hint, kinds, mode, context, label, fail (coverage only).
+diff -ruN -x target -x .git base/spec/TEST-PORT.md work/spec/TEST-PORT.md
+--- base/spec/TEST-PORT.md	2026-11-17 02:24:08.112951947 +0000
++++ work/spec/TEST-PORT.md	2026-11-17 02:44:13.429722470 +0000
+@@ -409,11 +409,11 @@
+ 
+ | Python test | Behaviour | Class | Rust test / reason |
+ |---|---|---|---|
+-| test_paid_or_non_coding_models_are_refused | Only active, zero-cost, tool-capable models are eligible | GAP | Missing: eligibility check on cost and capability. Models are config entries (kads-core/src/config/providers.rs). grep: eligible, toolcall, cost in kads-core/src and kads-adapters/src/opencode.rs |
+-| test_every_auxiliary_model_is_the_selected_free_model | The generated OpenCode profile pins model, small_model and every agent to the one model, whitelists the provider, denies task, sets the MCP cwd | GAP | KADS builds only the command line (kads-adapters/src/opencode.rs:36-57) and a Claude MCP config (kads-adapters/src/mcp_config.rs). F-015 notes no MCP isolation. grep: whitelist, small_model, enabled_providers |
+-| test_catalog_filters_nonzero_cost | Catalog parsing drops models with nonzero cost | GAP | No catalog parsing. grep: parse_catalog, "opencode models" in crates/*/src (none) |
+-| test_provider_errors_are_not_part_of_final_answer | Error events are excluded from the final text of an event stream | GAP | The opencode adapter reads only usage and session id from events (kads-adapters/src/opencode.rs on_line); no final-text-from-events. unverified: how the final answer is taken for opencode runs. grep: text_from_events |
+-| test_catalog_skips_unverifiable_records_and_checks_identity | Bad metadata is skipped; a record whose id does not match its header is refused | GAP | No catalog parsing. Same grep |
++| test_paid_or_non_coding_models_are_refused | Only active, zero-cost, tool-capable models are eligible | COVERED | kads-adapters/tests/opencode_free.rs::test_paid_or_non_coding_models_are_refused (eligible() in kads-adapters/src/opencode_free.rs) |
++| test_every_auxiliary_model_is_the_selected_free_model | The generated OpenCode profile pins model, small_model and every agent to the one model, whitelists the provider, denies task, sets the MCP cwd | COVERED | kads-adapters/tests/opencode_free.rs::test_every_auxiliary_model_is_the_selected_free_model (profile() in kads-adapters/src/opencode_free.rs) |
++| test_catalog_filters_nonzero_cost | Catalog parsing drops models with nonzero cost | COVERED | kads-adapters/tests/opencode_free.rs::test_catalog_filters_nonzero_cost (parse_catalog()) |
++| test_provider_errors_are_not_part_of_final_answer | Error events are excluded from the final text of an event stream | COVERED | kads-adapters/tests/opencode_free.rs::test_provider_errors_are_not_part_of_final_answer (text_from_events()) |
++| test_catalog_skips_unverifiable_records_and_checks_identity | Bad metadata is skipped; a record whose id does not match its header is refused | COVERED | kads-adapters/tests/opencode_free.rs::test_catalog_skips_unverifiable_records_and_checks_identity (parse_catalog()) |
+ | test_nonzero_cost_pauses_even_when_cli_already_exited | A nonzero step cost on a free model kills the run, pauses all OpenCode models for an hour and records usage | GAP | Closest is the generic cost cap (kads-adapters/src/opencode.rs:159-165, Caps.cost_cap_usd); tests exist only for the Claude cost cap (kads-adapters/tests/adapters.rs::claude_cost_cap_kills_on_result). No free-model nonzero-cost pause. grep: nonzero cost, step_costs, paused_until |
+ | test_rate_limit_falls_back_only_if_tree_has_not_changed | On a rate limit the next free model is tried in the same call only when the tree is unchanged | NOT-APPLICABLE | No in-call model loop in KADS. A limit is a non-attempt, the model rests, and the next dispatch reuses the worktree with earlier commits (kads-job/tests/run_fix.rs::limit_is_not_an_attempt_and_leaves_the_unit_unchanged; kads-job/tests/run_fix.rs::a_second_run_reuses_the_worktree_and_keeps_earlier_commits; F-097). unverified: no test of fallback to a second model on the same lane |
+ 
+@@ -650,10 +650,10 @@
+ 
+ | Python test | Behaviour | Class | Rust test / reason |
+ |---|---|---|---|
+-| test_hunk_context_and_added_lines | `added_by_file` returns added lines per file with the hunk's function context | GAP | No diff hunk parser in submit_check (F-134 PARTIAL) |
+-| test_realtime_flags_only_audio_context | Mutex and emit additions are flagged only in audio-path functions (2 hits; setLabel is not) | GAP | No realtime check (F-163/F-134: not checked by code) |
+-| test_posix_absolute | `startsWith('/')` flagged, `isAbsolute()` not | GAP | No POSIX-absolute check |
+-| test_gui_drive | `QTest::mouseClick` and `->trigger()` flagged as GUI driving, `runAction("...")` not | GAP | No GUI-drive check |
++| test_hunk_context_and_added_lines | `added_by_file` returns added lines per file with the hunk's function context | COVERED | kads-job/tests/checks.rs::test_hunk_context_and_added_lines (added_by_file in kads-job/src/checks.rs) |
++| test_realtime_flags_only_audio_context | Mutex and emit additions are flagged only in audio-path functions (2 hits; setLabel is not) | COVERED | kads-job/tests/checks.rs::test_realtime_flags_only_audio_context (zene instance rule realtime-audio-path) |
++| test_posix_absolute | `startsWith('/')` flagged, `isAbsolute()` not | COVERED | kads-job/tests/checks.rs::test_posix_absolute (zene instance rule posix-absolute-path) |
++| test_gui_drive | `QTest::mouseClick` and `->trigger()` flagged as GUI driving, `runAction("...")` not | COVERED | kads-job/tests/checks.rs::test_gui_drive (zene instance rule gui-drive) |
+ 
+ ## qwen/test_terra_priority.py
+ Priority area: terra-priority
+@@ -881,13 +881,13 @@
+ | test_usage_limit_stops_with_exit_2_and_the_limit_line | A worker limit stops the run, outcome usage-limit, limit line surfaced | COVERED | kads-job/tests/duet.rs::worker_limit_after_a_commit_keeps_the_work (Outcome::Limit, summary outcome usage-limit). Exit code 2 and stdout line are Python CLI mechanics |
+ | test_lead_quota_stops_before_json_retry | A limit on the lead's first call stops before any JSON retry | PORT | duet.rs:620-625 (accept() before the retry loop); no test with a lead limit. Propose kads-job/tests/duet.rs::a_lead_limit_stops_before_the_json_retry |
+ | test_cycle_limit | max_cycles stops the loop with a "cycle limit" reason and still reports | COVERED | kads-job/tests/duet.rs::cycle_limit_stops_after_one_packet |
+-| test_fresh_lead_gets_the_digest | A non-resumable lead's review prompt carries the brief, plan summary and a "fresh session" note | GAP | REVIEW_TEMPLATE (duet.rs:70-93) has no brief or plan-summary slot and no digest is built when lead_resume() is None (duet.rs:648-655); peak_ctx is tracked but never triggers a reset. grep: digest, fresh session, context_cap in kads-job/src/duet.rs found nothing |
++| test_fresh_lead_gets_the_digest | A non-resumable lead's review prompt carries the brief, plan summary and a "fresh session" note | COVERED | kads-job/tests/duet.rs::test_fresh_lead_gets_the_digest (review template digest; duet.rs review()) |
+ | test_extract_json | Last fenced block wins, bare object in prose is found, no JSON gives None | COVERED | Indirectly via kads-job/tests/duet.rs::two_packets_then_report (PLAN_FENCED with prose before, REVIEW_NEXT bare object after prose) and lead_plan_not_json_twice_is_a_driver_error (no JSON); duet.rs:965 takes the last top-level object. "Last of two fenced blocks" is not asserted |
+ | test_pairing_resolution | A named pairing resolves lead/worker profiles with effort and cap; inline LEAD+WORKER@effort spec; unknown pairing exits | COVERED | kads-core/src/config/mod.rs::lane_models_resolves_pairing_and_solo and kads-core/src/config/validate.rs::lane_referencing_unknown_pairing_is_an_error. Inline `A+B@max` grammar has no KADS equivalent (pairings are TOML only; unverified: no D-id) |
+ | test_haiku_tier_pricing | Per-request price uses the over-100K context tier; Opus 1M output tokens cost 20.0 | GAP | kads-adapters/src/lib.rs:54-62 price_usd is flat per token and says "Context-size tiers are not modelled here"; Price (kads-core/src/config/providers.rs:92) has no tier fields. Flat rate maths is covered by adapters.rs::price_usd_charges_cache_writes_at_the_cache_write_rate. grep: tier, long_context in kads-adapters/src found nothing |
+ | test_quiet_run_keeps_output_small | The quiet-run wrapper prints only the error tail (<10 lines) and writes the full log to 001-build.log in DUET_LOG_DIR | GAP | No quiet-run equivalent; spec/areas/06-duet-adapters-status-ui.md:524,678 marks quiet-run unread. grep: quiet-run, quiet_run, DUET_LOG_DIR over spec and crates found only the area-06 mentions |
+ | test_exec_interface_reads_pairing_and_resume | The exec wrapper reads HAIKU_MODEL/HAIKU_RESUME/HAIKU_SESSION_OUT, resumes the lead with a "A new round" note and writes the session file | PORT | Resume passthrough implemented at kads-job/src/duet.rs:423 (req.resume into the plan call) and the lead session id is returned (SessionResult.session_id, tested in two_packets_then_report), but no test passes a resume id. Propose kads-job/tests/duet.rs::a_resume_id_goes_to_the_lead_plan_call. Env-var interface is Python mechanics (NOT-APPLICABLE); the "A new round" note is not implemented (grep: "new round" in duet.rs found nothing) |
+-| test_lead_prompts_carry_testing_rules | lead-plan.md and lead-review.md both tell the lead that tests passing with the change reversed are not proof | GAP | PLAN_TEMPLATE and REVIEW_TEMPLATE are inline constants (duet.rs:35-93) with no testing rules; grep: reversed in duet.rs, examples/pipelines, spec/areas found nothing |
++| test_lead_prompts_carry_testing_rules | lead-plan.md and lead-review.md both tell the lead that tests passing with the change reversed are not proof | COVERED | kads-job/tests/duet.rs::test_lead_prompts_carry_testing_rules (instances/zene/prompts/duet-lead-plan.md, duet-lead-review.md) |
+ 
+ ### PORT and GAP index for this chunk
+ - [GAP] qwen/test_train_backup.py::test_snapshot_pins_source_failure_evidence_and_unmerged_repair_patch -> partly: source pin and bar-log evidence in kads-train/tests/train_record.rs::test_snapshot_pins_source_and_failure_evidence; missing: CI status (no CI status store in KADS) and the unmerged repair patch (no repair table)

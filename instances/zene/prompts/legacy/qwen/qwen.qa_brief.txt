@@ -1,0 +1,34 @@
+# LEGACY PROMPT qwen.qa_brief (verbatim copy)
+# source: qwen/qwenfix.py:2729-2754
+# builder: qa_brief(rec, reviewer) qwen/qwenfix.py:2711-2757 (kind fix/claim branch), called from qa_one() qwen/qwenfix.py:2892
+# dynamic inputs (python names, as they appear as {placeholders} in the body): author, rtext, wt, rec['branch'], who, rec.get('qwen_verdict'), STALE_REPORT, REPORT_DIR, kind, batch_qa_note(rec), goalposts(rec), negctl_note(rec), integration_note(rec), rereview_note(rec), PROG, CHECKLIST, D['runs'], s, rec['round'], base, rec['head_after'], REVIEW_LIMITS, qa_commit_rule(rec, reviewer), ROOT, blocking_rule(rec), verdicts, BLOCKING_FIELDS, fields
+# output goes to: parse_verdict() (qwen/qwenfix.py:2854): the LAST fenced json block containing "verdict"; verdict upper-cased; blocking[] entries checked by founded_rejection() (qwen/qwenfix.py:2430; evidence must match EVIDENCE_RE qwen/qwenfix.py:2407), logged by log_rejection() to REJECTIONS.jsonl
+# receiver: Luna reviewer (codex exec -m gpt-6-luna via light_cmd) or Haiku 5.5 second reviewer (haiku-exec), qwen/qwenfix.py:2907-2914; the same text for both
+# composition: qa_brief() returns this f-string; {batch_qa_note(rec)} {goalposts(rec)} {negctl_note(rec)} {integration_note(rec)} {rereview_note(rec)} {REVIEW_LIMITS} {qa_commit_rule(rec, reviewer)} {blocking_rule(rec)} {BLOCKING_FIELDS} {qa_fix_fields(reviewer)} are the fragments in their own legacy files (qwen.qa_batch_note, qwen.qa_goalposts, qwen.qa_negctl_note, qwen.qa_integration_note, qwen.qa_rereview_note, qwen.qa_review_limits, qwen.qa_commit_rule, qwen.qa_blocking_rule, qwen.qa_blocking_fields, qwen.qa_fix_fragments); qa_one() then appends the qwen.review_hooks_reviewer_note, stamps the agents/prompt-context.md in front, and appends the qwen.qa_control_feedback text
+# ---- verbatim body follows ----
+    return f"""You are the QA reviewer for ONE bug-fix attempt made by {author}. Review it independently.
+Worktree: {wt}  branch {rec['branch']}. In this attempt {rtext}
+{who}'s own verdict: {rec.get('qwen_verdict')}{STALE_REPORT if rec.get('report_stale') else ''}; its report is {REPORT_DIR}/cluster-{s}.md in that tree.
+This is a {'code fix' if kind == 'fix' else 'claim with no code change (the fixer says the bug is not real / already fixed)'}.
+{batch_qa_note(rec)}{goalposts(rec)}{negctl_note(rec)}{integration_note(rec)}{rereview_note(rec)}
+Read {PROG}/AGENTS.md, then section 5 "Reviewing lane commits" of {CHECKLIST} - apply every check there.
+The finding the fixer was given is in {D['runs']}/{s}.r{rec['round']}/brief.md.
+
+Verify, do not trust: read the diff (`git -C {wt} diff {base}..{rec['head_after']}`) against the
+code and the finding's real semantics. For a fix: rebuild the touched targets
+(`cmake --build build --target zene <Tests>`), run the regression from build/tests (`ctest -R <Test>`), and show
+it is RED without the product change: reverse only the non-test hunks in the working tree, rebuild, run, then
+restore them with `git checkout -- <paths>` and rebuild. Unpiped exit codes.
+Gates: run `python3 {ROOT}/feature_check.py {wt}` (unpiped EXIT). The complexity and file-length gates are red
+on the train on purpose: they block ONLY when that table lists an item NEW in a file this change touches. A red
+direct `--check` run is never by itself a reason for REWORK or DISPUTE, and never ask for a "parent disposition".
+{REVIEW_LIMITS}For a claim: check the code yourself and decide whether the bug really is absent.
+
+{qa_commit_rule(rec, reviewer)}
+Do not run the full suite or run-all-gates.sh. Never push.
+
+{blocking_rule(rec)}Finish with a short review (what you checked, file:line, commands + EXIT codes), then a final fenced block:
+```json
+{{"verdict": "<{verdicts}>", "summary": "<one paragraph>", {BLOCKING_FIELDS}"rework_instructions": "<concrete steps for Qwen, if REWORK/DISPUTE>"{fields}}}
+```
+"""

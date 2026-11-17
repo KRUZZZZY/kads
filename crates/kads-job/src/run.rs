@@ -1,0 +1,912 @@
+//! One fix session on one unit: claim it, gate it, prepare its worktree, run the session and
+//! route the result (retry, bounce, escalate, or on to QA).
+//!
+//! The caller chooses the model, the account and the runner. `run_fix` only uses what it is
+//! given. A failure after the claim puts the unit back to the status it had before the claim,
+//! unless the unit has already moved on.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use anyhow::{anyhow, Result};
+use chrono::{DateTime, Utc};
+use kads_adapters::{
+    Adapter, AccountSpec, AdapterError, Caps, CancelToken, FakeAdapter, Outcome, SessionRequest,
+    SessionResult, StopReason,
+};
+use kads_core::config::ConfigSet;
+use kads_core::model::{BlockKind, EventKind, LaneRole, UnitKind, UnitStatus};
+use kads_core::records::{AccountBlock, EventRecord, ResumeRef, Rest, SessionRecord, Unit};
+use kads_store::Store;
+use serde::Serialize;
+use serde_json::{json, Value};
+
+use crate::brief;
+use crate::checks::{self, failures, git, Negctl, SubmitInput};
+use crate::escalate;
+use crate::scope_guard;
+use crate::ledger::{self, Gate, LedgerKind};
+use crate::status;
+
+/// Rest after a transient failure, when the provider is not in the config (its default).
+const DEFAULT_REST_S: u64 = 900;
+/// Rest after a stall, when the provider is not in the config (its default).
+const DEFAULT_LIMITED_REST_S: u64 = 1800;
+
+/// Statuses a fix session may claim a unit from.
+const CLAIMABLE: [UnitStatus; 4] = [
+    UnitStatus::Queued,
+    UnitStatus::Rework,
+    UnitStatus::Retry,
+    UnitStatus::Precheck,
+];
+
+/// Anything that can run one session. The supervisor picks the implementation.
+pub trait SessionRunner: Send + Sync {
+    fn run(&self, req: &SessionRequest, cancel: &CancelToken) -> Result<SessionResult, AdapterError>;
+    fn name(&self) -> String;
+}
+
+impl SessionRunner for FakeAdapter {
+    fn run(&self, req: &SessionRequest, cancel: &CancelToken) -> Result<SessionResult, AdapterError> {
+        self.run_fake(req, cancel)
+    }
+
+    fn name(&self) -> String {
+        "fake".to_string()
+    }
+}
+
+/// A real adapter (claude, opencode, codex, command) behind the runner trait.
+pub struct AdapterRunner(pub Box<dyn Adapter>);
+
+impl SessionRunner for AdapterRunner {
+    fn run(&self, req: &SessionRequest, cancel: &CancelToken) -> Result<SessionResult, AdapterError> {
+        kads_adapters::run(self.0.as_ref(), req, cancel)
+    }
+
+    fn name(&self) -> String {
+        self.0.id().to_string()
+    }
+}
+
+/// Everything one fix attempt needs.
+pub struct FixJob<'a> {
+    pub cfg: &'a ConfigSet,
+    pub store: &'a mut Store,
+    pub runner: &'a dyn SessionRunner,
+    pub runs_root: PathBuf,
+    pub lane: String,
+    pub unit: String,
+    pub model: String,
+    pub account: Option<AccountSpec>,
+    pub caps: Caps,
+    pub now: DateTime<Utc>,
+    pub cancel: CancelToken,
+}
+
+/// What happened to the unit. Every variant leaves the store in a consistent state.
+#[derive(Debug, Serialize, PartialEq)]
+pub enum FixOutcome {
+    /// The unit was no longer in a claimable status (someone else has it).
+    ClaimLost,
+    /// The unit cannot be worked now; `status` is where it was put or left.
+    Held { status: UnitStatus, reason: String },
+    /// The ledger wants a diagnostic session first. Nothing was spent.
+    DiagnosticNeeded,
+    /// The session did not count (limit, transient, refusal, cancel). The unit is unchanged.
+    NotAnAttempt { outcome: String },
+    /// No commit and retries left: the unit goes back to the queue.
+    Retry { round: u32 },
+    /// No commit and no retries left: moved up the ladder. `to` is the new rung, `"human"` or
+    /// `"defer"`.
+    Escalated { to: String },
+    /// A submit or negative-control check failed; the unit is back in `Precheck`.
+    Bounced { check: String },
+    /// Committed and passed the checks; waiting for review.
+    InQa,
+    /// The session could not run or returned a driver error. The unit is `driver-error`.
+    DriverError { reason: String },
+}
+
+/// Run one fix session on `job.unit`.
+pub fn run_fix(job: FixJob) -> Result<FixOutcome> {
+    let FixJob {
+        cfg,
+        store,
+        runner,
+        runs_root,
+        lane,
+        unit,
+        model,
+        account,
+        caps,
+        now,
+        cancel,
+    } = job;
+
+    let prev = reload(store, &unit)?;
+    if !status::claim(store, cfg, &unit, &lane, &CLAIMABLE, UnitStatus::Fixing, now)? {
+        return Ok(FixOutcome::ClaimLost);
+    }
+    pin_failover_account(store, cfg, &unit, &lane, account.as_ref())?;
+    let ctx = Ctx {
+        cfg,
+        runner,
+        runs_root,
+        lane,
+        unit_id: unit,
+        model,
+        account,
+        caps,
+        now,
+        cancel,
+    };
+    match attempt(store, &ctx, &prev) {
+        Ok(outcome) => Ok(outcome),
+        Err(e) => {
+            // Infrastructure failure: put the unit back if nothing else has moved it on.
+            let still_fixing = reload(store, &ctx.unit_id)
+                .map(|u| u.status == UnitStatus::Fixing)
+                .unwrap_or(false);
+            if still_fixing {
+                let _ = restore(cfg, store, &prev, &format!("fix step failed: {e:#}"), now);
+            }
+            Err(e)
+        }
+    }
+}
+
+/// Everything except the claim, which `run_fix` has done.
+struct Ctx<'a> {
+    cfg: &'a ConfigSet,
+    runner: &'a dyn SessionRunner,
+    runs_root: PathBuf,
+    lane: String,
+    unit_id: String,
+    model: String,
+    account: Option<AccountSpec>,
+    caps: Caps,
+    now: DateTime<Utc>,
+    cancel: CancelToken,
+}
+
+fn attempt(store: &mut Store, ctx: &Ctx, prev: &Unit) -> Result<FixOutcome> {
+    let cfg = ctx.cfg;
+    let now = ctx.now;
+    let unit_id = ctx.unit_id.as_str();
+
+    // 2. Gate.
+    match ledger::gate(&*store, unit_id, &cfg.policy.budgets, false, false)? {
+        Gate::Run => {}
+        Gate::Exhausted { reason } => {
+            ledger::hold_synced(store, cfg, unit_id, UnitStatus::Exhausted, &reason, None, now)?;
+            return Ok(FixOutcome::Held {
+                status: UnitStatus::Exhausted,
+                reason,
+            });
+        }
+        Gate::Blocked { reason } => {
+            restore(cfg, store, prev, &reason, now)?;
+            return Ok(FixOutcome::Held {
+                status: prev.status,
+                reason,
+            });
+        }
+        Gate::Diagnostic { reason } => {
+            let mut unit = reload(store, unit_id)?;
+            set_data(&mut unit, "needs_diagnostic", json!(true));
+            store.upsert_unit(&unit)?;
+            restore(cfg, store, prev, &reason, now)?;
+            return Ok(FixOutcome::DiagnosticNeeded);
+        }
+    }
+
+    // 3. Worktree, then the fix base merged in.
+    let repo = brief::repo_path(cfg);
+    let base = fix_base(cfg);
+    let branch = prev.branch.clone().unwrap_or_else(|| branch_for(cfg, prev));
+    let wt = worktree_path(cfg, &repo, unit_id);
+    let made = match ensure_worktree(&repo, &wt, &branch, &base) {
+        Ok(()) => Ok(()),
+        Err(_) => ensure_worktree(&repo, &wt, &branch, &base),
+    };
+    if let Err(e) = made {
+        let base_sha = git(&repo, &["rev-parse", base.as_str()])
+            .ok()
+            .map(|s| s.trim().to_string());
+        let stamp = ledger::build_stamp(Some(wt.as_path()), base_sha.as_deref());
+        let reason = format!("worktree failed: {e:#}");
+        ledger::hold_synced(store, cfg, unit_id, UnitStatus::BlockedBuild, &reason, stamp.as_deref(), now)?;
+        // The tree the stamp reads, so the autopilot can tell when its inputs change (D-66).
+        let mut blocked = reload(store, unit_id)?;
+        set_data(&mut blocked, "blocked_tree", json!(wt.display().to_string()));
+        store.upsert_unit(&blocked)?;
+        return Ok(FixOutcome::Held {
+            status: UnitStatus::BlockedBuild,
+            reason,
+        });
+    }
+    let mut notes = notes_of(prev);
+    // An integration unit is built on the target it names, so the fix base is not merged into it.
+    // With `[train] freshen_skip_merged` on, a branch a train already merged is not freshened again: the
+    // base may hold a revert of its fix (PY freshen(), which skips always; the knob is independent of
+    // `[train.freshness]`, D-70).
+    let freshen = prev.kind != UnitKind::Integration
+        && !(cfg.repo.train.freshen_skip_merged && merged_by_train(store, &wt, &branch, &base)?);
+    if freshen && git_as(&wt, &["merge", "--no-edit", base.as_str()]).is_err() {
+        let _ = git(&wt, &["merge", "--abort"]);
+        notes = with_note(
+            notes,
+            "fix base could not be merged cleanly; resolve as part of this round",
+        );
+    }
+
+    // The brief is built before the leftover edits are set aside (step 4): it reads only the unit,
+    // the branch, the base, the notes and this run's paths, so a failed render leaves the worktree
+    // as it was.
+    let round = prev.round + 1;
+    let run_name = format!("{}.r{}", slug(unit_id), round);
+    let run_dir = ctx.runs_root.join(&run_name);
+    let logs = run_dir.join("logs");
+    let adapter = ctx.runner.name();
+    let brief_text = brief::fix_brief_for(
+        cfg,
+        &*store,
+        prev,
+        &brief::FixBrief {
+            branch: &branch,
+            base: &base,
+            notes: &notes,
+            worktree: &wt,
+            logs: &logs,
+            adapter: &adapter,
+            model: &ctx.model,
+        },
+        round,
+    )?;
+
+    // 4. Record the starting head and set aside any leftover edits of an earlier session.
+    let head0 = head(&wt)?;
+    fs::create_dir_all(&run_dir)?;
+    if brief::has_prompt(cfg, "builtin:fix") {
+        fs::create_dir_all(&logs)?;
+    }
+    let mut stashed = false;
+    let dirty = porcelain(&wt)?;
+    if !dirty.trim().is_empty() {
+        fs::write(run_dir.join("pre-leftover.patch"), git(&wt, &["diff", "HEAD"])?)?;
+        git(&wt, &["stash", "push", "-u", "-m", "kads-pre"])?;
+        stashed = true;
+    }
+
+    // 5. The brief, and the template it came from (or, with a role prompt, the prompt files).
+    fs::write(run_dir.join("brief.md"), &brief_text)?;
+    fs::write(run_dir.join("fix-template.md"), brief::fix_template_record(cfg, unit_id, &adapter))?;
+
+    // 6. Ledger row and session record.
+    let account_name = ctx.account.as_ref().map(|a| a.name.clone());
+    let run_dir_text = run_dir.display().to_string();
+    let lid = ledger::start(
+        &*store,
+        unit_id,
+        LedgerKind::Implementation,
+        &ctx.model,
+        &run_dir_text,
+        &format!("fix:{run_name}"),
+        now,
+    )?;
+    let sid = store.start_session(&SessionRecord {
+        id: 0,
+        unit: unit_id.to_string(),
+        lane: ctx.lane.clone(),
+        role: LaneRole::Fix,
+        purpose: "implementation".to_string(),
+        account: account_name.clone(),
+        model: ctx.model.clone(),
+        adapter: ctx.runner.name(),
+        started: now,
+        finished: None,
+        state: "running".to_string(),
+        rc: None,
+        run_dir: Some(run_dir_text.clone()),
+        cost_usd: None,
+        input_tokens: None,
+        output_tokens: None,
+        pid: Some(crate::owner_pid()),
+        detail: String::new(),
+    })?;
+    let mut start_event = EventRecord::new(
+        EventKind::SessionStart,
+        "fix",
+        format!("{} started {} on {unit_id}", ctx.lane, ctx.model),
+    )
+    .at(now)
+    .lane(ctx.lane.as_str())
+    .unit(unit_id)
+    .data(json!({
+        "session": sid,
+        "model": ctx.model,
+        "branch": branch,
+        "stashed": stashed,
+        "round": prev.round,
+    }));
+    if let Some(name) = &account_name {
+        start_event = start_event.account(name.as_str());
+    }
+    store.append_event(&start_event)?;
+
+    // 7. Run the session. The identity check happens before anything is spawned.
+    let resume = prev
+        .resume
+        .as_ref()
+        .filter(|r| r.model == ctx.model)
+        .map(|r| r.session.clone());
+    let req = SessionRequest {
+        unit: unit_id.to_string(),
+        lane: ctx.lane.clone(),
+        role: LaneRole::Fix,
+        purpose: "implementation".to_string(),
+        model: ctx.model.clone(),
+        effort: None,
+        prompt: brief_text,
+        cwd: wt.clone(),
+        run_dir: run_dir.clone(),
+        write: true,
+        resume,
+        account: ctx.account.clone(),
+        caps: ctx.caps.clone(),
+        env: BTreeMap::new(),
+        command: Vec::new(),
+        tools: None,
+        extra_args: Vec::new(),
+        sandbox_prefix: Vec::new(),
+        env_allow: None,
+        duet: None,
+    };
+    let result = match ctx.runner.run(&req, &ctx.cancel) {
+        Ok(r) => r,
+        Err(AdapterError::AccountMismatch(msg)) => {
+            if let Some(acc) = &ctx.account {
+                store.set_block(&AccountBlock {
+                    account: acc.name.clone(),
+                    kind: BlockKind::Identity,
+                    window: None,
+                    until: None,
+                    reason: msg.clone(),
+                    source: "fix".to_string(),
+                    set_at: now,
+                })?;
+            }
+            ledger::finish(&*store, lid, None, true, json!({"outcome": "identity"}))?;
+            store.finish_session(sid, "driver-error", None, now, None, None, None, &msg)?;
+            store.append_event(
+                &EventRecord::new(EventKind::SessionEnd, "fix", format!("identity mismatch: {msg}"))
+                    .at(now)
+                    .unit(unit_id)
+                    .lane(ctx.lane.as_str()),
+            )?;
+            restore(cfg, store, prev, "account identity mismatch; nothing was spent", now)?;
+            return Ok(FixOutcome::NotAnAttempt {
+                outcome: "identity".to_string(),
+            });
+        }
+        Err(e) => {
+            let reason = e.to_string();
+            return driver_error(store, ctx, lid, sid, unit_id, &reason);
+        }
+    };
+
+    // 8. Record how the session ended.
+    let minutes = minutes_between(result.started, result.finished);
+    let state = state_name(&result.outcome);
+    let rc = match &result.outcome {
+        Outcome::Completed { rc } => Some(*rc),
+        _ => None,
+    };
+    store.finish_session(
+        sid,
+        state,
+        rc,
+        result.finished,
+        Some(result.usage.cost_usd),
+        Some(result.usage.input),
+        Some(result.usage.output),
+        &detail_of(&result.outcome),
+    )?;
+    store.append_event(
+        &EventRecord::new(
+            EventKind::SessionEnd,
+            "fix",
+            format!("{} session {sid} ended: {state}", ctx.lane),
+        )
+        .at(result.finished)
+        .lane(ctx.lane.as_str())
+        .unit(unit_id)
+        .data(json!({
+            "session": sid,
+            "outcome": state,
+            "rc": rc,
+            "cost_usd": result.usage.cost_usd,
+            "input_tokens": result.usage.input,
+            "output_tokens": result.usage.output,
+        })),
+    )?;
+
+    if let Outcome::DriverError { reason } = &result.outcome {
+        return driver_error(store, ctx, lid, sid, unit_id, reason);
+    }
+
+    // 9. A session that does not count leaves the unit as it was.
+    if !result.outcome.counts_as_attempt() {
+        ledger::finish(&*store, lid, Some(minutes), true, json!({"outcome": state}))?;
+        settle_uncounted(
+            &*store,
+            cfg,
+            &Uncounted {
+                outcome: &result.outcome,
+                model: &ctx.model,
+                account: account_name.as_deref(),
+                lane: &ctx.lane,
+                unit: unit_id,
+                source: "fix",
+            },
+            now,
+        )?;
+        restore(cfg, store, prev, &format!("{state}: session did not count"), now)?;
+        return Ok(FixOutcome::NotAnAttempt {
+            outcome: state.to_string(),
+        });
+    }
+
+    // 10. A counted session. Record what it left behind.
+    let head1 = head(&wt)?;
+    let commits = git(&wt, &["rev-list", &format!("{head0}..{head1}")])?
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .count();
+    let leftover_dir = run_dir.join("leftover");
+    let left = porcelain(&wt)?;
+    let had_leftover = !left.trim().is_empty();
+    if had_leftover {
+        fs::create_dir_all(&leftover_dir)?;
+        fs::write(leftover_dir.join("diff.patch"), git(&wt, &["diff", "HEAD"])?)?;
+        fs::write(leftover_dir.join("status.txt"), &left)?;
+        git(&wt, &["reset", "-q", "--hard", "HEAD"])?;
+        git(&wt, &["clean", "-fd"])?;
+    }
+    ledger::finish(
+        &*store,
+        lid,
+        Some(minutes),
+        false,
+        json!({"outcome": state, "commits": commits, "leftover": had_leftover}),
+    )?;
+
+    let mut unit = reload(store, unit_id)?;
+    if let Some(session) = &result.session_id {
+        unit.resume = Some(ResumeRef {
+            adapter: ctx.runner.name(),
+            session: session.clone(),
+            model: ctx.model.clone(),
+            account: account_name.clone(),
+            context_tokens: Some(result.usage.peak_ctx),
+        });
+    }
+    set_data(&mut unit, "fixer_model", json!(ctx.model));
+    set_data(&mut unit, "head_after", json!(head1));
+    set_data(&mut unit, "worktree", json!(wt.display().to_string()));
+    unit.branch = Some(branch.clone());
+
+    if commits == 0 {
+        let rc_text = rc.map_or_else(|| "n/a".to_string(), |r| r.to_string());
+        let note = format!("previous session (rc {rc_text}) ended without committing anything");
+        let max = if unit.kind == UnitKind::Feature {
+            cfg.policy.global.feature_max_rounds
+        } else {
+            cfg.policy.global.max_rounds_bug
+        };
+        if unit.round + 1 < max {
+            unit.round += 1;
+            set_data(&mut unit, "notes", json!(note));
+            store.upsert_unit(&unit)?;
+            status::set(store, cfg, unit_id, UnitStatus::Retry, &note, "fix", now)?;
+            return Ok(FixOutcome::Retry { round: unit.round });
+        }
+        store.upsert_unit(&unit)?;
+        let to = escalate::escalate(cfg, store, unit_id, &format!("{note}; no retry left"), now)?;
+        return Ok(FixOutcome::Escalated { to });
+    }
+
+    // 10b. Submit checks, then the negative control.
+    if !flag(&unit, "precheck_bounced") {
+        let items = checks::submit_check(&SubmitInput {
+            wt: &wt,
+            base: &base,
+            unit_id,
+            kind: unit.kind,
+            report_dir: &cfg.repo.report.dir,
+            test_globs: &cfg.repo.negctl.test_globs,
+            product_globs: &cfg.repo.negctl.product_globs,
+            not_product_globs: &cfg.repo.negctl.not_product_globs,
+            submit_rules: &cfg.repo.negctl.submit_rules,
+            external_command: &cfg.repo.commands.submit_check,
+            run_dir: &run_dir,
+            timeout: Duration::from_secs(cfg.repo.negctl.timeout_s),
+            scope: scope_guard::scope_for(&cfg.repo.scope_guard, unit.kind, &unit.data),
+        });
+        let fails = failures(&items);
+        if !fails.is_empty() {
+            let text = fails
+                .iter()
+                .map(|i| format!("- {}: {}", i.label, i.detail))
+                .collect::<Vec<_>>()
+                .join("\n");
+            set_data(&mut unit, "precheck_bounced", json!(true));
+            bounce(store, cfg, &mut unit, "submit", text, now)?;
+            return Ok(FixOutcome::Bounced {
+                check: "submit".to_string(),
+            });
+        }
+    }
+
+    if !flag(&unit, "negctl_bounced") && !cfg.repo.negctl.test_command.trim().is_empty() {
+        let res = checks::negctl(&wt, &base, &cfg.repo.negctl, &run_dir);
+        set_data(&mut unit, "negctl", serde_json::to_value(&res)?);
+        if let Negctl::NotProven { detail } = &res.verdict {
+            set_data(&mut unit, "negctl_bounced", json!(true));
+            set_data(&mut unit, "precheck_bounced", json!(true));
+            bounce(store, cfg, &mut unit, "negctl", detail.clone(), now)?;
+            return Ok(FixOutcome::Bounced {
+                check: "negctl".to_string(),
+            });
+        }
+    }
+
+    unit.round += 1;
+    store.upsert_unit(&unit)?;
+    status::set(store, cfg, unit_id, UnitStatus::InQa, "implementation committed; awaiting review", "fix", now)?;
+    Ok(FixOutcome::InQa)
+}
+
+/// The session could not run: its ledger row is cancelled (nothing was spent) and the unit
+/// goes to `driver-error`.
+fn driver_error(
+    store: &mut Store,
+    ctx: &Ctx,
+    lid: i64,
+    sid: i64,
+    unit_id: &str,
+    reason: &str,
+) -> Result<FixOutcome> {
+    ledger::finish(&*store, lid, None, true, json!({"outcome": "driver-error"}))?;
+    store.finish_session(sid, "driver-error", None, ctx.now, None, None, None, reason)?;
+    status::set(store, ctx.cfg, unit_id, UnitStatus::DriverError, reason, "fix", ctx.now)?;
+    Ok(FixOutcome::DriverError {
+        reason: reason.to_string(),
+    })
+}
+
+/// A bounce from a check: the unit goes back to `Precheck` with the failures as its notes.
+fn bounce(
+    store: &mut Store,
+    cfg: &ConfigSet,
+    unit: &mut Unit,
+    check: &str,
+    notes: String,
+    now: DateTime<Utc>,
+) -> Result<()> {
+    unit.round += 1;
+    unit.round_base += 1;
+    set_data(unit, "notes", json!(notes));
+    store.upsert_unit(unit)?;
+    status::set(store, cfg, &unit.id, UnitStatus::Precheck, &format!("bounced at {check} check"), "fix", now)?;
+    Ok(())
+}
+
+/// D-02: a claimed unit whose session runs on a failover edge's target is pinned to that target,
+/// so its reworks stay there while the lane's account is still the edge's `from`. A start on the
+/// lane's own account changes nothing, and the pin is never cleared here (one-way).
+fn pin_failover_account(
+    store: &mut Store,
+    cfg: &ConfigSet,
+    unit_id: &str,
+    lane: &str,
+    account: Option<&AccountSpec>,
+) -> Result<()> {
+    let Some(target) = account.map(|a| a.name.as_str()) else {
+        return Ok(());
+    };
+    // The fix path runs the lane's own runner, so its session account is the lane's account, else the
+    // account of that runner's provider (D-56).
+    let Some(from) = cfg.lane(lane).and_then(|l| cfg.session_account(l, None)) else {
+        return Ok(());
+    };
+    let via_edge = target != from && cfg.accounts.failover.iter().any(|e| e.from == from && e.to == target);
+    if !via_edge {
+        return Ok(());
+    }
+    let mut unit = reload(store, unit_id)?;
+    unit.failover_account = Some(target.to_string());
+    store.upsert_unit(&unit)?;
+    Ok(())
+}
+
+/// Put the unit back to the status and lane it had before this attempt. Round and budgets are
+/// left alone.
+pub(crate) fn restore(cfg: &ConfigSet, store: &mut Store, prev: &Unit, reason: &str, now: DateTime<Utc>) -> Result<()> {
+    let mut current = reload(store, &prev.id)?;
+    current.lane = prev.lane.clone();
+    store.upsert_unit(&current)?;
+    status::set(store, cfg, &prev.id, prev.status, reason, "fix", now)?;
+    Ok(())
+}
+
+/// A session that did not count, with what it tells the pipeline. Shared by the fix, review
+/// and diagnostic sessions so that one rule decides what a limit, refusal or stall leaves behind.
+pub(crate) struct Uncounted<'a> {
+    pub outcome: &'a Outcome,
+    pub model: &'a str,
+    pub account: Option<&'a str>,
+    pub lane: &'a str,
+    pub unit: &'a str,
+    /// Actor name written on the events and blocks this call creates.
+    pub source: &'a str,
+}
+
+/// Records what a session that did not count leaves behind: an account block for a limit (or
+/// a rest for the model when no account was used), a rest for provider trouble, or nothing.
+/// Caps and cancellation never rest a model: a capped session is a counted attempt, and a
+/// cancelled one is not an attempt at all.
+pub(crate) fn settle_uncounted(store: &Store, cfg: &ConfigSet, u: &Uncounted, now: DateTime<Utc>) -> Result<()> {
+    let (provider_rest, provider_limited) = rest_seconds(cfg, u.model);
+    match u.outcome {
+        Outcome::Limit { reason, until, window } => {
+            match u.account {
+                Some(name) => store.set_block(&AccountBlock {
+                    account: name.to_string(),
+                    kind: BlockKind::Limit,
+                    window: *window,
+                    until: *until,
+                    reason: reason.clone(),
+                    source: u.source.to_string(),
+                    set_at: now,
+                })?,
+                None => {
+                    if let Some(until) = until {
+                        store.set_rest(&Rest {
+                            target: u.model.to_string(),
+                            until: *until,
+                            reason: reason.clone(),
+                        })?;
+                    }
+                }
+            }
+            let mut ev = EventRecord::new(EventKind::Limit, u.source, reason.clone())
+                .at(now)
+                .unit(u.unit)
+                .lane(u.lane);
+            if let Some(name) = u.account {
+                ev = ev.account(name);
+            }
+            store.append_event(&ev)?;
+        }
+        Outcome::Transient { reason } => {
+            rest_model(store, u.model, provider_rest, reason, now)?;
+        }
+        Outcome::Refused { reason, until } => {
+            let target = until.unwrap_or_else(|| now + chrono::Duration::seconds(provider_rest as i64));
+            store.set_rest(&Rest {
+                target: u.model.to_string(),
+                until: target,
+                reason: reason.clone(),
+            })?;
+        }
+        Outcome::Stalled { reason } => {
+            store.set_rest(&Rest {
+                target: u.model.to_string(),
+                until: now + chrono::Duration::seconds(provider_limited as i64),
+                reason: format!("{reason:?}"),
+            })?;
+        }
+        // A free route (cost cap 0) that reported a nonzero cost is stopped and rests (PY opencode_free: paused 1 h).
+        Outcome::Killed { reason: StopReason::CostCap { cap, .. } } if *cap == 0.0 => {
+            rest_model(store, u.model, kads_adapters::opencode_free::NONZERO_COST_REST_S, "nonzero cost on a free route", now)?;
+        }
+        Outcome::Killed { reason }
+            if !matches!(
+                reason,
+                StopReason::Cancelled
+                    | StopReason::ContextCap { .. }
+                    | StopReason::RequestCap { .. }
+                    | StopReason::CostCap { .. }
+                    | StopReason::LoopDetected { .. }
+            ) =>
+        {
+            rest_model(store, u.model, provider_rest, &format!("{reason:?}"), now)?;
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn rest_model(store: &Store, model: &str, secs: u64, reason: &str, now: DateTime<Utc>) -> Result<()> {
+    store.set_rest(&Rest {
+        target: model.to_string(),
+        until: now + chrono::Duration::seconds(secs as i64),
+        reason: reason.to_string(),
+    })?;
+    Ok(())
+}
+
+fn rest_seconds(cfg: &ConfigSet, model: &str) -> (u64, u64) {
+    cfg.model_provider(model)
+        .map_or((DEFAULT_REST_S, DEFAULT_LIMITED_REST_S), |p| (p.rest_s, p.limited_rest_s))
+}
+
+pub(crate) fn reload(store: &Store, id: &str) -> Result<Unit> {
+    store
+        .get_unit(id)?
+        .ok_or_else(|| anyhow!("no unit '{id}'"))
+}
+
+pub(crate) fn set_data(unit: &mut Unit, key: &str, value: Value) {
+    if !unit.data.is_object() {
+        unit.data = json!({});
+    }
+    unit.data[key] = value;
+}
+
+pub(crate) fn flag(unit: &Unit, key: &str) -> bool {
+    unit.data.get(key).and_then(Value::as_bool).unwrap_or(false)
+}
+
+pub(crate) fn notes_of(unit: &Unit) -> String {
+    unit.data
+        .get("notes")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string()
+}
+
+pub(crate) fn with_note(existing: String, note: &str) -> String {
+    if existing.is_empty() {
+        note.to_string()
+    } else {
+        format!("{existing}\n{note}")
+    }
+}
+
+pub(crate) fn fix_base(cfg: &ConfigSet) -> String {
+    if cfg.repo.repo.fix_base.trim().is_empty() {
+        cfg.repo.repo.base_branch.clone()
+    } else {
+        cfg.repo.repo.fix_base.clone()
+    }
+}
+
+/// Branch for a unit: its own branch if it has one, else the configured pattern for its kind.
+pub(crate) fn branch_for(cfg: &ConfigSet, unit: &Unit) -> String {
+    let pattern = match unit.kind {
+        UnitKind::Feature => &cfg.repo.branches.feature,
+        UnitKind::Port => &cfg.repo.branches.port,
+        _ => &cfg.repo.branches.bug,
+    };
+    pattern.replace("{id}", &unit.id)
+}
+
+/// Characters outside `[A-Za-z0-9_.-]` become `-`.
+pub(crate) fn slug(s: &str) -> String {
+    s.chars()
+        .map(|c| if c.is_ascii_alphanumeric() || "_.-".contains(c) { c } else { '-' })
+        .collect()
+}
+
+pub(crate) fn worktree_path(cfg: &ConfigSet, repo: &Path, unit_id: &str) -> PathBuf {
+    let configured = cfg.repo.repo.worktree_root.trim();
+    let root = if configured.is_empty() {
+        repo.parent().map_or_else(|| repo.to_path_buf(), Path::to_path_buf)
+    } else {
+        let p = PathBuf::from(configured);
+        if p.is_absolute() {
+            p
+        } else {
+            cfg.dir.join(p)
+        }
+    };
+    root.join(format!("kads-{}", slug(unit_id)))
+}
+
+/// Reuse the worktree if its path exists; else check out the existing branch; else create the
+/// branch from `base`. Never deletes anything.
+pub(crate) fn ensure_worktree(repo: &Path, wt: &Path, branch: &str, base: &str) -> Result<()> {
+    if wt.exists() {
+        return Ok(());
+    }
+    if let Some(parent) = wt.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let wt_arg = wt.to_string_lossy().into_owned();
+    let ref_name = format!("refs/heads/{branch}");
+    if git(repo, &["rev-parse", "--verify", "--quiet", ref_name.as_str()]).is_ok() {
+        git(repo, &["worktree", "add", wt_arg.as_str(), branch])?;
+    } else {
+        git(repo, &["worktree", "add", "-b", branch, wt_arg.as_str(), base])?;
+    }
+    Ok(())
+}
+
+/// Whether a train already merged this branch: one of its accepted heads is an ancestor of the fix
+/// base. A git failure counts as not merged, so the branch is freshened as before.
+fn merged_by_train(store: &Store, wt: &Path, branch: &str, base: &str) -> Result<bool> {
+    let heads: Vec<String> = store
+        .accepted_rows()?
+        .into_iter()
+        .filter(|r| r.branch == branch)
+        .map(|r| r.head)
+        .collect();
+    for head in heads {
+        let ok = std::process::Command::new("git")
+            .args(["merge-base", "--is-ancestor", head.as_str(), base])
+            .current_dir(wt)
+            .stdin(std::process::Stdio::null())
+            .status()
+            .map(|st| st.success())
+            .unwrap_or(false);
+        if ok {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// `git` with a fixed identity, for commands that may create a commit (a merge).
+pub(crate) fn git_as(cwd: &Path, args: &[&str]) -> Result<String> {
+    let mut full = vec![
+        "-c",
+        "user.name=kads-fix",
+        "-c",
+        "user.email=kads-fix@localhost",
+        "-c",
+        "commit.gpgsign=false",
+    ];
+    full.extend_from_slice(args);
+    git(cwd, &full)
+}
+
+pub(crate) fn head(wt: &Path) -> Result<String> {
+    Ok(git(wt, &["rev-parse", "HEAD"])?.trim().to_string())
+}
+
+pub(crate) fn porcelain(wt: &Path) -> Result<String> {
+    git(wt, &["status", "--porcelain"])
+}
+
+pub(crate) fn minutes_between(from: DateTime<Utc>, to: DateTime<Utc>) -> f64 {
+    (to - from).num_milliseconds() as f64 / 60_000.0
+}
+
+pub(crate) fn state_name(outcome: &Outcome) -> &'static str {
+    match outcome {
+        Outcome::Completed { .. } => "done",
+        Outcome::Refused { .. } => "refused",
+        Outcome::Limit { .. } => "limit",
+        Outcome::Transient { .. } => "transient",
+        Outcome::Killed { reason: StopReason::Cancelled } => "cancelled",
+        Outcome::Killed { .. } | Outcome::Stalled { .. } => "killed",
+        Outcome::DriverError { .. } => "driver-error",
+    }
+}
+
+pub(crate) fn detail_of(outcome: &Outcome) -> String {
+    match outcome {
+        Outcome::Completed { rc } => format!("rc {rc}"),
+        Outcome::Refused { reason, .. }
+        | Outcome::Limit { reason, .. }
+        | Outcome::Transient { reason }
+        | Outcome::DriverError { reason } => reason.clone(),
+        Outcome::Killed { reason } | Outcome::Stalled { reason } => format!("{reason:?}"),
+    }
+}

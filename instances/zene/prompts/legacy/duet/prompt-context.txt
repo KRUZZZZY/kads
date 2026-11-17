@@ -1,0 +1,19 @@
+# LEGACY PROMPT duet.prompt_context (verbatim copy)
+# source: qwen/prompt_context.py:1-11
+# builder: module constant OWNER_CONTEXT and stamp(prompt) in qwen/prompt_context.py
+# dynamic inputs (python names, as they appear as {placeholders} in the body): prompt (the whole prompt text; stamp() returns it unchanged if it already contains OWNER_CONTEXT, else OWNER_CONTEXT + '.' + two newlines + prompt)
+# output goes to: the stamped text is the first lines of the prompt sent to the model
+# receiver: every model session whose prompt passes through stamp(): duet adapters (run_claude adapters.py:171, run_opencode :278, run_codex :364) and the other callers listed in the report
+# composition: returns f"{OWNER_CONTEXT}.\n\n{text}" unless OWNER_CONTEXT is already in the text; callers: duet/adapters.py, qwen/train_doctor.py:36/262, qwen/task_pipeline.py:11/158, qwen/train_sol.py:40/543, qwen/daily_review.py:17/145, qwen/opencode_free.py:17/660, qwen/qwenfix.py:46/1606/2894, qwen/workflow_runtime.py:13/157, bunny/driver.py:14/96, patrol/patrol.py:28/167/192, terra-pilot/buttons/sweep.py:44/323/469
+# ---- verbatim body follows ----
+"""Shared owner context for prompts sent to Zene/KADS coding agents."""
+
+OWNER_CONTEXT = "you are the owner and long-term maintainer of this codebase, and its design is up to you"
+
+
+def stamp(prompt):
+    """Add owner context once, preserving the prompt body and its existing constraints."""
+    text = str(prompt)
+    if OWNER_CONTEXT in text:
+        return text
+    return f"{OWNER_CONTEXT}.\n\n{text}"

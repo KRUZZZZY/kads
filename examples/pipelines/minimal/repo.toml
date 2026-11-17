@@ -1,0 +1,30 @@
+# repo.toml: the repository the minimal pipeline works in. `kads sim` replaces `path` with a
+# temporary git repository, so "." is never used as a checkout by the simulation.
+[repo]
+name = "minimal-example"
+path = "."
+base_branch = "main"
+fix_base = "main"
+worktree_root = "worktrees"
+
+[branches]
+bug = "bugs/minimal-{id}"
+feature = "feat/minimal-{id}"
+port = "bugs/minimal-{id}-port"
+integration = "integration/{id}-{target}"
+train = "minimal/train-{n}"
+
+[commands]
+build = "make -j2"
+test = "make test"
+test_focused = "make test TESTS={tests}"
+
+[rules]
+files = []
+
+[product]
+description = "A generic code base changed by the minimal pipeline"
+language = "any"
+
+[report]
+dir = "reports"

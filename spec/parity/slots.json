@@ -1,0 +1,222 @@
+{
+  "at": "2026-11-16T17:42:20Z",
+  "running": 0,
+  "planned": 0,
+  "fix_running": 0,
+  "fix_planned": 0,
+  "max_concurrent": 5,
+  "reviews": 0,
+  "max_reviews": 3,
+  "review_backlog": 0,
+  "backlog_factor": 1.0,
+  "backlog_cap": 5,
+  "reserved": [],
+  "groups": [
+    {
+      "group": "easy",
+      "members": [
+        "duet-deepseek-haiku"
+      ],
+      "holder": null
+    },
+    {
+      "group": "medium",
+      "members": [
+        "duet-sonnet-deepseek",
+        "duet-sonnet-haiku"
+      ],
+      "holder": null
+    }
+  ],
+  "lanes": [
+    {
+      "lane": "sonnet-1",
+      "max_open": 1,
+      "running": 0,
+      "planned": 0,
+      "held_in_review": 0,
+      "counts_review": false,
+      "occupancy": 0
+    },
+    {
+      "lane": "opus-1",
+      "max_open": 1,
+      "running": 0,
+      "planned": 0,
+      "held_in_review": 0,
+      "counts_review": false,
+      "occupancy": 0
+    },
+    {
+      "lane": "haiku-bugs",
+      "max_open": 1,
+      "running": 0,
+      "planned": 0,
+      "held_in_review": 0,
+      "counts_review": false,
+      "occupancy": 0
+    },
+    {
+      "lane": "sonnet-2",
+      "max_open": 1,
+      "running": 0,
+      "planned": 0,
+      "held_in_review": 0,
+      "counts_review": false,
+      "occupancy": 0
+    },
+    {
+      "lane": "haiku-bugs-2",
+      "max_open": 1,
+      "running": 0,
+      "planned": 0,
+      "held_in_review": 0,
+      "counts_review": false,
+      "occupancy": 0
+    },
+    {
+      "lane": "urgent-1",
+      "max_open": 1,
+      "running": 0,
+      "planned": 0,
+      "held_in_review": 0,
+      "counts_review": false,
+      "occupancy": 0
+    },
+    {
+      "lane": "urgent-2",
+      "max_open": 1,
+      "running": 0,
+      "planned": 0,
+      "held_in_review": 0,
+      "counts_review": false,
+      "occupancy": 0
+    },
+    {
+      "lane": "haiku-urgent",
+      "max_open": 1,
+      "running": 0,
+      "planned": 0,
+      "held_in_review": 0,
+      "counts_review": false,
+      "occupancy": 0
+    },
+    {
+      "lane": "sonnet-urgent",
+      "max_open": 1,
+      "running": 0,
+      "planned": 0,
+      "held_in_review": 0,
+      "counts_review": false,
+      "occupancy": 0
+    },
+    {
+      "lane": "opus-2",
+      "max_open": 1,
+      "running": 0,
+      "planned": 0,
+      "held_in_review": 0,
+      "counts_review": false,
+      "occupancy": 0
+    },
+    {
+      "lane": "sonnet-escalated",
+      "max_open": 1,
+      "running": 0,
+      "planned": 0,
+      "held_in_review": 0,
+      "counts_review": false,
+      "occupancy": 0
+    },
+    {
+      "lane": "duet-features",
+      "max_open": 1,
+      "running": 0,
+      "planned": 0,
+      "held_in_review": 0,
+      "counts_review": false,
+      "occupancy": 0
+    },
+    {
+      "lane": "duet-bugs",
+      "max_open": 1,
+      "running": 0,
+      "planned": 0,
+      "held_in_review": 0,
+      "counts_review": false,
+      "occupancy": 0
+    },
+    {
+      "lane": "duet-opus-deepseek",
+      "max_open": 1,
+      "running": 0,
+      "planned": 0,
+      "held_in_review": 0,
+      "counts_review": false,
+      "occupancy": 0
+    },
+    {
+      "lane": "duet-deepseek-haiku",
+      "max_open": 1,
+      "running": 0,
+      "planned": 0,
+      "held_in_review": 0,
+      "counts_review": false,
+      "occupancy": 0
+    },
+    {
+      "lane": "duet-sonnet-deepseek",
+      "max_open": 1,
+      "running": 0,
+      "planned": 0,
+      "held_in_review": 0,
+      "counts_review": false,
+      "occupancy": 0
+    },
+    {
+      "lane": "duet-sonnet-haiku",
+      "max_open": 1,
+      "running": 0,
+      "planned": 0,
+      "held_in_review": 0,
+      "counts_review": false,
+      "occupancy": 0
+    },
+    {
+      "lane": "duet-hard",
+      "max_open": 1,
+      "running": 0,
+      "planned": 0,
+      "held_in_review": 0,
+      "counts_review": false,
+      "occupancy": 0
+    },
+    {
+      "lane": "duet-opus-terra",
+      "max_open": 1,
+      "running": 0,
+      "planned": 0,
+      "held_in_review": 0,
+      "counts_review": false,
+      "occupancy": 0
+    },
+    {
+      "lane": "duet-work-deepseek-free",
+      "max_open": 1,
+      "running": 0,
+      "planned": 0,
+      "held_in_review": 0,
+      "counts_review": false,
+      "occupancy": 0
+    },
+    {
+      "lane": "luna-qa",
+      "max_open": 3,
+      "running": 0,
+      "planned": 0,
+      "held_in_review": 0,
+      "counts_review": false,
+      "occupancy": 0
+    }
+  ]
+}

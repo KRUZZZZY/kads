@@ -1,0 +1,2 @@
+{# D-63: the brief of role train-supervise. The hand-off (kads-train/src/handoff.rs) sets unit.data.job: "failure" for a failed or aborted train, "postponed" for a train that has not started for hours. A failure gets the unblocker brief, and so does a unit with no job (a manual `kads submit train-watch`), as the Python train_sol did for every failure. A postponed train gets the postponed brief. #}
+{% if unit.data.job is defined and unit.data.job == "postponed" %}{% include "prompts/train-sol-postponed.md" %}{% else %}{% include "prompts/train-sol-unblocker.md" %}{% endif %}

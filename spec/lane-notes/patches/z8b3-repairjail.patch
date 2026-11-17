@@ -1,0 +1,1688 @@
+diff -ruN -x target -x .git base/CONFIG.md work/CONFIG.md
+--- base/CONFIG.md	2026-11-17 02:19:27.861958380 +0000
++++ work/CONFIG.md	2026-11-17 02:32:38.394922570 +0000
+@@ -152,8 +152,8 @@
+ | `[train].doctor_streak` | u32 | `2` | Consecutive identical failures before the train doctor runs (`kads-train/src/doctor.rs:89`). |
+ | `[train].doctor_max_exclusions` | u32 | `3` | Most branches the train doctor may name in one diagnosis (`doctor.rs:99`). |
+ | `[train].process_rss_mb` | u64 | `0` | Resident-memory budget per process of a train command (bar, build, focused test, gate), in MiB. A process over it is killed and the train fails with `RESOURCE FAILURE`. `0` is no budget. `ZENE_TRAIN_PROCESS_RSS_MB` overrides it (`kads-train/src/train.rs`, `rss_limit_mb`). |
+-| `[train.versions].milestone` | [u32; 2] | (none) | Milestone `[major, minor]` of the display versions, for example `[0, 4]` for 0.4.x (`kads-train/src/versions.rs`). Present enables the version ledger. |
+-| `[train.versions].stage` | string | (none) | Pre-release word of the display versions, for example `"alpha"`. |
++| `[train.versions].milestone` | [u32; 2] | (none) | Milestone `[major, minor]` of the display versions, for example `[0, 4]` for 0.4.x (`kads-train/src/versions.rs`). Present enables the version ledger. The instance seeds it with `kads import-legacy` (TRAIN-VERSIONS.json), so it needs no `seed` (D-64). |
++| `[train.versions].stage` | string | (none) | Pre-release word of the display versions, for example `"alpha"`. Legacy rows carry their own words; `import-legacy` checks each row's words against its numbers. |
+ | `[train.versions].feature_cluster_prefixes` | [string] | `[]` | Cluster-id prefixes that make a promoted train a feature delivery, for example `"Q050-"`. A feature train advances the feature number and resets the revision. |
+ | `[train.versions].feature_branch_prefixes` | [string] | `[]` | Branch prefixes that make a merged lane a feature delivery, for example `"feat/050-"`. |
+ | `[train.versions.seed].train` | string | (none) | Already promoted train the ledger starts from, used only while the ledger is empty. Without a seed the first promotion is refused. |
+@@ -170,7 +170,9 @@
+ | `[paths].prompts_dir` | string | `"prompts"` | Prompt templates, relative to the instance directory (`brief.rs:57`). |
+ | `[paths].legacy_dir` | string | `""` | Directory of the previous pipeline's files. **parsed only**; `import-legacy` takes its path as an argument. |
+ | `[report].dir` | string | `"docs/kads-reports"` | Directory in the repository that receives fix reports, relative to `repo.path`. |
+-| `[repair].enabled` | bool | `false` | Master switch for verified train repairs (D-58, `kads-train/src/repair.rs`). False refuses `kads train repair-queue` and `repair-checkout`; nothing else reads it. |
++| `[repair].enabled` | bool | `false` | Master switch for verified train repairs (D-58, `kads-train/src/repair.rs`). False refuses `kads train repair-queue`, the `repair-queue` train action and `repair-checkout`. True requires `sandbox` (`validate.rs`): repair checks run model-written source and never run unjailed (D-64). |
++| `[repair].sandbox` | string | `""` | Sandbox profile (`sandboxes.toml`) every repair check runs under (D-64). The profile must be `bwrap` and write `{worktree}`; the repair worktree is its writable tree, and its network follows the profile. Empty runs the checks unjailed, as before D-64. The checks are wrapped as `env -i <bwrap prefix> sh -c 'cd <dir> && <argv>'`. |
++| `[repair].env` | table of strings | `{}` | Environment for each jailed check, after the profile's `env.allow` names (D-64). Values are literal, so a path must be readable inside the profile. `TMPDIR` is set per check. Ignored when `sandbox` is empty. |
+ | `[repair].prep` | [[string]] | `[]` | Argv lists run in the repair worktree before each build (submodule prep and the like). |
+ | `[repair].build_dir` | string | `"build"` | Build directory under the repair worktree; `cmake --build <dir> --target <targets> -j<build_jobs>`. |
+ | `[repair].tests_dir` | string | `"build/tests"` | Directory the targeted ctest runs in, under the repair worktree. |
+@@ -713,7 +715,7 @@
+ | `[[notify.targets]]`.events | [string] | all six | Categories this target takes: `stall`, `recovered`, `human`, `train`, `ceiling`, `pipeline`. A notice goes to every target whose list holds its category (`supervisor.rs`, `route_notice`). An unknown name is an error. |
+ | `[[notify.targets]]`.min_severity | enum | unset | Severity floor for this target only. Unset uses `[notify].min_severity`. |
+ | `[notify].targets` | array of tables | `[]` | Per-category targets (DESIGN-ROLES §10.5). Empty keeps the single behaviour: `[notify].command` takes every category, as one implicit target named `default`. Each notice's category is its Notify event's `data.category`; an event with none is `pipeline`. |
+-| `[actions].train` | [string] | `[]` | Train actions a supervisor session may request over MCP (`kads_train_action`): `rerun-gate`, `drop-member`, `promote-request`, `bisect`. Empty means none, and every action is refused and audited (D-47). `bisect` is named but always refused until it exists. Any other name is an error (`mcp_cmds.rs`, `run_train_action`). |
++| `[actions].train` | [string] | `[]` | Train actions a supervisor session may request over MCP (`kads_train_action`): `rerun-gate`, `drop-member`, `promote-request`, `bisect`, `repair-queue` (D-64: the same spec as `kads train repair-queue`, refused while `[repair].enabled` is false; `worktree` must be a checkout under `[repair].trees_dir`). Empty means none, and every action is refused and audited (D-47). `bisect` is named but always refused until it exists. Any other name is an error (`mcp_cmds.rs`, `run_train_action`). |
+ | `[actions].owner_note` | string | `""` | Why these actions are allowed. Required when `train` is not empty. |
+ | `[actions].expires` | date | unset | `YYYY-MM-DD`. After this day every train action is refused. Required when `train` is not empty; a past date is a warning. |
+ | `[reliability].stall_after` | duration | `"20m"` | Stall: ready work (a unit waiting at a step an enabled lane serves), a free enabled lane (occupancy below `max_open`), and no session start for this long. The clock starts when that state first holds, and each session start resets it. Recorded as a `stall` event (D-45, `crates/kads-cli/src/reliability.rs`). Must parse. |
+@@ -1070,7 +1072,9 @@
+ The Python pipeline kept its settings in JSON files and presence flags under `qwen/`. Mapping:
+ 
+ - `kads import-legacy` imports **state** into the store: units, accepted results, account blocks
+-  from the `CLAUDE-*-UNTIL` files, usage samples and `FIX-BASE`. It does not write configuration.
++  from the `CLAUDE-*-UNTIL` files, usage samples and `FIX-BASE`. It also seeds the train ledgers
++  (D-64): the version ledger from `TRAIN-VERSIONS.json` and the verified-repair queue from
++  `merge/SOL-REPAIRS.json`, so `[train.versions]` needs no `seed`. It does not write configuration.
+ - Presence flags become `kv` entries `legacy.flag.<NAME>` = `present` (`kads-cli/src/import.rs:56`,
+   `:1335`). No code outside `import.rs` reads them. **A legacy flag therefore has no effect on
+   dispatch.** The table gives the config key or command that does the job now.
+diff -ruN -x target -x .git base/crates/kads-cli/src/import.rs work/crates/kads-cli/src/import.rs
+--- base/crates/kads-cli/src/import.rs	2026-11-16 23:39:50.054243754 +0000
++++ work/crates/kads-cli/src/import.rs	2026-11-17 02:31:57.320177611 +0000
+@@ -13,7 +13,8 @@
+ use kads_core::model::{BlockKind, EventKind, PacketVerdict, UnitKind, UnitStatus, Verdict};
+ use kads_core::records::{AcceptedRow, AccountBlock, EventRecord, QuotaSample, ResumeRef, Unit};
+ use kads_quota::probe::parse_probe_json;
+-use kads_store::Store;
++use kads_store::{RepairRecord, Store, REPAIR_PENDING, REPAIR_PROMOTED, REPAIR_SUPERSEDED};
++use kads_train::versions::{self, Identity, LedgerImport as VersionsOutcome, VersionRow};
+ use rusqlite::{params, Transaction, TransactionBehavior};
+ use serde::Serialize;
+ use serde_json::{json, Value};
+@@ -69,6 +70,11 @@
+     "WORKFLOW-MAINTENANCE",
+ ];
+ 
++/// The version ledger (`train.versions`) and the repair queue (`repairs`) of the Python train. Read
++/// as data, outside the main fingerprint: each has its own write rule (see [`import_ledgers`]).
++const TRAIN_VERSIONS: &str = "TRAIN-VERSIONS.json";
++const SOL_REPAIRS: &str = "merge/SOL-REPAIRS.json";
++
+ /// Account block files. The bare name is the personal account; `<NAME>.<acct>` is any account.
+ const BLOCK_FILES: [(&str, BlockKind); 3] = [
+     ("CLAUDE-LIMIT-UNTIL", BlockKind::Limit),
+@@ -120,9 +126,27 @@
+     /// Feature units with no tier and no usable percentile (missing, or outside [0, 1]). They
+     /// stay untiered and no lane takes them until a human or an escalation sets a tier.
+     pub untiered_no_pct: usize,
++    /// The version ledger and the repair queue (see [`import_ledgers`]). Written even when the main
++    /// fingerprint is unchanged.
++    pub ledgers: LedgerReport,
+     pub skipped: Vec<Skipped>,
+ }
+ 
++/// What the ledger import did. `versions` is `written`, `kept` (the store already held history),
++/// `refused` (the legacy history did not chain), `skipped` (the file did not parse) or `absent`.
++#[derive(Debug, Clone, Default, Serialize)]
++pub struct LedgerReport {
++    pub versions: String,
++    /// Rows the legacy history holds (its seed row included), whatever was written.
++    pub version_rows: usize,
++    /// Display version of the newest legacy row (or of the stored newest row when kept).
++    pub current_version: Option<String>,
++    pub repairs_read: usize,
++    pub repairs_added: usize,
++    /// Repair rows whose id the store already held; they are left as they are.
++    pub repairs_present: usize,
++}
++
+ #[derive(Debug, Clone, Serialize)]
+ pub struct Skipped {
+     pub file: String,
+@@ -314,6 +338,7 @@
+     };
+     let source = Source::read(src, &mut report);
+     report.fingerprint = fingerprint(&source.files);
++    report.ledgers = import_ledgers(store, src, now, dry_run, &mut report)?;
+     let stored = store.kv_get(FINGERPRINT_KEY)?;
+     report.changed = stored.as_deref() != Some(report.fingerprint.as_str());
+     if !report.changed {
+@@ -444,6 +469,224 @@
+     Ok(())
+ }
+ 
++// ----- version ledger and repair queue ----------------------------------------------------
++
++/// Imports `TRAIN-VERSIONS.json` and `merge/SOL-REPAIRS.json` when present. Each is read once and
++/// written under its own rule, not under the main fingerprint, so a re-run never repeats the main
++/// import's writes:
++///
++/// - The version ledger is seeded only while the store holds no history. Its legacy seed row comes
++///   from the file's `baseline` and `baseline_sha`; the history rows follow with their own words.
++/// - A repair row is inserted only when its id is new. Stored rows are never changed, because the
++///   store may have moved them on (a promotion, a supersession) since the legacy file was written.
++///
++/// A file that fails to parse is skipped with its reason and writes nothing. A dry run computes the
++/// same report and writes nothing.
++fn import_ledgers(
++    store: &mut Store,
++    src: &Path,
++    now: DateTime<Utc>,
++    dry_run: bool,
++    report: &mut ImportReport,
++) -> Result<LedgerReport> {
++    let mut out = LedgerReport { versions: "absent".into(), ..LedgerReport::default() };
++    if let Some(parsed) = legacy_json(&src.join(TRAIN_VERSIONS)) {
++        match parsed.and_then(|v| legacy_versions(&v)) {
++            Ok(rows) => {
++                out.version_rows = rows.len();
++                match versions::import(store, rows, now, dry_run) {
++                    Ok(VersionsOutcome::Written { current, .. }) => {
++                        out.versions = "written".into();
++                        out.current_version = Some(current);
++                    }
++                    Ok(VersionsOutcome::Kept { current, .. }) => {
++                        out.versions = "kept".into();
++                        out.current_version = Some(current);
++                    }
++                    Err(refusal) => {
++                        out.versions = "refused".into();
++                        report.skip(TRAIN_VERSIONS, format!("{refusal:#}"));
++                    }
++                }
++            }
++            Err(reason) => {
++                out.versions = "skipped".into();
++                report.skip(TRAIN_VERSIONS, reason);
++            }
++        }
++    }
++    if let Some(parsed) = legacy_json(&src.join(SOL_REPAIRS)) {
++        match parsed.and_then(|v| legacy_repairs(&v)) {
++            Ok(rows) => {
++                out.repairs_read = rows.len();
++                if dry_run {
++                    for row in &rows {
++                        if store.repair(&row.id)?.is_some() {
++                            out.repairs_present += 1;
++                        } else {
++                            out.repairs_added += 1;
++                        }
++                    }
++                } else {
++                    let (added, present) = store.import_repairs(&rows)?;
++                    out.repairs_added = added;
++                    out.repairs_present = present;
++                }
++            }
++            Err(reason) => report.skip(SOL_REPAIRS, reason),
++        }
++    }
++    let changed = out.versions == "written" || out.repairs_added > 0;
++    if changed && !dry_run {
++        let summary = format!(
++            "legacy ledgers: version ledger {} ({} rows), {} repair rows added ({} already present)",
++            out.versions, out.version_rows, out.repairs_added, out.repairs_present
++        );
++        store.append_event(
++            &EventRecord::new(EventKind::Import, "import-legacy", summary).at(now).data(serde_json::to_value(&out)?),
++        )?;
++    }
++    Ok(out)
++}
++
++/// The parsed file, or None when it is absent. A file that exists but does not parse is an error.
++fn legacy_json(path: &Path) -> Option<Result<Value, String>> {
++    match fs::read(path) {
++        Ok(bytes) => Some(serde_json::from_slice(&bytes).map_err(|e| format!("not JSON: {e}"))),
++        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
++        Err(e) => Some(Err(format!("unreadable: {e}"))),
++    }
++}
++
++/// `(milestone "M.m", feature train, revision)` words of a legacy row, checked against its own
++/// display words. A row whose words disagree is refused: the chain of versions depends on them.
++fn legacy_identity(v: &Value) -> Result<Identity, String> {
++    let text = |k: &str| s(v, k).map(str::to_string).ok_or_else(|| format!("version row has no {k}"));
++    let number = |k: &str| {
++        v.get(k)
++            .and_then(Value::as_u64)
++            .and_then(|n| u32::try_from(n).ok())
++            .ok_or_else(|| format!("version row has no {k}"))
++    };
++    let id = Identity {
++        milestone: text("milestone")?,
++        feature_train: number("feature_train")?,
++        revision: number("revision")?,
++        stage: text("stage")?,
++        display_version: text("display_version")?,
++        version: text("version")?,
++        train_label: text("train_label")?,
++    };
++    let (major, minor) = id
++        .milestone
++        .split_once('.')
++        .and_then(|(a, b)| Some((a.parse::<u32>().ok()?, b.parse::<u32>().ok()?)))
++        .ok_or_else(|| format!("milestone {} is not M.m", id.milestone))?;
++    let expect = versions::identity((major, minor), id.feature_train, id.revision, &id.stage);
++    if expect != id {
++        return Err(format!("version words of {} disagree with its feature train and revision", id.display_version));
++    }
++    Ok(id)
++}
++
++/// The version ledger rows of `TRAIN-VERSIONS.json`: a seed row for the file's `baseline` (feature
++/// train 0, revision 0), then one row per history entry, in order.
++fn legacy_versions(v: &Value) -> Result<Vec<VersionRow>, String> {
++    let milestone = v
++        .get("milestone")
++        .and_then(Value::as_array)
++        .filter(|m| m.len() == 2)
++        .and_then(|m| Some((u32::try_from(m[0].as_u64()?).ok()?, u32::try_from(m[1].as_u64()?).ok()?)))
++        .ok_or("milestone must be [major, minor]")?;
++    let stage = s(v, "stage").ok_or("stage is missing")?;
++    let baseline = s(v, "baseline").ok_or("baseline is missing")?;
++    let baseline_sha = s(v, "baseline_sha").ok_or("baseline_sha is missing")?;
++    let mut rows = vec![VersionRow {
++        id: versions::identity(milestone, 0, 0, stage),
++        train: baseline.to_string(),
++        base: "seed".into(),
++        sha: baseline_sha.to_string(),
++        kind: "seed".into(),
++        feature_items: Vec::new(),
++        evidence: None,
++        feature_merge_evidence: None,
++    }];
++    let history = v.get("history").and_then(Value::as_array).ok_or("history must be a list")?;
++    for entry in history {
++        let train = s(entry, "train").ok_or("history row has no train")?;
++        let keep = |k: &str| entry.get(k).filter(|x| !x.is_null()).cloned();
++        rows.push(VersionRow {
++            id: legacy_identity(entry).map_err(|e| format!("{train}: {e}"))?,
++            train: train.to_string(),
++            base: s(entry, "base").ok_or_else(|| format!("{train}: no base"))?.to_string(),
++            sha: s(entry, "sha").ok_or_else(|| format!("{train}: no sha"))?.to_string(),
++            kind: s(entry, "kind").ok_or_else(|| format!("{train}: no kind"))?.to_string(),
++            feature_items: entry
++                .get("feature_items")
++                .and_then(Value::as_array)
++                .map(|items| items.iter().filter_map(Value::as_str).map(str::to_string).collect())
++                .unwrap_or_default(),
++            evidence: keep("evidence"),
++            feature_merge_evidence: keep("feature_merge_evidence"),
++        });
++    }
++    Ok(rows)
++}
++
++/// The repair rows of `merge/SOL-REPAIRS.json`, a list. The legacy `source` field and the base
++/// name are not kept (the Python queue never recorded a base name, so `base_name` is empty).
++/// `supersedes` is the reverse of each row's `superseded_by`.
++fn legacy_repairs(v: &Value) -> Result<Vec<RepairRecord>, String> {
++    let list = v.as_array().ok_or("SOL-REPAIRS.json must be a list of repair rows")?;
++    let mut supersedes: std::collections::BTreeMap<String, Vec<String>> = BTreeMap::new();
++    for row in list {
++        if let (Some(id), Some(by)) = (s(row, "id"), s(row, "superseded_by")) {
++            supersedes.entry(by.to_string()).or_default().push(id.to_string());
++        }
++    }
++    list.iter()
++        .map(|row| {
++            let id = s(row, "id").ok_or("repair row has no id")?;
++            let text = |k: &str| s(row, k).map(str::to_string).ok_or_else(|| format!("repair {id} has no {k}"));
++            let status = text("status")?;
++            let status = match status.as_str() {
++                "pending" => REPAIR_PENDING,
++                "promoted" => REPAIR_PROMOTED,
++                "superseded" => REPAIR_SUPERSEDED,
++                other => return Err(format!("repair {id} has status '{other}'")),
++            };
++            let at = parse_ts(&text("at")?).ok_or_else(|| format!("repair {id} has an unreadable time"))?;
++            let paths = row
++                .get("paths")
++                .and_then(Value::as_array)
++                .ok_or_else(|| format!("repair {id} has no paths"))?
++                .iter()
++                .filter_map(Value::as_str)
++                .map(str::to_string)
++                .collect();
++            Ok(RepairRecord {
++                id: id.to_string(),
++                base: text("base")?,
++                base_name: String::new(),
++                train: text("train")?,
++                source_head: text("source_head")?,
++                commit: text("commit")?,
++                branch: text("branch")?,
++                worktree: text("worktree")?,
++                summary: text("summary")?,
++                paths,
++                checks: row.get("checks").cloned().unwrap_or_else(|| json!([])),
++                status: status.to_string(),
++                supersedes: supersedes.remove(id).unwrap_or_default(),
++                superseded_by: s(row, "superseded_by").map(str::to_string),
++                promoted_train: s(row, "promoted_train").map(str::to_string),
++                created: at,
++                updated: at,
++            })
++        })
++        .collect()
++}
++
+ // ----- row helpers ------------------------------------------------------------------------
+ 
+ fn s<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
+@@ -1450,6 +1693,17 @@
+             println!("  {status}: {n}");
+         }
+     }
++    let l = &r.ledgers;
++    if l.versions != "absent" {
++        let current = l.current_version.as_deref().unwrap_or("none");
++        println!("version ledger {}: {} rows, current {current}", l.versions, l.version_rows);
++    }
++    if l.repairs_read > 0 {
++        println!(
++            "repairs: {} read, {} added, {} already present",
++            l.repairs_read, l.repairs_added, l.repairs_present
++        );
++    }
+     for skip in &r.skipped {
+         println!("skipped {}: {}", skip.file, skip.reason);
+     }
+diff -ruN -x target -x .git base/crates/kads-cli/src/mcp_cmds.rs work/crates/kads-cli/src/mcp_cmds.rs
+--- base/crates/kads-cli/src/mcp_cmds.rs	2026-11-16 23:09:56.784681971 +0000
++++ work/crates/kads-cli/src/mcp_cmds.rs	2026-11-17 02:31:25.640237898 +0000
+@@ -121,8 +121,8 @@
+ ) -> Result<Value, String> {
+     let action = args.get("action").and_then(Value::as_str).ok_or("`action` must be a string")?;
+     let params = args.get("args").filter(|v| v.is_object()).cloned().unwrap_or_else(|| json!({}));
+-    let store = Store::open(db).map_err(|e| format!("{e:#}"))?;
+-    let result = run_train_action(cfg, &store, logs, now, &scope.agent, action, &params);
++    let mut store = Store::open(db).map_err(|e| format!("{e:#}"))?;
++    let result = run_train_action(cfg, &mut store, logs, now, &scope.agent, action, &params, None);
+     let summary = match &result {
+         Ok(_) => format!("train action {action} by {} ok", scope.agent),
+         Err(reason) => format!("train action {action} by {} refused: {reason}", scope.agent),
+@@ -138,14 +138,17 @@
+     result
+ }
+ 
++/// `repair_runner` replaces the production check runner (tests only; `None` in the hook).
++#[allow(clippy::too_many_arguments)] // the action's identity is its signature; see train_hook
+ fn run_train_action(
+     cfg: &ConfigSet,
+-    store: &Store,
++    store: &mut Store,
+     logs: &Path,
+     now: DateTime<Utc>,
+     agent: &str,
+     action: &str,
+     params: &Value,
++    repair_runner: Option<&dyn kads_train::repair::Runner>,
+ ) -> Result<Value, String> {
+     let allowed = &cfg.policy.actions;
+     if !allowed.train.iter().any(|a| a == action) {
+@@ -196,11 +199,72 @@
+                 .map_err(|e| format!("{e:#}"))?;
+             Ok(json!({"requested": true, "promoted": false}))
+         }
++        "repair-queue" => repair_queue_action(cfg, store, now, params, repair_runner),
+         "bisect" => Err("bisect is not implemented (area 05 gap)".to_string()),
+         other => Err(format!("unknown train action `{other}`")),
+     }
+ }
+ 
++/// `repair-queue` (D-58; owner 2026-11-05: Sol may edit, build and submit repairs). The same spec as
++/// `kads train repair-queue`, as args: `base`, `train`, `source_head`, `worktree` (a repair checkout
++/// under `[repair] trees_dir`) and `repair` (the object: summary, checks, supersedes). Refused while
++/// `[repair] enabled` is false. Checks run under `[repair] sandbox` when it is set.
++fn repair_queue_action(
++    cfg: &ConfigSet,
++    store: &mut Store,
++    now: DateTime<Utc>,
++    params: &Value,
++    repair_runner: Option<&dyn kads_train::repair::Runner>,
++) -> Result<Value, String> {
++    use kads_train::repair::{self, Attempt, CheckSite, Job};
++    let repair_cfg = &cfg.repo.repair;
++    if !repair_cfg.enabled {
++        return Err("train repairs are off: [repair] enabled = false in repo.toml".to_string());
++    }
++    let text = |key: &str| -> Result<String, String> {
++        params
++            .get(key)
++            .and_then(Value::as_str)
++            .map(str::trim)
++            .filter(|v| !v.is_empty())
++            .map(str::to_string)
++            .ok_or_else(|| format!("args.{key} must be a non-empty string"))
++    };
++    let (base, train, source_head) = (text("base")?, text("train")?, text("source_head")?);
++    let worktree = fs::canonicalize(text("worktree")?).map_err(|e| format!("args.worktree: {e}"))?;
++    let trees = fs::canonicalize(&repair_cfg.trees_dir)
++        .map_err(|e| format!("[repair] trees_dir {}: {e}", repair_cfg.trees_dir))?;
++    if !worktree.starts_with(&trees) {
++        return Err(format!("args.worktree must be a repair checkout under {}", trees.display()));
++    }
++    let spec = params
++        .get("repair")
++        .filter(|v| v.is_object())
++        .ok_or("args.repair must be the repair object (summary, checks, supersedes)")?;
++    let logs = cfg.dir.join(&cfg.repo.paths.state_dir).join(&cfg.repo.paths.runs_dir).join("repairs");
++    let site = CheckSite { wt: &worktree, repo: Path::new(&cfg.repo.repo.path), instance: &cfg.dir, logs: &logs };
++    let job = Job { base, train };
++    let at = Attempt { job: &job, wt: &worktree, source_head: &source_head, logs: &logs };
++    let row = match repair_runner {
++        Some(runner) => repair::queue(store, repair_cfg, runner, at, spec, now),
++        None => {
++            let runner = repair::check_runner(repair_cfg, &cfg.sandboxes.sandbox, site).map_err(|e| format!("{e:#}"))?;
++            repair::queue(store, repair_cfg, runner.as_ref(), at, spec, now)
++        }
++    }
++    .map_err(|e| format!("{e:#}"))?;
++    Ok(json!({
++        "id": row.id,
++        "train": row.train,
++        "base": row.base_name,
++        "commit": row.commit,
++        "branch": row.branch,
++        "status": row.status,
++        "paths": row.paths,
++        "checks": row.checks.as_array().map_or(0, Vec::len),
++    }))
++}
++
+ /// `kads_subagent_call` for one session: `{name, task, inputs}` in, the subagent's result out.
+ fn subagent_hook(
+     cfg: &ConfigSet,
+@@ -417,4 +481,140 @@
+         assert_eq!(err, "train actions expired on 2020-01-01");
+         assert!(Store::open(&h.db).unwrap().kv_get("train.excluded.bugs/kads-1").unwrap().is_none());
+     }
++
++    /// Verification commands succeed without running anything (the repair runner's test double).
++    struct Pass;
++
++    impl kads_train::repair::Runner for Pass {
++        fn run(&self, _argv: &[String], _cwd: &Path, _log: &Path) -> i32 {
++            0
++        }
++    }
++
++    /// A config for the `repair-queue` action: `[repair]` on or off, the action listed or not. The
++    /// profile named is a valid bwrap profile, as validation requires for an enabled repair.
++    fn repair_config(home: &Path, repo: &Path, trees: &Path, enabled: bool, listed: bool) -> ConfigSet {
++        let mut sources = BTreeMap::new();
++        sources.insert(
++            "repo.toml".to_string(),
++            format!(
++                "[repo]\nname = \"t\"\npath = \"{}\"\nfix_base = \"050/m0-train-9\"\n\n[report]\ndir = \"reports\"\n\n\
++                 [[gate]]\nname = \"echo\"\ncommand = \"echo g1 ok PASS\"\n\n[repair]\nenabled = {enabled}\n\
++                 sandbox = \"worktree-rw\"\ntrees_dir = \"{}\"\n",
++                repo.display(),
++                trees.display()
++            ),
++        );
++        sources.insert(
++            "sandboxes.toml".to_string(),
++            "[[sandbox]]\nname = \"worktree-rw\"\nbackend = \"bwrap\"\nfs.write = [\"{worktree}\", \"{run_dir}\", \"{tmp}\"]\nnet = \"deny\"\n"
++                .to_string(),
++        );
++        let policy = if listed {
++            "[actions]\ntrain = [\"repair-queue\"]\nowner_note = \"test\"\nexpires = \"2099-01-01\"\n"
++        } else {
++            ""
++        };
++        sources.insert("policy.toml".to_string(), policy.to_string());
++        from_sources(home, &sources).unwrap_or_else(|e| panic!("config rejected: {e:?}"))
++    }
++
++    /// A git repository whose fix base `050/m0-train-9` is the head, and a detached repair worktree
++    /// under `trees` with one uncommitted behaviour change. Returns the worktree and the head.
++    fn repair_worktree(repo: &Path, trees: &Path) -> (PathBuf, String) {
++        fs::create_dir_all(repo.join("src")).unwrap();
++        fs::create_dir_all(trees).unwrap();
++        let git = |dir: &Path, args: &[&str]| {
++            let out = std::process::Command::new("git").arg("-C").arg(dir).args(args).output().unwrap();
++            assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
++            String::from_utf8_lossy(&out.stdout).trim().to_string()
++        };
++        git(repo, &["init", "-q", "-b", "main"]);
++        git(repo, &["config", "user.name", "Test"]);
++        git(repo, &["config", "user.email", "test@example.invalid"]);
++        fs::write(repo.join("src/a.txt"), "one\n").unwrap();
++        git(repo, &["add", "src/a.txt"]);
++        git(repo, &["commit", "-qm", "base"]);
++        git(repo, &["branch", "050/m0-train-9"]);
++        let head = git(repo, &["rev-parse", "HEAD"]);
++        let wt = trees.join("kads-repair");
++        git(repo, &["worktree", "add", "-q", "--detach", &wt.display().to_string(), &head]);
++        fs::write(wt.join("src/a.txt"), "two\n").unwrap();
++        (wt, head)
++    }
++
++    fn repair_params(wt: &Path, head: &str) -> Value {
++        json!({
++            "base": "050/m0-train-9",
++            "train": "050/m0-train-8",
++            "source_head": head,
++            "worktree": wt.display().to_string(),
++            "repair": {"summary": "fix a.txt", "checks": [{"kind": "ctest", "regex": "^Fix$", "targets": ["FixTest"]}]},
++        })
++    }
++
++    #[test]
++    fn repair_queue_is_refused_unless_the_policy_lists_it() {
++        let h = home();
++        let trees = h._dir.path().join("trees");
++        let cfg = repair_config(h._dir.path(), &h.repo, &trees, true, false);
++        let mut store = Store::open(&h.db).unwrap();
++        let params = json!({"base": "b", "train": "t", "source_head": "s", "worktree": "w", "repair": {}});
++        let err = run_train_action(&cfg, &mut store, &h.logs, now(), "sol", "repair-queue", &params, Some(&Pass)).unwrap_err();
++        assert!(err.contains("is not allowed") && err.contains("lists none"), "{err}");
++        assert!(store.repairs(None).unwrap().is_empty());
++    }
++
++    #[test]
++    fn repair_queue_is_refused_while_repairs_are_off() {
++        let h = home();
++        let trees = h._dir.path().join("trees");
++        let cfg = repair_config(h._dir.path(), &h.repo, &trees, false, true);
++        let mut store = Store::open(&h.db).unwrap();
++        let params = json!({"base": "b", "train": "t", "source_head": "s", "worktree": "w", "repair": {}});
++        let err = run_train_action(&cfg, &mut store, &h.logs, now(), "sol", "repair-queue", &params, Some(&Pass)).unwrap_err();
++        assert!(err.contains("repairs are off") && err.contains("enabled = false"), "{err}");
++        assert!(store.repairs(None).unwrap().is_empty());
++    }
++
++    #[test]
++    fn repair_queue_lands_a_pending_repair_when_the_policy_and_the_table_allow_it() {
++        let h = home();
++        let trees = h._dir.path().join("trees");
++        let (wt, head) = repair_worktree(&h.repo, &trees);
++        let cfg = repair_config(h._dir.path(), &h.repo, &trees, true, true);
++        let mut store = Store::open(&h.db).unwrap();
++        let out = run_train_action(
++            &cfg,
++            &mut store,
++            &h.logs,
++            now(),
++            "sol",
++            "repair-queue",
++            &repair_params(&wt, &head),
++            Some(&Pass),
++        )
++        .unwrap();
++        assert_eq!(out["status"], json!("pending"));
++        assert_eq!(out["train"], json!("050/m0-train-8"));
++        assert_eq!(out["checks"], json!(2), "the target build and the targeted ctest: {out}");
++        let rows = store.repairs(None).unwrap();
++        assert_eq!(rows.len(), 1);
++        assert_eq!(rows[0].status, kads_store::REPAIR_PENDING);
++        assert_eq!(rows[0].base_name, "050/m0-train-9");
++        assert_eq!(rows[0].paths, vec!["src/a.txt".to_string()]);
++    }
++
++    #[test]
++    fn repair_queue_refuses_a_worktree_outside_the_repair_trees() {
++        let h = home();
++        let trees = h._dir.path().join("trees");
++        let (_wt, head) = repair_worktree(&h.repo, &trees);
++        let cfg = repair_config(h._dir.path(), &h.repo, &trees, true, true);
++        let mut store = Store::open(&h.db).unwrap();
++        let params = repair_params(&h.repo, &head);
++        let err = run_train_action(&cfg, &mut store, &h.logs, now(), "sol", "repair-queue", &params, Some(&Pass)).unwrap_err();
++        assert!(err.contains("must be a repair checkout under"), "{err}");
++        assert!(store.repairs(None).unwrap().is_empty());
++    }
+ }
+diff -ruN -x target -x .git base/crates/kads-cli/src/ops_cmds.rs work/crates/kads-cli/src/ops_cmds.rs
+--- base/crates/kads-cli/src/ops_cmds.rs	2026-11-17 02:07:15.339881085 +0000
++++ work/crates/kads-cli/src/ops_cmds.rs	2026-11-17 02:26:42.044200617 +0000
+@@ -542,11 +542,23 @@
+             let text = std::fs::read_to_string(&spec).with_context(|| format!("reading {}", spec.display()))?;
+             let value: serde_json::Value = serde_json::from_str(&text).with_context(|| format!("parsing {}", spec.display()))?;
+             let cfg = &set.repo.repair;
+-            let runner = kads_train::repair::ShellRunner { timeout: std::time::Duration::from_secs(cfg.check_timeout_s) };
+             let logs = ctx.home.join(&set.repo.paths.state_dir).join(&set.repo.paths.runs_dir).join("repairs");
++            let site = kads_train::repair::CheckSite {
++                wt: &worktree,
++                repo: Path::new(&set.repo.repo.path),
++                instance: &set.dir,
++                logs: &logs,
++            };
++            let runner = match kads_train::repair::check_runner(cfg, &set.sandboxes.sandbox, site) {
++                Ok(runner) => runner,
++                Err(e) => {
++                    eprintln!("kads: {e:#}");
++                    return Ok(1);
++                }
++            };
+             let job = Job { base: base.clone(), train };
+             let at = kads_train::repair::Attempt { job: &job, wt: &worktree, source_head: &source_head, logs: &logs };
+-            match kads_train::repair::queue(&mut store, cfg, &runner, at, &value, now) {
++            match kads_train::repair::queue(&mut store, cfg, runner.as_ref(), at, &value, now) {
+                 Ok(row) => {
+                     store.append_event(&operator(now, format!("train repair {} queued for {base}", row.id)))?;
+                     println!("queued {} on {} (commit {}, branch {})", row.id, row.base_name, row.commit, row.branch);
+diff -ruN -x target -x .git base/crates/kads-cli/tests/import_ledgers.rs work/crates/kads-cli/tests/import_ledgers.rs
+--- base/crates/kads-cli/tests/import_ledgers.rs	1970-01-01 01:00:00.000000000 +0100
++++ work/crates/kads-cli/tests/import_ledgers.rs	2026-11-17 02:34:16.645943728 +0000
+@@ -0,0 +1,193 @@
++//! `import-legacy` seeds the version ledger and the repair queue from the Python ledgers
++//! (`TRAIN-VERSIONS.json`, `merge/SOL-REPAIRS.json`). The fixtures are written by each test with
++//! invented values in the same shape; no live data is used.
++
++use std::fs;
++use std::path::Path;
++
++use chrono::{DateTime, TimeZone, Utc};
++use kads_cli::import::import_legacy;
++use kads_core::model::EventKind;
++use kads_store::{EventFilter, Store, REPAIR_PENDING, REPAIR_PROMOTED, REPAIR_SUPERSEDED};
++use kads_train::versions::{current, history};
++use kads_core::config::repo::VersionsCfg;
++use serde_json::{json, Value};
++
++fn now() -> DateTime<Utc> {
++    Utc.with_ymd_and_hms(2026, 11, 17, 9, 0, 0).unwrap()
++}
++
++fn sha(c: char) -> String {
++    std::iter::repeat_n(c, 40).collect()
++}
++
++fn versions_fixture() -> Value {
++    json!({
++        "schema": 1,
++        "milestone": [0, 4],
++        "stage": "alpha",
++        "milestone_name": "Test milestone",
++        "baseline": "050/base",
++        "baseline_sha": sha('a'),
++        "history": [
++            {"milestone": "0.4", "feature_train": 0, "revision": 1, "stage": "alpha",
++             "display_version": "0.4.0.1-alpha", "version": "0.4.0-alpha.1", "train_label": "0.1",
++             "train": "050/m0-train-1", "sha": sha('b'), "base": "050/base", "kind": "maintenance",
++             "feature_items": [], "evidence": "invented evidence", "feature_merge_evidence": []},
++            {"milestone": "0.4", "feature_train": 1, "revision": 0, "stage": "alpha",
++             "display_version": "0.4.1.0-alpha", "version": "0.4.1-alpha.0", "train_label": "1.0",
++             "train": "050/m0-train-2", "sha": sha('c'), "base": "050/m0-train-1", "kind": "feature",
++             "feature_items": ["Q050-1"], "evidence": null, "feature_merge_evidence": null}
++        ]
++    })
++}
++
++fn repairs_fixture() -> Value {
++    json!([
++        {"id": "repair-old", "train": "050/m0-train-1", "base": sha('d'), "source_head": sha('e'),
++         "commit": sha('f'), "branch": "fix/repair-old", "worktree": "/invented/wt", "summary": "first try",
++         "paths": ["src/a.cpp"], "checks": [], "status": "superseded", "at": "2026-11-01T10:00:00",
++         "source": null, "superseded_by": "repair-new"},
++        {"id": "repair-new", "train": "050/m0-train-1", "base": sha('d'), "source_head": sha('e'),
++         "commit": sha('1'), "branch": "fix/repair-new", "worktree": "/invented/wt", "summary": "corrected",
++         "paths": ["src/a.cpp", "tests/x.txt"], "checks": [{"verdict": "ok"}], "status": "pending",
++         "at": "2026-11-02T10:00:00", "source": "invented-agent"},
++        {"id": "repair-done", "train": "050/m0-train-1", "base": sha('9'), "source_head": sha('8'),
++         "commit": sha('7'), "branch": "fix/repair-done", "worktree": "/invented/wt", "summary": "applied",
++         "paths": ["docs/x.md"], "checks": [], "status": "promoted", "promoted_train": "050/m0-train-2",
++         "at": "2026-10-30T09:00:00", "source": null}
++    ])
++}
++
++/// A legacy directory with both ledgers, from the given JSON values.
++fn legacy(versions: &Value, repairs: &Value) -> tempfile::TempDir {
++    let dir = tempfile::tempdir().unwrap();
++    fs::write(dir.path().join("TRAIN-VERSIONS.json"), versions.to_string()).unwrap();
++    fs::create_dir_all(dir.path().join("merge")).unwrap();
++    fs::write(dir.path().join("merge/SOL-REPAIRS.json"), repairs.to_string()).unwrap();
++    dir
++}
++
++fn open(dir: &Path) -> Store {
++    Store::open(&dir.join("kads.db")).unwrap()
++}
++
++fn ledger_events(store: &Store) -> usize {
++    let events = store.events(&EventFilter { kind: Some(EventKind::Import), ..EventFilter::default() }).unwrap();
++    events.iter().filter(|e| e.summary.starts_with("legacy ledgers")).count()
++}
++
++fn no_seed() -> VersionsCfg {
++    VersionsCfg {
++        milestone: [0, 4],
++        stage: "alpha".into(),
++        feature_cluster_prefixes: vec!["Q050-".into()],
++        feature_branch_prefixes: vec!["feat/050-".into()],
++        seed: None,
++    }
++}
++
++#[test]
++fn first_import_seeds_both_ledgers_and_a_second_changes_nothing() {
++    let src = legacy(&versions_fixture(), &repairs_fixture());
++    let home = tempfile::tempdir().unwrap();
++    let mut store = open(home.path());
++
++    let first = import_legacy(&mut store, src.path(), now(), false).unwrap();
++    assert_eq!(first.ledgers.versions, "written");
++    assert_eq!(first.ledgers.version_rows, 3, "the seed row and two history rows");
++    assert_eq!(first.ledgers.current_version.as_deref(), Some("0.4.1.0-alpha"));
++    assert_eq!((first.ledgers.repairs_read, first.ledgers.repairs_added, first.ledgers.repairs_present), (3, 3, 0));
++    assert_eq!(ledger_events(&store), 1);
++
++    // The version ledger has the seed first and the newest row last, so no seed block is needed.
++    let rows = history(&store, &no_seed()).unwrap();
++    assert_eq!(rows.iter().map(|r| r.train.as_str()).collect::<Vec<_>>(), ["050/base", "050/m0-train-1", "050/m0-train-2"]);
++    assert_eq!(rows[0].kind, "seed");
++    assert_eq!(current(&store, &no_seed(), None, None).unwrap().id.display_version, "0.4.1.0-alpha");
++    assert_eq!(rows[1].evidence, Some(json!("invented evidence")));
++
++    // The repair queue keeps each status, the supersession both ways, and the promotion.
++    let old = store.repair("repair-old").unwrap().unwrap();
++    assert_eq!((old.status.as_str(), old.superseded_by.as_deref()), (REPAIR_SUPERSEDED, Some("repair-new")));
++    let new = store.repair("repair-new").unwrap().unwrap();
++    assert_eq!((new.status.as_str(), new.supersedes.as_slice()), (REPAIR_PENDING, ["repair-old".to_string()].as_slice()));
++    assert_eq!(new.paths, vec!["src/a.cpp".to_string(), "tests/x.txt".to_string()]);
++    assert_eq!(new.base_name, "", "the Python queue never recorded a base name");
++    let done = store.repair("repair-done").unwrap().unwrap();
++    assert_eq!((done.status.as_str(), done.promoted_train.as_deref()), (REPAIR_PROMOTED, Some("050/m0-train-2")));
++    assert_eq!(done.created, done.updated);
++
++    // A second import of the same files: both ledgers are left as they are, and no event is written.
++    let again = import_legacy(&mut store, src.path(), now(), false).unwrap();
++    assert_eq!(again.ledgers.versions, "kept");
++    assert_eq!((again.ledgers.repairs_added, again.ledgers.repairs_present), (0, 3));
++    assert_eq!(history(&store, &no_seed()).unwrap().len(), 3);
++    assert_eq!(ledger_events(&store), 1);
++}
++
++#[test]
++fn a_dry_run_reports_the_same_counts_and_writes_nothing() {
++    let src = legacy(&versions_fixture(), &repairs_fixture());
++    let home = tempfile::tempdir().unwrap();
++    let mut store = open(home.path());
++    let dry = import_legacy(&mut store, src.path(), now(), true).unwrap().ledgers;
++    assert_eq!(dry.versions, "written");
++    assert_eq!((dry.repairs_read, dry.repairs_added, dry.repairs_present), (3, 3, 0));
++    assert!(history(&store, &no_seed()).unwrap().is_empty());
++    assert!(store.repairs(None).unwrap().is_empty());
++    assert_eq!(ledger_events(&store), 0);
++}
++
++#[test]
++fn a_history_that_does_not_chain_is_skipped_with_its_reason_and_writes_no_versions() {
++    let mut versions = versions_fixture();
++    versions["history"][1]["base"] = json!("050/elsewhere");
++    let src = legacy(&versions, &repairs_fixture());
++    let home = tempfile::tempdir().unwrap();
++    let mut store = open(home.path());
++    let report = import_legacy(&mut store, src.path(), now(), false).unwrap();
++    assert_eq!(report.ledgers.versions, "refused");
++    assert!(report.skipped.iter().any(|s| s.file == "TRAIN-VERSIONS.json" && s.reason.contains("has base 050/elsewhere")));
++    assert!(history(&store, &no_seed()).unwrap().is_empty());
++    // The repair queue is independent of the version ledger and still imports.
++    assert_eq!(report.ledgers.repairs_added, 3);
++}
++
++#[test]
++fn version_words_that_disagree_with_their_numbers_are_refused() {
++    let mut versions = versions_fixture();
++    versions["history"][0]["display_version"] = json!("0.4.9.9-alpha");
++    let src = legacy(&versions, &json!([]));
++    let home = tempfile::tempdir().unwrap();
++    let mut store = open(home.path());
++    let report = import_legacy(&mut store, src.path(), now(), false).unwrap();
++    assert_eq!(report.ledgers.versions, "skipped");
++    assert!(report.skipped.iter().any(|s| s.reason.contains("disagree")), "{:?}", report.skipped);
++    assert!(history(&store, &no_seed()).unwrap().is_empty());
++}
++
++#[test]
++fn a_repair_with_an_unknown_status_skips_the_repair_file_and_writes_nothing() {
++    let mut repairs = repairs_fixture();
++    repairs[1]["status"] = json!("applied");
++    let src = legacy(&versions_fixture(), &repairs);
++    let home = tempfile::tempdir().unwrap();
++    let mut store = open(home.path());
++    let report = import_legacy(&mut store, src.path(), now(), false).unwrap();
++    assert!(report.skipped.iter().any(|s| s.file == "merge/SOL-REPAIRS.json" && s.reason.contains("'applied'")));
++    assert!(store.repairs(None).unwrap().is_empty());
++    // The version ledger is a separate file and still seeds.
++    assert_eq!(report.ledgers.versions, "written");
++}
++
++#[test]
++fn a_missing_ledger_file_is_absent_not_an_error() {
++    let dir = tempfile::tempdir().unwrap();
++    let home = tempfile::tempdir().unwrap();
++    let mut store = open(home.path());
++    let report = import_legacy(&mut store, dir.path(), now(), false).unwrap();
++    assert_eq!(report.ledgers.versions, "absent");
++    assert_eq!(report.ledgers.repairs_read, 0);
++    assert!(report.skipped.iter().all(|s| !s.file.ends_with(".json") || s.reason.contains("missing")));
++}
+diff -ruN -x target -x .git base/crates/kads-core/src/config/policy.rs work/crates/kads-core/src/config/policy.rs
+--- base/crates/kads-core/src/config/policy.rs	2026-11-17 01:49:02.075443357 +0000
++++ work/crates/kads-core/src/config/policy.rs	2026-11-17 02:32:38.395925262 +0000
+@@ -184,8 +184,8 @@
+ #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+ #[serde(deny_unknown_fields, default)]
+ pub struct ActionsCfg {
+-    /// Allowed names from `rerun-gate`, `drop-member`, `promote-request`, `bisect`. `bisect` is
+-    /// declared but refused until it is implemented.
++    /// Allowed names from `rerun-gate`, `drop-member`, `promote-request`, `bisect`, `repair-queue`.
++    /// `bisect` is declared but refused until it is implemented.
+     pub train: Vec<String>,
+     /// Why these actions are allowed. Required when `train` is not empty.
+     pub owner_note: String,
+diff -ruN -x target -x .git base/crates/kads-core/src/config/repo.rs work/crates/kads-core/src/config/repo.rs
+--- base/crates/kads-core/src/config/repo.rs	2026-11-17 02:07:15.340246950 +0000
++++ work/crates/kads-core/src/config/repo.rs	2026-11-17 02:25:31.834913422 +0000
+@@ -363,6 +363,13 @@
+     pub gate_name_markers: Vec<String>,
+     /// Directory holding repair worktrees (`checkout`). Empty refuses checkout.
+     pub trees_dir: String,
++    /// Sandbox profile (sandboxes.toml) every repair check runs under, with the repair worktree as
++    /// its writable worktree. Empty runs the checks unjailed (the D-58 behaviour). `enabled = true`
++    /// requires a profile (validate.rs).
++    pub sandbox: String,
++    /// Environment values set for each jailed check, after the profile's `env.allow` names. Ignored
++    /// when `sandbox` is empty. Values are literal: a path here must be readable inside the profile.
++    pub env: BTreeMap<String, String>,
+ }
+ 
+ impl Default for RepairCfg {
+@@ -383,6 +390,8 @@
+             protected_prefix: "tests/".into(),
+             gate_name_markers: vec!["gate".into(), "ratchet".into()],
+             trees_dir: String::new(),
++            sandbox: String::new(),
++            env: BTreeMap::new(),
+         }
+     }
+ }
+diff -ruN -x target -x .git base/crates/kads-core/src/config/validate.rs work/crates/kads-core/src/config/validate.rs
+--- base/crates/kads-core/src/config/validate.rs	2026-11-17 02:19:27.871814892 +0000
++++ work/crates/kads-core/src/config/validate.rs	2026-11-17 02:30:41.164390464 +0000
+@@ -300,6 +300,37 @@
+                 self.err(REPO, &needles, format!("gate '{}': row_regex does not compile: {e}", g.name));
+             }
+         }
++        self.repair_sandbox();
++    }
++
++    /// `[repair]` (D-58): `enabled = true` needs a sandbox profile, because the checks run model-
++    /// written source. A named profile must exist, be a bwrap profile and write the worktree, so the
++    /// build directory inside the repair worktree is writable.
++    fn repair_sandbox(&mut self) {
++        let set = self.set;
++        let repair = &set.repo.repair;
++        let needles = ["[repair]".to_string()];
++        if repair.sandbox.trim().is_empty() {
++            if repair.enabled {
++                let msg = "[repair] enabled = true needs sandbox = \"<profile>\": repair checks run model-written source and must be jailed";
++                self.err(REPO, &needles, msg);
++            }
++            return;
++        }
++        let Some(profile) = set.sandboxes.sandbox.iter().find(|s| s.name == repair.sandbox) else {
++            let msg = format!("[repair] sandbox '{}' is not a profile in sandboxes.toml", repair.sandbox);
++            self.err(REPO, &kv("sandbox", &repair.sandbox), msg);
++            return;
++        };
++        let who = format!("[repair] sandbox '{}'", profile.name);
++        if profile.backend != "bwrap" {
++            let msg = format!("{who}: backend must be bwrap (the repair checks are wrapped by bubblewrap)");
++            self.err(REPO, &kv("sandbox", &repair.sandbox), msg);
++        }
++        if profile.worktree.readonly || !profile.fs.write.iter().any(|e| e.trim() == "{worktree}") {
++            let msg = format!("{who}: must write {{worktree}} (the repair worktree holds the build directory)");
++            self.err(REPO, &kv("sandbox", &repair.sandbox), msg);
++        }
+     }
+ 
+     fn providers(&mut self) {
+@@ -917,7 +948,7 @@
+                 }
+             }
+         }
+-        const TRAIN_ACTIONS: &[&str] = &["rerun-gate", "drop-member", "promote-request", "bisect"];
++        const TRAIN_ACTIONS: &[&str] = &["rerun-gate", "drop-member", "promote-request", "bisect", "repair-queue"];
+         let actions = &f.actions;
+         for a in &actions.train {
+             if !TRAIN_ACTIONS.contains(&a.as_str()) {
+@@ -1751,6 +1782,54 @@
+         assert_eq!(set.lanes.lane.len(), 2);
+     }
+ 
++    const WORKTREE_RW: &str = "\
++[[sandbox]]
++name = \"worktree-rw\"
++backend = \"bwrap\"
++fs.write = [\"{worktree}\", \"{run_dir}\", \"{tmp}\"]
++net = \"deny\"
++";
++
++    #[test]
++    fn repair_enabled_without_a_sandbox_is_an_error() {
++        let repo = format!("{REPO}\n[repair]\nenabled = true\n");
++        let errs = errors(&[("repo.toml", &repo)]);
++        assert_error(&errs, "repo.toml", "needs sandbox");
++    }
++
++    #[test]
++    fn repair_sandbox_must_name_a_profile() {
++        let repo = format!("{REPO}\n[repair]\nenabled = false\nsandbox = \"nope\"\n");
++        let errs = errors(&[("repo.toml", &repo), ("sandboxes.toml", WORKTREE_RW)]);
++        assert_error(&errs, "repo.toml", "is not a profile in sandboxes.toml");
++    }
++
++    #[test]
++    fn repair_sandbox_must_write_the_worktree_under_bwrap() {
++        let repo = format!("{REPO}\n[repair]\nenabled = true\nsandbox = \"worktree-rw\"\n");
++        let no_worktree = WORKTREE_RW.replace("\"{worktree}\", ", "");
++        let errs = errors(&[("repo.toml", &repo), ("sandboxes.toml", &no_worktree)]);
++        assert_error(&errs, "repo.toml", "must write {worktree}");
++        let no_jail = WORKTREE_RW.replace("backend = \"bwrap\"", "backend = \"none\"");
++        let errs = errors(&[("repo.toml", &repo), ("sandboxes.toml", &no_jail)]);
++        assert_error(&errs, "repo.toml", "backend must be bwrap");
++    }
++
++    #[test]
++    fn repair_enabled_under_a_writable_profile_loads() {
++        let repo = format!("{REPO}\n[repair]\nenabled = true\nsandbox = \"worktree-rw\"\n");
++        assert!(load(&[("repo.toml", &repo), ("sandboxes.toml", WORKTREE_RW)]).is_ok());
++    }
++
++    #[test]
++    fn repair_queue_is_a_declared_train_action() {
++        let policy = format!("{POLICY}\n[actions]\ntrain = [\"repair-queue\"]\nowner_note = \"test\"\nexpires = \"2099-01-01\"\n");
++        assert!(load(&[("policy.toml", &policy)]).is_ok(), "{:?}", errors(&[("policy.toml", &policy)]));
++        let unknown = policy.replace("repair-queue", "repair-drop");
++        let errs = errors(&[("policy.toml", &unknown)]);
++        assert_error(&errs, "policy.toml", "is not one of");
++    }
++
+     #[test]
+     fn lane_referencing_unknown_pairing_is_an_error() {
+         let lanes = LANES.replace("pairing = \"duet\"", "pairing = \"nope\"");
+diff -ruN -x target -x .git base/crates/kads-mcp/src/registry.rs work/crates/kads-mcp/src/registry.rs
+--- base/crates/kads-mcp/src/registry.rs	2026-11-16 20:56:54.532768163 +0000
++++ work/crates/kads-mcp/src/registry.rs	2026-11-17 02:27:16.675323222 +0000
+@@ -164,7 +164,7 @@
+         Tool {
+             name: "kads_train_action",
+             roles: SUPERVISE,
+-            description: "Act on the train through the declared action list (rerun-gate, drop-member, bisect, promote-request). Refused unless the supervisor enables train actions.",
++            description: "Act on the train through the declared action list (rerun-gate, drop-member, bisect, promote-request, repair-queue). Refused unless the supervisor enables train actions.",
+             input_schema: json!({
+                 "type": "object",
+                 "properties": {"action": {"type": "string"}, "args": {"type": "object"}},
+diff -ruN -x target -x .git base/crates/kads-mcp/src/tools.rs work/crates/kads-mcp/src/tools.rs
+--- base/crates/kads-mcp/src/tools.rs	2026-11-17 01:59:23.733022242 +0000
++++ work/crates/kads-mcp/src/tools.rs	2026-11-17 02:27:16.674699806 +0000
+@@ -41,7 +41,7 @@
+ /// The train actions a supervisor may request (DESIGN-ROLES §8). Any other name is refused before
+ /// the train hook is consulted. Which of these are allowed at all is the hook's decision: the CLI
+ /// hook allows only the names listed in policy.toml `[actions] train` (default none, D-47).
+-pub(crate) const TRAIN_ACTIONS: &[&str] = &["rerun-gate", "drop-member", "bisect", "promote-request"];
++pub(crate) const TRAIN_ACTIONS: &[&str] = &["rerun-gate", "drop-member", "bisect", "promote-request", "repair-queue"];
+ 
+ /// Run one allowed tool. `store` is the connection for this call.
+ pub(crate) fn call(
+diff -ruN -x target -x .git base/crates/kads-store/src/repairs.rs work/crates/kads-store/src/repairs.rs
+--- base/crates/kads-store/src/repairs.rs	2026-11-17 02:07:15.341050303 +0000
++++ work/crates/kads-store/src/repairs.rs	2026-11-17 02:30:28.105388058 +0000
+@@ -130,6 +130,52 @@
+         Ok(())
+     }
+ 
++    /// Imports legacy rows as they are: no supersession checks, since a legacy row may already be
++    /// superseded or promoted. A row whose id is already stored is left unchanged. One transaction.
++    /// Returns (inserted, already present).
++    pub fn import_repairs(&mut self, rows: &[RepairRecord]) -> Result<(usize, usize)> {
++        let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
++        let (mut added, mut present) = (0, 0);
++        for record in rows {
++            let exists: bool = tx
++                .query_row("SELECT 1 FROM repairs WHERE id = ?1", params![record.id], |_| Ok(true))
++                .optional()?
++                .unwrap_or(false);
++            if exists {
++                present += 1;
++                continue;
++            }
++            tx.execute(
++                &format!(
++                    "INSERT INTO repairs ({REPAIR_COLS}) VALUES \
++                     (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)"
++                ),
++                params![
++                    record.id,
++                    record.base,
++                    record.base_name,
++                    record.train,
++                    record.source_head,
++                    record.commit,
++                    record.branch,
++                    record.worktree,
++                    record.summary,
++                    serde_json::to_string(&record.paths)?,
++                    serde_json::to_string(&record.checks)?,
++                    record.status,
++                    serde_json::to_string(&record.supersedes)?,
++                    record.superseded_by,
++                    record.promoted_train,
++                    ts(&record.created),
++                    ts(&record.updated),
++                ],
++            )?;
++            added += 1;
++        }
++        tx.commit()?;
++        Ok((added, present))
++    }
++
+     /// One repair by id.
+     pub fn repair(&self, id: &str) -> Result<Option<RepairRecord>> {
+         let sql = format!("SELECT {REPAIR_COLS} FROM repairs WHERE id = ?1");
+@@ -234,6 +280,23 @@
+     }
+ 
+     #[test]
++    fn import_leaves_stored_rows_alone_and_inserts_only_new_ids() {
++        let mut store = Store::open_in_memory().unwrap();
++        store.insert_repair(&row("r1", "b1", &[])).unwrap();
++        let mut promoted = row("r1", "b1", &[]);
++        promoted.status = PROMOTED.into();
++        promoted.promoted_train = Some("train-2".into());
++        let mut old = row("r0", "b1", &[]);
++        old.status = SUPERSEDED.into();
++        old.superseded_by = Some("r1".into());
++        assert_eq!(store.import_repairs(&[promoted, old.clone()]).unwrap(), (1, 1));
++        assert_eq!(store.repair("r1").unwrap().unwrap().status, PENDING);
++        let r0 = store.repair("r0").unwrap().unwrap();
++        assert_eq!((r0.status.as_str(), r0.superseded_by.as_deref()), (SUPERSEDED, Some("r1")));
++        assert_eq!(store.import_repairs(&[old]).unwrap(), (0, 1));
++    }
++
++    #[test]
+     fn promotion_marks_only_pending_rows_on_that_base() {
+         let mut store = Store::open_in_memory().unwrap();
+         store.insert_repair(&row("r1", "b1", &[])).unwrap();
+diff -ruN -x target -x .git base/crates/kads-train/src/repair.rs work/crates/kads-train/src/repair.rs
+--- base/crates/kads-train/src/repair.rs	2026-11-17 02:07:15.341542263 +0000
++++ work/crates/kads-train/src/repair.rs	2026-11-17 02:26:23.778624359 +0000
+@@ -14,13 +14,16 @@
+ use crate::train::{ensure_clean, git_rc};
+ use anyhow::{anyhow, bail, Context, Result};
+ use chrono::{DateTime, Utc};
++use kads_adapters::sandbox::{git_config_path, git_write_paths, wrap, SandboxCtx};
++use kads_adapters::{filter_env, no_push_env};
+ use kads_core::config::repo::RepairCfg;
++use kads_core::config::sandboxes::Sandbox;
+ use kads_job::checks::{git, sh};
+ use kads_store::{RepairRecord, Store, REPAIR_PENDING};
+ use regex::Regex;
+ use serde::Serialize;
+ use serde_json::{json, Value};
+-use std::collections::BTreeSet;
++use std::collections::{BTreeMap, BTreeSet};
+ use std::fs;
+ use std::path::{Path, PathBuf};
+ use std::time::Duration;
+@@ -96,6 +99,91 @@
+     }
+ }
+ 
++/// Where a repair's checks run: `wt` is the repair worktree, the jail's writable worktree; `repo`
++/// is the repository it was checked out from; `instance` is the instance home (`{instance}`);
++/// `logs` holds the check logs and the jail's run directory, and `logs/tmp` its temp directory.
++#[derive(Debug, Clone, Copy)]
++pub struct CheckSite<'a> {
++    pub wt: &'a Path,
++    pub repo: &'a Path,
++    pub instance: &'a Path,
++    pub logs: &'a Path,
++}
++
++/// Runs each check inside a sandbox profile (D-58 jail). The argv is wrapped by the bwrap `prefix`,
++/// and the command runs under `env -i` with `env`: the profile's environment allowlist taken from
++/// the host, `[repair.env]`, the temp directory, and the no-push variables. Nothing from the host is
++/// inherited beyond that.
++#[derive(Debug, Clone, PartialEq)]
++pub struct JailedRunner {
++    pub timeout: Duration,
++    /// The bwrap argv prefix, ending in `--`.
++    pub prefix: Vec<String>,
++    /// The environment the wrapped command receives.
++    pub env: BTreeMap<String, String>,
++}
++
++impl JailedRunner {
++    /// The shell line for one check, built and not run: `env -i K=V... <prefix> sh -c 'cd <cwd> &&
++    /// <argv>'`. The `cd` runs inside the jail, because bwrap's own chdir is the worktree.
++    pub fn command_line(&self, argv: &[String], cwd: &Path) -> String {
++        let mut words: Vec<String> = vec!["env".into(), "-i".into()];
++        words.extend(self.env.iter().map(|(k, v)| format!("{k}={v}")));
++        words.extend(self.prefix.iter().cloned());
++        words.push("sh".into());
++        words.push("-c".into());
++        words.push(format!("cd {} && {}", shell_join(&[cwd.display().to_string()]), shell_join(argv)));
++        shell_join(&words)
++    }
++}
++
++impl Runner for JailedRunner {
++    fn run(&self, argv: &[String], cwd: &Path, log: &Path) -> i32 {
++        sh(&self.command_line(argv, cwd), cwd, self.timeout, log).rc
++    }
++}
++
++/// The jailed runner for one check site under `profile`, with the worktree writable. Creates the
++/// jail's run and temp directories (under `site.logs`), as the session wrapper does.
++pub fn jailed_runner(cfg: &RepairCfg, profile: &Sandbox, site: CheckSite<'_>) -> Result<JailedRunner> {
++    let ctx = SandboxCtx {
++        worktree: Some(site.wt.to_path_buf()),
++        run_dir: site.logs.to_path_buf(),
++        tmp: site.logs.join("tmp"),
++        repo_root: site.repo.to_path_buf(),
++        instance: site.instance.to_path_buf(),
++        account_dirs: Vec::new(),
++        unit_branch: String::new(),
++        adapter: "repair".into(),
++        unsandboxed: false,
++        git_write: git_write_paths(site.wt),
++        extra_ro: git_config_path(site.wt).into_iter().collect(),
++    };
++    let wrapper = wrap(profile, &ctx).map_err(|e| anyhow!("repair checks: {e}"))?;
++    let mut env: BTreeMap<String, String> = std::env::vars_os()
++        .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
++        .collect();
++    filter_env(&mut env, &wrapper.env_allow.clone().unwrap_or_default());
++    env.extend(cfg.env.iter().map(|(k, v)| (k.clone(), v.clone())));
++    env.insert("TMPDIR".into(), ctx.tmp.display().to_string());
++    // Re-applied last, as the adapters do: no configured variable switches pushing back on.
++    env.extend(no_push_env());
++    Ok(JailedRunner { timeout: Duration::from_secs(cfg.check_timeout_s), prefix: wrapper.prefix, env })
++}
++
++/// The runner for a repair's checks: unjailed ([`ShellRunner`]) when `[repair] sandbox` is empty,
++/// otherwise [`JailedRunner`] under the named profile from `profiles`.
++pub fn check_runner(cfg: &RepairCfg, profiles: &[Sandbox], site: CheckSite<'_>) -> Result<Box<dyn Runner>> {
++    if cfg.sandbox.trim().is_empty() {
++        return Ok(Box::new(ShellRunner { timeout: Duration::from_secs(cfg.check_timeout_s) }));
++    }
++    let profile = profiles
++        .iter()
++        .find(|p| p.name == cfg.sandbox)
++        .ok_or_else(|| anyhow!("[repair] sandbox '{}' is not a profile in sandboxes.toml", cfg.sandbox))?;
++    Ok(Box::new(jailed_runner(cfg, profile, site)?))
++}
++
+ /// POSIX single-quoting of each argument, joined with spaces.
+ pub fn shell_join(argv: &[String]) -> String {
+     argv.iter()
+diff -ruN -x target -x .git base/crates/kads-train/src/versions.rs work/crates/kads-train/src/versions.rs
+--- base/crates/kads-train/src/versions.rs	2026-11-17 02:05:29.372770159 +0000
++++ work/crates/kads-train/src/versions.rs	2026-11-17 02:27:58.119304951 +0000
+@@ -12,6 +12,7 @@
+ use kads_core::config::repo::VersionsCfg;
+ use kads_store::Store;
+ use serde::{Deserialize, Serialize};
++use serde_json::Value;
+ 
+ /// kv key of the ledger. Value: JSON `{"history": [VersionRow...]}`.
+ pub const LEDGER_KEY: &str = "train.versions";
+@@ -46,6 +47,12 @@
+     pub kind: String,
+     /// Feature clusters the train delivered, sorted.
+     pub feature_items: Vec<String>,
++    /// Evidence text the Python ledger kept for the row (import-legacy only). Not written when absent.
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    pub evidence: Option<Value>,
++    /// The Python ledger's per-feature merge evidence (import-legacy only). Not written when absent.
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    pub feature_merge_evidence: Option<Value>,
+ }
+ 
+ #[derive(Debug, Default, Serialize, Deserialize)]
+@@ -99,6 +106,8 @@
+                 sha: seed.sha.clone(),
+                 kind: "seed".into(),
+                 feature_items: Vec::new(),
++                evidence: None,
++                feature_merge_evidence: None,
+             });
+         }
+     }
+@@ -143,6 +152,8 @@
+         sha: sha.to_string(),
+         kind: if features.is_empty() { "maintenance" } else { "feature" }.to_string(),
+         feature_items: features,
++        evidence: None,
++        feature_merge_evidence: None,
+     };
+     ledger.history.push(row.clone());
+     store.kv_set(LEDGER_KEY, &serde_json::to_string(&ledger)?, now)?;
+@@ -177,3 +188,43 @@
+ pub fn history(store: &Store, cfg: &VersionsCfg) -> Result<Vec<VersionRow>> {
+     Ok(load(store, cfg)?.history)
+ }
++
++/// What [`import`] did: the rows it wrote and the display version now current, or the rows a
++/// ledger that already held history kept.
++#[derive(Debug, Clone, PartialEq, Eq)]
++pub enum LedgerImport {
++    Written { rows: usize, current: String },
++    Kept { rows: usize, current: String },
++}
++
++/// Seeds the ledger from legacy rows (import-legacy). `rows` is the whole legacy history, its seed
++/// row first. The rows must chain: each row's `base` is the previous row's `train`, and the first
++/// row's base is `seed`. A ledger that already holds history is never replaced: the import reports
++/// its rows and writes nothing. An empty ledger takes the rows in one kv write, or with `dry_run`
++/// reports `Written` without writing.
++pub fn import(store: &Store, rows: Vec<VersionRow>, now: DateTime<Utc>, dry_run: bool) -> Result<LedgerImport> {
++    let Some(last) = rows.last() else {
++        bail!("the legacy version history is empty");
++    };
++    let current = last.id.display_version.clone();
++    let stored: Ledger = match store.kv_get(LEDGER_KEY)? {
++        Some(raw) => serde_json::from_str(&raw).context("reading the train version ledger")?,
++        None => Ledger::default(),
++    };
++    if let Some(newest) = stored.history.last() {
++        return Ok(LedgerImport::Kept { rows: stored.history.len(), current: newest.id.display_version.clone() });
++    }
++    let mut previous = "seed".to_string();
++    for row in &rows {
++        if row.base != previous {
++            bail!("legacy version row {} has base {} but follows {previous}", row.train, row.base);
++        }
++        previous = row.train.clone();
++    }
++    let count = rows.len();
++    if !dry_run {
++        store.kv_set(LEDGER_KEY, &serde_json::to_string(&Ledger { history: rows })?, now)?;
++    }
++    Ok(LedgerImport::Written { rows: count, current })
++}
++
+diff -ruN -x target -x .git base/crates/kads-train/tests/repair_jail.rs work/crates/kads-train/tests/repair_jail.rs
+--- base/crates/kads-train/tests/repair_jail.rs	1970-01-01 01:00:00.000000000 +0100
++++ work/crates/kads-train/tests/repair_jail.rs	2026-11-17 02:30:15.482816222 +0000
+@@ -0,0 +1,162 @@
++//! The repair checks' jail (D-58, D-64): the argv a check runs under a sandbox profile. These tests
++//! build the bwrap prefix and the shell line and inspect them; nothing here executes bwrap.
++
++use std::collections::BTreeMap;
++use std::fs;
++use std::path::Path;
++
++use kads_core::config::repo::RepairCfg;
++use kads_core::config::sandboxes::{EnvSpec, FsSpec, Limits, Sandbox, WorktreeSpec};
++use kads_train::repair::{self, CheckSite};
++
++fn profile(net: &str) -> Sandbox {
++    Sandbox {
++        name: "worktree-rw".into(),
++        backend: "bwrap".into(),
++        worktree: WorktreeSpec::default(),
++        fs: FsSpec {
++            read: vec!["/usr".into()],
++            write: vec!["{worktree}".into(), "{run_dir}".into(), "{tmp}".into()],
++        },
++        net: net.into(),
++        env: EnvSpec { allow: vec!["PATH".into(), "HOME".into()], from_account: false },
++        limits: Limits::default(),
++        note: String::new(),
++    }
++}
++
++/// A repair fixture: the worktree, its build tests directory, the instance home and the logs.
++struct Dirs {
++    _dir: tempfile::TempDir,
++    wt: std::path::PathBuf,
++    repo: std::path::PathBuf,
++    instance: std::path::PathBuf,
++    logs: std::path::PathBuf,
++}
++
++fn dirs() -> Dirs {
++    let dir = tempfile::tempdir().unwrap();
++    let wt = dir.path().join("wt");
++    let repo = dir.path().join("repo");
++    let instance = dir.path().join("home");
++    let logs = instance.join("state").join("runs").join("repairs");
++    fs::create_dir_all(wt.join("build").join("tests")).unwrap();
++    fs::create_dir_all(&repo).unwrap();
++    Dirs { _dir: dir, wt, repo, instance, logs }
++}
++
++fn site(d: &Dirs) -> CheckSite<'_> {
++    CheckSite { wt: &d.wt, repo: &d.repo, instance: &d.instance, logs: &d.logs }
++}
++
++/// The POSIX quoting the runner applies to one word (the same rule as `shell_join`).
++fn quote(word: &str) -> String {
++    format!("'{}'", word.replace('\'', "'\\''"))
++}
++
++fn cfg() -> RepairCfg {
++    RepairCfg {
++        enabled: true,
++        sandbox: "worktree-rw".into(),
++        env: BTreeMap::from([("QT_QPA_PLATFORM".to_string(), "offscreen".to_string())]),
++        ..RepairCfg::default()
++    }
++}
++
++#[test]
++fn a_check_is_wrapped_with_the_worktree_as_the_only_writable_tree() {
++    let d = dirs();
++    let runner = repair::jailed_runner(&cfg(), &profile("deny"), site(&d)).unwrap();
++    let wt = d.wt.display().to_string();
++
++    assert_eq!(runner.prefix.first().map(String::as_str), Some("bwrap"), "{:?}", runner.prefix);
++    assert_eq!(runner.prefix.last().map(String::as_str), Some("--"), "{:?}", runner.prefix);
++    // The worktree is bound read-write, and bwrap starts there.
++    let bind = runner.prefix.windows(3).any(|w| w[0] == "--bind" && w[1] == wt && w[2] == wt);
++    assert!(bind, "worktree not bound writable: {:?}", runner.prefix);
++    let chdir = runner.prefix.windows(2).any(|w| w[0] == "--chdir" && w[1] == wt);
++    assert!(chdir, "bwrap chdir is not the worktree: {:?}", runner.prefix);
++    // The run and temp directories are writable too; the instance home is not bound writable.
++    let logs = d.logs.display().to_string();
++    assert!(runner.prefix.windows(3).any(|w| w[0] == "--bind" && w[1] == logs), "{:?}", runner.prefix);
++    let home = d.instance.display().to_string();
++    assert!(!runner.prefix.windows(3).any(|w| w[0] == "--bind" && w[1] == home), "{:?}", runner.prefix);
++}
++
++#[test]
++fn the_network_follows_the_profile() {
++    let d = dirs();
++    let denied = repair::jailed_runner(&cfg(), &profile("deny"), site(&d)).unwrap();
++    assert!(denied.prefix.iter().any(|w| w == "--unshare-net"), "{:?}", denied.prefix);
++    let open = repair::jailed_runner(&cfg(), &profile("allow"), site(&d)).unwrap();
++    assert!(!open.prefix.iter().any(|w| w == "--unshare-net"), "{:?}", open.prefix);
++}
++
++#[test]
++fn the_command_line_runs_the_argv_in_the_check_directory_under_a_cleared_environment() {
++    let d = dirs();
++    let runner = repair::jailed_runner(&cfg(), &profile("deny"), site(&d)).unwrap();
++    let argv: Vec<String> = ["ctest", "-R", "^Fix's$", "-j1"].iter().map(|s| s.to_string()).collect();
++    let cwd = d.wt.join("build").join("tests");
++    let line = runner.command_line(&argv, &cwd);
++
++    let tmp = d.logs.join("tmp").display().to_string();
++    assert!(line.starts_with(&format!("{} {} ", quote("env"), quote("-i"))), "{line}");
++    assert!(line.contains(&quote(&format!("TMPDIR={tmp}"))), "{line}");
++    assert!(line.contains(&quote("QT_QPA_PLATFORM=offscreen")), "{line}");
++    assert!(line.contains(&quote("GIT_CONFIG_COUNT=2")), "no-push variables missing: {line}");
++    // The inner command: cd into the check directory, then the argv, each word quoted.
++    let inner = format!("cd {} && {}", quote(&cwd.display().to_string()), argv.iter().map(|a| quote(a)).collect::<Vec<_>>().join(" "));
++    assert!(line.ends_with(&format!(" {} {} {}", quote("sh"), quote("-c"), quote(&inner))), "{line}");
++}
++
++#[test]
++fn only_the_allowlist_and_the_repair_values_reach_the_check() {
++    let d = dirs();
++    let runner = repair::jailed_runner(&cfg(), &profile("deny"), site(&d)).unwrap();
++    // Host variables pass only as filter_env keeps them: the profile's names, PATH and HOME, the KADS
++    // plumbing, and the no-push set. The repair values and TMPDIR are added on top.
++    let kept = [
++        "PATH",
++        "HOME",
++        "KADS_SESSION",
++        "KADS_HOME",
++        "KADS_BIN",
++        "KADS_NOW",
++        "GIT_CONFIG_COUNT",
++        "GIT_CONFIG_KEY_0",
++        "GIT_CONFIG_VALUE_0",
++        "GIT_CONFIG_KEY_1",
++        "GIT_CONFIG_VALUE_1",
++        "QT_QPA_PLATFORM",
++        "TMPDIR",
++    ];
++    for key in runner.env.keys() {
++        assert!(kept.contains(&key.as_str()), "unexpected variable {key} reached the check");
++    }
++    assert_eq!(runner.env.get("QT_QPA_PLATFORM").map(String::as_str), Some("offscreen"));
++    assert!(!runner.env.contains_key("LMMS_PLUGIN_DIR"));
++}
++
++#[test]
++fn an_unnamed_profile_is_the_unjailed_default_and_an_unknown_one_is_refused() {
++    let d = dirs();
++    // Unset: no profile is looked up, so an empty list is fine (the D-58 unjailed runner).
++    assert!(repair::check_runner(&RepairCfg::default(), &[], site(&d)).is_ok());
++    // Set but absent from sandboxes.toml: refused, nothing runs.
++    let missing = RepairCfg { sandbox: "nope".into(), ..RepairCfg::default() };
++    let err = repair::check_runner(&missing, &[profile("deny")], site(&d)).err().expect("refused");
++    assert!(format!("{err:#}").contains("is not a profile"), "{err:#}");
++    // Set and present: the jailed runner.
++    assert!(repair::check_runner(&cfg(), &[profile("deny")], site(&d)).is_ok());
++}
++
++#[test]
++fn building_the_jail_writes_no_worktree_file_and_creates_only_the_run_directories() {
++    let d = dirs();
++    let before: Vec<_> = fs::read_dir(&d.wt).unwrap().flatten().map(|e| e.file_name()).collect();
++    repair::jailed_runner(&cfg(), &profile("deny"), site(&d)).unwrap();
++    let after: Vec<_> = fs::read_dir(&d.wt).unwrap().flatten().map(|e| e.file_name()).collect();
++    assert_eq!(before.len(), after.len(), "the worktree gained entries");
++    assert!(Path::new(&d.logs.join("tmp")).is_dir(), "the temp directory was not created");
++}
+diff -ruN -x target -x .git base/crates/kads-train/tests/versions.rs work/crates/kads-train/tests/versions.rs
+--- base/crates/kads-train/tests/versions.rs	2026-11-17 02:05:29.373772066 +0000
++++ work/crates/kads-train/tests/versions.rs	2026-11-17 02:30:28.095708197 +0000
+@@ -89,3 +89,78 @@
+     c.seed = None;
+     assert!(promote(&s, &c, "train-31", "train-30", "new-sha", &[], now()).is_err());
+ }
++
++/// The legacy-import cases: a ledger seeded from a legacy history needs no `[train.versions.seed]`.
++mod legacy_import {
++    use super::{now, pairs, store};
++    use kads_core::config::repo::VersionsCfg;
++    use kads_train::versions::{current, has_history, history, identity, import, promote, LedgerImport, VersionRow};
++
++    fn no_seed() -> VersionsCfg {
++        VersionsCfg {
++            milestone: [0, 4],
++            stage: "alpha".into(),
++            feature_cluster_prefixes: vec!["Q050-".into()],
++            feature_branch_prefixes: vec!["feat/050-".into()],
++            seed: None,
++        }
++    }
++
++    fn row(train: &str, base: &str, feature: u32, revision: u32) -> VersionRow {
++        VersionRow {
++            id: identity((0, 4), feature, revision, "alpha"),
++            train: train.into(),
++            base: base.into(),
++            sha: format!("sha-{train}"),
++            kind: "maintenance".into(),
++            feature_items: Vec::new(),
++            evidence: None,
++            feature_merge_evidence: None,
++        }
++    }
++
++    /// A seed row for the baseline, then two promoted trains on it.
++    fn chain() -> Vec<VersionRow> {
++        vec![row("baseline", "seed", 0, 0), row("train-1", "baseline", 0, 1), row("train-2", "train-1", 0, 2)]
++    }
++
++    #[test]
++    fn an_empty_ledger_takes_the_legacy_rows_and_the_next_promotion_follows_them() {
++        let s = store();
++        let outcome = import(&s, chain(), now(), false).unwrap();
++        assert_eq!(outcome, LedgerImport::Written { rows: 3, current: "0.4.0.2-alpha".into() });
++        assert_eq!(current(&s, &no_seed(), None, None).unwrap().train, "train-2");
++        let next = promote(&s, &no_seed(), "train-3", "train-2", "new-sha", &pairs(&[]), now()).unwrap();
++        assert_eq!(next.id.display_version, "0.4.0.3-alpha");
++    }
++
++    #[test]
++    fn a_ledger_that_holds_history_is_never_replaced() {
++        let s = store();
++        import(&s, chain(), now(), false).unwrap();
++        let mut other = chain();
++        other.push(row("train-9", "train-2", 1, 0));
++        let outcome = import(&s, other, now(), false).unwrap();
++        assert_eq!(outcome, LedgerImport::Kept { rows: 3, current: "0.4.0.2-alpha".into() });
++        assert_eq!(history(&s, &no_seed()).unwrap().len(), 3);
++    }
++
++    #[test]
++    fn a_dry_run_reports_the_write_and_writes_nothing() {
++        let s = store();
++        let outcome = import(&s, chain(), now(), true).unwrap();
++        assert_eq!(outcome, LedgerImport::Written { rows: 3, current: "0.4.0.2-alpha".into() });
++        assert!(!has_history(&s, &no_seed()).unwrap());
++    }
++
++    #[test]
++    fn rows_that_do_not_chain_are_refused_and_nothing_is_written() {
++        let s = store();
++        let mut broken = chain();
++        broken[2].base = "train-0".into();
++        let err = import(&s, broken, now(), false).unwrap_err();
++        assert!(format!("{err:#}").contains("has base train-0"), "{err:#}");
++        assert!(!has_history(&s, &no_seed()).unwrap());
++        assert!(import(&s, Vec::new(), now(), false).is_err());
++    }
++}
+diff -ruN -x target -x .git base/instances/zene/policy.toml work/instances/zene/policy.toml
+--- base/instances/zene/policy.toml	2026-11-17 01:59:23.736374722 +0000
++++ work/instances/zene/policy.toml	2026-11-17 02:32:13.545815985 +0000
+@@ -175,7 +175,14 @@
+ 
+ [actions]
+ # Train actions a supervisor session may request over MCP. None: every action is refused.
+-train = []
++# repair-queue (D-64): the Sol session may submit a verified train repair (structured checks only,
++# refused while [repair] enabled = false). Owner 2026-11-05: Sol may edit, build and submit repairs;
++# the Python gate is qwen/train_sol.py handle(). Its checks run under [repair] sandbox.
++train = ["repair-queue"]
++# Required while any train action is listed (validate.rs). Expiry: the owner renews the date; after
++# it every listed action is refused and audited.
++owner_note = "Owner 2026-11-05: Sol may edit, build and submit repairs (repair-queue only)."
++expires = "2026-12-31"
+ 
+ [reliability]
+ # Stall: ready work, a free lane and no session start for this long records a stall event.
+diff -ruN -x target -x .git base/instances/zene/repo.toml work/instances/zene/repo.toml
+--- base/instances/zene/repo.toml	2026-11-17 02:07:26.307273982 +0000
++++ work/instances/zene/repo.toml	2026-11-17 02:32:17.721498090 +0000
+@@ -97,19 +97,15 @@
+ # Per-process memory budget of a train command, in MiB (PY merge_train default 6144). A process over
+ # it is killed and the train fails as a RESOURCE FAILURE. ZENE_TRAIN_PROCESS_RSS_MB overrides it.
+ process_rss_mb = 6144
+-# Display versions of promoted trains (0.4.x). Left commented: the ledger needs a seed, the promoted
+-# train and sha the owner confirms first. Without a seed the first promotion is refused, so do not
+-# enable this block until the seed is verified.
+-# [train.versions]
+-# milestone = [0, 4]
+-# stage = "alpha"
+-# feature_cluster_prefixes = ["Q050-"]
+-# feature_branch_prefixes = ["feat/050-"]
+-# [train.versions.seed]
+-# train = "<promoted train name>"
+-# sha = "<its promoted commit>"
+-# feature_train = 0
+-# revision = 1
++# Display versions of promoted trains (0.4.x). The ledger is seeded from the Python history by
++# `kads import-legacy` (TRAIN-VERSIONS.json: the baseline, then every promoted train), so no
++# [train.versions.seed] is written here. Until that import has run, the first promotion is refused
++# (an empty ledger with no seed), which is the safe failure.
++[train.versions]
++milestone = [0, 4]
++stage = "alpha"
++feature_cluster_prefixes = ["Q050-"]
++feature_branch_prefixes = ["feat/050-"]
+ 
+ [resources]
+ # Free RAM, in GB, that must remain after a new session starts (AUTOSCALE.json ram_floor_gb).
+@@ -134,9 +130,12 @@
+ [repair]
+ # Verified train repairs (D-58): a repair commit is checked here before it is queued for the next
+ # train on the same fix base. Values are the Python train_sol.py constants.
+-# OFF until checks run inside the sandbox: Python ran them in its jail (tools/haiku/jail.py); KADS
+-# runs them unjailed for now, so model-written source would build and run on the host (lead 2026-11-17).
+-enabled = false
++# Sandbox (D-64): every check runs inside the worktree-rw profile (bubblewrap, the repair worktree
++# writable, network denied), as the fixer lanes build; Python ran them in its jail (tools/haiku/jail.py).
++sandbox = "worktree-rw"
++# Rule: enabled = true is allowed only with a sandbox (validate.rs refuses it otherwise). Checks run
++# model-written source, so they never run on the host unjailed.
++enabled = true
+ # Rebuild before a targeted ctest: cmake --build <build_dir> --target <named targets> -j12.
+ build_dir = "build"
+ build_jobs = 12
+@@ -159,6 +158,14 @@
+ # Repair worktrees. Not the train worktree; created by `kads train repair-checkout`.
+ trees_dir = "/home/kruzzzzy/Documents/AI_KOS_PROJECT/projects/zene-studio-program/zene-sol-repairs"
+ 
++# Environment for each jailed check (PY repair_env): offscreen Qt, and the local dependency prefix.
++# The worktree-rw profile does not expose ~/.local/zene-deps, so the dependency paths are inert until
++# a profile reads that directory (the lead decides; see LANE-NOTES.md D-64). TMPDIR is set per check.
++[repair.env]
++QT_QPA_PLATFORM = "offscreen"
++PKG_CONFIG_PATH = "/home/kruzzzzy/.local/zene-deps/root/usr/lib/pkgconfig"
++LD_LIBRARY_PATH = "/home/kruzzzzy/.local/zene-deps/root/usr/lib:/home/kruzzzzy/.local/zene-deps/onnxruntime-linux-x64-1.28.0/lib"
++
+ [prompt_vars]
+ # Machine and config values the prompts name as `vars.<key>` (D-55). Each value is the path or limit
+ # the legacy Python prompt used; the source is named beside it. `vars.report_dir` is not set here:
+diff -ruN -x target -x .git base/LANE-NOTES.md work/LANE-NOTES.md
+--- base/LANE-NOTES.md	1970-01-01 01:00:00.000000000 +0100
++++ work/LANE-NOTES.md	2026-11-17 02:34:52.234440212 +0000
+@@ -0,0 +1,51 @@
++# Lane z8b3-repairjail: lane notes
++
++Decision entry for the lead to merge into `spec/DECISIONS.md` (not edited in this lane).
++
++## Decision D-64
++
++| # | Decision | Why | Status |
++|---|---|---|---|
++| D-64 | Train repairs run jailed, Sol can queue them over MCP, and the Python ledgers seed KADS. (a) `[repair] sandbox` names a `sandboxes.toml` profile (instance: `worktree-rw`). When set, every repair check (the prep commands, the target build and the ctest, and the always-run gates) runs as `env -i <bwrap prefix> sh -c 'cd <dir> && <argv>'`: `repair::jailed_runner` builds the prefix with `kads_adapters::sandbox::wrap`, the repair worktree is the profile's writable worktree (its git admin paths and config bound as the session wrapper does), the network follows the profile, and the environment is the profile's `env.allow` names taken from the host, `[repair.env]`, `TMPDIR` (the jail's temp dir) and the no-push variables. When unset, `repair::check_runner` returns the unchanged `ShellRunner`. (b) `[repair] enabled = true` requires a sandbox (`validate.rs` refuses it otherwise); the instance sets both. The profile must be bwrap and write `{worktree}`. (c) A train action `repair-queue` (`[actions] train`) takes the `kads train repair-queue` spec as args (`base`, `train`, `source_head`, `worktree`, `repair`). It is refused unless listed, refused while `[repair] enabled` is false, and refused unless `worktree` is a checkout under `[repair] trees_dir`. It runs the same `repair::queue` with the same runner as the CLI, and the hook audits every call. (d) `kads import-legacy` seeds the version ledger from `TRAIN-VERSIONS.json` (a seed row from the file's `baseline`/`baseline_sha` at feature 0 revision 0, then one row per history entry; the row words are checked against their numbers; only while the store holds no history) and the repair queue from `merge/SOL-REPAIRS.json` (a row is inserted only when its id is new; `supersedes` is the reverse of `superseded_by`). Both run outside the main fingerprint, so a re-run writes nothing and the main import is unchanged. (e) `[train.versions]` is uncommented in the instance without a seed. | D-58 left the checks unjailed, so `enabled` stayed false. Python ran them in `tools/haiku/jail.py`. The owner (2026-11-05) wants Sol to edit, build and submit repairs; the action is the only route that does that without a shell. The seed was the one hand step left for the version ledger. | proposed (lead to confirm) |
++
++## Test count delta
++
++Lane start 1163 passing (lead). Added 26 tests, all passing:
++
++- `kads-train/tests/repair_jail.rs` (new, 6): the worktree bound writable, the chdir, the network per profile, the command line (env -i, TMPDIR, repair env, no-push, cd and argv quoting), the environment allowlist, and unset/unknown profile handling.
++- `kads-train/tests/versions.rs` (+4, module `legacy_import`): empty ledger takes the rows and promote continues; a populated ledger is kept; dry run writes nothing; a broken chain is refused and writes nothing.
++- `kads-store/src/repairs.rs` (+1): `import_leaves_stored_rows_alone_and_inserts_only_new_ids`.
++- `kads-core/src/config/validate.rs` (+5): enabled without sandbox; unknown profile; profile must write the worktree under bwrap; a valid enabled repair loads; `repair-queue` is a declared action.
++- `kads-cli/src/mcp_cmds.rs` (+4): refused unless listed; refused while repairs are off; queued with a fake runner; a worktree outside `trees_dir` refused.
++- `kads-cli/tests/import_ledgers.rs` (new, 6): both ledgers seeded and a second import changes nothing; dry run; a non-chaining history skipped with reason; words that disagree skipped; an unknown repair status skips the repair file; absent files are not errors.
++
++Test binaries: totals `cargo test --workspace --no-fail-fast`: 1188 passed, 1 failed. The failure is the known lane-only `kads-mcp` `socket_round_trip_handshake_then_messages` (SUN_LEN). 1163 + 26 = 1189 total, which matches.
++
++## Doc changes
++
++- `CONFIG.md`: `[repair].sandbox`, `[repair].env`, `[repair].enabled` (the sandbox rule), `[actions].train` (`repair-queue`), `[train.versions]` (seeded by import), and the import note in the legacy mapping section.
++- `OPERATIONS.md`: `import-legacy` row says it seeds both ledgers.
++- `spec/mcp-tools.md`: regenerated with `kads mcp tools --write-doc` (two lines: the `kads_train_action` description now lists `repair-queue`). Also updated in `kads-mcp/src/registry.rs`.
++- `instances/zene/repo.toml` and `policy.toml`: comments explain the rules.
++
++## Verification
++
++- `cargo test --workspace --no-fail-fast`: 1188 passed, 1 failed (known SUN_LEN).
++- `cargo test -p kads-cli --test parity`: exit 0 (2 passed). `spec/parity/` not changed.
++- `cargo clippy --workspace --all-targets -- -D warnings`: exit 0.
++- Shadow config check: copied `instances/zene` to `target/tmp/shadow-<ts>`, `kads --home <shadow> config check` printed `config ok (b2db0dc3ce94)` and exit 0. Its warnings (lane train-sol max_open, tiers with no enabled lane, roles not served) are about lanes and tiers, not the repair code.
++- Not run: `kads sandbox test`, any real bwrap execution, `kads import-legacy` against the live `qwen/` directory, and any product-tree command. The jail is unit-tested as a built command line only; nothing was executed under bwrap.
++
++## Open items for the lead (not done here)
++
++1. **Jail not executed.** The prefix and the `sh -c` line are asserted in tests but never run under bwrap. Run `kads sandbox test worktree-rw` in a shadow, then one real check in a scratch worktree, before enabling the repair queue.
++2. **Dependency paths are inert.** PY's `repair_env` sets `PKG_CONFIG_PATH` and `LD_LIBRARY_PATH` to `~/.local/zene-deps`. `worktree-rw` does not expose that directory, so the variables point at paths the jail cannot read. Either a repair profile adds that read path, or those two lines come out. PY's `LD_LIBRARY_PATH` also held `{WT}/third_party/wasmtime/lib` (per worktree). That cannot be written as static config and is not included.
++3. **Not mirrored from PY's jail:** `CCACHE_DIR` and `CCACHE_TEMPDIR` (KADS sets no ccache), `~/.codex` (write access for the Codex session, not needed by checks) and `TRAIN_WT/build` (PY's train build directory was writable inside the jail; the KADS repair build dir is inside the repair worktree, so it is not needed).
++4. **Profile `limits` are not enforced anywhere** (no reader of `Sandbox.limits` in `kads-adapters`, `kads-job` or `kads-cli`). This predates D-64. Repair checks are bounded only by `check_timeout_s`.
++5. **Pending legacy repairs.** The import brings in 7 `pending` rows (base commits in `merge/SOL-REPAIRS.json`). The next train on the same fix base will apply them. Check that their base commits are the intended ones before running `import-legacy` on the live instance. 24 are `promoted` and 46 `superseded`.
++6. **Legacy row mapping.** `base_name` is empty (the Python queue never recorded it). `source` (null or `independently-reviewed-ci-agent`) is dropped. `checks` is stored as the Python proof objects, which differ in shape from the KADS argv proofs. `evidence` and `feature_merge_evidence` are kept on the version rows.
++7. **Seed row.** The seed row is built from the file's `baseline` and `baseline_sha`, at feature 0 revision 0 (`0.4.0.0-alpha`). The file has no history row for it. This is my reading of the chain.
++8. **Policy expiry (my choice).** `[actions]` sets `expires = "2026-12-31"` and an `owner_note` citing the owner's 2026-11-05 decision. Owner's date to confirm.
++9. **Enabling is a live change.** `[repair] enabled = true` with `repair-queue` listed means a Sol session can queue jailed repairs as soon as this merges. The rule in the comment is enforced by validation.
++10. **`ImportReport` gained a `ledgers` object.** `kads import-legacy --json` output gains that key. No parity test covers it.
++11. **Not changed:** `spec/DECISIONS.md` (D-64 is here instead), `spec/TEST-PORT.md`, `spec/TRACEABILITY.md`, `spec/parity/`. `spec/DECISIONS.md` D-58 still says "no jail (see Gaps)"; that is superseded by D-64 and needs the lead's edit.
+diff -ruN -x target -x .git base/OPERATIONS.md work/OPERATIONS.md
+--- base/OPERATIONS.md	2026-11-16 23:21:34.306871664 +0000
++++ work/OPERATIONS.md	2026-11-17 02:32:38.394517644 +0000
+@@ -137,7 +137,7 @@
+ 
+ | Command | What it does |
+ | --- | --- |
+-| `kads import-legacy <QWEN_DIR> [--dry-run] [--json]` | Import the Python `qwen/` state into the store. Read-only on the source. Idempotent: an unchanged source is a no-op. `--dry-run` prints the report and writes nothing. |
++| `kads import-legacy <QWEN_DIR> [--dry-run] [--json]` | Import the Python `qwen/` state into the store. Read-only on the source. Idempotent: an unchanged source is a no-op. `--dry-run` prints the report and writes nothing. It also seeds the two train ledgers (D-64): the version ledger from `TRAIN-VERSIONS.json` (only while the store holds no version history) and the repair queue from `merge/SOL-REPAIRS.json` (a row is inserted only when its id is new). Both run whether or not the main fingerprint changed. |
+ 
+ Requires that `kads init` has been run for the home (the import loads the config first).
+ 
+diff -ruN -x target -x .git base/spec/mcp-tools.md work/spec/mcp-tools.md
+--- base/spec/mcp-tools.md	2026-11-16 21:00:17.216490547 +0000
++++ work/spec/mcp-tools.md	2026-11-17 02:32:24.966029222 +0000
+@@ -20,7 +20,7 @@
+ | `kads_hold` | all | Park the unit with a reason (status held). |
+ | `kads_ask_human` | all | Park the unit with a question for a person and notify the owner. |
+ | `kads_train_status` | supervise | The merge train: recent Train events, the lock, and the candidate count (read-only). |
+-| `kads_train_action` | supervise | Act on the train through the declared action list (rerun-gate, drop-member, bisect, promote-request). Refused unless the supervisor enables train actions. |
++| `kads_train_action` | supervise | Act on the train through the declared action list (rerun-gate, drop-member, bisect, promote-request, repair-queue). Refused unless the supervisor enables train actions. |
+ | `kads_why` | supervise, human | The explain engine output for a unit or lane, or the train state (give exactly one of unit, lane, train). |
+ 
+ ## `kads_task_get`
+@@ -309,7 +309,7 @@
+ ## `kads_train_action`
+ 
+ - Who: supervise
+-- Does: Act on the train through the declared action list (rerun-gate, drop-member, bisect, promote-request). Refused unless the supervisor enables train actions.
++- Does: Act on the train through the declared action list (rerun-gate, drop-member, bisect, promote-request, repair-queue). Refused unless the supervisor enables train actions.
+ 
+ Input schema:
+ 

@@ -1,0 +1,2135 @@
+diff -ruN -x target -x .git base/CONFIG.md work/CONFIG.md
+--- base/CONFIG.md	2026-11-17 01:49:02.070266567 +0000
++++ work/CONFIG.md	2026-11-17 01:58:15.962902839 +0000
+@@ -161,6 +161,24 @@
+ | `[paths].prompts_dir` | string | `"prompts"` | Prompt templates, relative to the instance directory (`brief.rs:57`). |
+ | `[paths].legacy_dir` | string | `""` | Directory of the previous pipeline's files. **parsed only**; `import-legacy` takes its path as an argument. |
+ | `[report].dir` | string | `"docs/kads-reports"` | Directory in the repository that receives fix reports, relative to `repo.path`. |
++| `[repair].enabled` | bool | `false` | Master switch for verified train repairs (D-58, `kads-train/src/repair.rs`). False refuses `kads train repair-queue` and `repair-checkout`; nothing else reads it. |
++| `[repair].prep` | [[string]] | `[]` | Argv lists run in the repair worktree before each build (submodule prep and the like). |
++| `[repair].build_dir` | string | `"build"` | Build directory under the repair worktree; `cmake --build <dir> --target <targets> -j<build_jobs>`. |
++| `[repair].tests_dir` | string | `"build/tests"` | Directory the targeted ctest runs in, under the repair worktree. |
++| `[repair].build_jobs` | u32 | `12` | `-j` for the rebuild before a ctest check. |
++| `[repair].ctest_jobs` | u32 | `1` | `-j` for the targeted ctest. |
++| `[repair].ctest_timeout_s` | u32 | `900` | `--timeout` for the targeted ctest, seconds. |
++| `[repair].check_timeout_s` | u64 | `1800` | Timeout for each verification command, seconds. |
++| `[repair].gate_checks` | [string] | `[]` | Gate scripts that always run first, in order (relative to the worktree). |
++| `[repair].allowed_gates` | [string] | `[]` | Gate scripts a model-supplied `{"kind":"gate","script":...}` check may name. Any other script is refused. |
++| `[repair].metadata_files` | [string] | `[]` | Declaration files a repair may change without a ctest (upstream-modification lists and the like). |
++| `[repair].docs_prefix` | string | `"docs/"` | Files under this prefix are docs: no ctest needed. |
++| `[repair].protected_prefix` | string | `"tests/"` | Files under this prefix whose basename contains a marker are gate enforcement: a repair touching one is refused. |
++| `[repair].gate_name_markers` | [string] | `["gate", "ratchet"]` | Basename markers that make a protected file gate enforcement. |
++| `[repair].trees_dir` | string | `""` | Directory that holds repair worktrees (`kads train repair-checkout`). Empty refuses checkout. |
++
++A repair's checks are structured: `{"kind":"gate","script":"<allowed>"}` or `{"kind":"ctest","regex":"<non-empty>","targets":["<binary>", ...]}`. Any other kind, an unknown field or an empty regex is refused. Repairs are stored in the `repairs` table (migration 3) and never deleted.
++
+ | `[prompt_vars]` | table of strings | `{}` | Values the prompts read as `vars.<key>`: machine and config paths, commands and limits that are not part of a unit (D-55). `vars.report_dir` is filled from `[report].dir` unless this table sets it. Example: `pipeline_root = "/srv/pipeline"`, read in a template as `{{ vars.pipeline_root }}`. Keys are free; every value is a string. Parsed by `kads-core/src/config/repo.rs` and exposed by `kads-core/src/prompt.rs` `prompt_vars`. |
+ 
+ **Validation**
+diff -ruN -x target -x .git base/crates/kads-cli/src/cli.rs work/crates/kads-cli/src/cli.rs
+--- base/crates/kads-cli/src/cli.rs	2026-11-17 01:49:02.070894591 +0000
++++ work/crates/kads-cli/src/cli.rs	2026-11-17 01:57:44.380850285 +0000
+@@ -464,6 +464,31 @@
+         /// The command to run, after `--`.
+         #[arg(last = true, required = true)]
+         argv: Vec<String>,
++    },    /// List verified train repairs (D-58): id, status, fix base, commit and summary. Read-only.
++    Repairs,
++    /// Queue a verified repair (D-58). Commits the worktree's edits on top of SOURCE_HEAD, runs the
++    /// `[repair]` checks, and records the repair pending on the fix base. A failed check queues
++    /// nothing; the worktree keeps its edits for a corrected spec.
++    RepairQueue {
++        /// The fix base name the repair is for, e.g. `050/m0-train-26`.
++        base: String,
++        /// The failed train's name (recorded on the repair).
++        #[arg(long)]
++        train: String,
++        /// The failed train's head commit: the repair commit's parent.
++        source_head: String,
++        /// The repair worktree (create it with `train repair-checkout`).
++        #[arg(long)]
++        worktree: PathBuf,
++        /// JSON file: {"summary": "...", "checks": [...], "supersedes": [...]}.
++        #[arg(long)]
++        spec: PathBuf,
++    },
++    /// Create a new repair worktree at REV under `[repair] trees_dir` and print its path. Existing
++    /// repair worktrees are never touched.
++    RepairCheckout {
++        /// The commit, branch or ref the worktree starts from.
++        rev: String,
+     },
+ }
+ 
+diff -ruN -x target -x .git base/crates/kads-cli/src/ops_cmds.rs work/crates/kads-cli/src/ops_cmds.rs
+--- base/crates/kads-cli/src/ops_cmds.rs	2026-11-17 01:49:02.073397885 +0000
++++ work/crates/kads-cli/src/ops_cmds.rs	2026-11-17 02:06:10.801723385 +0000
+@@ -17,6 +17,7 @@
+ use kads_quota::{admit, apply_sample, build_probes, Admit, QuotaView};
+ use kads_stages::{default_registry, run_stage};
+ use kads_store::Store;
++use kads_train::repair::Job;
+ use kads_train::{run_autopilot, run_train, TrainCtx, TrainVerdict};
+ use serde::Serialize;
+ use serde_json::json;
+@@ -534,6 +535,42 @@
+             println!("recorded sweep {kind} for {train}: {status}");
+             Ok(0)
+         }
++        TrainCmd::Repairs => train_repairs(ctx),
++        TrainCmd::RepairQueue { base, train, source_head, worktree, spec } => {
++            let (set, mut store) = open(ctx)?;
++            let now = parse_now(now_arg)?;
++            let text = std::fs::read_to_string(&spec).with_context(|| format!("reading {}", spec.display()))?;
++            let value: serde_json::Value = serde_json::from_str(&text).with_context(|| format!("parsing {}", spec.display()))?;
++            let cfg = &set.repo.repair;
++            let runner = kads_train::repair::ShellRunner { timeout: std::time::Duration::from_secs(cfg.check_timeout_s) };
++            let logs = ctx.home.join(&set.repo.paths.state_dir).join(&set.repo.paths.runs_dir).join("repairs");
++            let job = Job { base: base.clone(), train };
++            let at = kads_train::repair::Attempt { job: &job, wt: &worktree, source_head: &source_head, logs: &logs };
++            match kads_train::repair::queue(&mut store, cfg, &runner, at, &value, now) {
++                Ok(row) => {
++                    store.append_event(&operator(now, format!("train repair {} queued for {base}", row.id)))?;
++                    println!("queued {} on {} (commit {}, branch {})", row.id, row.base_name, row.commit, row.branch);
++                    Ok(0)
++                }
++                Err(e) => {
++                    eprintln!("kads: {e:#}");
++                    Ok(1)
++                }
++            }
++        }
++        TrainCmd::RepairCheckout { rev } => {
++            let (set, _store) = open(ctx)?;
++            match kads_train::repair::checkout(&set.repo.repair, Path::new(&set.repo.repo.path), &rev) {
++                Ok(path) => {
++                    println!("{}", path.display());
++                    Ok(0)
++                }
++                Err(e) => {
++                    eprintln!("kads: {e:#}");
++                    Ok(1)
++                }
++            }
++        }
+         TrainCmd::SweepRun { train, kind, argv } => {
+             let (set, store) = open(ctx)?;
+             let now = parse_now(now_arg)?;
+@@ -552,6 +589,22 @@
+     }
+ }
+ 
++/// `kads train repairs`: every repair row, oldest first. Read-only.
++fn train_repairs(ctx: &Ctx) -> Result<i32> {
++    let (_set, store) = open(ctx)?;
++    let rows = store.repairs(None)?;
++    if rows.is_empty() {
++        println!("no verified repairs recorded");
++        return Ok(0);
++    }
++    for r in rows {
++        let short: String = r.commit.chars().take(12).collect();
++        let note = r.superseded_by.as_deref().map(|id| format!(" (superseded by {id})")).unwrap_or_default();
++        println!("{}  {:<10} {}  {}  {}{}", r.id, r.status, r.base_name, short, r.summary, note);
++    }
++    Ok(0)
++}
++
+ fn train_run(ctx: &Ctx, now_arg: Option<&str>, dry_run: bool, force: bool) -> Result<i32> {
+     let (set, mut store) = open(ctx)?;
+     let now = parse_now(now_arg)?;
+diff -ruN -x target -x .git base/crates/kads-cli/src/schema.rs work/crates/kads-cli/src/schema.rs
+--- base/crates/kads-cli/src/schema.rs	2026-11-17 01:49:02.074120792 +0000
++++ work/crates/kads-cli/src/schema.rs	2026-11-17 01:58:06.748872933 +0000
+@@ -203,6 +203,24 @@
+ 
+ const PIPELINE_HEAD: &[Key] = &[k("name", "string"), k("version", "int"), k("entry", "string[]")];
+ 
++const REPAIR_KEYS: &[Key] = &[
++    k("enabled", "bool"),
++    k("prep", "any"),
++    k("build_dir", "string"),
++    k("tests_dir", "string"),
++    k("build_jobs", "int"),
++    k("ctest_jobs", "int"),
++    k("ctest_timeout_s", "int"),
++    k("check_timeout_s", "int"),
++    k("gate_checks", "string[]"),
++    k("allowed_gates", "string[]"),
++    k("metadata_files", "string[]"),
++    k("docs_prefix", "string"),
++    k("protected_prefix", "string"),
++    k("gate_name_markers", "string[]"),
++    k("trees_dir", "string"),
++];
++
+ const REPO_KEYS: &[Key] = &[
+     k("repo", "object"),
+     k("branches", "object"),
+@@ -216,6 +234,7 @@
+     k("paths", "object"),
+     k("report", "object"),
+     k("prompt_vars", "object"),
++    kt("repair", "object", REPAIR_KEYS),
+ ];
+ 
+ const PAIRING_PROFILE: &[Key] = &[
+diff -ruN -x target -x .git base/crates/kads-core/src/config/repo.rs work/crates/kads-core/src/config/repo.rs
+--- base/crates/kads-core/src/config/repo.rs	2026-11-17 01:47:28.362942682 +0000
++++ work/crates/kads-core/src/config/repo.rs	2026-11-17 01:54:43.098486399 +0000
+@@ -30,6 +30,10 @@
+     pub paths: Paths,
+     #[serde(default)]
+     pub report: ReportCfg,
++    /// `[repair]`: verified repair deltas for the merge train (D-58). Absent means the repair
++    /// queue refuses every repair; nothing else changes.
++    #[serde(default)]
++    pub repair: RepairCfg,
+     /// `[prompt_vars]`: string values every prompt sees as `vars.<key>` (machine and config paths,
+     /// commands, limits). `report_dir` is filled from `[report]` unless this table sets it.
+     #[serde(default)]
+@@ -280,3 +284,64 @@
+         ReportCfg { dir: "docs/kads-reports".into() }
+     }
+ }
++
++/// `[repair]` (D-58): the verification a model-supplied train repair must pass before it is queued.
++/// The command lines and file lists are config, never model text. The default is off: every list
++/// is empty and `enabled` is false, so a queue attempt is refused until the table is written.
++#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
++#[serde(deny_unknown_fields, default)]
++pub struct RepairCfg {
++    /// Master switch. False refuses `queue_repair` and `checkout` with a message naming the table.
++    pub enabled: bool,
++    /// Argv lists run in the repair worktree before each build (for example submodule prep).
++    pub prep: Vec<Vec<String>>,
++    /// Build directory, relative to the repair worktree.
++    pub build_dir: String,
++    /// Directory the targeted ctest runs in, relative to the repair worktree.
++    pub tests_dir: String,
++    /// Parallel jobs for `cmake --build` (passed as `-j<n>`).
++    pub build_jobs: u32,
++    /// Parallel jobs for the targeted ctest (`-j<n>`).
++    pub ctest_jobs: u32,
++    /// Per-test ctest timeout, seconds (`--timeout`).
++    pub ctest_timeout_s: u32,
++    /// Timeout for each verification command, seconds.
++    pub check_timeout_s: u64,
++    /// Gate scripts that always run first, in order (relative to the repair worktree).
++    pub gate_checks: Vec<String>,
++    /// Gate scripts a model-supplied `kind = "gate"` check may name.
++    pub allowed_gates: Vec<String>,
++    /// Files a repair may touch that count as declarations rather than behaviour (exempt from the
++    /// targeted-ctest rule).
++    pub metadata_files: Vec<String>,
++    /// Path prefix whose files are docs (exempt from the targeted-ctest rule).
++    pub docs_prefix: String,
++    /// Files under this prefix whose basename contains a marker are gate enforcement: refused.
++    pub protected_prefix: String,
++    /// Basename markers that make a protected file gate enforcement.
++    pub gate_name_markers: Vec<String>,
++    /// Directory holding repair worktrees (`checkout`). Empty refuses checkout.
++    pub trees_dir: String,
++}
++
++impl Default for RepairCfg {
++    fn default() -> Self {
++        RepairCfg {
++            enabled: false,
++            prep: Vec::new(),
++            build_dir: "build".into(),
++            tests_dir: "build/tests".into(),
++            build_jobs: 12,
++            ctest_jobs: 1,
++            ctest_timeout_s: 900,
++            check_timeout_s: 1800,
++            gate_checks: Vec::new(),
++            allowed_gates: Vec::new(),
++            metadata_files: Vec::new(),
++            docs_prefix: "docs/".into(),
++            protected_prefix: "tests/".into(),
++            gate_name_markers: vec!["gate".into(), "ratchet".into()],
++            trees_dir: String::new(),
++        }
++    }
++}
+diff -ruN -x target -x .git base/crates/kads-store/src/lib.rs work/crates/kads-store/src/lib.rs
+--- base/crates/kads-store/src/lib.rs	2026-11-17 01:22:51.150176230 +0000
++++ work/crates/kads-store/src/lib.rs	2026-11-17 01:55:09.682296190 +0000
+@@ -7,9 +7,11 @@
+ //! columns are copied from it on every write.
+ 
+ mod migrations;
++mod repairs;
+ mod runs;
+ pub mod token;
+ 
++pub use repairs::{RepairRecord, PENDING as REPAIR_PENDING, PROMOTED as REPAIR_PROMOTED, SUPERSEDED as REPAIR_SUPERSEDED};
+ pub use runs::DecisionFilter;
+ 
+ /// The run-record keys the MCP tools own (DESIGN-ROLES §8). A write through MCP may set only these;
+diff -ruN -x target -x .git base/crates/kads-store/src/migrations.rs work/crates/kads-store/src/migrations.rs
+--- base/crates/kads-store/src/migrations.rs	2026-11-16 19:42:54.302602277 +0000
++++ work/crates/kads-store/src/migrations.rs	2026-11-17 01:54:48.719021335 +0000
+@@ -1,7 +1,7 @@
+ //! Schema migrations. Each entry is one batch, applied in order; `PRAGMA user_version`
+ //! records how many have run. Append new migrations at the end, never edit an applied one.
+ 
+-pub(crate) const MIGRATIONS: &[&str] = &[MIGRATION_1, MIGRATION_2];
++pub(crate) const MIGRATIONS: &[&str] = &[MIGRATION_1, MIGRATION_2, MIGRATION_3];
+ 
+ const MIGRATION_1: &str = r#"
+ CREATE TABLE units (
+@@ -282,6 +282,32 @@
+ );
+ "#;
+ 
++/// D-58: verified train repairs. One row per repair; rows are never deleted. `status` moves from
++/// pending to promoted (applied by a train that promoted) or superseded (replaced by a newer repair).
++/// `base` is the fix base commit the repair applies to; a repair never applies to another base.
++const MIGRATION_3: &str = r#"
++CREATE TABLE repairs (
++    id             TEXT PRIMARY KEY,
++    base           TEXT NOT NULL,
++    base_name      TEXT NOT NULL,
++    train          TEXT NOT NULL,
++    source_head    TEXT NOT NULL,
++    commit_sha     TEXT NOT NULL,
++    branch         TEXT NOT NULL,
++    worktree       TEXT NOT NULL,
++    summary        TEXT NOT NULL,
++    paths          TEXT NOT NULL,
++    checks         TEXT NOT NULL,
++    status         TEXT NOT NULL,
++    supersedes     TEXT NOT NULL,
++    superseded_by  TEXT,
++    promoted_train TEXT,
++    created        TEXT NOT NULL,
++    updated        TEXT NOT NULL
++);
++CREATE INDEX idx_repairs_base_status ON repairs(base, status);
++"#;
++
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+diff -ruN -x target -x .git base/crates/kads-store/src/repairs.rs work/crates/kads-store/src/repairs.rs
+--- base/crates/kads-store/src/repairs.rs	1970-01-01 01:00:00.000000000 +0100
++++ work/crates/kads-store/src/repairs.rs	2026-11-17 02:01:14.464378812 +0000
+@@ -0,0 +1,246 @@
++//! Verified train repairs (D-58). A repair is a commit on top of a failed train's head, verified
++//! by structured checks, pinned to the fix base it was made for. Rows are never deleted: a newer
++//! repair marks the old one `superseded`, and a train that promotes an applied repair marks it
++//! `promoted`. Only `pending` rows on the current base are applied.
++
++use chrono::{DateTime, Utc};
++use rusqlite::{params, OptionalExtension, Row, TransactionBehavior};
++
++use super::{bad, col_ts, ts, Result, Store, StoreError};
++
++/// Repair statuses, as stored.
++pub const PENDING: &str = "pending";
++pub const PROMOTED: &str = "promoted";
++pub const SUPERSEDED: &str = "superseded";
++
++const REPAIR_COLS: &str = "id, base, base_name, train, source_head, commit_sha, branch, worktree, \
++     summary, paths, checks, status, supersedes, superseded_by, promoted_train, created, updated";
++
++/// One repair row. `paths` and `supersedes` are JSON arrays of strings; `checks` is the proof
++/// list the verification produced (argv, cwd, exit, log) as JSON.
++#[derive(Debug, Clone, PartialEq)]
++pub struct RepairRecord {
++    pub id: String,
++    /// Fix base commit the repair applies to.
++    pub base: String,
++    /// The fix base name it was queued under (for display).
++    pub base_name: String,
++    /// The failed train whose head the repair was built on.
++    pub train: String,
++    pub source_head: String,
++    /// The repair commit (parent: `source_head`).
++    pub commit: String,
++    pub branch: String,
++    pub worktree: String,
++    pub summary: String,
++    pub paths: Vec<String>,
++    pub checks: serde_json::Value,
++    pub status: String,
++    pub supersedes: Vec<String>,
++    pub superseded_by: Option<String>,
++    pub promoted_train: Option<String>,
++    pub created: DateTime<Utc>,
++    pub updated: DateTime<Utc>,
++}
++
++fn row_to_repair(r: &Row<'_>) -> rusqlite::Result<RepairRecord> {
++    let json_list = |idx: usize, s: String| -> rusqlite::Result<Vec<String>> {
++        serde_json::from_str(&s).map_err(|e| bad(idx, e))
++    };
++    let paths: String = r.get(9)?;
++    let checks: String = r.get(10)?;
++    let supersedes: String = r.get(12)?;
++    let created: String = r.get(15)?;
++    let updated: String = r.get(16)?;
++    Ok(RepairRecord {
++        id: r.get(0)?,
++        base: r.get(1)?,
++        base_name: r.get(2)?,
++        train: r.get(3)?,
++        source_head: r.get(4)?,
++        commit: r.get(5)?,
++        branch: r.get(6)?,
++        worktree: r.get(7)?,
++        summary: r.get(8)?,
++        paths: json_list(9, paths)?,
++        checks: serde_json::from_str(&checks).map_err(|e| bad(10, e))?,
++        status: r.get(11)?,
++        supersedes: json_list(12, supersedes)?,
++        superseded_by: r.get(13)?,
++        promoted_train: r.get(14)?,
++        created: col_ts(15, &created)?,
++        updated: col_ts(16, &updated)?,
++    })
++}
++
++impl Store {
++    /// Inserts a pending repair and, in the same transaction, marks each id in `record.supersedes`
++    /// as superseded by it. Every superseded id must exist, be pending and be on the same base;
++    /// otherwise nothing is written and the error names the refusal.
++    pub fn insert_repair(&mut self, record: &RepairRecord) -> Result<()> {
++        let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
++        for old in &record.supersedes {
++            let row: Option<(String, String)> = tx
++                .query_row("SELECT status, base FROM repairs WHERE id = ?1", params![old], |r| {
++                    Ok((r.get(0)?, r.get(1)?))
++                })
++                .optional()?;
++            match row {
++                Some((status, base)) if status == PENDING && base == record.base => {}
++                _ => {
++                    return Err(StoreError::Other(
++                        "supersedes names a repair that is not pending on this base".into(),
++                    ))
++                }
++            }
++        }
++        let now = ts(&record.updated);
++        for old in &record.supersedes {
++            tx.execute(
++                "UPDATE repairs SET status = ?2, superseded_by = ?3, updated = ?4 WHERE id = ?1",
++                params![old, SUPERSEDED, record.id, now],
++            )?;
++        }
++        tx.execute(
++            &format!(
++                "INSERT INTO repairs ({REPAIR_COLS}) VALUES \
++                 (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)"
++            ),
++            params![
++                record.id,
++                record.base,
++                record.base_name,
++                record.train,
++                record.source_head,
++                record.commit,
++                record.branch,
++                record.worktree,
++                record.summary,
++                serde_json::to_string(&record.paths)?,
++                serde_json::to_string(&record.checks)?,
++                record.status,
++                serde_json::to_string(&record.supersedes)?,
++                record.superseded_by,
++                record.promoted_train,
++                ts(&record.created),
++                now,
++            ],
++        )?;
++        tx.commit()?;
++        Ok(())
++    }
++
++    /// One repair by id.
++    pub fn repair(&self, id: &str) -> Result<Option<RepairRecord>> {
++        let sql = format!("SELECT {REPAIR_COLS} FROM repairs WHERE id = ?1");
++        Ok(self.conn.query_row(&sql, params![id], row_to_repair).optional()?)
++    }
++
++    /// Every repair, oldest first. With `base`, only the repairs made for that base commit.
++    pub fn repairs(&self, base: Option<&str>) -> Result<Vec<RepairRecord>> {
++        let rows = match base {
++            Some(b) => {
++                let sql = format!("SELECT {REPAIR_COLS} FROM repairs WHERE base = ?1 ORDER BY created, id");
++                let mut stmt = self.conn.prepare(&sql)?;
++                let rows = stmt.query_map(params![b], row_to_repair)?.collect::<rusqlite::Result<Vec<_>>>()?;
++                rows
++            }
++            None => {
++                let sql = format!("SELECT {REPAIR_COLS} FROM repairs ORDER BY created, id");
++                let mut stmt = self.conn.prepare(&sql)?;
++                let rows = stmt.query_map([], row_to_repair)?.collect::<rusqlite::Result<Vec<_>>>()?;
++                rows
++            }
++        };
++        Ok(rows)
++    }
++
++    /// Marks the listed pending repairs on `base` as promoted by `train`. Returns how many changed.
++    pub fn mark_repairs_promoted(&mut self, base: &str, train: &str, ids: &[String], now: DateTime<Utc>) -> Result<usize> {
++        let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
++        let mut changed = 0;
++        for id in ids {
++            changed += tx.execute(
++                "UPDATE repairs SET status = ?4, promoted_train = ?3, updated = ?5 \
++                 WHERE id = ?1 AND base = ?2 AND status = ?6",
++                params![id, base, train, PROMOTED, ts(&now), PENDING],
++            )?;
++        }
++        tx.commit()?;
++        Ok(changed)
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use chrono::TimeZone;
++
++    fn at(s: i64) -> DateTime<Utc> {
++        Utc.timestamp_opt(1_800_000_000 + s, 0).unwrap()
++    }
++
++    fn row(id: &str, base: &str, supersedes: &[&str]) -> RepairRecord {
++        RepairRecord {
++            id: id.into(),
++            base: base.into(),
++            base_name: "050/m0-train-1".into(),
++            train: "050/m0-train-2".into(),
++            source_head: "src".into(),
++            commit: format!("c-{id}"),
++            branch: format!("fix/{id}"),
++            worktree: "/tmp/wt".into(),
++            summary: "s".into(),
++            paths: vec!["a.txt".into()],
++            checks: serde_json::json!([]),
++            status: PENDING.into(),
++            supersedes: supersedes.iter().map(|s| s.to_string()).collect(),
++            superseded_by: None,
++            promoted_train: None,
++            created: at(0),
++            updated: at(0),
++        }
++    }
++
++    #[test]
++    fn insert_then_read_round_trips() {
++        let mut store = Store::open_in_memory().unwrap();
++        store.insert_repair(&row("r1", "b1", &[])).unwrap();
++        let got = store.repair("r1").unwrap().unwrap();
++        assert_eq!(got.status, PENDING);
++        assert_eq!(got.paths, vec!["a.txt".to_string()]);
++        assert_eq!(got.created, at(0));
++    }
++
++    #[test]
++    fn supersede_keeps_the_old_row() {
++        let mut store = Store::open_in_memory().unwrap();
++        store.insert_repair(&row("r1", "b1", &[])).unwrap();
++        store.insert_repair(&row("r2", "b1", &["r1"])).unwrap();
++        assert_eq!(store.repair("r1").unwrap().unwrap().status, SUPERSEDED);
++        assert_eq!(store.repair("r1").unwrap().unwrap().superseded_by.as_deref(), Some("r2"));
++        assert_eq!(store.repairs(None).unwrap().len(), 2);
++    }
++
++    #[test]
++    fn supersede_of_unknown_or_other_base_is_refused_and_writes_nothing() {
++        let mut store = Store::open_in_memory().unwrap();
++        store.insert_repair(&row("r1", "b1", &[])).unwrap();
++        assert!(store.insert_repair(&row("r2", "b1", &["missing"])).is_err());
++        assert!(store.insert_repair(&row("r3", "b2", &["r1"])).is_err());
++        assert_eq!(store.repair("r1").unwrap().unwrap().status, PENDING);
++        assert!(store.repair("r2").unwrap().is_none());
++        assert!(store.repair("r3").unwrap().is_none());
++    }
++
++    #[test]
++    fn promotion_marks_only_pending_rows_on_that_base() {
++        let mut store = Store::open_in_memory().unwrap();
++        store.insert_repair(&row("r1", "b1", &[])).unwrap();
++        store.insert_repair(&row("r2", "b2", &[])).unwrap();
++        let n = store.mark_repairs_promoted("b1", "train-2", &["r1".into(), "r2".into()], at(5)).unwrap();
++        assert_eq!(n, 1);
++        assert_eq!(store.repair("r1").unwrap().unwrap().status, PROMOTED);
++        assert_eq!(store.repair("r2").unwrap().unwrap().status, PENDING);
++    }
++}
+diff -ruN -x target -x .git base/crates/kads-store/tests/read_only.rs work/crates/kads-store/tests/read_only.rs
+--- base/crates/kads-store/tests/read_only.rs	2026-11-16 19:43:54.137756697 +0000
++++ work/crates/kads-store/tests/read_only.rs	2026-11-17 02:02:45.035687447 +0000
+@@ -30,7 +30,7 @@
+         store.upsert_unit(&unit("u2")).unwrap();
+     }
+     let ro = Store::open_read_only(&path).unwrap();
+-    assert_eq!(ro.schema_version(), 2);
++    assert_eq!(ro.schema_version(), 3);
+     let units = ro.list_units().unwrap();
+     assert_eq!(units.len(), 2);
+     assert_eq!(units[0].id, "u1");
+@@ -81,11 +81,11 @@
+ fn unmigrated_file_is_refused_with_the_migrate_hint() {
+     let dir = tempfile::tempdir().unwrap();
+     let path = dir.path().join("kads.db");
+-    // An empty SQLite file: user_version 0, so older than the two migrations this build knows.
++    // An empty SQLite file: user_version 0, so older than the three migrations this build knows.
+     rusqlite::Connection::open(&path).unwrap();
+     let Err(err) = Store::open_read_only(&path) else { panic!("old schema must fail") };
+     let msg = err.to_string();
+-    assert!(msg.contains("store schema 0 is older than this build (2)"), "{msg}");
++    assert!(msg.contains("store schema 0 is older than this build (3)"), "{msg}");
+     assert!(msg.contains("run any kads command once to migrate"), "{msg}");
+ }
+ 
+@@ -100,5 +100,5 @@
+     }
+     let Err(err) = Store::open_read_only(&path) else { panic!("schema 1 must be refused") };
+     let msg = err.to_string();
+-    assert!(msg.contains("store schema 1 is older than this build (2)"), "{msg}");
++    assert!(msg.contains("store schema 1 is older than this build (3)"), "{msg}");
+ }
+diff -ruN -x target -x .git base/crates/kads-store/tests/runs.rs work/crates/kads-store/tests/runs.rs
+--- base/crates/kads-store/tests/runs.rs	2026-11-16 19:44:13.072805697 +0000
++++ work/crates/kads-store/tests/runs.rs	2026-11-17 02:02:45.035770322 +0000
+@@ -70,7 +70,7 @@
+ #[test]
+ fn fresh_store_is_schema_two_with_empty_run_tables() {
+     let store = Store::open_in_memory().unwrap();
+-    assert_eq!(store.schema_version(), 2);
++    assert_eq!(store.schema_version(), 3);
+     assert_eq!(store.runs_for_unit("u1").unwrap(), vec![]);
+     assert_eq!(store.decisions(&DecisionFilter::default()).unwrap(), vec![]);
+ }
+diff -ruN -x target -x .git base/crates/kads-store/tests/store.rs work/crates/kads-store/tests/store.rs
+--- base/crates/kads-store/tests/store.rs	2026-11-17 00:43:43.463769026 +0000
++++ work/crates/kads-store/tests/store.rs	2026-11-17 02:02:45.035938408 +0000
+@@ -47,7 +47,7 @@
+     let path = dir.path().join("sub").join("kads.db");
+     {
+         let store = Store::open(&path).unwrap();
+-        assert_eq!(store.schema_version(), 2);
++        assert_eq!(store.schema_version(), 3);
+         let mode: String = store
+             .conn()
+             .pragma_query_value(None, "journal_mode", |r| r.get(0))
+@@ -56,7 +56,7 @@
+         store.append_event(&event(EventKind::Operator, None, None, 0)).unwrap();
+     }
+     let store = Store::open(&path).unwrap();
+-    assert_eq!(store.schema_version(), 2);
++    assert_eq!(store.schema_version(), 3);
+     // Re-running migrations must not touch existing rows.
+     assert_eq!(store.events(&EventFilter::default()).unwrap().len(), 1);
+ }
+diff -ruN -x target -x .git base/crates/kads-train/src/lib.rs work/crates/kads-train/src/lib.rs
+--- base/crates/kads-train/src/lib.rs	2026-11-17 01:49:02.078870238 +0000
++++ work/crates/kads-train/src/lib.rs	2026-11-17 01:57:00.145337550 +0000
+@@ -12,6 +12,7 @@
+ pub mod doctor;
+ pub mod gate;
+ pub mod port;
++pub mod repair;
+ pub mod sweep;
+ pub mod train;
+ pub mod verdict;
+diff -ruN -x target -x .git base/crates/kads-train/src/repair.rs work/crates/kads-train/src/repair.rs
+--- base/crates/kads-train/src/repair.rs	1970-01-01 01:00:00.000000000 +0100
++++ work/crates/kads-train/src/repair.rs	2026-11-17 02:03:37.731315322 +0000
+@@ -0,0 +1,453 @@
++//! Verified train repairs (D-58), ported from `qwen/train_sol.py` (queue_repair, verify_repair,
++//! check_command, pending_repairs, apply_repairs, promoted_repairs, checkout).
++//!
++//! A repair is a commit made on top of a failed train's head, in its own worktree. It is queued
++//! only after structured checks pass. A check is data, never shell text: `gate` names a script
++//! from the `[repair]` allow-list, and `ctest` names a regex plus the build targets that must be
++//! rebuilt first. The train applies pending repairs for its current base only; promotion marks
++//! the applied ones `promoted`. Nothing here relaxes the train's own bar or gates.
++//!
++//! Checks run through a [`Runner`] so tests can answer from a table. Production uses
++//! [`ShellRunner`], which runs the argv through `sh` with each argument single-quoted.
++
++use crate::sweep::{Containment, GitContainment};
++use crate::train::{ensure_clean, git_rc};
++use anyhow::{anyhow, bail, Context, Result};
++use chrono::{DateTime, Utc};
++use kads_core::config::repo::RepairCfg;
++use kads_job::checks::{git, sh};
++use kads_store::{RepairRecord, Store, REPAIR_PENDING};
++use regex::Regex;
++use serde::Serialize;
++use serde_json::{json, Value};
++use std::collections::BTreeSet;
++use std::fs;
++use std::path::{Path, PathBuf};
++use std::time::Duration;
++
++/// Commit identity for repair commits (the Python used a Sol identity).
++const IDENT: [&str; 4] = ["-c", "user.name=KADS train repair", "-c", "user.email=noreply@kads.invalid"];
++/// Refusal for a model check that is not a registered gate or a targeted ctest.
++const REFUSED_CHECK: &str = "expected a registered gate check or a nonempty targeted ctest regex";
++/// Build target names: the same shape the Python accepted.
++const TARGET_RE: &str = r"^[A-Za-z0-9_][A-Za-z0-9_.+-]*$";
++
++/// One structured verification. Built only by [`parse_check`], from the model's JSON or from the
++/// config's always-run gates.
++#[derive(Debug, Clone, PartialEq, Eq)]
++pub enum Check {
++    /// A registered gate script, run with `bash` in the repair worktree.
++    Gate { script: String },
++    /// A targeted ctest. `targets` are rebuilt with cmake before the test runs.
++    Ctest { regex: String, targets: Vec<String> },
++}
++
++/// A repair as the model describes it, after parsing.
++#[derive(Debug, Clone, PartialEq)]
++pub struct Spec {
++    pub summary: String,
++    pub checks: Vec<Check>,
++    pub supersedes: Vec<String>,
++}
++
++/// One verification command that ran, as stored on the repair row.
++#[derive(Debug, Clone, PartialEq, Serialize)]
++pub struct Proof {
++    pub argv: Vec<String>,
++    pub cwd: String,
++    pub exit: i32,
++    pub log: String,
++}
++
++/// The fix base a repair is queued under, and the failed train it repairs.
++#[derive(Debug, Clone, PartialEq, Eq)]
++pub struct Job {
++    /// Fix base name, e.g. `050/m0-train-26`.
++    pub base: String,
++    /// The failed train's name.
++    pub train: String,
++}
++
++/// Where one repair attempt happens: the job, the repair worktree, the failed head the repair
++/// commit sits on, and the directory the verification logs go to.
++#[derive(Debug, Clone, Copy)]
++pub struct Attempt<'a> {
++    pub job: &'a Job,
++    pub wt: &'a Path,
++    pub source_head: &'a str,
++    pub logs: &'a Path,
++}
++
++/// Runs one verification argv in `cwd`, appending its output to `log`. Returns the exit code
++/// (124 on timeout, 127 when it cannot start).
++pub trait Runner {
++    fn run(&self, argv: &[String], cwd: &Path, log: &Path) -> i32;
++}
++
++/// Production runner: `sh -c` over the argv, each argument single-quoted, with the repo's
++/// timeout. The argv comes from config and from parsed checks, never from model text.
++pub struct ShellRunner {
++    pub timeout: Duration,
++}
++
++impl Runner for ShellRunner {
++    fn run(&self, argv: &[String], cwd: &Path, log: &Path) -> i32 {
++        sh(&shell_join(argv), cwd, self.timeout, log).rc
++    }
++}
++
++/// POSIX single-quoting of each argument, joined with spaces.
++pub fn shell_join(argv: &[String]) -> String {
++    argv.iter()
++        .map(|a| format!("'{}'", a.replace('\'', "'\\''")))
++        .collect::<Vec<_>>()
++        .join(" ")
++}
++
++fn stamp() -> i64 {
++    Utc::now().timestamp_nanos_opt().unwrap_or_default()
++}
++
++fn lines(text: &str) -> Vec<String> {
++    text.lines().map(str::to_string).filter(|l| !l.trim().is_empty()).collect()
++}
++
++/// Parses one model-supplied check. Only `gate` (script in `allowed_gates`) and `ctest` (non-empty
++/// regex and valid targets) are accepted; other kinds and unexpected fields are refused.
++pub fn parse_check(value: &Value, cfg: &RepairCfg) -> Result<Check> {
++    let obj = value.as_object().ok_or_else(|| anyhow!("repair checks must be objects"))?;
++    let kind = obj.get("kind").and_then(Value::as_str).unwrap_or("");
++    let allowed: &[&str] = match kind {
++        "gate" => &["kind", "script"],
++        "ctest" => &["kind", "regex", "targets"],
++        _ => bail!(REFUSED_CHECK),
++    };
++    if let Some(extra) = obj.keys().find(|k| !allowed.contains(&k.as_str())) {
++        bail!("repair check field '{extra}' is not part of a {kind} check");
++    }
++    match kind {
++        "gate" => {
++            let script = obj.get("script").and_then(Value::as_str).unwrap_or("");
++            if !cfg.allowed_gates.iter().any(|g| g == script) {
++                bail!(REFUSED_CHECK);
++            }
++            Ok(Check::Gate { script: script.to_string() })
++        }
++        _ => {
++            let regex = obj.get("regex").and_then(Value::as_str).unwrap_or("");
++            if regex.trim().is_empty() {
++                bail!(REFUSED_CHECK);
++            }
++            let target_re = Regex::new(TARGET_RE)?;
++            let targets: Vec<String> = match obj.get("targets") {
++                None => Vec::new(),
++                Some(v) => v
++                    .as_array()
++                    .ok_or_else(|| anyhow!("ctest repair checks must name the affected build targets, including the test binary"))?
++                    .iter()
++                    .map(|t| t.as_str().map(str::to_string).ok_or_else(|| anyhow!("build targets must be strings")))
++                    .collect::<Result<_>>()?,
++            };
++            if targets.is_empty() || targets.iter().any(|t| !target_re.is_match(t)) {
++                bail!("ctest repair checks must name the affected build targets, including the test binary");
++            }
++            Ok(Check::Ctest { regex: regex.to_string(), targets })
++        }
++    }
++}
++
++/// Parses a repair JSON object: `summary` (required), `checks` (a list, default empty) and
++/// `supersedes` (a list of repair ids, default empty).
++pub fn parse_spec(value: &Value, cfg: &RepairCfg) -> Result<Spec> {
++    const NEEDS: &str = "repair needs a summary and verification checks";
++    let obj = value.as_object().ok_or_else(|| anyhow!(NEEDS))?;
++    let summary = obj.get("summary").and_then(Value::as_str).unwrap_or("").trim().to_string();
++    if summary.is_empty() {
++        bail!(NEEDS);
++    }
++    let checks = match obj.get("checks") {
++        None => Vec::new(),
++        Some(v) => v
++            .as_array()
++            .ok_or_else(|| anyhow!("repair.checks must be a list"))?
++            .iter()
++            .map(|c| parse_check(c, cfg))
++            .collect::<Result<Vec<_>>>()?,
++    };
++    let supersedes = match obj.get("supersedes") {
++        None => Vec::new(),
++        Some(v) => v
++            .as_array()
++            .ok_or_else(|| anyhow!("repair.supersedes must list pending repair IDs replaced by this correction"))?
++            .iter()
++            .map(|s| {
++                s.as_str()
++                    .map(str::to_string)
++                    .ok_or_else(|| anyhow!("repair.supersedes must list pending repair IDs replaced by this correction"))
++            })
++            .collect::<Result<_>>()?,
++    };
++    Ok(Spec { summary, checks, supersedes })
++}
++
++/// The ctest argv for a regex, and the directory it runs in (under the repair worktree).
++pub fn ctest_command(cfg: &RepairCfg, wt: &Path, regex: &str) -> (Vec<String>, PathBuf) {
++    let argv = [
++        "ctest",
++        "-R",
++        regex,
++        &format!("-j{}", cfg.ctest_jobs),
++        "--timeout",
++        &cfg.ctest_timeout_s.to_string(),
++        "--no-tests=error",
++        "--output-on-failure",
++    ];
++    (argv.iter().map(|s| s.to_string()).collect(), wt.join(&cfg.tests_dir))
++}
++
++/// The argv and directory a check runs in.
++pub fn check_command(cfg: &RepairCfg, wt: &Path, check: &Check) -> (Vec<String>, PathBuf) {
++    match check {
++        Check::Gate { script } => (vec!["bash".into(), script.clone()], wt.to_path_buf()),
++        Check::Ctest { regex, .. } => ctest_command(cfg, wt, regex),
++    }
++}
++
++/// Runs the always-run gates, then each model check (a ctest is rebuilt first). A source change
++/// needs at least one ctest. The first failing command stops the run with an error that names
++/// its log. Returns every command that ran, in order.
++pub fn verify(
++    cfg: &RepairCfg,
++    runner: &dyn Runner,
++    wt: &Path,
++    spec: &Spec,
++    paths: &[String],
++    logs: &Path,
++) -> Result<Vec<Proof>> {
++    let behavior = paths.iter().any(|p| !cfg.metadata_files.contains(p) && !p.starts_with(&cfg.docs_prefix));
++    let has_ctest = spec.checks.iter().any(|c| matches!(c, Check::Ctest { .. }));
++    if behavior && !has_ctest {
++        bail!("source repairs require a rebuilt targeted ctest, including a regression for changed behavior");
++    }
++    let mut checks: Vec<Check> = cfg.gate_checks.iter().map(|s| Check::Gate { script: s.clone() }).collect();
++    checks.extend(spec.checks.iter().cloned());
++
++    let mut proof = Vec::new();
++    let mut seen: BTreeSet<(Vec<String>, PathBuf)> = BTreeSet::new();
++    for check in &checks {
++        let (argv, cwd) = check_command(cfg, wt, check);
++        if !seen.insert((argv.clone(), cwd.clone())) {
++            continue;
++        }
++        if let Check::Ctest { targets, .. } = check {
++            for prep in &cfg.prep {
++                run_checked(runner, prep, wt, logs, &mut proof)?;
++            }
++            let mut build = vec![
++                "cmake".to_string(),
++                "--build".into(),
++                wt.join(&cfg.build_dir).display().to_string(),
++                "--target".into(),
++            ];
++            build.extend(targets.iter().cloned());
++            build.push(format!("-j{}", cfg.build_jobs));
++            run_checked(runner, &build, wt, logs, &mut proof)?;
++        }
++        run_checked(runner, &argv, &cwd, logs, &mut proof)?;
++    }
++    Ok(proof)
++}
++
++fn run_checked(
++    runner: &dyn Runner,
++    argv: &[String],
++    cwd: &Path,
++    logs: &Path,
++    proof: &mut Vec<Proof>,
++) -> Result<()> {
++    fs::create_dir_all(logs).with_context(|| format!("creating {}", logs.display()))?;
++    let log = logs.join(format!("repair-check-{}.log", stamp()));
++    let rc = runner.run(argv, cwd, &log);
++    proof.push(Proof {
++        argv: argv.to_vec(),
++        cwd: cwd.display().to_string(),
++        exit: rc,
++        log: log.display().to_string(),
++    });
++    if rc != 0 {
++        let text = fs::read_to_string(&log).unwrap_or_default();
++        let tail: String = text.chars().rev().take(6000).collect::<Vec<_>>().into_iter().rev().collect();
++        bail!("repair verification failed: {argv:?}, exit {rc}; {}\n{tail}", log.display());
++    }
++    Ok(())
++}
++
++/// The commit a fix base name resolves to in `wt`, or an error.
++pub fn resolve_base(wt: &Path, base: &str) -> Result<String> {
++    let commit = GitContainment { repo: wt.to_path_buf() }.resolve(base);
++    if commit.is_empty() {
++        bail!("fix base '{base}' does not resolve in {}", wt.display());
++    }
++    Ok(commit)
++}
++
++/// Pending repairs pinned to this base commit (never other bases, never promoted or superseded).
++pub fn pending_for(store: &Store, base_commit: &str) -> Result<Vec<RepairRecord>> {
++    Ok(store
++        .repairs(Some(base_commit))?
++        .into_iter()
++        .filter(|r| r.status == REPAIR_PENDING)
++        .collect())
++}
++
++/// Refuses a supersession that names an unknown, non-pending or other-base repair. Writes nothing.
++fn check_supersedes(store: &Store, base_commit: &str, ids: &[String]) -> Result<()> {
++    for id in ids {
++        match store.repair(id)? {
++            Some(r) if r.status == REPAIR_PENDING && r.base == base_commit => {}
++            _ => bail!("supersedes names a repair that is not pending on this base"),
++        }
++    }
++    Ok(())
++}
++
++/// Commits the worktree's edits on top of `source_head`, verifies them, and records the result as
++/// a pending repair for the job's base. A failed check queues nothing and leaves the commit and
++/// the tree in place, so a corrected repair built on the same worktree includes every change.
++/// Refusals (no summary, bad checks, gate enforcement, bad supersession) change nothing.
++pub fn queue(
++    store: &mut Store,
++    cfg: &RepairCfg,
++    runner: &dyn Runner,
++    at: Attempt<'_>,
++    repair: &Value,
++    now: DateTime<Utc>,
++) -> Result<RepairRecord> {
++    let Attempt { job, wt, source_head, logs } = at;
++    if !cfg.enabled {
++        bail!("train repairs are off: set [repair] enabled = true in repo.toml first");
++    }
++    let spec = parse_spec(repair, cfg)?;
++    let base_commit = resolve_base(wt, &job.base)?;
++    check_supersedes(store, &base_commit, &spec.supersedes)?;
++
++    git(wt, &["diff", "--check"])?;
++    let mut paths: BTreeSet<String> = lines(&git(wt, &["diff", "--name-only", source_head])?).into_iter().collect();
++    paths.extend(lines(&git(wt, &["ls-files", "--others", "--exclude-standard"])?));
++    if paths.is_empty() {
++        bail!("repair requested but no changed files were produced");
++    }
++    let forbidden: Vec<&String> = paths
++        .iter()
++        .filter(|p| {
++            p.starts_with(&cfg.protected_prefix)
++                && !cfg.metadata_files.contains(p)
++                && {
++                    let name = Path::new(p.as_str()).file_name().and_then(|n| n.to_str()).unwrap_or("");
++                    cfg.gate_name_markers.iter().any(|m| name.contains(m.as_str()))
++                }
++        })
++        .collect();
++    if !forbidden.is_empty() {
++        bail!("repair changes gate enforcement rather than its declared inputs: {forbidden:?}");
++    }
++    let paths: Vec<String> = paths.into_iter().collect();
++    let summary: String = spec.summary.chars().take(180).collect();
++    let subject = format!("fix(train-repair): {summary}");
++
++    if !git(wt, &["status", "--porcelain"])?.trim().is_empty() {
++        let mut add: Vec<&str> = vec!["add", "--"];
++        add.extend(paths.iter().map(String::as_str));
++        git(wt, &add)?;
++        git(wt, &["diff", "--check", source_head])?;
++        let mut commit: Vec<&str> = IDENT.to_vec();
++        commit.extend(["commit", "-m", subject.as_str()]);
++        git(wt, &commit)?;
++    }
++
++    let proof = verify(cfg, runner, wt, &spec, &paths, logs)?;
++
++    // One commit holding only the repair delta: parent is the failed head, tree is the worktree's.
++    let id = format!("repair-{}", stamp());
++    let tree = git(wt, &["rev-parse", "HEAD^{tree}"])?.trim().to_string();
++    let message = format!("{subject}\n\nRepair-Id: {id}");
++    let mut ct: Vec<&str> = IDENT.to_vec();
++    ct.extend(["commit-tree", tree.as_str(), "-p", source_head, "-m", message.as_str()]);
++    let commit = git(wt, &ct)?.trim().to_string();
++    let branch = format!("fix/{id}");
++    git(wt, &["branch", branch.as_str(), commit.as_str()])?;
++
++    let record = RepairRecord {
++        id,
++        base: base_commit,
++        base_name: job.base.clone(),
++        train: job.train.clone(),
++        source_head: source_head.to_string(),
++        commit,
++        branch,
++        worktree: wt.display().to_string(),
++        summary: spec.summary,
++        paths,
++        checks: json!(proof),
++        status: REPAIR_PENDING.into(),
++        supersedes: spec.supersedes,
++        superseded_by: None,
++        promoted_train: None,
++        created: now,
++        updated: now,
++    };
++    store.insert_repair(&record)?;
++    Ok(record)
++}
++
++/// Applies each pending repair, in order, onto the train worktree (`cherry-pick`). A repair that
++/// conflicts is aborted: the tree is left clean, the repair stays pending, and the error says so.
++/// Returns the ids applied.
++pub fn apply(wt: &Path, train: &str, pending: &[RepairRecord]) -> Result<Vec<String>> {
++    for row in pending {
++        let r = git_rc(
++            wt,
++            &["cherry-pick", "--keep-redundant-commits", "-x", row.commit.as_str()],
++        )?;
++        if r.rc != 0 {
++            let _ = git_rc(wt, &["cherry-pick", "--abort"]);
++            ensure_clean(wt)?;
++            let why = if r.stderr.trim().is_empty() { r.stdout.trim() } else { r.stderr.trim() };
++            bail!(
++                "Sol repair {} could not apply to {train}: {}; repair checkout and commit preserved",
++                row.id,
++                tail(why, 1500)
++            );
++        }
++    }
++    Ok(pending.iter().map(|r| r.id.clone()).collect())
++}
++
++/// Marks the applied repairs promoted by `train`. Only pending rows on `base_commit` change.
++pub fn mark_promoted(store: &mut Store, base_commit: &str, train: &str, applied: &[String], now: DateTime<Utc>) -> Result<usize> {
++    if applied.is_empty() {
++        return Ok(0);
++    }
++    Ok(store.mark_repairs_promoted(base_commit, train, applied, now)?)
++}
++
++/// A new repair worktree at `rev`, under `trees_dir`. Existing trees are never touched.
++pub fn checkout(cfg: &RepairCfg, repo: &Path, rev: &str) -> Result<PathBuf> {
++    if !cfg.enabled {
++        bail!("train repairs are off: set [repair] enabled = true in repo.toml first");
++    }
++    if cfg.trees_dir.trim().is_empty() {
++        bail!("[repair] trees_dir is not set");
++    }
++    let trees = PathBuf::from(&cfg.trees_dir);
++    fs::create_dir_all(&trees).with_context(|| format!("creating {}", trees.display()))?;
++    let name = rev.rsplit('/').next().unwrap_or(rev);
++    let path = trees.join(format!("{name}-{}", stamp()));
++    git(repo, &["worktree", "add", "--detach", path.display().to_string().as_str(), rev])?;
++    Ok(path)
++}
++
++fn tail(text: &str, max: usize) -> String {
++    let rev: String = text.chars().rev().take(max).collect();
++    rev.chars().rev().collect()
++}
+diff -ruN -x target -x .git base/crates/kads-train/src/train.rs work/crates/kads-train/src/train.rs
+--- base/crates/kads-train/src/train.rs	2026-11-17 01:49:02.079668355 +0000
++++ work/crates/kads-train/src/train.rs	2026-11-17 02:04:42.741195037 +0000
+@@ -27,7 +27,8 @@
+ use kads_core::records::{AcceptedRow, EventRecord, Unit};
+ use kads_job::checks::{git, sh};
+ use kads_job::glob::any_match;
+-use kads_store::{EventFilter, Store};
++use crate::repair;
++use kads_store::{EventFilter, RepairRecord, Store};
+ use regex::Regex;
+ use serde_json::json;
+ use std::collections::{BTreeMap, BTreeSet};
+@@ -184,20 +185,27 @@
+         });
+     }
+ 
+-    // 2. Candidates, oldest first (first_file units lead).
++    // 2. Candidates, oldest first (first_file units lead). Verified repairs (D-58) pinned to this
++    // base are read here too: they make a train due on their own.
+     let sel = select(store, repo, &wt, &base)?;
+     w.notes.extend(sel.notes);
++    let base_commit = repair::resolve_base(&wt, &base).unwrap_or_default();
++    let pending: Vec<RepairRecord> = if base_commit.is_empty() {
++        Vec::new()
++    } else {
++        repair::pending_for(store, &base_commit)?
++    };
+ 
+     // 3. Due.
+     let total = sel.candidates.len();
+-    if total == 0 {
++    if total == 0 && pending.is_empty() {
+         return Ok(TrainVerdict::NotDue { reason: "nothing to merge".into() });
+     }
+     let oldest = sel.candidates.iter().map(|c| c.at).min().unwrap_or(o.now);
+     let age_h = hours(o.now - oldest);
+     let min = repo.train.min_candidates as usize;
+     let max_wait = repo.train.max_wait_h;
+-    if !o.force && total < min && age_h < max_wait {
++    if !o.force && pending.is_empty() && total < min && age_h < max_wait {
+         return Ok(TrainVerdict::NotDue {
+             reason: format!(
+                 "{total} candidates (< min {min}), oldest {age_h:.1}h (< max_wait_h {max_wait:.1})"
+@@ -260,7 +268,7 @@
+             clears: "-".into(),
+         });
+     }
+-    if plan.is_empty() {
++    if plan.is_empty() && pending.is_empty() {
+         return Ok(TrainVerdict::Postponed {
+             reason: format!(
+                 "no candidate applies cleanly to {base} ({} conflict(s) marked port-pending)",
+@@ -336,6 +344,14 @@
+         });
+     }
+ 
++    // 8a. Verified repairs (D-58), applied after the candidate merges as the Python train did. A
++    // conflicting repair errors here: the attempt aborts, the tree goes back to the base, and the
++    // repair stays pending.
++    let applied_repairs = repair::apply(&wt, &name, &pending)?;
++    if !applied_repairs.is_empty() {
++        w.notes.push(format!("applied verified repairs: {}", applied_repairs.join(", ")));
++    }
++
+     // 8b. Terra merged gate (D-57): the merged set must hold every required fix, and the gate must
+     // still be clear. Checked again before promotion.
+     if let Some(reason) = merged_sweep_refusal(&gate, &w.merged) {
+@@ -490,6 +506,8 @@
+     record_train(store, w, o.now, "promoted", "", &sha)?;
+     store.kv_set(FIX_BASE_KEY, &name, o.now)?;
+     store.kv_set("fix_base.source", "kads", o.now)?;
++    // After the fix base write (the commit point): a crash before this leaves the repairs pending.
++    repair::mark_promoted(store, &base_commit, &name, &applied_repairs, o.now)?;
+     if let Some(cfg) = o.sweep.filter(|c| c.enabled) {
+         activate_sweep_gate(store, cfg, &name, o.now)?;
+     }
+@@ -1010,15 +1028,18 @@
+         Ok(base) if !base.is_empty() => match select(store, repo, &worktree(repo), &base) {
+             Ok(sel) => {
+                 let total = sel.candidates.len();
++                let pending = pending_repairs(store, repo, &base);
+                 out.push(format!("candidates: {total} (fix base {base})"));
+-                if total == 0 {
++                if total == 0 && pending.is_empty() {
+                     out.push("due: no, nothing to merge (clears: an accepted unit lands)".into());
++                } else if total == 0 {
++                    out.push(format!("due: yes, {} verified repair(s) pending on {base}", pending.len()));
+                 } else {
+                     let oldest = sel.candidates.iter().map(|c| c.at).min().unwrap_or(now);
+                     let age_h = hours(now - oldest);
+                     let min = repo.train.min_candidates as usize;
+                     let max_wait = repo.train.max_wait_h;
+-                    if total < min && age_h < max_wait {
++                    if pending.is_empty() && total < min && age_h < max_wait {
+                         out.push(format!(
+                             "due: no, {total} candidates (< min {min}), oldest {age_h:.1}h (< max_wait_h {max_wait:.1}); clears: another candidate lands or the oldest waits max_wait_h"
+                         ));
+@@ -1032,12 +1053,27 @@
+         Ok(_) => out.push("fix base: none configured".into()),
+         Err(e) => out.push(format!("fix base: unreadable ({e})")),
+     }
++    if let Ok(base) = fix_base(store, repo) {
++        let pending = pending_repairs(store, repo, &base);
++        if !pending.is_empty() {
++            let named: Vec<String> = pending.iter().map(|r| format!("{} ({})", r.id, r.summary)).collect();
++            out.push(format!("repairs: {} verified repair(s) pending on {base}: {}", pending.len(), named.join("; ")));
++        }
++    }
+     out.extend(doctor::describe(store, repo));
+     out.push(ci_status(policy, ci_active));
+     out.extend(sweep_why_lines(store, repo, &policy.sweep_gate));
+     out.join("\n")
+ }
+ 
++/// Pending repairs (D-58) for a fix base name, or none when the base does not resolve.
++fn pending_repairs(store: &Store, repo: &RepoFile, base: &str) -> Vec<RepairRecord> {
++    match repair::resolve_base(&worktree(repo), base) {
++        Ok(commit) => repair::pending_for(store, &commit).unwrap_or_default(),
++        Err(_) => Vec::new(),
++    }
++}
++
+ /// The Terra gate's lines for `kads why --train`. Empty when the gate is off.
+ fn sweep_why_lines(store: &Store, repo: &RepoFile, cfg: &SweepGateCfg) -> Vec<String> {
+     if !cfg.enabled {
+@@ -1083,13 +1119,13 @@
+ // ----- git and file helpers --------------------------------------------------------------
+ 
+ /// Result of a git command where the exit code matters.
+-struct GitOut {
+-    rc: i32,
+-    stdout: String,
+-    stderr: String,
++pub(crate) struct GitOut {
++    pub(crate) rc: i32,
++    pub(crate) stdout: String,
++    pub(crate) stderr: String,
+ }
+ 
+-fn git_rc(dir: &Path, args: &[&str]) -> Result<GitOut> {
++pub(crate) fn git_rc(dir: &Path, args: &[&str]) -> Result<GitOut> {
+     let out = Command::new("git")
+         .args(args)
+         .current_dir(dir)
+@@ -1108,7 +1144,7 @@
+     Ok(git(wt, &["rev-parse", rev])?.trim().to_string())
+ }
+ 
+-fn ensure_clean(wt: &Path) -> Result<()> {
++pub(crate) fn ensure_clean(wt: &Path) -> Result<()> {
+     if !git(wt, &["status", "--porcelain"])?.trim().is_empty() {
+         bail!("worktree is not clean after aborting a merge");
+     }
+diff -ruN -x target -x .git base/crates/kads-train/tests/repair.rs work/crates/kads-train/tests/repair.rs
+--- base/crates/kads-train/tests/repair.rs	1970-01-01 01:00:00.000000000 +0100
++++ work/crates/kads-train/tests/repair.rs	2026-11-17 02:03:43.948334789 +0000
+@@ -0,0 +1,381 @@
++//! Verified train repairs (D-58), ported from `qwen/test_train_sol_repairs.py`. Test names are the
++//! Python names in snake_case. Git runs on a throwaway repository (the `git` binary). Verification
++//! commands go through a table-driven [`Fake`] runner, as the Python tests mock `verify_repair`
++//! and `subprocess`, except where a test needs the real `ctest`.
++
++use chrono::{TimeZone, Utc};
++use kads_core::config::repo::RepairCfg;
++use kads_store::{RepairRecord, Store, REPAIR_PENDING, REPAIR_PROMOTED, REPAIR_SUPERSEDED};
++use kads_train::repair::{self, Attempt, Check, Job, Runner, Spec};
++use serde_json::{json, Value};
++use std::cell::RefCell;
++use std::collections::VecDeque;
++use std::fs;
++use std::path::{Path, PathBuf};
++use std::process::Command;
++use tempfile::TempDir;
++
++/// The config the Python constants give (train_sol.py), with a trees dir under the fixture.
++fn py_cfg(trees: &Path) -> RepairCfg {
++    RepairCfg {
++        enabled: true,
++        build_jobs: 12,
++        gate_checks: vec!["tests/no-upstream-regression-gate.sh".into(), "tests/evidence-gate.sh".into()],
++        allowed_gates: vec![
++            "tests/no-upstream-regression-gate.sh".into(),
++            "tests/evidence-gate.sh".into(),
++            "tests/fork-sources-gate.sh".into(),
++            "tests/no-tautology-gate.sh".into(),
++            "tests/unregistered-tests-gate.sh".into(),
++        ],
++        metadata_files: vec![
++            "tests/upstream-modifications.txt".into(),
++            "tests/fork-sources.txt".into(),
++            "tests/evidence-gate-exempt.txt".into(),
++            "tests/all-sources.txt".into(),
++        ],
++        trees_dir: trees.display().to_string(),
++        ..RepairCfg::default()
++    }
++}
++
++/// Records every argv it is asked to run. Return codes come from `rcs` in order, then `default`.
++struct Fake {
++    rcs: RefCell<VecDeque<i32>>,
++    default: i32,
++    calls: RefCell<Vec<Vec<String>>>,
++}
++
++impl Fake {
++    fn ok() -> Fake {
++        Fake { rcs: RefCell::new(VecDeque::new()), default: 0, calls: RefCell::new(Vec::new()) }
++    }
++    fn failing() -> Fake {
++        Fake { rcs: RefCell::new(VecDeque::new()), default: 1, calls: RefCell::new(Vec::new()) }
++    }
++    fn with_rcs(rcs: &[i32]) -> Fake {
++        Fake { rcs: RefCell::new(rcs.iter().copied().collect()), default: 0, calls: RefCell::new(Vec::new()) }
++    }
++    fn calls(&self) -> Vec<Vec<String>> {
++        self.calls.borrow().clone()
++    }
++}
++
++impl Runner for Fake {
++    fn run(&self, argv: &[String], _cwd: &Path, _log: &Path) -> i32 {
++        self.calls.borrow_mut().push(argv.to_vec());
++        self.rcs.borrow_mut().pop_front().unwrap_or(self.default)
++    }
++}
++
++fn git(dir: &Path, args: &[&str]) -> String {
++    let out = Command::new("git").args(args).current_dir(dir).output().expect("spawn git");
++    assert!(out.status.success(), "git {args:?} failed: {}", String::from_utf8_lossy(&out.stderr));
++    String::from_utf8_lossy(&out.stdout).trim().to_string()
++}
++
++fn now() -> chrono::DateTime<Utc> {
++    Utc.timestamp_opt(1_800_000_000, 0).unwrap()
++}
++
++fn write(path: &Path, text: &str) {
++    if let Some(parent) = path.parent() {
++        fs::create_dir_all(parent).unwrap();
++    }
++    fs::write(path, text).unwrap();
++}
++
++struct Env {
++    _dir: TempDir,
++    repo: PathBuf,
++    logs: PathBuf,
++    store: Store,
++    cfg: RepairCfg,
++    base: String,
++    source: String,
++    job: Job,
++}
++
++/// setUp: `base` holds tests/upstream-modifications.txt; `failed` adds one feature on top. The
++/// repository is the repair worktree, as in the Python tests.
++fn setup() -> Env {
++    let dir = tempfile::tempdir().unwrap();
++    let repo = dir.path().join("tree");
++    fs::create_dir_all(&repo).unwrap();
++    git(&repo, &["init", "-q", "-b", "base"]);
++    git(&repo, &["config", "user.name", "Test"]);
++    git(&repo, &["config", "user.email", "test@example.invalid"]);
++    write(&repo.join("tests/upstream-modifications.txt"), "baseline\n");
++    git(&repo, &["add", "tests/upstream-modifications.txt"]);
++    git(&repo, &["commit", "-qm", "base"]);
++    let base = git(&repo, &["rev-parse", "HEAD"]);
++    git(&repo, &["checkout", "-qb", "failed"]);
++    write(&repo.join("failed-candidate-only.txt"), "feature from the failed train\n");
++    git(&repo, &["add", "failed-candidate-only.txt"]);
++    git(&repo, &["commit", "-qm", "failed feature"]);
++    let source = git(&repo, &["rev-parse", "HEAD"]);
++    let logs = dir.path().join("runs");
++    let cfg = py_cfg(&dir.path().join("repairs"));
++    Env {
++        store: Store::open_in_memory().unwrap(),
++        _dir: dir,
++        repo,
++        logs,
++        cfg,
++        base,
++        source,
++        job: Job { base: "base".into(), train: "failed".into() },
++    }
++}
++
++fn repair_json() -> Value {
++    json!({"summary": "declare vendor source", "checks": []})
++}
++
++/// Appends the Python test's declaration (`vendor.c`) and queues it with verification passing.
++fn queue_ok(e: &mut Env) -> RepairRecord {
++    let p = e.repo.join("tests/upstream-modifications.txt");
++    let text = fs::read_to_string(&p).unwrap();
++    write(&p, &format!("{text}vendor.c\tprovenance\n"));
++    queue_with(e, &repair_json(), &Fake::ok()).unwrap()
++}
++
++fn queue_with(e: &mut Env, spec: &Value, runner: &Fake) -> anyhow::Result<RepairRecord> {
++    let at = Attempt { job: &e.job, wt: &e.repo, source_head: &e.source, logs: &e.logs };
++    repair::queue(&mut e.store, &e.cfg, runner, at, spec, now())
++}
++
++fn status_clean(repo: &Path) -> String {
++    git(repo, &["status", "--porcelain"])
++}
++
++#[test]
++fn verified_repair_is_preserved_and_queued() {
++    let mut e = setup();
++    let row = queue_ok(&mut e);
++    assert_eq!(row.base, e.base);
++    assert_eq!(row.source_head, e.source);
++    assert_eq!(git(&e.repo, &["rev-parse", &format!("{}^", row.commit)]), e.source);
++    assert_eq!(
++        git(&e.repo, &["diff-tree", "--no-commit-id", "--name-only", "-r", &row.commit]),
++        "tests/upstream-modifications.txt"
++    );
++    let stored = e.store.repair(&row.id).unwrap().unwrap();
++    assert_eq!(stored.status, REPAIR_PENDING);
++    assert_eq!(status_clean(&e.repo), "");
++}
++
++#[test]
++fn next_train_gets_only_repair_not_failed_candidate() {
++    let mut e = setup();
++    let row = queue_ok(&mut e);
++    git(&e.repo, &["checkout", "-qb", "next", "base"]);
++    write(&e.repo.join("new-selection.txt"), "new selected feature\n");
++    git(&e.repo, &["add", "new-selection.txt"]);
++    git(&e.repo, &["commit", "-qm", "new selection"]);
++    let pending = repair::pending_for(&e.store, &e.base).unwrap();
++    assert_eq!(pending.iter().map(|r| r.id.clone()).collect::<Vec<_>>(), vec![row.id.clone()]);
++    let applied = repair::apply(&e.repo, "next", &pending).unwrap();
++    assert_eq!(applied, vec![row.id]);
++    assert!(fs::read_to_string(e.repo.join("tests/upstream-modifications.txt")).unwrap().contains("vendor.c"));
++    assert!(!e.repo.join("failed-candidate-only.txt").exists());
++    assert!(e.repo.join("new-selection.txt").exists());
++}
++
++#[test]
++fn failed_verification_does_not_queue_and_keeps_work() {
++    let mut e = setup();
++    let p = e.repo.join("tests/upstream-modifications.txt");
++    write(&p, "repair\n");
++    let err = queue_with(&mut e, &repair_json(), &Fake::failing()).unwrap_err();
++    assert!(format!("{err:#}").contains("verification failed"), "{err:#}");
++    assert!(e.store.repairs(None).unwrap().is_empty());
++    assert_eq!(fs::read_to_string(&p).unwrap(), "repair\n");
++    assert_ne!(git(&e.repo, &["rev-parse", "HEAD"]), e.source);
++}
++
++#[test]
++fn source_change_requires_targeted_ctest() {
++    let e = setup();
++    let runner = Fake::ok();
++    let spec = Spec { summary: "fix".into(), checks: vec![], supersedes: vec![] };
++    let logs = e.logs.clone();
++    let err = repair::verify(&e.cfg, &runner, &e.repo, &spec, &["src/core/Fix.cpp".into()], &logs).unwrap_err();
++    assert!(format!("{err:#}").contains("targeted ctest"), "{err:#}");
++    assert!(runner.calls().is_empty(), "nothing runs before the refusal");
++}
++
++#[test]
++fn zero_test_matches_are_an_error() {
++    let e = setup();
++    let (argv, cwd) = repair::ctest_command(&e.cfg, &e.repo, "^RealTest$");
++    assert!(argv.iter().any(|a| a == "--no-tests=error"));
++    assert_eq!(cwd, e.repo.join("build/tests"));
++    assert!(argv.iter().any(|a| a == "-j1"));
++}
++
++#[test]
++fn command_is_structured_and_cannot_be_shell_text() {
++    let e = setup();
++    let shell = json!({"kind": "shell", "command": "touch /tmp/unchecked"});
++    let empty = json!({"kind": "ctest", "regex": ""});
++    let unknown_gate = json!({"kind": "gate", "script": "/tmp/unchecked.sh"});
++    assert!(repair::parse_check(&shell, &e.cfg).is_err());
++    assert!(repair::parse_check(&empty, &e.cfg).is_err());
++    assert!(repair::parse_check(&unknown_gate, &e.cfg).is_err());
++    // A registered gate and a targeted ctest are accepted.
++    assert_eq!(
++        repair::parse_check(&json!({"kind": "gate", "script": "tests/evidence-gate.sh"}), &e.cfg).unwrap(),
++        Check::Gate { script: "tests/evidence-gate.sh".into() }
++    );
++    assert!(repair::parse_check(&json!({"kind": "ctest", "regex": "^X$", "targets": ["X"]}), &e.cfg).is_ok());
++}
++
++#[test]
++fn existing_declarations_supported_but_gate_rules_not_rewritten() {
++    let mut e = setup();
++    write(&e.repo.join("tests/example-gate.sh"), "exit 0\n");
++    let err = queue_with(&mut e, &repair_json(), &Fake::ok()).unwrap_err();
++    assert!(format!("{err:#}").contains("gate enforcement"), "{err:#}");
++    assert!(e.store.repairs(None).unwrap().is_empty());
++}
++
++#[test]
++fn conflicting_repair_aborts_cleanly_and_is_retained() {
++    let mut e = setup();
++    let row = queue_ok(&mut e);
++    git(&e.repo, &["checkout", "-qb", "next", "base"]);
++    write(&e.repo.join("tests/upstream-modifications.txt"), "conflicting contents\n");
++    git(&e.repo, &["add", "tests/upstream-modifications.txt"]);
++    git(&e.repo, &["commit", "-qm", "conflict"]);
++    let pending = repair::pending_for(&e.store, &e.base).unwrap();
++    let err = repair::apply(&e.repo, "next", &pending).unwrap_err();
++    assert!(format!("{err:#}").contains("preserved"), "{err:#}");
++    assert_eq!(status_clean(&e.repo), "");
++    assert_eq!(e.store.repair(&row.id).unwrap().unwrap().status, REPAIR_PENDING);
++}
++
++#[test]
++fn promoted_repair_is_not_applied_again() {
++    let mut e = setup();
++    let row = queue_ok(&mut e);
++    let changed = repair::mark_promoted(&mut e.store, &e.base, "next", std::slice::from_ref(&row.id), now()).unwrap();
++    assert_eq!(changed, 1);
++    assert_eq!(e.store.repair(&row.id).unwrap().unwrap().status, REPAIR_PROMOTED);
++    // Nothing pending on the base, so nothing is applied: the tree is untouched.
++    git(&e.repo, &["checkout", "-qb", "next", "base"]);
++    let pending = repair::pending_for(&e.store, &e.base).unwrap();
++    assert!(pending.is_empty());
++    assert!(repair::apply(&e.repo, "next", &pending).unwrap().is_empty());
++    assert!(!fs::read_to_string(e.repo.join("tests/upstream-modifications.txt")).unwrap().contains("vendor.c"));
++}
++
++#[test]
++fn wrong_base_does_not_apply_old_repair() {
++    let mut e = setup();
++    queue_ok(&mut e);
++    git(&e.repo, &["checkout", "-qb", "next", "base"]);
++    let pending = repair::pending_for(&e.store, "other-base-commit").unwrap();
++    assert!(pending.is_empty());
++    assert!(repair::apply(&e.repo, "next", &pending).unwrap().is_empty());
++    assert!(!fs::read_to_string(e.repo.join("tests/upstream-modifications.txt")).unwrap().contains("vendor.c"));
++}
++
++#[test]
++fn repair_after_failed_check_includes_all_corrections() {
++    let mut e = setup();
++    write(&e.repo.join("tests/upstream-modifications.txt"), "first repair\n");
++    assert!(queue_with(&mut e, &repair_json(), &Fake::failing()).is_err());
++    write(&e.repo.join("tests/evidence-gate-exempt.txt"), "vendor-data.h\tcoefficients\n");
++    let row = queue_with(&mut e, &repair_json(), &Fake::ok()).unwrap();
++    assert_eq!(git(&e.repo, &["rev-parse", &format!("{}^", row.commit)]), e.source);
++    let mut paths = row.paths.clone();
++    paths.sort();
++    assert_eq!(paths, vec!["tests/evidence-gate-exempt.txt".to_string(), "tests/upstream-modifications.txt".to_string()]);
++}
++
++#[test]
++fn checkout_preserves_existing_repair_tree() {
++    let e = setup();
++    let marker = e.repo.join("unfinished.txt");
++    write(&marker, "keep me");
++    let new = repair::checkout(&e.cfg, &e.repo, "failed").unwrap();
++    assert_ne!(new, e.repo);
++    assert_eq!(fs::read_to_string(&marker).unwrap(), "keep me");
++    assert!(new.join(".git").exists());
++}
++
++#[test]
++fn source_verification_rebuilds_before_running_ctest() {
++    let e = setup();
++    let runner = Fake::ok();
++    let spec = Spec {
++        summary: "fix".into(),
++        checks: vec![Check::Ctest { regex: "^Regression$".into(), targets: vec!["zene".into(), "Regression".into()] }],
++        supersedes: vec![],
++    };
++    let proof = repair::verify(&e.cfg, &runner, &e.repo, &spec, &["src/Fix.cpp".into()], &e.logs).unwrap();
++    let calls = runner.calls();
++    let heads: Vec<&str> = calls.iter().map(|c| c[0].as_str()).collect();
++    assert_eq!(heads, vec!["bash", "bash", "cmake", "ctest"]);
++    assert!(calls[2].iter().any(|a| a == "Regression"));
++    assert!(calls[2].iter().any(|a| a == "-j12"));
++    assert_eq!(proof.len(), 4);
++}
++
++#[test]
++fn failed_build_does_not_run_stale_test_binary() {
++    let e = setup();
++    let runner = Fake::with_rcs(&[0, 0, 1]);
++    let spec = Spec {
++        summary: "fix".into(),
++        checks: vec![Check::Ctest { regex: "^Regression$".into(), targets: vec!["Regression".into()] }],
++        supersedes: vec![],
++    };
++    let err = repair::verify(&e.cfg, &runner, &e.repo, &spec, &["src/Fix.cpp".into()], &e.logs).unwrap_err();
++    assert!(format!("{err:#}").contains("verification failed"), "{err:#}");
++    let calls = runner.calls();
++    assert_eq!(calls.len(), 3);
++    assert_eq!(calls[2][0], "cmake");
++}
++
++#[test]
++fn actual_zero_test_ctest_is_rejected() {
++    let e = setup();
++    write(&e.repo.join("build/tests/CTestTestfile.cmake"), "");
++    let (argv, cwd) = repair::ctest_command(&e.cfg, &e.repo, "^Missing$");
++    let status = Command::new(&argv[0]).args(&argv[1..]).current_dir(&cwd).status().expect("spawn ctest");
++    assert!(!status.success());
++}
++
++#[test]
++fn conflicting_pending_repair_can_be_replaced_without_deleting_history() {
++    let mut e = setup();
++    let first = queue_ok(&mut e);
++    let p = e.repo.join("tests/upstream-modifications.txt");
++    let text = fs::read_to_string(&p).unwrap();
++    write(&p, &format!("{text}second.c\tcorrected provenance\n"));
++    let spec = json!({"summary": "declare vendor source", "checks": [], "supersedes": [first.id]});
++    let second = queue_with(&mut e, &spec, &Fake::ok()).unwrap();
++    let old = e.store.repair(&first.id).unwrap().unwrap();
++    assert_eq!(old.status, REPAIR_SUPERSEDED);
++    assert_eq!(old.superseded_by.as_deref(), Some(second.id.as_str()));
++    assert_eq!(e.store.repair(&second.id).unwrap().unwrap().status, REPAIR_PENDING);
++    assert_eq!(git(&e.repo, &["rev-parse", &first.branch]), first.commit);
++}
++
++#[test]
++fn invalid_supersession_never_replaces_existing_repair() {
++    let mut e = setup();
++    queue_ok(&mut e);
++    let before = e.store.repairs(None).unwrap();
++    let head = git(&e.repo, &["rev-parse", "HEAD"]);
++    let p = e.repo.join("tests/upstream-modifications.txt");
++    let text = fs::read_to_string(&p).unwrap();
++    write(&p, &format!("{text}extra.c\tnot queued\n"));
++    let spec = json!({"summary": "declare vendor source", "checks": [], "supersedes": ["unknown"]});
++    let err = queue_with(&mut e, &spec, &Fake::ok()).unwrap_err();
++    assert!(format!("{err:#}").contains("not pending"), "{err:#}");
++    assert_eq!(e.store.repairs(None).unwrap(), before);
++    assert_eq!(git(&e.repo, &["rev-parse", "HEAD"]), head, "refused before any commit");
++}
+diff -ruN -x target -x .git base/crates/kads-train/tests/repairs_due.rs work/crates/kads-train/tests/repairs_due.rs
+--- base/crates/kads-train/tests/repairs_due.rs	1970-01-01 01:00:00.000000000 +0100
++++ work/crates/kads-train/tests/repairs_due.rs	2026-11-17 02:03:37.733952620 +0000
+@@ -0,0 +1,261 @@
++//! A verified repair pinned to the current fix base makes the train due on its own (D-58), ported
++//! from `qwen/test_merge_train_repairs_due.py`. Test names are the Python names in snake_case. Each
++//! test runs the real train on a throwaway repository; verification commands go through a fake.
++
++use chrono::{DateTime, Duration, TimeZone, Utc};
++use kads_core::config::policy::SweepGateCfg;
++use kads_core::config::repo::{RepairCfg, RepoFile, RepoSection};
++use kads_core::model::{UnitKind, Verdict};
++use kads_core::records::{AcceptedRow, Unit};
++use kads_store::{RepairRecord, Store, REPAIR_PENDING, REPAIR_PROMOTED, REPAIR_SUPERSEDED};
++use kads_train::repair::{self, Attempt, Job, Runner};
++use kads_train::{run_train, TrainCtx, TrainVerdict};
++use serde_json::json;
++use std::fs;
++use std::path::{Path, PathBuf};
++use std::process::Command;
++use tempfile::TempDir;
++
++const EPOCH: i64 = 1_800_000_000;
++/// A fix base name in the production shape. A base named `fix` would clash with the `fix/<id>` repair branches.
++const BASE: &str = "050/m0-train-25";
++
++fn now() -> DateTime<Utc> {
++    Utc.timestamp_opt(EPOCH, 0).unwrap()
++}
++
++fn git(dir: &Path, args: &[&str]) -> String {
++    let out = Command::new("git").args(args).current_dir(dir).output().expect("spawn git");
++    assert!(out.status.success(), "git {args:?} failed: {}", String::from_utf8_lossy(&out.stderr));
++    String::from_utf8_lossy(&out.stdout).trim().to_string()
++}
++
++fn write(path: &Path, text: &str) {
++    if let Some(parent) = path.parent() {
++        fs::create_dir_all(parent).unwrap();
++    }
++    fs::write(path, text).unwrap();
++}
++
++fn commit(dir: &Path, msg: &str) -> String {
++    git(dir, &["add", "-A"]);
++    git(dir, &["commit", "-q", "-m", msg]);
++    git(dir, &["rev-parse", "HEAD"])
++}
++
++/// Accepts with `fix` as the base: `main` has base.txt; `fix` is created from it and checked out.
++struct Fixture {
++    _dir: TempDir,
++    repo: PathBuf,
++    runs: PathBuf,
++    base: String,
++}
++
++/// `base_name` is the fix base branch; a name ending `train-<N>` lets the Terra gate apply.
++fn fixture(base_name: &str) -> Fixture {
++    let dir = tempfile::tempdir().unwrap();
++    let repo = dir.path().join("repo");
++    fs::create_dir_all(&repo).unwrap();
++    git(&repo, &["init", "-q", "-b", "main"]);
++    git(&repo, &["config", "user.name", "train-test"]);
++    git(&repo, &["config", "user.email", "train-test@example.invalid"]);
++    write(&repo.join("base.txt"), "base\n");
++    write(&repo.join("tests/upstream-modifications.txt"), "baseline\n");
++    commit(&repo, "init");
++    git(&repo, &["branch", base_name, "main"]);
++    git(&repo, &["checkout", "-q", base_name]);
++    let base = git(&repo, &["rev-parse", base_name]);
++    let runs = dir.path().join("runs");
++    Fixture { _dir: dir, repo, runs, base }
++}
++
++fn repo_cfg(f: &Fixture, base_name: &str) -> RepoFile {
++    let mut r = RepoFile {
++        repo: RepoSection {
++            name: "train-test".into(),
++            path: f.repo.display().to_string(),
++            base_branch: "main".into(),
++            fix_base: base_name.into(),
++            worktree_root: String::new(),
++            upstream_base: None,
++        },
++        ..RepoFile::default()
++    };
++    r.paths.runs_dir = f.runs.display().to_string();
++    r.commands.build = "true".into();
++    r.train.min_candidates = 2;
++    r.train.bar_command = "echo '100% tests passed, 0 tests failed out of 2'".into();
++    r
++}
++
++/// Records nothing and passes: the repair checks are not what these tests are about.
++struct Pass;
++
++impl Runner for Pass {
++    fn run(&self, _argv: &[String], _cwd: &Path, _log: &Path) -> i32 {
++        0
++    }
++}
++
++fn repair_cfg(f: &Fixture) -> RepairCfg {
++    RepairCfg {
++        enabled: true,
++        metadata_files: vec!["tests/upstream-modifications.txt".into()],
++        trees_dir: f.repo.parent().unwrap().join("repair-trees").display().to_string(),
++        ..RepairCfg::default()
++    }
++}
++
++/// Queues a verified repair on `base` through its own worktree, as Sol does, and returns it.
++fn queue_repair(f: &Fixture, store: &mut Store, base_name: &str) -> RepairRecord {
++    let cfg = repair_cfg(f);
++    let tree = repair::checkout(&cfg, &f.repo, base_name).unwrap();
++    let source = git(&tree, &["rev-parse", "HEAD"]);
++    write(&tree.join("tests/upstream-modifications.txt"), "baseline\nvendor.c\tprovenance\n");
++    let job = Job { base: base_name.into(), train: "failed".into() };
++    let spec = json!({"summary": "declare vendor source", "checks": []});
++    let at = Attempt { job: &job, wt: &tree, source_head: &source, logs: &f.runs };
++    repair::queue(store, &cfg, &Pass, at, &spec, now()).unwrap()
++}
++
++fn accept(store: &Store, unit: &str, branch: &str, head: &str) {
++    store
++        .add_accepted(&AcceptedRow {
++            unit: unit.into(),
++            branch: branch.into(),
++            head: head.into(),
++            verdict: Verdict::Accept,
++            title: format!("fix {unit}"),
++            reviewer: "reviewer".into(),
++            kind: UnitKind::Bug,
++            ci: false,
++            at: now() - Duration::hours(1),
++            batch_of: None,
++        })
++        .unwrap();
++    store.upsert_unit(&Unit::new(unit, UnitKind::Bug, format!("fix {unit}"), now())).unwrap();
++}
++
++fn feature(repo: &Path, branch: &str, file: &str, text: &str, from: &str) -> String {
++    git(repo, &["checkout", "-q", "-b", branch, from]);
++    write(&repo.join(file), text);
++    let head = commit(repo, branch);
++    git(repo, &["checkout", "-q", "-"]);
++    head
++}
++
++fn run(repo: &RepoFile, store: &mut Store, sweep: Option<&SweepGateCfg>) -> TrainVerdict {
++    run_train(TrainCtx { repo, store, now: now(), force: false, dry_run: false, disk_free_gb: None, cfg: None, sweep })
++        .unwrap()
++}
++
++fn row(id: &str, base: &str, status: &str) -> RepairRecord {
++    RepairRecord {
++        id: id.into(),
++        base: base.into(),
++        base_name: BASE.into(),
++        train: "failed".into(),
++        source_head: "src".into(),
++        commit: format!("c-{id}"),
++        branch: format!("fix/{id}"),
++        worktree: "/tmp/none".into(),
++        summary: "s".into(),
++        paths: vec!["tests/upstream-modifications.txt".into()],
++        checks: json!([]),
++        status: status.into(),
++        supersedes: vec![],
++        superseded_by: None,
++        promoted_train: None,
++        created: now(),
++        updated: now(),
++    }
++}
++
++#[test]
++fn pending_current_base_repair_starts_without_candidates() {
++    let f = fixture(BASE);
++    let mut store = Store::open_in_memory().unwrap();
++    let repair = queue_repair(&f, &mut store, BASE);
++    let cfg = repo_cfg(&f, BASE);
++    let verdict = run(&cfg, &mut store, None);
++    assert!(matches!(verdict, TrainVerdict::Promoted { .. }), "{verdict:?}");
++    assert_eq!(store.repair(&repair.id).unwrap().unwrap().status, REPAIR_PROMOTED);
++    assert!(git(&f.repo, &["show", "HEAD:tests/upstream-modifications.txt"]).contains("vendor.c"));
++}
++
++#[test]
++fn pending_repair_does_not_wait_for_ordinary_batch_threshold() {
++    let f = fixture(BASE);
++    let mut store = Store::open_in_memory().unwrap();
++    let repair = queue_repair(&f, &mut store, BASE);
++    let head = feature(&f.repo, "fix/one", "one.txt", "one\n", &f.base);
++    accept(&store, "one", "fix/one", &head);
++    let cfg = repo_cfg(&f, BASE); // min_candidates = 2, one candidate waits
++    match run(&cfg, &mut store, None) {
++        TrainVerdict::Promoted { merged, .. } => assert_eq!(merged, vec!["one".to_string()]),
++        other => panic!("expected a promotion below the batch threshold, got {other:?}"),
++    }
++    assert_eq!(store.repair(&repair.id).unwrap().unwrap().status, REPAIR_PROMOTED);
++}
++
++#[test]
++fn stale_and_completed_repairs_do_not_trigger_empty_train() {
++    let rows = [
++        row("stale", "old-sha", REPAIR_PENDING),
++        row("done", "CURRENT", REPAIR_PROMOTED),
++        row("replaced", "CURRENT", REPAIR_SUPERSEDED),
++    ];
++    for r in rows {
++        let id = r.id.clone();
++        let f = fixture(BASE);
++        let mut store = Store::open_in_memory().unwrap();
++        let mut r = r;
++        if r.base == "CURRENT" {
++            r.base = f.base.clone();
++        }
++        store.insert_repair(&r).unwrap();
++        let cfg = repo_cfg(&f, BASE);
++        let verdict = run(&cfg, &mut store, None);
++        assert!(matches!(verdict, TrainVerdict::NotDue { .. }), "{id}: {verdict:?}");
++    }
++}
++
++#[test]
++fn empty_queue_does_not_trigger_train() {
++    let f = fixture(BASE);
++    let mut store = Store::open_in_memory().unwrap();
++    let cfg = repo_cfg(&f, BASE);
++    assert!(matches!(run(&cfg, &mut store, None), TrainVerdict::NotDue { .. }));
++}
++
++#[test]
++fn terra_gate_still_blocks_pending_repairs() {
++    // The base name must end in train-<N> for the gate to apply; 26 is its activation number.
++    let f = fixture("050/m0-train-26");
++    let mut store = Store::open_in_memory().unwrap();
++    let repair = queue_repair(&f, &mut store, "050/m0-train-26");
++    let sweep = SweepGateCfg {
++        enabled: true,
++        activate_after_train: 26,
++        summary: f.runs.join("missing/{kind}/SUMMARY.md").display().to_string(),
++        ..SweepGateCfg::default()
++    };
++    let cfg = repo_cfg(&f, "050/m0-train-26");
++    match run(&cfg, &mut store, Some(&sweep)) {
++        TrainVerdict::Postponed { reason, .. } => assert!(reason.contains("Terra priority"), "{reason}"),
++        other => panic!("the Terra gate must hold the train, got {other:?}"),
++    }
++    assert_eq!(store.repair(&repair.id).unwrap().unwrap().status, REPAIR_PENDING);
++}
++
++#[test]
++fn why_train_names_pending_repairs() {
++    let f = fixture(BASE);
++    let mut store = Store::open_in_memory().unwrap();
++    let repair = queue_repair(&f, &mut store, BASE);
++    let cfg = repo_cfg(&f, BASE);
++    let policy = kads_core::config::policy::PolicyFile::default();
++    let text = kads_train::why_train(&store, &cfg, &policy, &|_| false, now());
++    assert!(text.contains("due: yes, 1 verified repair(s) pending"), "{text}");
++    assert!(text.contains(&format!("repairs: 1 verified repair(s) pending on {BASE}: {} (declare vendor source)", repair.id)), "{text}");
++}
+diff -ruN -x target -x .git base/instances/zene/repo.toml work/instances/zene/repo.toml
+--- base/instances/zene/repo.toml	2026-11-17 01:47:28.377377573 +0000
++++ work/instances/zene/repo.toml	2026-11-17 01:58:15.964235323 +0000
+@@ -115,6 +115,32 @@
+ # Directory in the repository that receives fix reports (relative to repo.path).
+ dir = "docs/qwen-fixes-2026-10"
+ 
++[repair]
++# Verified train repairs (D-58): a repair commit is checked here before it is queued for the next
++# train on the same fix base. Values are the Python train_sol.py constants.
++enabled = true
++# Rebuild before a targeted ctest: cmake --build <build_dir> --target <named targets> -j12.
++build_dir = "build"
++build_jobs = 12
++# The targeted ctest runs in build/tests with -j1 and --no-tests=error (a regex matching nothing fails).
++tests_dir = "build/tests"
++ctest_jobs = 1
++ctest_timeout_s = 900
++check_timeout_s = 1800
++# Always run first, in this order.
++gate_checks = ["tests/no-upstream-regression-gate.sh", "tests/evidence-gate.sh"]
++# Gate scripts a model-supplied check may name.
++allowed_gates = ["tests/no-upstream-regression-gate.sh", "tests/evidence-gate.sh",
++                 "tests/fork-sources-gate.sh", "tests/no-tautology-gate.sh", "tests/unregistered-tests-gate.sh"]
++# Declarations a repair may change without a ctest.
++metadata_files = ["tests/upstream-modifications.txt", "tests/fork-sources.txt",
++                  "tests/evidence-gate-exempt.txt", "tests/all-sources.txt"]
++docs_prefix = "docs/"
++protected_prefix = "tests/"
++gate_name_markers = ["gate", "ratchet"]
++# Repair worktrees. Not the train worktree; created by `kads train repair-checkout`.
++trees_dir = "/home/kruzzzzy/Documents/AI_KOS_PROJECT/projects/zene-studio-program/zene-sol-repairs"
++
+ [prompt_vars]
+ # Machine and config values the prompts name as `vars.<key>` (D-55). Each value is the path or limit
+ # the legacy Python prompt used; the source is named beside it. `vars.report_dir` is not set here:
+diff -ruN -x target -x .git base/LANE-NOTES.md work/LANE-NOTES.md
+--- base/LANE-NOTES.md	1970-01-01 01:00:00.000000000 +0100
++++ work/LANE-NOTES.md	2026-11-17 02:05:57.406281639 +0000
+@@ -0,0 +1,66 @@
++# LANE-NOTES: z8b-sol (Sol train-repair queue port)
++
++## Decision row for spec/DECISIONS.md (not edited here; lead merges)
++
++| D-58 | Verified train repairs, ported from `qwen/train_sol.py` (queue_repair, verify_repair, check_command, pending_repairs, apply_repairs, promoted_repairs, checkout) and the repairs-due rule of `qwen/merge_train.py`. (a) Store: migration 3 adds table `repairs` (id, base = fix base commit, base_name, train, source_head, commit_sha, branch, worktree, summary, paths, checks, status pending/promoted/superseded, supersedes, superseded_by, promoted_train, created, updated). Rows are never deleted; `Store::insert_repair` marks superseded rows in the same transaction and refuses an unknown, non-pending or other-base id before writing. (b) Config: `[repair]` in repo.toml (`RepairCfg`, default off). The command lines and file lists are config: build dir, `-j` counts, ctest flags, always-run gates, allowed gate scripts, metadata files, protected prefix and name markers, trees dir. The instance carries the Python values. (c) Checks are structured. A model check is `{"kind":"gate","script":<allowed>}` or `{"kind":"ctest","regex":<non-empty>,"targets":[...]}`; any other kind, unknown field, unregistered script, empty regex or invalid target is refused by `repair::parse_check`. A source change needs a ctest check. Each ctest is preceded by `cmake --build <build_dir> --target <targets> -j<build_jobs>`; a failed build stops before ctest. The ctest argv is `ctest -R <regex> -j<ctest_jobs> --timeout <s> --no-tests=error --output-on-failure` in `<worktree>/<tests_dir>`. Touching a protected file whose basename holds a gate marker is refused ("gate enforcement"); metadata declarations are allowed. (d) `repair::queue` commits the worktree's edits on top of the failed head, verifies, and on success records the repair pending on the base commit. A failed check queues nothing and keeps the commit and the tree, so a corrected queue on the same worktree includes every change. `repair::checkout` creates a new worktree and never touches an existing one. (e) Train: pending repairs for the current base make a train due with zero candidates and below min_candidates (train.rs `run_locked` step 2/3). A pending repair is applied by `cherry-pick --keep-redundant-commits -x` after the candidate merges (step 8a). A conflict aborts the attempt through the existing abort path: tree back on the base, repair still pending, error names "preserved". Promotion marks the applied repairs promoted after the fix-base write (step 12, the commit point). Repairs on other bases, and promoted or superseded ones, never apply or make a train due. The Terra gate still runs first. (f) CLI: `kads train repairs` (list), `kads train repair-queue <base> <source_head> --train <name> --worktree <dir> --spec <json>`, `kads train repair-checkout <rev>`. `kads why --train` names pending repairs and shows "due: yes" for them. | Sol's verified repairs were the one way the owner's GPT 6.1 Sol queue (2026-11-03) could unblock a train; KADS had no place to keep a verified delta pinned to a base, no structured check, and no apply step. Deviations from the design text: (1) the apply runs after candidate merges, as the Python did (merge_train.py:819), because the repair lands on the train branch that exists only after the merges; selection itself is unchanged. (2) supersession is validated before any git change (Python created the branch first). (3) promotion marks only the repairs applied in that attempt (Python marked every pending row on the base). (4) commit subject `fix(train-repair)`, identity `KADS train repair`, ids `repair-<nanos>`, branches `fix/repair-<nanos>`. (5) target names are validated when the spec is parsed, not at verify time. (6) argv runs through `kads_job::checks::sh` with each argument single-quoted; no jail (see Gaps). (7) unknown fields in a check are refused (Python ignored them). (8) `[repair].enabled` is a master switch; absent config refuses repair queue and checkout. (9) promotion is marked after the fix-base write, the commit point; Python marked before it, so a crash in between lost the repair. | proposed (lead to confirm) |
++
++## Files changed (under WORK)
++
++- `crates/kads-core/src/config/repo.rs`: `RepoFile.repair: RepairCfg` (`#[serde(default)]`), `RepairCfg` and its defaults.
++- `crates/kads-store/src/migrations.rs`: `MIGRATION_3` (table `repairs`, index on base and status), appended to `MIGRATIONS`.
++- `crates/kads-store/src/repairs.rs` (new): `RepairRecord`, `insert_repair`, `repair`, `repairs`, `mark_repairs_promoted`; 4 unit tests.
++- `crates/kads-store/src/lib.rs`: `mod repairs;` and re-exports `RepairRecord`, `REPAIR_PENDING`, `REPAIR_PROMOTED`, `REPAIR_SUPERSEDED`.
++- `crates/kads-train/src/repair.rs` (new): `Check`, `Spec`, `Job`, `Attempt` (job, worktree, source head, logs: keeps `queue` at six arguments for clippy), `Proof`, `Runner`, `ShellRunner`, `parse_check`, `parse_spec`, `ctest_command`, `check_command`, `verify`, `resolve_base`, `pending_for`, `queue`, `apply`, `mark_promoted`, `checkout`.
++- `crates/kads-train/src/lib.rs`: `pub mod repair;`.
++- `crates/kads-train/src/train.rs`: pending repairs in the due logic (step 2/3), `plan.is_empty() && pending.is_empty()`, apply at step 8a, mark at step 12, `pending_repairs` helper, and the `kads why --train` lines. Visibility only: `GitOut`, `git_rc`, `ensure_clean` are `pub(crate)`. Behaviour with no repairs is unchanged.
++- `crates/kads-cli/src/cli.rs`: `TrainCmd::Repairs`, `RepairQueue`, `RepairCheckout`.
++- `crates/kads-cli/src/ops_cmds.rs`: handlers for the three, and `train_repairs`.
++- `crates/kads-cli/src/schema.rs`: `REPAIR_KEYS`, `kt("repair", ...)` under REPO_KEYS.
++- `crates/kads-store/tests/read_only.rs`, `runs.rs`, `store.rs`: schema version pins changed 2 to 3 (see Pinned text below).
++- `crates/kads-train/tests/repair.rs` (new): 17 tests.
++- `crates/kads-train/tests/repairs_due.rs` (new): 6 tests (5 ported plus `why_train_names_pending_repairs`).
++- `instances/zene/repo.toml`: `[repair]` section with the Python values, `enabled = true`, `trees_dir` under the PROG tree (`zene-sol-repairs`, the PY REPAIR_TREES path).
++- `CONFIG.md`: `[repair]` rows and a paragraph on structured checks.
++- `spec/TEST-PORT.md`: row cells only (see counts below). No DECISIONS.md edit.
++- `LANE-NOTES.md`: this file (new).
++
++## Pinned text changed on purpose
++
++Adding migration 3 moves the store's schema version from 2 to 3. Six existing assertions pinned the literal 2 (and the error text "older than this build (2)"). They now pin 3; no assertion was removed or loosened. Test names are unchanged, so `fresh_store_is_schema_two_with_empty_run_tables` and `migrate_twice_on_same_file_is_idempotent` still say "two" in the name while asserting 3. Effect on a live store: a read-only open of a schema-2 file now fails with "older than this build (3); run any kads command once to migrate" until one writer opens it. That is the standing migration behaviour, but the lead should know a GUI reading a schema-2 file will see that error until then.
++
++## New tests (file :: name)
++
++kads-store `src/repairs.rs`: insert_then_read_round_trips, supersede_keeps_the_old_row, supersede_of_unknown_or_other_base_is_refused_and_writes_nothing, promotion_marks_only_pending_rows_on_that_base.
++
++kads-train `tests/repair.rs` (ports of qwen/test_train_sol_repairs.py): verified_repair_is_preserved_and_queued, next_train_gets_only_repair_not_failed_candidate, failed_verification_does_not_queue_and_keeps_work, source_change_requires_targeted_ctest, zero_test_matches_are_an_error, command_is_structured_and_cannot_be_shell_text, existing_declarations_supported_but_gate_rules_not_rewritten, conflicting_repair_aborts_cleanly_and_is_retained, promoted_repair_is_not_applied_again, wrong_base_does_not_apply_old_repair, repair_after_failed_check_includes_all_corrections, checkout_preserves_existing_repair_tree, source_verification_rebuilds_before_running_ctest, failed_build_does_not_run_stale_test_binary, actual_zero_test_ctest_is_rejected (real ctest), conflicting_pending_repair_can_be_replaced_without_deleting_history, invalid_supersession_never_replaces_existing_repair.
++
++kads-train `tests/repairs_due.rs` (ports of qwen/test_merge_train_repairs_due.py): pending_current_base_repair_starts_without_candidates, pending_repair_does_not_wait_for_ordinary_batch_threshold, stale_and_completed_repairs_do_not_trigger_empty_train, empty_queue_does_not_trigger_train, terra_gate_still_blocks_pending_repairs. Plus why_train_names_pending_repairs (not a port).
++
++Ports that differ in input (not in the names): the Python mocked `verify_repair` to raise; the Rust tests run the real `verify` on a fake runner that returns exit 1. The Python mocked `subprocess` for the command order; the Rust tests record the argv list of the fake runner. `test_promoted_repair_is_not_applied_again` calls `mark_promoted` with the queued id (Python called `promoted_repairs` on a pending row it had not applied). The train-level tests use base name `050/m0-train-25` (and `050/m0-train-26` for the Terra case); a base named `fix` clashes with the `fix/<id>` repair branches, which is a naming issue only in test fixtures, not in production.
++
++## TEST-PORT count deltas (rows only; no summary or count line edited)
++
++- `qwen/test_merge_train_repairs_due.py` (6 defs): before COVERED 1, PORT 1, GAP 4. After COVERED 6, PORT 0, GAP 0. The empty-queue row was PORT and is now COVERED by repairs_due.rs::empty_queue_does_not_trigger_train, not by the proposed train.rs test.
++- `qwen/test_train_sol_repairs.py` (21 defs): before COVERED 1 (exclusions, already), NOT-APPLICABLE 1 (same_model_effort), GAP 19. After COVERED 18, NOT-APPLICABLE 1, GAP 2. Still GAP: test_handle_commits_verified_model_edits_and_restarts_train, test_failed_verification_returns_to_same_session_for_correction (the row text says why).
++- "PORT and GAP index" lines: 5 in the merge-train chunk and 17 in the Sol chunk changed to `[COVERED]` with the Rust test. The two Sol handle rows stay `[GAP]` with a refreshed reason.
++
++## Test run
++
++- `cargo test --workspace --no-fail-fast`: 1116 passed, 1 failed. The failure is `kads-mcp socket_round_trip_handshake_then_messages`, "path must be shorter than SUN_LEN" (the known lane-only failure). New tests: 27 (store 4, repair.rs 17, repairs_due.rs 6), so 1090 + 27 = 1117 total.
++- `cargo clippy --workspace --all-targets -- -D warnings`: exit 0.
++- `cargo test -p kads-cli --test parity`: exit 0. `spec/parity` diffed against the base copy: unchanged.
++- Shadow config check (fresh copy of `instances/zene`): `config ok (177bb0d488b7)`.
++- One pre-existing flake, not from this lane: `kads-train/tests/terra_gate.rs::test_failed_sweep_does_not_satisfy_gate` failed once in a full-workspace run (the gate read as released). It passed 6 of 6 in isolation and 91 of 91 on two full kads-train reruns. Likely cause: `sweep::summary_newer_than` compares a SUMMARY.md mtime with a millisecond `started` stamp, and the test writes the summary and calls `sweep_run` inside the same millisecond. Not changed here.
++
++## Gaps and things not verified
++
++- NOT PORTED, Sol session and handler: `handle()` (brief, model session, parsing the JSON in its fenced block, the systemctl restart) and the same-session correction loop. Their two tests stay GAP. Only the queue, verify and apply steps are ported. Nothing here calls a model or a service.
++- NOT PORTED, jail: Python ran every repair check through `tools/haiku/jail.py` (Landlock write limits) with `repair_env` (TMPDIR, CCACHE, PKG_CONFIG_PATH, LD_LIBRARY_PATH, LMMS_PLUGIN_DIR removed). KADS runs the checks unjailed in the repair worktree. The argv is structured, but the build and the test binaries run the model's source. Enabling `[repair]` on the instance with this gap is a decision for the lead.
++- NOT PORTED, submodule seeding: `seed_dependencies` (clones the submodules and copies build/clap, build/vst3sdk, third_party/wasmtime) is not in `checkout`. A repair worktree from `repair-checkout` will not build the product until that is done by hand or ported.
++- No standalone `repair-verify`. Verification runs inside `repair-queue`.
++- The only producer is `repair-queue` with a hand-written JSON spec. Nothing queues a repair from a failed train (train.rs `fail` path is untouched; Python's note_failure is not ported).
++- Test `actual_zero_test_ctest_is_rejected` runs the real `/usr/bin/ctest` (installed here). It needs ctest on PATH.
++- Shadow CLI run: `kads train repairs` on a shadow copy lists rows; `kads train repair-queue` against a throwaway git repo (in `target/tmp/e2e-*`) refused a real failing shell gate with nothing recorded, and queued the corrected repair on the second run. `kads train repair-checkout` was not run (it would create a worktree under the instance's trees dir, which is the real product tree's parent).
++- `kads why --train` was not run on the instance (it runs git in the product repo). Its output is covered by repairs_due.rs::why_train_names_pending_repairs on a temp repo.
++- No change to `spec/TRACEABILITY.md`, `spec/DECISIONS.md`, `OPERATIONS.md` or parity snapshots (`spec/parity` is unchanged: diffed against the base copy).
++- `kads-mcp socket_round_trip_handshake_then_messages`: the known lane-only failure (SUN_LEN); see the workspace totals in the report.
+diff -ruN -x target -x .git base/spec/TEST-PORT.md work/spec/TEST-PORT.md
+--- base/spec/TEST-PORT.md	2026-11-17 01:49:02.082114559 +0000
++++ work/spec/TEST-PORT.md	2026-11-17 02:01:10.145366620 +0000
+@@ -344,11 +344,11 @@
+ 
+ | Python test | Behaviour | Class | Rust test / reason |
+ |---|---|---|---|
+-| test_pending_current_base_repair_starts_without_candidates | A pending repair on the current base starts a train with zero candidates | GAP | grep: repair, train_sol, apply_repairs, pending_repairs in crates/*/src (none). Zero candidates returns NotDue (kads-train/src/train.rs:181). spec/areas/05 item 6 describes the Python rule |
+-| test_pending_repair_does_not_wait_for_ordinary_batch_threshold | A pending repair starts a train below the min_candidates threshold | GAP | Same; due is `total >= min_candidates` or oldest older than max_wait_h (train.rs:185-195) |
+-| test_stale_and_completed_repairs_do_not_trigger_empty_train | Stale, promoted or superseded repairs do not start a train | GAP | No repair rows exist. The outcome (no train) holds trivially in KADS because empty queue is NotDue |
+-| test_empty_queue_does_not_trigger_train | No candidates and no repairs: no train | PORT | kads-train/src/train.rs:181 (`NotDue "nothing to merge"`). Existing not-due test uses two candidates. Propose `kads-train/tests/train.rs::a_train_with_no_candidates_is_not_due` |
+-| test_terra_gate_still_blocks_pending_repairs | The Terra gate holds the train even with pending repairs | GAP | Partial (D-57): the Terra gate is in kads-train/src/sweep.rs and kads-train/tests/terra_gate.rs::test_terra_gate_still_blocks_pending_repairs holds a train with an accepted candidate waiting. KADS has no repair queue, so the Area 2 pending-repair half is not ported |
++| test_pending_current_base_repair_starts_without_candidates | A pending repair on the current base starts a train with zero candidates | COVERED | D-58 port: kads-train/tests/repairs_due.rs::pending_current_base_repair_starts_without_candidates. Train-level: the real train on a temp repo promotes the repair with zero candidates (train.rs due logic, step 8a apply) |
++| test_pending_repair_does_not_wait_for_ordinary_batch_threshold | A pending repair starts a train below the min_candidates threshold | COVERED | D-58 port: kads-train/tests/repairs_due.rs::pending_repair_does_not_wait_for_ordinary_batch_threshold. One candidate, min_candidates 2 |
++| test_stale_and_completed_repairs_do_not_trigger_empty_train | Stale, promoted or superseded repairs do not start a train | COVERED | D-58 port: kads-train/tests/repairs_due.rs::stale_and_completed_repairs_do_not_trigger_empty_train. Other base, promoted, superseded: each NotDue |
++| test_empty_queue_does_not_trigger_train | No candidates and no repairs: no train | COVERED | D-58 port: kads-train/tests/repairs_due.rs::empty_queue_does_not_trigger_train. Replaces the proposed kads-train/tests/train.rs::a_train_with_no_candidates_is_not_due |
++| test_terra_gate_still_blocks_pending_repairs | The Terra gate holds the train even with pending repairs | COVERED | D-58 port: kads-train/tests/repairs_due.rs::terra_gate_still_blocks_pending_repairs. Terra gate half was already in terra_gate.rs; this adds the pending-repair half |
+ | test_dry_run_never_enters_build_checks | A dry run returns before disk and build checks | COVERED | kads-train/tests/train.rs::dry_run_forecasts_without_touching_git_or_state (Postponed "dry run: would merge...", no train branch, no lock, base unmoved) |
+ 
+ ## qwen/test_merge_train_runtime.py
+@@ -458,11 +458,11 @@
+ - [GAP] test_merge_train_freshness.py::test_off_without_knob -> missing: freshness_gate and knob ; grep: freshness_gate, FRESHNESS-GATE
+ - [GAP] test_merge_train_freshness.py::test_gate_returns_reason_and_order_when_enabled -> missing: stale-branch reason and freshness order ; grep: freshness, min_stale
+ - [PORT] test_merge_train_freshness.py::test_a_failing_forecast_never_stops_the_train -> kads-train/train -> proposed kads-train/tests/train.rs::a_failing_dry_run_skips_that_candidate_and_never_stops_the_train
+-- [GAP] test_merge_train_repairs_due.py::test_pending_current_base_repair_starts_without_candidates -> missing: repair queue as a train trigger ; grep: repair, train_sol, apply_repairs, pending_repairs
+-- [GAP] test_merge_train_repairs_due.py::test_pending_repair_does_not_wait_for_ordinary_batch_threshold -> missing: repair bypass of min_candidates ; grep: repair, min_candidates
+-- [GAP] test_merge_train_repairs_due.py::test_stale_and_completed_repairs_do_not_trigger_empty_train -> missing: repair rows and their staleness ; grep: repair, superseded, promoted
+-- [PORT] test_merge_train_repairs_due.py::test_empty_queue_does_not_trigger_train -> kads-train/train -> proposed kads-train/tests/train.rs::a_train_with_no_candidates_is_not_due
+-- [GAP] test_merge_train_repairs_due.py::test_terra_gate_still_blocks_pending_repairs (partial: gate half COVERED by kads-train/tests/terra_gate.rs) -> missing: repair queue (Area 2) ; grep: repair, pending_repair
++- [COVERED] test_merge_train_repairs_due.py::test_pending_current_base_repair_starts_without_candidates -> kads-train/tests/repairs_due.rs::pending_current_base_repair_starts_without_candidates
++- [COVERED] test_merge_train_repairs_due.py::test_pending_repair_does_not_wait_for_ordinary_batch_threshold -> kads-train/tests/repairs_due.rs::pending_repair_does_not_wait_for_ordinary_batch_threshold
++- [COVERED] test_merge_train_repairs_due.py::test_stale_and_completed_repairs_do_not_trigger_empty_train -> kads-train/tests/repairs_due.rs::stale_and_completed_repairs_do_not_trigger_empty_train
++- [COVERED] test_merge_train_repairs_due.py::test_empty_queue_does_not_trigger_train -> kads-train/tests/repairs_due.rs::empty_queue_does_not_trigger_train
++- [COVERED] test_merge_train_repairs_due.py::test_terra_gate_still_blocks_pending_repairs -> kads-train/tests/repairs_due.rs::terra_gate_still_blocks_pending_repairs (the gate half is also kads-train/tests/terra_gate.rs)
+ - [PORT] test_merge_train_runtime.py::test_test_fix_job_has_the_worktree_required_by_the_driver -> kads-train/train -> proposed kads-train/tests/train.rs::an_unpinned_new_failure_queues_one_testfix_unit
+ - [GAP] test_merge_train_runtime.py::test_rejects_truncated_and_zero_test_bars -> missing: rejection of rc 0 bars with no summary or zero tests ; grep: "out of", "tests passed", parse_bar
+ - [PORT] test_merge_train_runtime.py::test_rejects_resource_trip_even_with_complete_summary -> kads-train/train -> proposed kads-train/tests/train.rs::a_bar_that_exits_nonzero_without_a_failing_test_fails_the_train
+@@ -783,26 +783,26 @@
+ 
+ | Python test | Behaviour | Class | Rust test / reason |
+ |---|---|---|---|
+-| test_verified_repair_is_preserved_and_queued | A verified repair is committed on top of the failed head, recorded pending with base and source head, tree left clean | GAP | No repair queue/commit in KADS (grep terms in the header) |
+-| test_next_train_gets_only_repair_not_failed_candidate | The next train applies the repair commit, not the failed candidate's features | GAP | No apply-repairs step in run_locked (train.rs:144-480) |
+-| test_failed_verification_does_not_queue_and_keeps_work | A repair that fails verification is not queued, work stays in the tree | GAP | No verify_repair |
+-| test_source_change_requires_targeted_ctest | A source-file repair with no targeted ctest check is refused | GAP | No repair checks |
+-| test_zero_test_matches_are_an_error | The ctest check command uses --no-tests=error, cwd build/tests, -j1 | GAP | KADS runs the operator's `commands.test_focused` template as an opaque shell string and judges only rc (train.rs:641-649); examples/zene/repo.toml:33 is `ctest -R '{tests}' --timeout 600` with no --no-tests=error, so a zero-match focused run returns rc 0 and would confirm a reversal. grep: no-tests, no_tests found nothing |
+-| test_command_is_structured_and_cannot_be_shell_text | A model-supplied check of kind shell/gate or empty regex is rejected | GAP | Model-supplied repair checks do not exist in KADS |
+-| test_existing_declarations_supported_but_gate_rules_not_rewritten | A repair may add upstream-modification declarations but touching gate rules is refused ("gate enforcement") | GAP | No repair path; nearest is the small-fix protected-path rule (kads-job/src/review_job.rs:687,701) which does not guard train repairs |
+-| test_conflicting_repair_aborts_cleanly_and_is_retained | A repair that conflicts on the next train aborts the apply, tree clean, repair stays pending | GAP | No apply-repairs |
+-| test_promoted_repair_is_not_applied_again | After promotion the repair is marked promoted and never re-applied | GAP | No repair statuses |
+-| test_wrong_base_does_not_apply_old_repair | A repair recorded for another base is not applied | GAP | No repair records |
+-| test_repair_after_failed_check_includes_all_corrections | A second queue after a failed check includes every correction, based on the source head | GAP | No repair queue |
++| test_verified_repair_is_preserved_and_queued | A verified repair is committed on top of the failed head, recorded pending with base and source head, tree left clean | COVERED | D-58 port: kads-train/tests/repair.rs::verified_repair_is_preserved_and_queued |
++| test_next_train_gets_only_repair_not_failed_candidate | The next train applies the repair commit, not the failed candidate's features | COVERED | D-58 port: kads-train/tests/repair.rs::next_train_gets_only_repair_not_failed_candidate. Applies via repair::apply on a fresh branch (the train calls the same step) |
++| test_failed_verification_does_not_queue_and_keeps_work | A repair that fails verification is not queued, work stays in the tree | COVERED | D-58 port: kads-train/tests/repair.rs::failed_verification_does_not_queue_and_keeps_work. Failure is a fake runner exit 1 at the first gate, not a raised mock |
++| test_source_change_requires_targeted_ctest | A source-file repair with no targeted ctest check is refused | COVERED | D-58 port: kads-train/tests/repair.rs::source_change_requires_targeted_ctest |
++| test_zero_test_matches_are_an_error | The ctest check command uses --no-tests=error, cwd build/tests, -j1 | COVERED | D-58 port: kads-train/tests/repair.rs::zero_test_matches_are_an_error. ctest argv from repair::ctest_command, the same argv verify runs |
++| test_command_is_structured_and_cannot_be_shell_text | A model-supplied check of kind shell/gate or empty regex is rejected | COVERED | D-58 port: kads-train/tests/repair.rs::command_is_structured_and_cannot_be_shell_text |
++| test_existing_declarations_supported_but_gate_rules_not_rewritten | A repair may add upstream-modification declarations but touching gate rules is refused ("gate enforcement") | COVERED | D-58 port: kads-train/tests/repair.rs::existing_declarations_supported_but_gate_rules_not_rewritten |
++| test_conflicting_repair_aborts_cleanly_and_is_retained | A repair that conflicts on the next train aborts the apply, tree clean, repair stays pending | COVERED | D-58 port: kads-train/tests/repair.rs::conflicting_repair_aborts_cleanly_and_is_retained. Error text names "preserved"; the train turns it into an aborted attempt (train.rs step 8a) |
++| test_promoted_repair_is_not_applied_again | After promotion the repair is marked promoted and never re-applied | COVERED | D-58 port: kads-train/tests/repair.rs::promoted_repair_is_not_applied_again. mark_promoted takes the applied ids; Python marked every pending row on the base |
++| test_wrong_base_does_not_apply_old_repair | A repair recorded for another base is not applied | COVERED | D-58 port: kads-train/tests/repair.rs::wrong_base_does_not_apply_old_repair. Other base commit given directly, not a mocked git |
++| test_repair_after_failed_check_includes_all_corrections | A second queue after a failed check includes every correction, based on the source head | COVERED | D-58 port: kads-train/tests/repair.rs::repair_after_failed_check_includes_all_corrections |
+ | test_same_model_effort_and_session_are_preserved | codex_cmd keeps thread id, gpt-6.1-sol, medium effort, compact limit 254000 | NOT-APPLICABLE | Python command-line constants for one codex invocation. KADS takes model/effort from providers/agents TOML; the nearest persistent-session behaviour is kads-job/tests/supervise.rs::compaction_replaces_a_session_that_exceeds_the_token_budget. Note: CodexAdapter is not resumable (kads-adapters/tests/adapters.rs::codex_resume_request_returns_not_resumable), so a resumed Sol thread is not possible there |
+-| test_checkout_preserves_existing_repair_tree | A new repair checkout leaves an earlier unfinished repair tree untouched | GAP | No repair worktrees; sandbox_run.rs::a_worktree_kads_did_not_make_is_never_removed concerns run worktrees, not repair trees |
+-| test_source_verification_rebuilds_before_running_ctest | Source verification runs submodule/prep, cmake --build with the named targets at -j12, then ctest | GAP | No verify_repair; the train's own build/bar are operator commands (train.rs:315-362) |
+-| test_failed_build_does_not_run_stale_test_binary | A failed build stops before ctest | GAP | No verify_repair |
+-| test_actual_zero_test_ctest_is_rejected | Real ctest with a regex matching nothing exits non-zero | GAP | Same root as test_zero_test_matches_are_an_error (no --no-tests=error in the focused command) |
+-| test_handle_commits_verified_model_edits_and_restarts_train | handle() commits the model's verified edits, queues the repair, and starts the train service | GAP | No Sol job handler; no repair; train is started by the supervisor tick (kads-cli/src/supervisor.rs:520-545) |
+-| test_failed_verification_returns_to_same_session_for_correction | A failed verification is fed back into the same session and a corrected repair is queued | GAP | No Sol repair session loop |
+-| test_conflicting_pending_repair_can_be_replaced_without_deleting_history | A repair with supersedes=[id] marks the old one superseded and keeps its branch | GAP | No repair records |
+-| test_invalid_supersession_never_replaces_existing_repair | Superseding an unknown or non-pending id is refused, file unchanged | GAP | No repair records |
++| test_checkout_preserves_existing_repair_tree | A new repair checkout leaves an earlier unfinished repair tree untouched | COVERED | D-58 port: kads-train/tests/repair.rs::checkout_preserves_existing_repair_tree. git worktree add only; Python also seeded submodules (not ported) |
++| test_source_verification_rebuilds_before_running_ctest | Source verification runs submodule/prep, cmake --build with the named targets at -j12, then ctest | COVERED | D-58 port: kads-train/tests/repair.rs::source_verification_rebuilds_before_running_ctest. Command order gate, gate, cmake -j12, ctest asserted on a fake runner |
++| test_failed_build_does_not_run_stale_test_binary | A failed build stops before ctest | COVERED | D-58 port: kads-train/tests/repair.rs::failed_build_does_not_run_stale_test_binary |
++| test_actual_zero_test_ctest_is_rejected | Real ctest with a regex matching nothing exits non-zero | COVERED | D-58 port: kads-train/tests/repair.rs::actual_zero_test_ctest_is_rejected. Real ctest (installed at /usr/bin/ctest) |
++| test_handle_commits_verified_model_edits_and_restarts_train | handle() commits the model's verified edits, queues the repair, and starts the train service | GAP | D-58 partial: queue, verify and apply exist (kads-train/src/repair.rs). The Sol job handler (brief, model session, JSON parse, systemctl restart) is not ported; the lane does no model calls |
++| test_failed_verification_returns_to_same_session_for_correction | A failed verification is fed back into the same session and a corrected repair is queued | GAP | D-58 partial: a failed queue keeps its work and a corrected queue includes it (repair.rs queue; repair.rs tests). The same-session model loop is not ported |
++| test_conflicting_pending_repair_can_be_replaced_without_deleting_history | A repair with supersedes=[id] marks the old one superseded and keeps its branch | COVERED | D-58 port: kads-train/tests/repair.rs::conflicting_pending_repair_can_be_replaced_without_deleting_history |
++| test_invalid_supersession_never_replaces_existing_repair | Superseding an unknown or non-pending id is refused, file unchanged | COVERED | D-58 port: kads-train/tests/repair.rs::invalid_supersession_never_replaces_existing_repair. Also asserts HEAD unchanged: refused before any commit (Python committed first) |
+ | test_exclusions_use_the_accepted_cluster_for_custom_branch_names | An excluded branch with a custom name is ported under its accepted cluster | COVERED | kads-train/tests/doctor_ci.rs::apply_diagnosis_queues_a_port_and_marks_the_original (unit found by its branch field, port unit carries original/source_branch, original goes PortPending, unknown branch changes nothing); doctor.rs:231-239 maps branch to unit without name patterns |
+ 
+ ## qwen/test_train_versions.py
+@@ -900,25 +900,25 @@
+ - [PORT] qwen/test_train_failure_handoff.py::test_failed_dry_run_does_not_queue_repair -> kads-train/train (train.rs:136) -> proposed kads-train/tests/train.rs::a_dry_run_that_errors_never_extends_the_doctor_streak
+ - [GAP] qwen/test_train_failure_handoff.py::test_failure_uses_enabled_sol_handoff -> missing: Sol/supervise handoff on train failure ; grep: note_failure, supervise in kads-train/src
+ - [GAP] qwen/test_train_sol_prompt.py::test_persistent_session_is_authorized_to_edit_build_and_submit_repairs -> missing: repair-authorised supervisor brief with build flags ; grep: repair, targets, WANT_, -j12 in crates
+-- [GAP] qwen/test_train_sol_repairs.py::test_verified_repair_is_preserved_and_queued -> missing: repair queue ; grep: repair, supersede, apply_repairs, cherry-pick in kads-train/src, kads-job/src
+-- [GAP] qwen/test_train_sol_repairs.py::test_next_train_gets_only_repair_not_failed_candidate -> missing: apply-repairs step in the train ; grep: apply_repairs, repair
+-- [GAP] qwen/test_train_sol_repairs.py::test_failed_verification_does_not_queue_and_keeps_work -> missing: verify_repair ; grep: repair
+-- [GAP] qwen/test_train_sol_repairs.py::test_source_change_requires_targeted_ctest -> missing: repair check rules ; grep: repair
+-- [GAP] qwen/test_train_sol_repairs.py::test_zero_test_matches_are_an_error -> missing: --no-tests=error in the focused test command (examples/zene/repo.toml:33 lacks it; train.rs:641-649 judges rc only) ; grep: no-tests, no_tests
+-- [GAP] qwen/test_train_sol_repairs.py::test_command_is_structured_and_cannot_be_shell_text -> missing: structured model-supplied checks ; grep: repair, check_command
+-- [GAP] qwen/test_train_sol_repairs.py::test_existing_declarations_supported_but_gate_rules_not_rewritten -> missing: gate-enforcement guard on repairs ; grep: gate enforcement, protected
+-- [GAP] qwen/test_train_sol_repairs.py::test_conflicting_repair_aborts_cleanly_and_is_retained -> missing: apply-repairs conflict handling ; grep: repair
+-- [GAP] qwen/test_train_sol_repairs.py::test_promoted_repair_is_not_applied_again -> missing: repair status promoted ; grep: repair
+-- [GAP] qwen/test_train_sol_repairs.py::test_wrong_base_does_not_apply_old_repair -> missing: repair base pinning ; grep: repair
+-- [GAP] qwen/test_train_sol_repairs.py::test_repair_after_failed_check_includes_all_corrections -> missing: repair queue ; grep: repair
+-- [GAP] qwen/test_train_sol_repairs.py::test_checkout_preserves_existing_repair_tree -> missing: repair worktrees ; grep: repair, REPAIR_TREES
+-- [GAP] qwen/test_train_sol_repairs.py::test_source_verification_rebuilds_before_running_ctest -> missing: verify_repair build-then-test ; grep: repair, verify_repair
+-- [GAP] qwen/test_train_sol_repairs.py::test_failed_build_does_not_run_stale_test_binary -> missing: verify_repair ; grep: repair
+-- [GAP] qwen/test_train_sol_repairs.py::test_actual_zero_test_ctest_is_rejected -> missing: zero-match ctest rejection (same root as zero_test_matches) ; grep: no-tests
++- [COVERED] qwen/test_train_sol_repairs.py::test_verified_repair_is_preserved_and_queued -> kads-train/tests/repair.rs::verified_repair_is_preserved_and_queued
++- [COVERED] qwen/test_train_sol_repairs.py::test_next_train_gets_only_repair_not_failed_candidate -> kads-train/tests/repair.rs::next_train_gets_only_repair_not_failed_candidate
++- [COVERED] qwen/test_train_sol_repairs.py::test_failed_verification_does_not_queue_and_keeps_work -> kads-train/tests/repair.rs::failed_verification_does_not_queue_and_keeps_work
++- [COVERED] qwen/test_train_sol_repairs.py::test_source_change_requires_targeted_ctest -> kads-train/tests/repair.rs::source_change_requires_targeted_ctest
++- [COVERED] qwen/test_train_sol_repairs.py::test_zero_test_matches_are_an_error -> kads-train/tests/repair.rs::zero_test_matches_are_an_error
++- [COVERED] qwen/test_train_sol_repairs.py::test_command_is_structured_and_cannot_be_shell_text -> kads-train/tests/repair.rs::command_is_structured_and_cannot_be_shell_text
++- [COVERED] qwen/test_train_sol_repairs.py::test_existing_declarations_supported_but_gate_rules_not_rewritten -> kads-train/tests/repair.rs::existing_declarations_supported_but_gate_rules_not_rewritten
++- [COVERED] qwen/test_train_sol_repairs.py::test_conflicting_repair_aborts_cleanly_and_is_retained -> kads-train/tests/repair.rs::conflicting_repair_aborts_cleanly_and_is_retained
++- [COVERED] qwen/test_train_sol_repairs.py::test_promoted_repair_is_not_applied_again -> kads-train/tests/repair.rs::promoted_repair_is_not_applied_again
++- [COVERED] qwen/test_train_sol_repairs.py::test_wrong_base_does_not_apply_old_repair -> kads-train/tests/repair.rs::wrong_base_does_not_apply_old_repair
++- [COVERED] qwen/test_train_sol_repairs.py::test_repair_after_failed_check_includes_all_corrections -> kads-train/tests/repair.rs::repair_after_failed_check_includes_all_corrections
++- [COVERED] qwen/test_train_sol_repairs.py::test_checkout_preserves_existing_repair_tree -> kads-train/tests/repair.rs::checkout_preserves_existing_repair_tree
++- [COVERED] qwen/test_train_sol_repairs.py::test_source_verification_rebuilds_before_running_ctest -> kads-train/tests/repair.rs::source_verification_rebuilds_before_running_ctest
++- [COVERED] qwen/test_train_sol_repairs.py::test_failed_build_does_not_run_stale_test_binary -> kads-train/tests/repair.rs::failed_build_does_not_run_stale_test_binary
++- [COVERED] qwen/test_train_sol_repairs.py::test_actual_zero_test_ctest_is_rejected -> kads-train/tests/repair.rs::actual_zero_test_ctest_is_rejected
+ - [GAP] qwen/test_train_sol_repairs.py::test_handle_commits_verified_model_edits_and_restarts_train -> missing: Sol job handler that commits and queues a repair ; grep: handle, repair
+ - [GAP] qwen/test_train_sol_repairs.py::test_failed_verification_returns_to_same_session_for_correction -> missing: repair correction loop in one session ; grep: repair
+-- [GAP] qwen/test_train_sol_repairs.py::test_conflicting_pending_repair_can_be_replaced_without_deleting_history -> missing: supersession ; grep: supersede
+-- [GAP] qwen/test_train_sol_repairs.py::test_invalid_supersession_never_replaces_existing_repair -> missing: supersession validation ; grep: supersede
++- [COVERED] qwen/test_train_sol_repairs.py::test_conflicting_pending_repair_can_be_replaced_without_deleting_history -> kads-train/tests/repair.rs::conflicting_pending_repair_can_be_replaced_without_deleting_history
++- [COVERED] qwen/test_train_sol_repairs.py::test_invalid_supersession_never_replaces_existing_repair -> kads-train/tests/repair.rs::invalid_supersession_never_replaces_existing_repair
+ - [GAP] qwen/test_train_versions.py::test_repairs_advance_revision_only -> missing: version ledger ; grep: display_version, train_label, feature_items, maintenance, TRAIN-VERSIONS
+ - [GAP] qwen/test_train_versions.py::test_feature_delivery_starts_next_train_and_resets_revision -> missing: version ledger ; grep: same
+ - [GAP] qwen/test_train_versions.py::test_manual_feature_lanes_are_counted -> missing: version ledger ; grep: same

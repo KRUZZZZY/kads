@@ -1,0 +1,5 @@
+review-dd604aa40	bugs/qwen-review-dd604aa40	0d60d78c4f17	ACCEPT-NOTE	InputChannelRing regression has wrong registry path
+review-cb1ac493e	bugs/qwen-review-cb1ac493e	fead3e3049ab	ACCEPT	Passive focus change rounds stored follow-action probability
+2843	bugs/qwen-2843	bd8b3799529e	ACCEPT	“All” fails when there are no non-master channels
+2862	bugs/qwen-2862	750b2fa6a7e3	ACCEPT	NaN meter reference passes the range check
+5009	bugs/qwen-5009	7bc15235a9bd	CONFIRM	Active partial requests can time out

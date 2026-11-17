@@ -1,0 +1,9 @@
+# LEGACY PROMPT qwen.qa_stale_report (verbatim copy)
+# source: qwen/qwenfix.py:2694-2694
+# builder: STALE_REPORT (module constant) qwen/qwenfix.py:2694
+# dynamic inputs (python names, as they appear as {placeholders} in the body): none
+# output goes to: context for the reviewer
+# receiver: Luna reviewer (codex exec -m gpt-6-luna via light_cmd) or Haiku 5.5 second reviewer (haiku-exec), qwen/qwenfix.py:2907-2914; the same text for both; Qwen reviewer
+# composition: string constant appended after the fixer's verdict in qwen.qa_brief and qwen.qa_brief_qwen when rec['report_stale'] is set
+# ---- verbatim body follows ----
+STALE_REPORT = " (from an EARLIER round: this round did not update the report, so it may not describe the current change)"

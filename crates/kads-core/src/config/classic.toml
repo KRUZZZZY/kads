@@ -1,0 +1,75 @@
+# The classic pipeline (D-26, D-27). Embedded in the binary and used when a config directory has
+# neither roles.toml nor pipeline.toml, so the existing instances keep their behaviour.
+#
+# Roles name built-in engines (D-34). `next` targets are a step name, `complete`, `drop`, or
+# `hold:<reason>`. In [status_map] values the step part may also be the pseudo-step `complete`,
+# `hold`, `fail` or `drop` (see pipeline::PSEUDO_STEPS); the state says what the unit is doing.
+
+[[role]]
+name = "fix"
+kind = "work"
+engine = "builtin:fix"
+note = "Implementation session for one unit (the fix outcome table stays in the built-in engine)."
+
+[[role]]
+name = "review"
+kind = "review"
+engine = "builtin:review"
+note = "Independent review of a fix; the verdict table stays in the built-in engine."
+
+[[role]]
+name = "integrate"
+kind = "integrate"
+engine = "internal:train"
+note = "Merge accepted units into the train branch."
+
+[pipeline]
+name = "classic"
+version = 1
+entry = ["fix"]
+
+[[step]]
+name = "fix"
+role = "fix"
+next = { pass = "review", fail = "fix", escalate = "hold:escalated", hold = "hold:held" }
+max_rounds = 2
+
+[[step]]
+name = "review"
+role = "review"
+next = { accept = "integrate", rework = "fix", reject = "hold:escalated", escalate = "hold:escalated" }
+
+[[step]]
+name = "integrate"
+role = "integrate"
+next = { pass = "complete", fail = "hold:train-failed", escalate = "hold:escalated", hold = "hold:held" }
+
+[status_map]
+queued = "fix:waiting"
+rework = "fix:waiting"
+retry = "fix:waiting"
+precheck = "fix:waiting"
+waiting = "fix:pending"
+fixing = "fix:running"
+negctl = "fix:running"
+in-qa = "review:waiting"
+feature-verify = "review:waiting"
+reviewing = "review:running"
+accepted = "integrate:waiting"
+integrating = "integrate:running"
+integrated = "complete:done"
+blocked-build = "hold:held"
+blocked-diagnostic = "hold:held"
+held = "hold:held"
+budget-exhausted = "hold:held"
+human-queue = "hold:held"
+frontier-exhausted = "hold:held"
+deferred = "hold:held"
+port-pending = "hold:held"
+integration-request = "hold:held"
+escalated = "hold:held"
+parked = "hold:held"
+driver-error = "fail:failed"
+no-result = "fail:failed"
+build-failed = "fail:failed"
+dropped = "drop:dropped"

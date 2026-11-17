@@ -1,0 +1,90 @@
+# providers.toml: how to reach each provider and which models it serves.
+#   [[provider]] = one CLI or endpoint (its adapter picks the driver code).
+#   [[model]]    = one model id served by a provider, with its capacity and cost limits.
+# Model ids are what agents, lanes and tiers refer to.
+
+# ---- providers -------------------------------------------------------------
+
+[[provider]]
+# Name that accounts and models refer to.
+name = "anthropic"
+# Driver: claude | opencode | codex | fake | command.
+adapter = "claude"
+
+[[provider]]
+name = "opencode-go"
+# The opencode adapter drives the `opencode run` CLI.
+adapter = "opencode"
+# The argv that starts `opencode run`. Without placeholders the adapter appends its default tail
+# (`--format json --model {model} --session {resume}`), so the JSON event lines are printed.
+command = ["opencode", "run"]
+# Seconds with no output before a session counts as stuck and is restarted.
+quiet_s = 1500
+# Seconds to rest after the provider reports a usage limit.
+limited_rest_s = 1800
+
+[[provider]]
+name = "openai-codex"
+# The codex adapter drives the Codex CLI.
+adapter = "codex"
+# false: a Codex session cannot be resumed after a restart, so each one starts fresh.
+resumable = false
+
+[[provider]]
+name = "ollama"
+# `command` adapter: the argv below starts one session, and {model} is the model id.
+adapter = "command"
+# UNVERIFIED: Clef is assumed to run through a local command wrapper named clef-run. Replace this
+# argv with the real launcher before use.
+command = ["clef-run", "{model}"]
+
+# ---- models ----------------------------------------------------------------
+
+[[model]]
+# Id as agents, profiles and tiers refer to it.
+id = "claude-opus-5-5"
+# Provider that serves this model (a [[provider]] name).
+provider = "anthropic"
+# Family groups models for diversity and cost reports.
+family = "anthropic"
+
+[[model]]
+id = "claude-sonnet-5-5"
+provider = "anthropic"
+family = "anthropic"
+
+[[model]]
+id = "claude-haiku-5-5"
+provider = "anthropic"
+# Largest prompt (tokens) sent to this model. Above it, Haiku costs about 5x.
+context_cap = 100000
+family = "anthropic"
+
+[[model]]
+id = "opencode-go/deepseek-v4.1-flash"
+provider = "opencode-go"
+# paid = true is parsed but not acted on yet (CONFIG.md appendix).
+paid = true
+# Concurrent sessions allowed on this model.
+slots = 4
+# Most USD one session on this model may spend (a per-session cap, not a budget).
+cost_cap_usd = 3.0
+family = "deepseek"
+
+[[model]]
+id = "gpt-6-luna"
+provider = "openai-codex"
+family = "openai"
+
+[[model]]
+id = "gpt-6.1-sol"
+provider = "openai-codex"
+family = "openai"
+
+[[model]]
+id = "clef-flash"
+# Served by the local command provider above (UNVERIFIED wrapper, see the provider).
+provider = "ollama"
+# One session at a time on this local model.
+slots = 1
+family = "local"

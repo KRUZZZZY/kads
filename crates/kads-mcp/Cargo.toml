@@ -1,0 +1,21 @@
+[package]
+name = "kads-mcp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "KADS MCP: in-house JSON-RPC 2.0 MCP server (stdio and unix socket) for agent sessions"
+
+[dependencies]
+anyhow.workspace = true
+chrono.workspace = true
+kads-core.workspace = true
+kads-store.workspace = true
+kads-dispatch.workspace = true
+kads-train.workspace = true
+kads-ui.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

@@ -1,0 +1,11 @@
+# providers.toml: one provider and one model. Every model id an agent names must be served here.
+
+[[provider]]
+name = "anthropic"
+# Driver: claude | opencode | codex | fake | command.
+adapter = "claude"
+
+[[model]]
+id = "claude-sonnet-5-5"
+provider = "anthropic"
+family = "anthropic"

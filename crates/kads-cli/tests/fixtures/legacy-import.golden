@@ -1,0 +1,52 @@
+1117 accepted - -
+1247 rework - -
+1769 queued - -
+2843 accepted - -
+2862 accepted - -
+4832 rework - -
+5009 accepted - -
+Q050-003 accepted - -
+Q050-014 accepted muse -
+Q050-035 accepted - -
+Q050-039 accepted - -
+Q050-047 accepted - -
+Q050-221.2 queued opus-xhigh -
+Q050-232.1 queued opus-xhigh -
+Q050-235.2 rework opus-xhigh duet-opus-deepseek
+Q050-291.2 queued opus-xhigh -
+Q050-317.2 queued opus-xhigh -
+Q050-401 in-qa opus-medium duet-opus-deepseek
+Q050-498.1 queued opus-medium -
+Q050-503 queued opus-xhigh -
+Q050-505 frontier-exhausted opus-xhigh -
+Q050-506 waiting opus-xhigh -
+Q050-507 waiting opus-xhigh -
+Q050-508 waiting opus-xhigh -
+Q050-509 waiting opus-xhigh -
+Q050-510 waiting opus-xhigh -
+ci-0ff72c5279856e5d accepted - -
+ci-12f4249981b085d6 accepted - -
+ci-512849fa221097db accepted - -
+ci-6d61162ce0abfd39 retry - -
+ci-748342d46d7e9dd9 accepted - -
+ci-c487f7d0c9f0a1ac accepted - -
+review-cb1ac493e accepted - -
+review-dd604aa40 accepted - -
+# counts
+units 34
+accepted 15
+quota_samples 4
+account_blocks 1
+ledger_events 13
+checkpoints 2
+holds 1
+import_events 1
+status waiting 5
+status queued 7
+status retry 1
+status in-qa 1
+status rework 3
+status accepted 16
+status frontier-exhausted 1
+kind bug 15
+kind feature 19

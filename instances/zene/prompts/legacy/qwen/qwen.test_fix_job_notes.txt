@@ -1,0 +1,17 @@
+# LEGACY PROMPT qwen.test_fix_job_notes (verbatim copy)
+# source: merge_train.py:598-606
+# builder: merge_train.test_job() (merge_train.py:593-612): text filed as item[text] and as job notes 'TEST FIX JOB: ' + text
+# dynamic inputs (python names, as they appear as {placeholders} in the body): t (test name), kind, train, why, src, evidence
+# output goes to: inlined as {notes} in qwen.fix_brief_job_notes; also item[text] of the finding json
+# receiver: fix-loop builder session (test-fix job from the merge train)
+# composition: job[notes] = 'TEST FIX JOB: ' + this text. The train worker owns merge_train.py; copied here because it feeds the fix brief
+# ---- verbatim body follows ----
+    text = (f"BROKEN TEST {t} ({kind}) on merge train {train}: {why}.\n"
+            f"Test: ctest -R '^{t}$' from build/tests" + (f"; source {src}" if src else "") + ".\n"
+            f"Failure output:\n{evidence}\n\n"
+            "Find out whether the PRODUCT or the TEST is wrong and fix the cause. A product bug is fixed in the product "
+            "(the test then proves it). A test bug (a race, a timing assumption, a stale expectation, a fixture "
+            "problem) is fixed in the test - deterministically: latches, injected clocks or seams, never sleeps or "
+            "retries. Never weaken, skip, delete or loosen an assertion, never raise a tolerance or a timeout to make "
+            "it pass, never add it to a skip list. If it only fails because of this machine's environment (a missing "
+            "device, network, package), report BLOCKED with the evidence instead of changing anything.")

@@ -1,0 +1,5 @@
+{# OPTIMISED (step 2) of qwen.claude_trailer; faithful port: prompts/faithful/qwen-claude-trailer.md. Change log: spec/PROMPT-PORT.md "Optimisation notes: qwen-claude-trailer". -#}
+{# D-61: appended to the brief of the fix role for a Claude session (roles.toml, prompt_by_adapter.claude). PY rewrote the literal trailer line of the brief in place (qwenfix.py:1764); the KADS brief appends it, so the text says it replaces the trailer above. The name is the model's: unit.data.model for a built-in fix brief, else the agent's model (the same mapping as PY). -#}
+{% set trailer_models = {"claude-opus-5-5": "Claude Opus 5.5", "claude-sonnet-5-5": "Claude Sonnet 5.5"} %}{% set model = unit.data.model if unit.data.model is defined else (agent.runner.model if agent.runner is defined else "") %}{% set trailer_name = trailer_models[model] if model in trailer_models else model %}
+Commit trailer for this run. It replaces the Zene fix-loop trailer above in every commit message you write. End each commit message with this line:
+Co-Authored-By: {{ trailer_name }} <noreply@anthropic.com>

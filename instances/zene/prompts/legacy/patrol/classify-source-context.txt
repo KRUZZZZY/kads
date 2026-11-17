@@ -1,0 +1,36 @@
+# LEGACY PROMPT patrol.classify-source-context (verbatim copy)
+# source: classify.py:106-133
+# builder: classify.source_context(source, findings, limit); called from classify.py:280-281 (limits 8000/6000), difficulty.py:119 (14000), difficulty_v2.py:46 (14000), difficulty_review_recheck.py:96 (20000), triage_new.py:786-787 and 813
+# dynamic inputs (python names, as they appear as {placeholders} in the body): source, findings, limit (Python code; the model-visible literals are the strings 'SOURCE NOT RESOLVED...', '... omitted lines ...', '... context truncated; use needs_context if needed ...' and the '<n>: <line>' line numbering)
+# output goes to: not parsed; its return value becomes state['current_code'] / state['original_code']
+# receiver: local Clef (clef-flash via Ollama, custom endpoint http://127.0.0.1:11434/v1/systemone); request body {model, state, questions}
+# composition: function code, not a prompt string: copied so the model-visible marker strings and the 'N: line' format are on record. In the port it is a preprocessing step (PORT-GAP)
+# ---- verbatim body follows ----
+def source_context(source, findings, limit=16000):
+    if not source:
+        return "SOURCE NOT RESOLVED: return needs_context, not a false-positive verdict."
+    lines = source.splitlines()
+    if len(source) < limit:
+        return "\n".join(f"{i + 1}: {line}" for i, line in enumerate(lines))
+    selected = set()
+    for f in findings:
+        # Sweep line numbers are historical; also locate exact quoted identifiers.
+        centers = [max(0, int(f.get("line") or 1) - 1)]
+        anchors = re.findall(r"`([^`\n]{3,100})`", f["text"])
+        for anchor in anchors[:6]:
+            needle = anchor.strip().removesuffix("()")
+            hit = next((i for i, line in enumerate(lines) if needle in line), None)
+            if hit is not None:
+                centers.append(hit)
+        for center in centers[:4]:
+            selected.update(range(max(0, center - 18), min(len(lines), center + 24)))
+    chunks = []
+    previous = -2
+    for i in sorted(selected):
+        if i != previous + 1:
+            chunks.append("... omitted lines ...")
+        chunks.append(f"{i + 1}: {lines[i]}")
+        previous = i
+    text = "\n".join(chunks)
+    return text[:limit] + ("\n... context truncated; use needs_context if needed ..." if len(text) > limit else "")
+

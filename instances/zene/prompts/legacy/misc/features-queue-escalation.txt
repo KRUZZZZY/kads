@@ -1,0 +1,12 @@
+# LEGACY PROMPT misc.features-queue-escalation (verbatim copy)
+# source: features_queue.py:111-114 (notes parenthesised f-string in escalate())
+# builder: escalate(tier_of) in features_queue.py:86, called at features_queue.py:148
+# dynamic inputs (python names, as they appear as {placeholders} in the body): rec.get('model'), rec.get('round'), qa.get('verdict', rec.get('outcome')), qa.get('summary', ''), qa.get('rework_instructions', ''), qa.get('review', '-')
+# output goes to: the implementer's normal report and verdict
+# receiver: the next-tier implementer (muse/sonnet/opus) of a parked feature unit on the same branch
+# composition: stored as esc[q]['notes'] (ESCALATIONS.json) and, for the sonnet tier, as SONNET-QUEUE.jsonl notes; later shown as escalation_notes
+# ---- verbatim body follows ----
+        notes = (f"This unit was attempted by another model ({rec.get('model')}) for {rec.get('round')} round(s) and did "
+                 f"not pass review. Its commits are already on this branch; keep what is right, fix what the review asks.\n"
+                 f"Last review verdict: {qa.get('verdict', rec.get('outcome'))}\n{qa.get('summary', '')}\n\n"
+                 f"What to do:\n{qa.get('rework_instructions', '')}\nFull review: {qa.get('review', '-')}")
