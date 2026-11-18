@@ -117,6 +117,8 @@ pub struct LaneCard {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct SessionRow {
+    /// `dispatched`, `preparing`, `running` or `reviewing` (stream/observe); empty from an older view model.
+    pub phase: String,
     pub lane: String,
     pub who: String,
     pub item: String,
@@ -399,6 +401,7 @@ pub fn parse_view(vm: &Value) -> View {
     let sessions = rows(vm, "sessions")
         .iter()
         .map(|s| SessionRow {
+            phase: text(s, "phase"),
             lane: text(s, "lane"),
             who: text(s, "who"),
             item: text(s, "item"),

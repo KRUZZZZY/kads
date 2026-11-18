@@ -139,7 +139,7 @@ pub fn job_states(cfg: &ConfigSet, store: &Store, now: DateTime<Utc>) -> Vec<Job
                         When::Every(d) => (*d).max(tick * 3).max(Duration::minutes(2)),
                         _ => Duration::minutes(30),
                     };
-                    let late = next_due(&w, last_run, now - grace).filter(|due| *due <= now - grace).map(|due| now - grace - due);
+                    let late = lateness(&w, last_run, now, grace);
                     let text = match (&job.every, &job.at) {
                         (Some(e), _) => format!("every {e}"),
                         (_, Some(a)) => format!("at {a}"),
@@ -161,6 +161,29 @@ pub fn job_states(cfg: &ConfigSet, store: &Store, now: DateTime<Utc>) -> Vec<Job
             }
         })
         .collect()
+}
+
+/// How late a job is beyond its grace, or None when it is on time. An `every` job is late once its
+/// next run is more than `grace` overdue; an `at` job once an occurrence has gone unrun for `grace`.
+/// A job that never ran is not judged here (the supervisor runs every due job on its first cycle).
+fn lateness(w: &When, last: Option<DateTime<Utc>>, now: DateTime<Utc>, grace: Duration) -> Option<Duration> {
+    let last = last?;
+    if last > now - grace {
+        return None; // it ran within the grace: on time by definition (also covers a clock set back)
+    }
+    match w {
+        When::Every(d) => {
+            let late = now - (last + *d + grace);
+            (late > Duration::zero()).then_some(late)
+        }
+        When::At { .. } => {
+            // Due at `now - grace` and still not run since: an occurrence was missed.
+            kads_stages::due(w, Some(last), now - grace).then(|| {
+                next_due(w, Some(last), now - grace).map_or(Duration::zero(), |d| (now - grace - d).max(Duration::zero()))
+            })
+        }
+        _ => None,
+    }
 }
 
 /// The supervisor event a job run wrote (`job '<name>': ...` or `job '<name>' failed: ...`).

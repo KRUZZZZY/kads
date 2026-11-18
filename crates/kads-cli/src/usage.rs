@@ -212,7 +212,7 @@ fn text(v: &Value) -> String {
         v["hours"].as_f64().unwrap_or(0.0)
     );
     let f = |x: &Value, k: &str, p: usize| x.get(k).and_then(Value::as_f64).map_or("-".to_string(), |n| format!("{n:.p$}"));
-    let i = |x: &Value, k: &str| x.get(k).and_then(Value::as_u64).map_or("-".to_string(), |n| kads_ui::agents::short_tokens(n));
+    let i = |x: &Value, k: &str| x.get(k).and_then(Value::as_f64).map_or("-".to_string(), |n| kads_ui::agents::short_tokens(n.max(0.0) as u64));
     for (title, key) in [("BY ACCOUNT", "by_account"), ("BY MODEL", "by_model")] {
         out.push_str(&format!("\n{title}\n"));
         let rows: Vec<Vec<String>> = v[key]

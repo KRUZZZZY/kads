@@ -85,8 +85,15 @@ pub fn working(cfg: &ConfigSet, store: &Store) -> kads_store::Result<Vec<Agent>>
     }
     for e in store.live_in_flight(&pid_exists)? {
         let r = e.record;
+        // The published phase is as of the supervisor's last cycle; the unit says whether the
+        // thread has claimed it since (then the tree is being prepared).
+        let claimed = store.get_unit(&r.unit)?.is_some_and(|u| {
+            let busy = u.status.is_running() || u.state == Some(kads_core::model::StepState::Running);
+            busy && u.updated_at.timestamp_millis() >= r.started.timestamp_millis()
+        });
+        let phase = if claimed { "preparing".to_string() } else { e.phase };
         out.push(Agent {
-            phase: e.phase,
+            phase,
             unit: r.unit,
             lane: r.lane,
             role: r.role.as_str().to_string(),
@@ -291,7 +298,7 @@ pub fn render_agents(v: &Value) -> String {
     } else {
         let _ = writeln!(
             out,
-            "  {:<10} {:<12} {:<22} {:<34} {:<16} {:<12} {:>7} {:>8} {:>8} {:>7}",
+            "  {:<10} {:<24} {:<22} {:<32} {:<22} {:<12} {:>7} {:>8} {:>8} {:>7}",
             "PHASE", "UNIT", "LANE", "MODEL", "HARNESS", "ACCOUNT", "ELAPSED", "IN", "OUT", "COST"
         );
     }
@@ -300,7 +307,7 @@ pub fn render_agents(v: &Value) -> String {
         let cost = a.get("cost_usd").and_then(Value::as_f64).map_or_else(|| "-".to_string(), |c| format!("${c:.2}"));
         let _ = writeln!(
             out,
-            "  {:<10} {:<12} {:<22} {:<34} {:<16} {:<12} {:>7} {:>8} {:>8} {:>7}",
+            "  {:<10} {:<24} {:<22} {:<32} {:<22} {:<12} {:>7} {:>8} {:>8} {:>7}",
             s(a, "phase"),
             s(a, "unit"),
             s(a, "lane"),
@@ -324,7 +331,7 @@ pub fn render_agents(v: &Value) -> String {
             };
             let _ = writeln!(
                 out,
-                "  {:<10} {:<12} {:<22} {:<10} {:<7} {:>7} tok {:<13} ended {}",
+                "  {:<12} {:<24} {:<22} {:<14} {:<7} {:>7} tok {:<13} ended {}",
                 dash(s(r, "outcome")),
                 s(r, "unit"),
                 s(r, "lane"),
