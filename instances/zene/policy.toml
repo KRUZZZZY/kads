@@ -70,6 +70,8 @@ terms = [
   { term = "pinned", order = "desc" },
   # Units already in rework or retry go before fresh ones.
   { term = "rework", order = "desc" },
+  # stream/intake (D-89): Clef's urgency rank from intake (unranked units read [intake].default_rank).
+  { term = "clef", order = "desc" },
   # Lower priority number first (0 is the most urgent).
   { term = "priority", order = "asc" },
   # Easiest first (difficulty pct, unset reads as 0.5). The cheapest capable lane takes the easiest unit.
@@ -136,10 +138,23 @@ item_filter = 'unit.cluster starts_with "gui-" or unit.angle == "gui-sweep"'
 exclusive_exempt = 'unit.kind == "feature" and (lane.account == "work" or lane.difficulty_ladder)'
 # SUMMARY.md each sweep writes ({kind} and {train} are filled in). Set by the Python sweep runner.
 summary = "/home/kruzzzzy/.local/share/zene-bunny-fix/terra-pilot/{kind}/runs/{train}/SUMMARY.md"
-# The command the `sweep` job (schedule.toml "terra-sweep") runs for each kind, as argv with {train} and
-# {kind} filled in as for `summary`. Unset: KADS runs no sweep and only records them. Example, not
-# checked against the scripts' expected --train form (full base or last segment):
-# commands = { buttons = ["python3", "/home/kruzzzzy/.local/share/zene-bunny-fix/terra-pilot/buttons/sweep.py", "run", "--train", "{train}"], session = ["python3", "/home/kruzzzzy/.local/share/zene-bunny-fix/terra-pilot/session/session.py", "run", "--train", "{train}"] }
+# stream/intake (D-91). The commands the `sweep` job (schedule.toml "terra-sweep") runs, checked against
+# the scripts: both take `run --train <full base>` (`050/m0-train-35`, the {base} placeholder; they use
+# its last segment for their run folder, which is what {train} fills in `summary`). Each drives the
+# pinned build ~/.local/bin/zene-studio-latest on its own private Xvnc (terra-pilot/gui.py; needs
+# /usr/bin/Xvnc, no host display), reads the source in zene-cachyos, and calls Terra and Luna (codex).
+commands = { buttons = ["/usr/bin/python3", "/home/kruzzzzy/.local/share/zene-bunny-fix/terra-pilot/buttons/sweep.py", "run", "--train", "{base}"], session = ["/usr/bin/python3", "/home/kruzzzzy/.local/share/zene-bunny-fix/terra-pilot/session/session.py", "run", "--train", "{base}"] }
+# KADS does not pin a build after a promotion (the Python merge train ran qwen/pin_latest.py). A sweep of a
+# base whose build is not the pinned one would judge the wrong binary, so it waits until it is.
+preflight = ["sh", "-c", "grep -q '\"train\": \"{base}\"' \"$HOME/.local/opt/zene-studio/current/train-version.json\" || { echo 'pinned build is not {base}: run qwen/pin_latest.py --train {base} on that build first'; exit 1; }"]
+# Where the scripts queue findings (sweep.py QUEUE/queue/{easy,needs_context,hard}.jsonl).
+findings = [
+  "/home/kruzzzzy/Documents/AI_KOS_PROJECT/projects/zene-studio-program/research/reviews/terra-gui/queue/easy.jsonl",
+  "/home/kruzzzzy/Documents/AI_KOS_PROJECT/projects/zene-studio-program/research/reviews/terra-gui/queue/needs_context.jsonl",
+  "/home/kruzzzzy/Documents/AI_KOS_PROJECT/projects/zene-studio-program/research/reviews/terra-gui/queue/hard.jsonl",
+]
+# A GUI sweep runs for hours; a `running` record older than this is a dead one (the supervisor died).
+stale_after = "8h"
 note = "Owner 2026-11-17: Terra must not block everything; a ranking preference, not a hold (advisory mode: no dispatch exclusivity, no train postponement; required Terra fixes still merge first). History, TERRA-PRIORITY.json. Owner 2026-11-05: after train 26 every Terra finding is fixed and accepted before the next train, at priority one, ordinary bug and feature work paused. Owner 2026-11-10: the Claude feature ladder may run and work-account feature sessions use spare capacity when no Terra job exists for that lane. No next-train gate relaxation."
 
 [[policy]]
@@ -254,3 +269,32 @@ action = "log"
 # The other keys keep their Python defaults: window_lines 600, min_line_len 14, repeat_single 12,
 # repeat_cycle 6, max_period 6, repeat_error 8, check_every_s 120, tail_bytes 262144.
 
+# ---- stream/intake ----
+# One queue (D-88): every lane takes the best-ranked unit it can do, bug, feature, CI or sweep finding
+# alike. Lane kind, max_pct, urgent_only and [global].reserved are not read; features_on = false and a
+# kinds-scoped block policy (bugs-hold above) hold units instead of lanes. Rollback: mode = "split".
+[queue]
+mode = "single"
+
+# Intake (D-89): every incoming item is deduped and ranked by Clef (the local clef-flash service of
+# provider ollama-local) or, when Clef is down or answers garbage, by the rule (same file, title and line
+# window), and then flagged for the clef-pass job. No item is dropped without a recorded reason.
+[intake]
+clef_provider = "ollama-local"
+clef_model = "clef-flash"
+clef_timeout_s = 30
+clef_calls_per_pass = 40
+context = "Zene Studio is a large C++20/Qt digital audio workstation (an LMMS fork with realtime audio threads, plug-in hosting, undo, project files and an agent control API). One work item follows."
+
+# Patrol (D-90): scheduled bug-finding scans of the product source. OFF (PATROL-DISABLED 2026-10-24
+# stands until the owner says otherwise). To run it: enabled = true here, the `patrol` lane enabled in
+# lanes.toml, and the `patrol` job enabled in schedule.toml. The scan runs the patrol-scan role's agent
+# (roles.toml; any model or harness) read-only on the fix base.
+[patrol]
+enabled = false
+areas = ["src/core", "src/gui", "src/tracks", "plugins"]
+runs_per_day = 4
+max_findings_per_run = 10
+max_open_findings = 20
+angles = ["realtime-rule violations on the audio thread", "undo and project-journal correctness", "lifetime and ownership errors (use after free, dangling pointers)", "file load and save error paths"]
+off_peak = { days = "mon-sun", from = "22:00", to = "06:00", tz = "Europe/London" }

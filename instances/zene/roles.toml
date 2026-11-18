@@ -41,7 +41,9 @@ name = "patrol-scan"
 kind = "scan"
 agents = ["luna-patrol"]
 # The finder slice prompt (ported from patrol/finder-slice.txt). The angle comes from unit.data.angle.
-prompt = "prompts/patrol-finder-slice.md"
+# stream/intake (D-90): the KADS prompt (area + file list, JSON findings). Was prompts/patrol-finder-slice.md,
+# which wants a stdin slice and free text that nothing in KADS builds or parses.
+prompt = "prompts/patrol-scan.md"
 output = "schemas/findings.json"
 output_to = "findings"
 # Longest a single session may run.

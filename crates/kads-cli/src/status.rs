@@ -17,10 +17,41 @@ use crate::ui_cmds;
 pub struct StatusReport {
     pub at: DateTime<Utc>,
     pub units_by_status: BTreeMap<String, usize>,
+    /// The one queue (D-88) and intake (D-89): ready units by class, and the intake decisions.
+    pub queue: QueueReport,
     pub running: Vec<SessionRecord>,
     pub lanes: Vec<LaneState>,
     pub accounts: Vec<AccountState>,
     pub recent_events: Vec<EventRecord>,
+}
+
+#[derive(Debug, Serialize, Default)]
+pub struct QueueReport {
+    pub mode: String,
+    pub ready: usize,
+    pub ready_by_class: BTreeMap<String, usize>,
+    pub duplicates: usize,
+    pub refused: usize,
+    pub clef_pending: usize,
+}
+
+fn queue_report(set: &kads_core::config::ConfigSet, units: &[kads_core::records::Unit]) -> QueueReport {
+    let mut r = QueueReport { mode: set.policy.queue.mode.clone(), ..QueueReport::default() };
+    for u in units {
+        if u.status.is_fix_dispatchable() {
+            r.ready += 1;
+            *r.ready_by_class.entry(kads_dispatch::queue::queue_class(set, u).to_string()).or_insert(0) += 1;
+        }
+        match u.data.pointer("/intake/decision").and_then(serde_json::Value::as_str) {
+            Some("duplicate") => r.duplicates += 1,
+            Some("rejected") => r.refused += 1,
+            _ => {}
+        }
+        if u.status.is_open() && kads_job::intake::clef_pending(u) {
+            r.clef_pending += 1;
+        }
+    }
+    r
 }
 
 #[derive(Debug, Serialize)]
@@ -60,6 +91,7 @@ pub fn run(ctx: &Ctx, json: bool, view_model: bool, now_arg: Option<&str>) -> Re
             .into_iter()
             .map(|(status, n)| (status.as_str().to_string(), n))
             .collect(),
+        queue: queue_report(&set, &store.list_units()?),
         running: store.running_sessions()?,
         lanes: set
             .lanes

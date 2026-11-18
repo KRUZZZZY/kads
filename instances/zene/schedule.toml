@@ -95,3 +95,18 @@ date = "2026-11-12"
 stops = ["dispatch", "train", "ci"]
 enabled = false
 note = "Owner-requested autobuilder pause, 2026-11-12 19:00-21:00 London. Expired."
+
+# ---- stream/intake ----
+[[job]]
+name = "clef-pass"
+# Ranks units intake queued while Clef was down or busy (D-89), 20 per run. Off until enabled.
+task = "clef-pass"
+every = "30m"
+enabled = false
+
+[[job]]
+name = "patrol"
+# One bug-finding scan per run within [patrol]'s bounds (D-90). Off: patrol is disabled.
+task = "patrol"
+every = "1h"
+enabled = false
