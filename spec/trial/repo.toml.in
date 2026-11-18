@@ -36,7 +36,7 @@ test_command = "python3 -m unittest discover -s tests"
 timeout_s = 600
 
 [train]
-bar_command = "python3 -m unittest discover -s tests"
+bar_command = "python3 @T@/bar.py"
 bar_jobs = 1
 bar_jobs_floor = 1
 min_candidates = 1

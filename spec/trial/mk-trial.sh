@@ -16,6 +16,7 @@ git -C "$T/repo" -c user.name=trial -c user.email=trial@localhost add -A
 git -C "$T/repo" -c user.name=trial -c user.email=trial@localhost commit -q -m "statkit: initial import"
 git -C "$T/repo" branch trial/fix-base
 cp -r "$root/instances/zene" "$T/home"
+cp "$here/bar.py" "$T/bar.py"
 sed "s#@T@#$T#g" "$here/repo.toml.in" > "$T/home/repo.toml"
 # The trial never notifies a person and never runs hosted CI: notices go to $T/notify.log.
 python3 - "$T" <<'PY'

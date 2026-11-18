@@ -356,7 +356,7 @@ fn attempt_in(store: &mut Store, ctx: &Ctx, role: &Role, lease: &mut Option<Leas
     // kinds that change the repo, the repo itself otherwise. Mode `fresh` and `detached` make a
     // worktree for this run alone (removed afterwards); mode `none` runs in the run directory.
     let repo = brief::repo_path(cfg);
-    let base = fix_base(cfg);
+    let base = fix_base(cfg, &*store);
     let profile = sandbox_profile(cfg, &ctx.agent);
     let mode = profile.map_or("reuse", |p| p.worktree.mode.as_str());
     let unit_branch = unit.branch.clone().unwrap_or_else(|| branch_for(cfg, &unit));

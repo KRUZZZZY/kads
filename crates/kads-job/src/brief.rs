@@ -192,7 +192,7 @@ pub fn duet_input(
 /// reads no diff: its diffstat is empty, and the range is the head the unit recorded.
 pub fn preview_builtin(cfg: &ConfigSet, store: &Store, unit: &Unit, engine: &str) -> Result<String> {
     let repo = repo_path(cfg);
-    let base = run::fix_base(cfg);
+    let base = run::fix_base(cfg, store);
     let branch = unit.branch.clone().unwrap_or_else(|| run::branch_for(cfg, unit));
     match engine {
         "builtin:fix" => {

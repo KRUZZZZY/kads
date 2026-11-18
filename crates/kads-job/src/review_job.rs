@@ -154,7 +154,7 @@ fn review(store: &mut Store, ctx: &Ctx, prev: &Unit) -> Result<ReviewOutcome> {
 
     // 1. Where the work is. A unit without a recorded head cannot be reviewed.
     let repo = brief::repo_path(cfg);
-    let base = run::fix_base(cfg);
+    let base = run::fix_base(cfg, &*store);
     let wt = worktree_of(cfg, &repo, prev);
     let branch = prev.branch.clone().unwrap_or_else(|| run::branch_for(cfg, prev));
     let Some(head_after) = prev.data.get("head_after").and_then(Value::as_str).map(str::to_string) else {

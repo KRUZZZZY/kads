@@ -184,8 +184,8 @@ fn evaluate(
     now: DateTime<Utc>,
 ) -> Result<Verdict> {
     Ok(match role.engine.as_str() {
-        "internal:submit_check" => submit(cfg, unit, run_dir),
-        "internal:negctl" => negctl_check(cfg, unit, run_dir),
+        "internal:submit_check" => submit(&*store, cfg, unit, run_dir),
+        "internal:negctl" => negctl_check(&*store, cfg, unit, run_dir),
         "internal:score" => score(store, cfg, unit, role, run_id, now)?,
         "command" => command(cfg, unit, role, run_dir, now),
         other => failed(format!("unknown check engine '{other}'")),
@@ -203,11 +203,11 @@ fn unit_worktree(cfg: &ConfigSet, unit: &Unit) -> Option<PathBuf> {
 }
 
 /// `internal:submit_check`: the submit checks of the unit's branch. Pass when none fails.
-fn submit(cfg: &ConfigSet, unit: &Unit, run_dir: &Path) -> Verdict {
+fn submit(store: &Store, cfg: &ConfigSet, unit: &Unit, run_dir: &Path) -> Verdict {
     let Some(wt) = unit_worktree(cfg, unit) else {
         return failed("no worktree for this unit: set data.worktree, or run its work step first".to_string());
     };
-    let base = fix_base(cfg);
+    let base = fix_base(cfg, store);
     let items = checks::submit_check(&SubmitInput {
         wt: &wt,
         base: &base,
@@ -233,11 +233,11 @@ fn submit(cfg: &ConfigSet, unit: &Unit, run_dir: &Path) -> Verdict {
 }
 
 /// `internal:negctl`: Proven passes; NotJudged passes with its reason recorded; NotProven fails.
-fn negctl_check(cfg: &ConfigSet, unit: &Unit, run_dir: &Path) -> Verdict {
+fn negctl_check(store: &Store, cfg: &ConfigSet, unit: &Unit, run_dir: &Path) -> Verdict {
     let Some(wt) = unit_worktree(cfg, unit) else {
         return failed("no worktree for this unit: set data.worktree, or run its work step first".to_string());
     };
-    let base = fix_base(cfg);
+    let base = fix_base(cfg, store);
     let res = checks::negctl(&wt, &base, &cfg.repo.negctl, run_dir);
     let result = serde_json::to_value(&res).unwrap_or(Value::Null);
     match res.verdict {

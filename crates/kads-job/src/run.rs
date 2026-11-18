@@ -206,7 +206,7 @@ fn attempt(store: &mut Store, ctx: &Ctx, prev: &Unit) -> Result<FixOutcome> {
 
     // 3. Worktree, then the fix base merged in.
     let repo = brief::repo_path(cfg);
-    let base = fix_base(cfg);
+    let base = fix_base(cfg, &*store);
     let branch = prev.branch.clone().unwrap_or_else(|| branch_for(cfg, prev));
     let wt = checked_out_at(&repo, &branch).unwrap_or_else(|| worktree_path(cfg, &repo, unit_id));
     let made = match ensure_worktree(&repo, &wt, &branch, &base) {
@@ -852,7 +852,15 @@ pub(crate) fn with_note(existing: String, note: &str) -> String {
     }
 }
 
-pub(crate) fn fix_base(cfg: &ConfigSet) -> String {
+/// The line fixes branch from and are reviewed against (D-83): the fix base the last promoted train
+/// recorded (kv `fix_base`), else the configured one. Without this a fix made after the first
+/// promotion would still branch from the base named in repo.toml.
+pub(crate) fn fix_base(cfg: &ConfigSet, store: &Store) -> String {
+    if let Ok(Some(base)) = store.kv_get("fix_base") {
+        if !base.trim().is_empty() {
+            return base.trim().to_string();
+        }
+    }
     if cfg.repo.repo.fix_base.trim().is_empty() {
         cfg.repo.repo.base_branch.clone()
     } else {
