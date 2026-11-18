@@ -351,6 +351,55 @@ pub fn import_legacy(
     Ok(report)
 }
 
+/// What [`import_new`] did.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct ImportNew {
+    /// Units the legacy directory has and the store did not.
+    pub added: usize,
+    /// Feature units the store held as `waiting` that the legacy directory now shows ready.
+    pub readied: usize,
+    /// False when the legacy files are unchanged since the last pass (nothing was read further).
+    pub changed: bool,
+}
+
+/// The bridge for newly prepared work (D-84): read the legacy directory and take in only what KADS
+/// does not own yet. A unit the store does not have is added as the import would add it. A feature the
+/// store still holds as `waiting`, with no lane and no session of its own, becomes what the legacy
+/// directory now says when that is `queued` (its task packet was prepared, or its dependency landed).
+/// Every other unit is left exactly as it is: once KADS has dispatched a unit, the legacy state of
+/// that unit is history. No ledger, quota sample, flag, block or kv value is written.
+pub fn import_new(store: &mut Store, src: &Path, now: DateTime<Utc>) -> Result<ImportNew> {
+    const KEY: &str = "import_new.fingerprint";
+    let mut report = ImportReport { source: src.display().to_string(), ..ImportReport::default() };
+    let source = Source::read(src, &mut report);
+    let fingerprint = fingerprint(&source.files);
+    if store.kv_get(KEY)?.as_deref() == Some(fingerprint.as_str()) {
+        return Ok(ImportNew::default());
+    }
+    let plan = build_plan(store, &source, now, &mut report)?;
+    let mut out = ImportNew { changed: true, ..ImportNew::default() };
+    for unit in plan.units.values() {
+        match store.get_unit(&unit.id)? {
+            None => {
+                store.upsert_unit(unit)?;
+                out.added += 1;
+            }
+            Some(current)
+                if current.kind == UnitKind::Feature
+                    && current.status == UnitStatus::Waiting
+                    && current.lane.is_none()
+                    && unit.status == UnitStatus::Queued =>
+            {
+                store.upsert_unit(unit)?;
+                out.readied += 1;
+            }
+            Some(_) => {}
+        }
+    }
+    store.kv_set(KEY, &fingerprint, now)?;
+    Ok(out)
+}
+
 fn build_plan(
     store: &Store,
     src: &Source,

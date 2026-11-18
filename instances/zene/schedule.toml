@@ -45,6 +45,13 @@ task = "digest"
 at = "09:00"
 
 [[job]]
+name = "import-new"
+# Takes in work the Python task preparation has made ready since the last pass (D-84): new units, and
+# waiting features that are now ready. Units KADS has already dispatched are never touched.
+task = "import-new"
+every = "10m"
+
+[[job]]
 name = "doctor"
 # Health check of the queue.
 task = "doctor"

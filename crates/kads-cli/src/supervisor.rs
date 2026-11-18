@@ -547,6 +547,19 @@ impl Supervisor {
                 let report = kads_train::backup(store, &dir, now)?;
                 Ok(format!("snapshot {}", report.dir.display()))
             }
+            "import-new" => {
+                // D-84: the task preparation that feeds the queue is still the legacy pipeline's.
+                let dir = std::path::PathBuf::from(&set.repo.paths.legacy_dir);
+                if !dir.is_dir() {
+                    return Ok(format!("skipped: [paths] legacy_dir {} is not a directory", dir.display()));
+                }
+                let got = crate::import::import_new(store, &dir, now)?;
+                Ok(if got.changed {
+                    format!("{} new unit(s), {} waiting feature(s) now ready", got.added, got.readied)
+                } else {
+                    "legacy files unchanged".to_string()
+                })
+            }
             "ci" => ci_job(ctx, store, set, now),
             task => match task.strip_prefix("stage:") {
                 Some(name) => stage_job(ctx, store, set, name, now),
