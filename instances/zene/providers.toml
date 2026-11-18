@@ -15,9 +15,21 @@
 
 [[provider]]
 name = "anthropic"
-# Claude models run through the haiku-exec wrapper (the same wrapper the duet sessions use).
+# Claude models run the Claude Code CLI directly (stream/harness 2026-11-18), jailed by claude-session.
+# The previous wrapper, for a one-line swap back: command = ["python3", "/home/kruzzzzy/Documents/AI_KOS_PROJECT/projects/zene-studio-program/tools/haiku/haiku-exec"]
+# (it needs ~/.local/share/zene-bunny-fix/qwen readable and runs its own Landlock jail; drop `sandbox` with it).
 adapter = "claude"
-command = ["python3", "/home/kruzzzzy/Documents/AI_KOS_PROJECT/projects/zene-studio-program/tools/haiku/haiku-exec"]
+# --safe-mode: no CLAUDE.md discovery, plug-ins, hooks or user MCP servers (haiku-exec's HAIKU_LEAN);
+# --strict-mcp-config: only the MCP config KADS passes; bypassPermissions: the jail is the permission
+# boundary (no prompt can be answered headless). {tools} is the duet lead's read-only set when it has one.
+command = ["claude", "-p", "--model", "{model}", "--effort", "{effort}", "--output-format", "stream-json", "--verbose", "--resume", "{resume}", "--tools", "{tools}", "--permission-mode", "bypassPermissions", "--safe-mode", "--strict-mcp-config"]
+sandbox = "claude-session"
+env = { DISABLE_AUTOUPDATER = "1" }
+# A side of a mixed duet (a DeepSeek or GLM lead with a Claude worker) runs under this account.
+# personal was at its weekly limit on 2026-11-18 (CLAUDE-USAGE.personal.json seven_day 100).
+default_account = "work"
+# Seconds with no output before a session is treated as stuck (stream-json prints every message).
+quiet_s = 1500
 
 [[provider]]
 name = "opencode-go"
@@ -27,7 +39,7 @@ command = ["opencode", "run", "--standalone", "--pure", "--auto", "--format", "j
 # Verified against opencode 2.2.6 on 2026-11-17: `--standalone` runs a private server inside the
 # session's jail (the default background service would run the tools outside it), `--pure` ignores
 # plug-ins, `--auto` approves what the permission table below does not deny.
-sandbox = "opencode-session"
+sandbox = "opencode-jail"
 # OpenCode's own rules (the Python profile(), qwen/opencode_free.py): no sub-sessions, no web, no pushes,
 # no other agent CLIs; project and Claude Code config files are not read.
 env = { OPENCODE_DISABLE_PROJECT_CONFIG = "true", OPENCODE_DISABLE_CLAUDE_CODE = "true", OPENCODE_CONFIG_CONTENT = '{"permission":{"*":"allow","task":"deny","webfetch":"deny","websearch":"deny","bash":{"*":"allow","opencode*":"deny","codex*":"deny","mcode*":"deny","claude*":"deny","git push*":"deny","git * push*":"deny","gh *":"deny"}},"share":"disabled","autoupdate":false,"lsp":false,"formatter":false}' }
@@ -46,7 +58,7 @@ command = ["opencode", "run", "--standalone", "--pure", "--auto", "--format", "j
 # Verified against opencode 2.2.6 on 2026-11-17: `--standalone` runs a private server inside the
 # session's jail (the default background service would run the tools outside it), `--pure` ignores
 # plug-ins, `--auto` approves what the permission table below does not deny.
-sandbox = "opencode-session"
+sandbox = "opencode-jail"
 # OpenCode's own rules (the Python profile(), qwen/opencode_free.py): no sub-sessions, no web, no pushes,
 # no other agent CLIs; project and Claude Code config files are not read.
 env = { OPENCODE_DISABLE_PROJECT_CONFIG = "true", OPENCODE_DISABLE_CLAUDE_CODE = "true", OPENCODE_CONFIG_CONTENT = '{"permission":{"*":"allow","task":"deny","webfetch":"deny","websearch":"deny","bash":{"*":"allow","opencode*":"deny","codex*":"deny","mcode*":"deny","claude*":"deny","git push*":"deny","git * push*":"deny","gh *":"deny"}},"share":"disabled","autoupdate":false,"lsp":false,"formatter":false}' }
@@ -54,9 +66,18 @@ quiet_s = 1500
 
 [[provider]]
 name = "openai-codex"
-# The luna-exec wrapper runs the Codex CLI (Luna reviews, Sol supervision, Terra duet workers).
+# The Codex CLI runs directly (stream/harness 2026-11-18), jailed by codex-session: Luna reviews, Sol
+# supervision, Terra duet workers. The previous wrapper, for a one-line swap back:
+# command = ["python3", "/home/kruzzzzy/Documents/AI_KOS_PROJECT/projects/zene-studio-program/tools/luna/luna-exec"]
 adapter = "codex"
-command = ["python3", "/home/kruzzzzy/Documents/AI_KOS_PROJECT/projects/zene-studio-program/tools/luna/luna-exec"]
+# --dangerously-bypass-approvals-and-sandbox: KADS's bwrap jail is the sandbox (Codex's own cannot nest);
+# --ignore-user-config/--ignore-rules: the user's ~/.codex/config.toml (approval policy, MCP servers,
+# trusted projects) does not apply; --ephemeral: no session files (a Codex session is never resumed).
+# --disable: the account's cloud connectors (apps: TickTick, Hevy, ...), plug-ins, browser and computer use,
+# image generation, sub-agents and hooks are off in a work session (codex features list, 0.169.0).
+command = ["codex", "exec", "--disable", "apps", "--disable", "plugins", "--disable", "remote_plugin", "--disable", "browser_use", "--disable", "computer_use", "--disable", "image_generation", "--disable", "multi_agent", "--disable", "hooks", "--model", "{model}", "-c", "model_reasoning_effort=\"{effort}\"", "--dangerously-bypass-approvals-and-sandbox", "--ignore-user-config", "--ignore-rules", "--skip-git-repo-check", "--ephemeral", "-C", "{cwd}", "-o", "{out}", "-"]
+sandbox = "codex-session"
+quiet_s = 1500
 # A Codex session cannot be resumed after a restart; each review starts fresh.
 resumable = false
 default_account = "codex"
@@ -168,10 +189,25 @@ id = "clef-flash"
 provider = "ollama-local"
 family = "clef"
 
-# ---- stream/train ----
+# ---- stream/harness ----
+
 [[model]]
-# GPT-6.2-Sol: the owner's "GPT 6.2 Sol". Slug from the Codex CLI's own model list
-# (~/.codex/models_cache.json, slug "gpt-6.2-sol", display name "GPT-6.2-Sol"), read 2026-11-18.
+# GLM 5.3 on the OpenCode Go account (owner 2026-11-18: $500 of GLM for $10; the same harness as the
+# DeepSeek lanes). Id from `opencode models` (opencode 2.2.6, 2026-11-18). List price there, per million
+# tokens: input 1.4, output 4.4, cache read 0.26; context 1,000,000, output 131,072; variants low/high/max.
+# No peak-hour block: none is documented for GLM (the DeepSeek blocks are DeepSeek's own).
+id = "opencode-go/glm-5.3"
+provider = "opencode-go"
+paid = true
+# The same per-session cap as DeepSeek on this account.
+cost_cap_usd = 3.0
+family = "glm"
+price = { input = 1.4, output = 4.4, cache_read = 0.26, cache_write = 0.0 }
+
+[[model]]
+# GPT 6.2 Sol (Codex). Id from ~/.codex/models_cache.json (codex-cli 0.169.0, 2026-11-18), which lists
+# gpt-6.2-sol, gpt-6.2-astra, gpt-6.1-terra, gpt-6.1-sol, gpt-6-astra, gpt-6-sol, gpt-6-luna and others.
+# The sol-train agent runs this model (stream/train); gpt-6.1-sol above stays for the sol-luna pairing.
 id = "gpt-6.2-sol"
 provider = "openai-codex"
 family = "openai"

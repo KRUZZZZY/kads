@@ -31,6 +31,34 @@ pub struct ProfileRunner {
     pub env: BTreeMap<String, String>,
     /// The provider's sandbox (D-73). A request that brings its own prefix (an agent's sandbox) keeps it.
     pub sandbox: Option<ProviderSandbox>,
+    /// Which account this model's sessions run under when the request's account is not on its
+    /// provider (one side of a mixed duet, such as a DeepSeek lead with a Haiku worker). `None` keeps
+    /// the request's account as it is.
+    pub side_account: Option<SideAccount>,
+}
+
+/// The account rule of one model in a runner that mixes providers: a session keeps the request's
+/// account when that account is on the model's provider, and otherwise runs under the provider's
+/// `default_account` (none when the provider names none). So each side of a duet logs in with its
+/// own provider's login, and a lane's runner can name any model or pairing whatever its account.
+#[derive(Debug, Clone)]
+pub struct SideAccount {
+    pub provider: String,
+    /// accounts.toml: account name -> provider.
+    pub account_provider: BTreeMap<String, String>,
+    pub default: Option<AccountSpec>,
+}
+
+impl SideAccount {
+    fn apply(&self, req: &mut SessionRequest) {
+        let on_provider = req
+            .account
+            .as_ref()
+            .is_some_and(|a| self.account_provider.get(&a.name) == Some(&self.provider));
+        if !on_provider {
+            req.account = self.default.clone();
+        }
+    }
 }
 
 /// The jail a provider's sessions run in (`[[provider]].sandbox`, D-73), with the paths its
@@ -51,22 +79,44 @@ impl ProviderSandbox {
         let wt = req.cwd.clone();
         let rw = req.write && writes_worktree(&self.profile);
         let git_write = git_write_paths(&wt);
-        let extra_ro: Vec<PathBuf> = git_config_path(&wt).into_iter().collect();
+        let mut extra_ro: Vec<PathBuf> = git_config_path(&wt).into_iter().collect();
+        // A session with an MCP server (an agent's session) starts the kads binary inside the jail.
+        if let Some(bin) = req.env.get("KADS_BIN").filter(|b| !b.is_empty()) {
+            extra_ro.push(PathBuf::from(bin));
+        }
         let tmp = req.run_dir.join("tmp");
+        // The session's own login directory (`{account}` in the profile): read-only, or read-write when
+        // fs.write names it. An account with no directory (OpenCode, Codex with the default home)
+        // mounts nothing.
+        let account_dirs: Vec<PathBuf> = req
+            .account
+            .as_ref()
+            .map(|a| a.config_dir.clone())
+            .filter(|d| !d.as_os_str().is_empty() && d.is_dir())
+            .into_iter()
+            .collect();
         let ctx = SandboxCtx {
             worktree: Some(wt),
             run_dir: req.run_dir.clone(),
             tmp: tmp.clone(),
             repo_root: self.repo_root.clone(),
             instance: self.instance.clone(),
-            account_dirs: Vec::new(),
+            account_dirs,
             unit_branch: String::new(),
             adapter: self.inner_name(),
             unsandboxed: false,
             git_write,
             extra_ro,
         };
-        let wrapped = if rw { wrap(&self.profile, &ctx) } else { wrap_read_only_worktree(&self.profile, &ctx) };
+        // A duet turn runs in `<run>/duet/<NN-side>`, but the duet prompts send its logs to the brief's
+        // log folder `<run>/logs` (haiku-exec bound it as HAIKU_EXTRA_DIRS). Seen denied in the first
+        // real GLM duet, 2026-11-18.
+        let mut profile = self.profile.clone();
+        if let Some(logs) = duet_log_dir(&req.run_dir) {
+            std::fs::create_dir_all(&logs).map_err(|e| AdapterError::Other(format!("sandbox: {}: {e}", logs.display())))?;
+            profile.fs.write.push(logs.display().to_string());
+        }
+        let wrapped = if rw { wrap(&profile, &ctx) } else { wrap_read_only_worktree(&profile, &ctx) };
         let wrapper = wrapped.map_err(|e| AdapterError::Other(format!("sandbox: {e}")))?;
         req.sandbox_prefix = wrapper.prefix;
         let mut allow = wrapper.env_allow.unwrap_or_default();
@@ -74,12 +124,43 @@ impl ProviderSandbox {
         allow.push("TMPDIR".to_string());
         req.env_allow = Some(allow);
         req.env.insert("TMPDIR".to_string(), tmp.display().to_string());
+        // A jail that names fs.read hides ~/.config (other tools' settings and service passwords); a
+        // tool that insists on a config home (OpenCode creates ~/.config/opencode) gets an empty private one.
+        if !self.profile.fs.read.is_empty() && !req.env.contains_key("XDG_CONFIG_HOME") {
+            let config_home = tmp.join("xdg-config");
+            std::fs::create_dir_all(&config_home)
+                .map_err(|e| AdapterError::Other(format!("sandbox: {}: {e}", config_home.display())))?;
+            req.env.insert("XDG_CONFIG_HOME".to_string(), config_home.display().to_string());
+            if let Some(allow) = req.env_allow.as_mut() {
+                allow.push("XDG_CONFIG_HOME".to_string());
+            }
+        }
+        // The profile's wall-clock limit stops a session that runs too long (it ends Stalled: not an
+        // attempt, the unit goes back, the model rests).
+        if let Some(wall) = self.wall_s() {
+            if req.caps.wall_s == 0 || wall < req.caps.wall_s {
+                req.caps.wall_s = wall;
+            }
+        }
         Ok(())
+    }
+
+    /// The profile's `limits.wall` in seconds, when it sets one that parses.
+    pub fn wall_s(&self) -> Option<u64> {
+        let text = self.profile.limits.wall.as_deref()?;
+        let d = kads_core::timeutil::parse_duration(text).ok()?;
+        u64::try_from(d.num_seconds()).ok().filter(|s| *s > 0)
     }
 
     fn inner_name(&self) -> String {
         self.profile.name.clone()
     }
+}
+
+/// The brief's log folder of a duet turn: `<run>/logs` for a turn directory `<run>/duet/<turn>`.
+fn duet_log_dir(turn_dir: &Path) -> Option<PathBuf> {
+    let duet = turn_dir.parent()?;
+    (duet.file_name()? == "duet").then(|| duet.parent().map(|run| run.join("logs")))?
 }
 
 impl SessionRunner for ProfileRunner {
@@ -94,6 +175,9 @@ impl SessionRunner for ProfileRunner {
         }
         for (key, value) in &self.env {
             shaped.env.entry(key.clone()).or_insert_with(|| value.clone());
+        }
+        if let Some(side) = &self.side_account {
+            side.apply(&mut shaped);
         }
         if let Some(sandbox) = self.sandbox.as_ref().filter(|_| shaped.sandbox_prefix.is_empty()) {
             sandbox.apply(&mut shaped, &self.env)?;
@@ -134,6 +218,7 @@ struct ModelParts {
     command: Vec<String>,
     env: BTreeMap<String, String>,
     sandbox: Option<ProviderSandbox>,
+    side_account: SideAccount,
 }
 
 fn model_parts(cfg: &ConfigSet, model_id: &str) -> Result<ModelParts> {
@@ -203,13 +288,73 @@ fn model_parts(cfg: &ConfigSet, model_id: &str) -> Result<ModelParts> {
     // The repository's session environment first (D-75); the provider's own values win.
     let mut env = cfg.repo.session_env_resolved();
     env.extend(provider.env.clone());
+    let side_account = SideAccount {
+        provider: provider.name.clone(),
+        account_provider: cfg.accounts.account.iter().map(|a| (a.name.clone(), a.provider.clone())).collect(),
+        default: provider.default_account.as_deref().and_then(|name| account_spec(cfg, name)),
+    };
     Ok(ModelParts {
         runner,
         caps,
         command: provider.command.clone(),
         env,
         sandbox,
+        side_account,
     })
+}
+
+/// The runner of one pairing profile: its model's runner shaped by the profile's effort, caps and
+/// autocompact setting, in its provider's jail and under its provider's account rule.
+fn profile_runner(cfg: &ConfigSet, profile: &Profile) -> Result<Box<dyn SessionRunner>> {
+    let parts = model_parts(cfg, &profile.model)?;
+    let model_max = cfg.model(&profile.model).and_then(|m| m.max_requests);
+    let mut env = parts.env;
+    if let Some(n) = profile.autocompact {
+        env.insert("HAIKU_AUTOCOMPACT".to_string(), n.to_string());
+    }
+    Ok(Box::new(ProfileRunner {
+        inner: parts.runner,
+        effort: profile.effort,
+        caps: profile_caps(&parts.caps, profile, model_max),
+        command: parts.command,
+        env,
+        sandbox: parts.sandbox,
+        side_account: Some(parts.side_account),
+    }))
+}
+
+/// One session-starting side of a runner block, for checks that run each side alone
+/// (`kads lane test`): a single model is one side; a pairing is its lead and its worker.
+pub struct Side {
+    /// `model`, `lead` or `worker`.
+    pub side: String,
+    pub model: String,
+    pub runner: Box<dyn SessionRunner>,
+    pub caps: Caps,
+}
+
+/// The sides of `runner`, each built exactly as a session of that side is built (adapter, command,
+/// jail, account rule, effort and caps). `who` names the block in errors.
+pub fn runner_sides(cfg: &ConfigSet, runner: &Runner, who: &str) -> Result<Vec<Side>> {
+    if let Some(pairing) = &runner.pairing {
+        let p = cfg.pairing(pairing).ok_or_else(|| anyhow!("{who}: no pairing '{pairing}' in pairings.toml"))?;
+        let mut out = Vec::new();
+        for (side, name) in [("lead", &p.lead), ("worker", &p.worker)] {
+            let profile = cfg
+                .profile(name)
+                .ok_or_else(|| anyhow!("{who}: pairing '{pairing}' {side} profile '{name}' is not in pairings.toml"))?;
+            let caps = model_parts(cfg, &profile.model)?.caps;
+            out.push(Side {
+                side: side.to_string(),
+                model: profile.model.clone(),
+                runner: profile_runner(cfg, profile)?,
+                caps,
+            });
+        }
+        return Ok(out);
+    }
+    let (runner, model, caps) = build_runner_for(cfg, runner, who)?;
+    Ok(vec![Side { side: "model".to_string(), model, runner, caps }])
 }
 
 /// The caps a pairing profile runs under: the model's, with the profile's overrides.
@@ -264,22 +409,7 @@ fn build_runner_with(
     duet_prompts: Option<&DuetPrompts>,
 ) -> Result<(Box<dyn SessionRunner>, String, Caps)> {
     if let Some(pairing) = &runner.pairing {
-        let make = |profile: &Profile| -> Result<Box<dyn SessionRunner>> {
-            let parts = model_parts(cfg, &profile.model)?;
-            let model_max = cfg.model(&profile.model).and_then(|m| m.max_requests);
-            let mut env = parts.env;
-            if let Some(n) = profile.autocompact {
-                env.insert("HAIKU_AUTOCOMPACT".to_string(), n.to_string());
-            }
-            Ok(Box::new(ProfileRunner {
-                inner: parts.runner,
-                effort: profile.effort,
-                caps: profile_caps(&parts.caps, profile, model_max),
-                command: parts.command,
-                env,
-                sandbox: parts.sandbox,
-            }))
-        };
+        let make = |profile: &Profile| profile_runner(cfg, profile);
         let mut duet = duet_from_config(cfg, pairing, &make)?;
         duet.templates = duet_templates(cfg, pairing, duet_prompts);
         let lead = cfg
@@ -302,8 +432,20 @@ fn build_runner_with(
         command: parts.command,
         env: parts.env,
         sandbox: parts.sandbox,
+        side_account: Some(parts.side_account),
     };
     Ok((Box::new(shaped), model.clone(), caps))
+}
+
+/// The account a session of `model` runs under when its lane or agent names `account` (the
+/// [`SideAccount`] rule): `account` when it is on the model's provider, else the provider's
+/// `default_account`.
+pub fn side_account_name(cfg: &ConfigSet, account: Option<&str>, model: &str) -> Option<String> {
+    let provider = cfg.model_provider(model)?;
+    match account.filter(|a| cfg.account(a).is_some_and(|acc| acc.provider == provider.name)) {
+        Some(a) => Some(a.to_string()),
+        None => provider.default_account.clone(),
+    }
 }
 
 /// The accounts.toml entry `name` as the adapters take it. `~/` in its config dir is expanded
@@ -365,6 +507,144 @@ mod tests {
     fn instance() -> ConfigSet {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../instances/zene");
         ConfigSet::load(&dir).unwrap_or_else(|e| panic!("{e:#?}"))
+    }
+
+    /// Records the request it is given and answers nothing.
+    #[derive(Default)]
+    struct Recorder(std::sync::Arc<std::sync::Mutex<Option<SessionRequest>>>);
+
+    impl SessionRunner for Recorder {
+        fn run(&self, req: &SessionRequest, _cancel: &CancelToken) -> Result<SessionResult, AdapterError> {
+            *self.0.lock().unwrap() = Some(req.clone());
+            Err(AdapterError::Other("recorded".into()))
+        }
+        fn name(&self) -> String {
+            "recorder".into()
+        }
+    }
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/tmp/kads-cli-runners").join(name);
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("wt")).unwrap();
+        dir
+    }
+
+    fn request(dir: &Path, account: Option<AccountSpec>, write: bool) -> SessionRequest {
+        SessionRequest {
+            unit: "u".into(),
+            lane: "l".into(),
+            role: kads_core::model::LaneRole::Review,
+            purpose: "review".into(),
+            model: "m".into(),
+            effort: None,
+            prompt: "p".into(),
+            cwd: dir.join("wt"),
+            run_dir: dir.join("run"),
+            write,
+            resume: None,
+            account,
+            caps: Caps::default(),
+            env: BTreeMap::new(),
+            command: Vec::new(),
+            tools: None,
+            extra_args: Vec::new(),
+            sandbox_prefix: Vec::new(),
+            env_allow: None,
+            duet: None,
+        }
+    }
+
+    /// The request a model's runner hands its adapter, for `req`.
+    fn shaped(cfg: &ConfigSet, model: &str, req: &SessionRequest) -> SessionRequest {
+        let parts = model_parts(cfg, model).unwrap();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let runner = ProfileRunner {
+            inner: Box::new(Recorder(seen.clone())),
+            effort: None,
+            caps: parts.caps,
+            command: parts.command,
+            env: parts.env,
+            sandbox: parts.sandbox,
+            side_account: Some(parts.side_account),
+        };
+        let _ = runner.run(req, &CancelToken::default());
+        let got = seen.lock().unwrap().clone();
+        got.expect("the inner runner saw a request")
+    }
+
+    #[test]
+    fn a_reviewer_gets_its_worktree_read_only_and_a_writer_gets_it_writable() {
+        let cfg = instance();
+        let dir = scratch("review-ro");
+        let wt = dir.join("wt").display().to_string();
+        for model in ["claude-haiku-5-5", "gpt-6.2-sol", "opencode-go/glm-5.3"] {
+            let ro = shaped(&cfg, model, &request(&dir, None, false));
+            let p = &ro.sandbox_prefix;
+            assert_eq!(p.first().map(String::as_str), Some("bwrap"), "{model}: jailed");
+            assert!(p.windows(3).any(|t| t[0] == "--ro-bind" && t[1] == wt), "{model}: worktree read-only: {p:?}");
+            assert!(!p.windows(3).any(|t| t[0] == "--bind" && t[1] == wt), "{model}: reviewer must not write: {p:?}");
+            let rw = shaped(&cfg, model, &request(&dir, None, true));
+            assert!(rw.sandbox_prefix.windows(3).any(|t| t[0] == "--bind" && t[1] == wt), "{model}: writer writes");
+            assert!(ro.caps.wall_s > 0, "{model}: the jail's wall limit applies");
+        }
+    }
+
+    #[test]
+    fn a_duet_turn_may_write_the_runs_log_folder_and_nothing_else_of_the_run() {
+        let cfg = instance();
+        let dir = scratch("duet-logs");
+        let mut req = request(&dir, None, true);
+        req.run_dir = dir.join("run.r1").join("duet").join("02-worker");
+        let got = shaped(&cfg, "opencode-go/glm-5.3", &req);
+        let logs = dir.join("run.r1").join("logs").display().to_string();
+        assert!(got.sandbox_prefix.windows(3).any(|t| t[0] == "--bind" && t[1] == logs), "{:?}", got.sandbox_prefix);
+        assert_eq!(duet_log_dir(&dir.join("run.r1")), None, "a plain run gets no extra folder");
+    }
+
+    #[test]
+    fn each_side_runs_under_its_own_providers_account() {
+        let cfg = instance();
+        let dir = scratch("side-account");
+        let opencode = account_spec(&cfg, "opencode-go");
+        let work = account_spec(&cfg, "work");
+        // A Haiku side of a lane on the OpenCode account runs under anthropic's default account (work).
+        let haiku = shaped(&cfg, "claude-haiku-5-5", &request(&dir, opencode.clone(), true));
+        assert_eq!(haiku.account.as_ref().map(|a| a.name.as_str()), Some("work"));
+        // A GLM side of a lane on the work account runs under the OpenCode account.
+        let glm = shaped(&cfg, "opencode-go/glm-5.3", &request(&dir, work.clone(), true));
+        assert_eq!(glm.account.as_ref().map(|a| a.name.as_str()), Some("opencode-go"));
+        // A side on its own provider keeps the lane's account.
+        let opus = shaped(&cfg, "claude-opus-5-5", &request(&dir, work, true));
+        assert_eq!(opus.account.as_ref().map(|a| a.name.as_str()), Some("work"));
+        assert_eq!(side_account_name(&cfg, Some("opencode-go"), "claude-haiku-5-5").as_deref(), Some("work"));
+        assert_eq!(side_account_name(&cfg, Some("personal"), "claude-haiku-5-5").as_deref(), Some("personal"));
+        assert_eq!(side_account_name(&cfg, Some("work"), "gpt-6-luna").as_deref(), Some("codex"));
+    }
+
+    #[test]
+    fn a_lane_points_at_any_model_or_pairing_by_its_runner_line_alone() {
+        let cfg = instance();
+        let lane = cfg.lane("duet-any-glm-glm").expect("lane").clone();
+        let mut swapped = lane.clone();
+        for runner in [
+            Runner { model: Some("claude-opus-5-5".into()), pairing: None, effort: None },
+            Runner { model: Some("gpt-6.2-sol".into()), pairing: None, effort: None },
+            Runner { model: None, pairing: Some("opus-haiku".into()), effort: None },
+            Runner { model: None, pairing: Some("deepseek-haiku".into()), effort: None },
+        ] {
+            swapped.runner = Some(runner.clone());
+            let built = build_runner(&cfg, &swapped);
+            assert!(built.is_ok(), "{runner:?}: {:?}", built.err());
+            let sides = runner_sides(&cfg, &runner, "test").unwrap();
+            for side in sides {
+                assert!(
+                    side_account_name(&cfg, lane.account.as_deref(), &side.model).is_some(),
+                    "{runner:?}: side {} has an account",
+                    side.side
+                );
+            }
+        }
     }
 
     #[test]

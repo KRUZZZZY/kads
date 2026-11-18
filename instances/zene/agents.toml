@@ -302,7 +302,9 @@ name = "luna-qa"
 runner = { model = "gpt-6-luna", effort = "max" }
 account = "codex"
 tools = ["kads_task_get", "kads_evidence_attach", "kads_result_submit"]
-sandbox = "read-only-scan"
+# No sandbox of its own (stream/harness 2026-11-18): it runs in its model's provider jail (codex-session,
+# read-only for a review), so swapping its runner to any model keeps a jail that works for that harness.
+# read-only-scan (net loopback, login read-only) stopped every Codex session before it started.
 note = "Review agent (Luna max), used by the generic review path. The classic review role uses the luna-qa lane runner."
 
 [[agent]]
@@ -313,6 +315,9 @@ runner = { model = "gpt-6.2-sol", effort = "medium" }
 account = "codex"
 tools = ["kads_train_status", "kads_train_action", "kads_why", "kads_unit_query", "kads_progress", "kads_result_submit", "kads_hold", "kads_ask_human"]
 sandbox = "sol-repair"
+
+# sol-repair (stream/train): Sol may write its repair checkout. Under read-only-scan the Codex CLI could
+# not start (lane test, stream/harness); check this lane with `kads lane test train-sol` after a deploy.
 note = "Persistent train supervisor (Sol medium). Supervision session; see role train-supervise."
 
 # ---- stream/train ----

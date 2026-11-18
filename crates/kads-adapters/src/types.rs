@@ -31,6 +31,8 @@ pub struct Caps {
     pub quiet_s: u64,
     /// A non-zero exit with no tokens within this many seconds is a refusal.
     pub refuse_window_s: u64,
+    /// Longest a session may run, in seconds (the sandbox profile's `limits.wall`). 0 disables it.
+    pub wall_s: u64,
     /// The log-content loop detector (D-68). Disabled by default.
     pub loop_guard: kads_core::config::policy::LoopGuardCfg,
 }
@@ -44,6 +46,7 @@ impl Default for Caps {
             first_event_s: 0,
             quiet_s: 0,
             refuse_window_s: 30,
+            wall_s: 0,
             loop_guard: kads_core::config::policy::LoopGuardCfg::default(),
         }
     }
@@ -121,6 +124,8 @@ pub enum StopReason {
     CostCap { usd: f64, cap: f64 },
     FirstEventTimeout { secs: u64 },
     Quiet { secs: u64 },
+    /// The session ran past its wall-clock limit (`Caps::wall_s`).
+    WallTimeout { secs: u64 },
     /// The log-content loop detector (`[reliability.loop_guard]`, action `stop`) saw a loop (D-68).
     LoopDetected { kind: String, detail: String },
     Cancelled,

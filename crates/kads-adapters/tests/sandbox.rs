@@ -359,3 +359,99 @@ fn from_account_false_keeps_the_account_variables_out_of_the_env() {
     assert!(!allow.iter().any(|k| k == "CLAUDE_CONFIG_DIR"), "{allow:?}");
     assert!(allow.iter().any(|k| k == "KADS_SESSION"));
 }
+
+// ---- stream/harness: least-privilege reads ------------------------------------------------------------
+
+/// Run `sh -c <cmd>` under `prefix` from `cwd`; true when it exits 0.
+fn jailed_ok(prefix: &[String], cwd: &Path, cmd: &str) -> bool {
+    let (program, rest) = prefix.split_first().unwrap();
+    std::process::Command::new(program)
+        .args(rest)
+        .args(["sh", "-c", cmd])
+        .current_dir(cwd)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .unwrap()
+        .success()
+}
+
+#[test]
+fn a_jail_with_fs_read_hides_secrets_and_other_accounts_and_mounts_only_its_own_login() {
+    if !bwrap_available("fs-read-allowlist") {
+        return;
+    }
+    let dir = scratch("fs-read-allowlist");
+    // Stand-ins for $HOME's secrets and for two account login directories.
+    let ssh = dir.join("home/.ssh");
+    let own = dir.join("home/accounts/work");
+    let other = dir.join("home/accounts/personal");
+    let tool = dir.join("home/tool");
+    for d in [&ssh, &own, &other, &tool] {
+        fs::create_dir_all(d).unwrap();
+    }
+    fs::write(ssh.join("id_ed25519"), "secret\n").unwrap();
+    fs::write(other.join(".credentials.json"), "other login\n").unwrap();
+    fs::write(own.join(".credentials.json"), "own login\n").unwrap();
+    fs::write(tool.join("bin"), "tool\n").unwrap();
+    // A launcher symlink to the tool, as ~/.local/bin/claude is to its versioned binary.
+    let launcher = dir.join("home/launcher");
+    std::os::unix::fs::symlink(tool.join("bin"), &launcher).unwrap();
+    let (repo, wt) = linked_worktree(&dir, "bugs/kads-read");
+    let run_dir = dir.join("run");
+
+    let mut prof = profile("least", "bwrap", "deny", &["{worktree}", "{run_dir}", "{tmp}", "{account}"]);
+    prof.fs.read = vec![launcher.display().to_string(), "{repo.root}".into()];
+    let ctx = sctx(&run_dir, &wt, &repo, vec![own.clone()], false);
+    let w = wrap(&prof, &ctx).unwrap();
+    let p = &w.prefix;
+
+    // Visible: the worktree, the repository, the launcher (as a link to the bound tool) and the own login.
+    assert!(jailed_ok(p, &wt, "test -r README.md"), "worktree readable");
+    assert!(jailed_ok(p, &wt, &format!("test -r {}/README.md", repo.display())), "repository readable");
+    assert!(jailed_ok(p, &wt, &format!("test -L {} && grep -q tool {}", launcher.display(), launcher.display())), "launcher followed");
+    assert!(jailed_ok(p, &wt, &format!("grep -q own {}/.credentials.json", own.display())), "own login readable");
+    // {account} in fs.write: the own login is writable (token refresh, session store).
+    assert!(jailed_ok(p, &wt, &format!("printf x > {}/refreshed", own.display())), "own login writable");
+    assert!(own.join("refreshed").exists());
+    // Hidden: the SSH key and the other account's login.
+    assert!(!jailed_ok(p, &wt, &format!("test -e {}", ssh.display())), "~/.ssh must not be visible");
+    assert!(!jailed_ok(p, &wt, &format!("test -e {}/id_ed25519", ssh.display())), "the key must not be readable");
+    assert!(!jailed_ok(p, &wt, &format!("test -e {}", other.display())), "another account's directory must not be visible");
+    // Nothing outside the write list lands on the host.
+    assert!(!jailed_ok(p, &wt, &format!("printf x > {}/escape", dir.join("home").display())));
+    assert!(!dir.join("home/escape").exists());
+
+    // Without {account} in fs.write the own login is read-only.
+    prof.fs.write.retain(|e| e != "{account}");
+    let w = wrap(&prof, &ctx).unwrap();
+    assert!(jailed_ok(&w.prefix, &wt, &format!("grep -q own {}/.credentials.json", own.display())));
+    assert!(!jailed_ok(&w.prefix, &wt, &format!("printf x > {}/second", own.display())), "read-only without {{account}}");
+    assert!(!own.join("second").exists());
+}
+
+#[test]
+fn the_shipped_harness_jails_hide_ssh_and_the_kads_home() {
+    if !bwrap_available("shipped-jails") {
+        return;
+    }
+    let instance = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../instances/zene");
+    let cfg = kads_core::config::ConfigSet::load(&instance).unwrap_or_else(|e| panic!("{e:#?}"));
+    let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else { return };
+    let dir = scratch("shipped-jails");
+    let (repo, wt) = linked_worktree(&dir, "bugs/kads-shipped");
+    for name in ["claude-session", "codex-session", "opencode-jail"] {
+        let prof = cfg.sandbox(name).unwrap_or_else(|| panic!("profile {name}"));
+        assert!(!prof.fs.read.is_empty(), "{name} must name fs.read");
+        let ctx = sctx(&dir.join(format!("run-{name}")), &wt, &repo, Vec::new(), false);
+        let w = wrap(prof, &ctx).unwrap();
+        assert!(jailed_ok(&w.prefix, &wt, "test -r README.md"), "{name}: worktree readable");
+        for secret in [".ssh", ".config/kads", ".local/share/ccam", ".codex"] {
+            let path = home.join(secret);
+            if path.exists() {
+                assert!(!jailed_ok(&w.prefix, &wt, &format!("test -e '{}'", path.display())), "{name}: ~/{secret} visible");
+            }
+        }
+    }
+}

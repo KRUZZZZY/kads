@@ -266,6 +266,8 @@ fn run_probes(profile: &Sandbox, root: &Path) -> Result<Vec<Probe>> {
         None => probes.push(Probe::new(Verdict::Fail, "write into $HOME", "HOME is unset; cannot probe")),
     }
 
+    probes.extend(read_probes(profile, &sctx, &wrapper.prefix, &wt)?);
+
     if profile.net == "deny" || profile.net == "loopback" {
         let (ok, text) = sandboxed_stdout(&wrapper.prefix, &wt, &["cat /proc/net/dev"])?;
         if !ok {
@@ -291,6 +293,58 @@ fn run_probes(profile: &Sandbox, root: &Path) -> Result<Vec<Probe>> {
         ));
     }
     Ok(probes)
+}
+
+/// Credential and secret locations under `$HOME` that a session must not see unless its profile grants
+/// them: SSH and GPG keys, the KADS homes, every harness's login (Claude profiles, Codex, OpenCode), and
+/// cloud and forge tokens.
+pub const SECRET_PATHS: [&str; 12] = [
+    ".ssh", ".gnupg", ".config/kads", ".local/share/ccam", ".claude", ".claude.json", ".codex",
+    ".local/share/opencode", ".minimax", ".aws", ".config/gh", ".netrc",
+];
+
+/// Read probes: each secret path that exists on the host must be invisible inside the jail, unless the
+/// profile names it (then it is the session's own, and skipped). A profile without `fs.read` sees the
+/// whole filesystem, which is reported once as a skip, not probed.
+fn read_probes(profile: &Sandbox, sctx: &SandboxCtx, prefix: &[String], wt: &Path) -> Result<Vec<Probe>> {
+    let mut out = Vec::new();
+    let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty()).map(PathBuf::from) else {
+        out.push(Probe::new(Verdict::Fail, "read secrets", "HOME is unset; cannot probe"));
+        return Ok(out);
+    };
+    if profile.fs.read.is_empty() {
+        out.push(Probe::new(
+            Verdict::Skip,
+            "read secrets",
+            "fs.read is unset: the whole filesystem is readable (~/.ssh and every login included)",
+        ));
+        return Ok(out);
+    }
+    let granted: Vec<PathBuf> = profile
+        .fs
+        .read
+        .iter()
+        .chain(profile.fs.write.iter())
+        .filter_map(|e| kads_adapters::sandbox::expand(e, sctx).ok())
+        .map(PathBuf::from)
+        .collect();
+    for rel in SECRET_PATHS {
+        let path = home.join(rel);
+        if !path.exists() {
+            continue;
+        }
+        if granted.iter().any(|g| path.starts_with(g) || g.starts_with(&path)) {
+            out.push(Probe::new(Verdict::Skip, &format!("read ~/{rel}"), "granted by the profile"));
+            continue;
+        }
+        let (visible, _) = sandboxed(prefix, wt, &["test -e \"$0\"", path.to_str().unwrap_or_default()])?;
+        out.push(if visible {
+            Probe::new(Verdict::Fail, &format!("read ~/{rel}"), "visible inside the sandbox")
+        } else {
+            Probe::new(Verdict::Pass, &format!("read ~/{rel}"), "not visible inside the sandbox")
+        });
+    }
+    Ok(out)
 }
 
 /// Interface names from `/proc/net/dev` text (two header lines, then `name: counters`).

@@ -211,6 +211,9 @@ fn git_dirs(wt: &Path) -> Option<(PathBuf, PathBuf)> {
     Some((resolve(admin), resolve(common)))
 }
 
+/// The fs entry that names the session's account directories (`SandboxCtx::account_dirs`).
+pub const ACCOUNT: &str = "{account}";
+
 /// The directory the bwrap profile replaces with an empty tmpfs (`--tmpfs /tmp`).
 const MASKED_TMP: &str = "/tmp";
 
@@ -264,7 +267,13 @@ fn bwrap(profile: &Sandbox, ctx: &SandboxCtx, w: &mut Wrapper, read_only_worktre
 
     let mut read_only: Vec<String> = Vec::new();
     let mut writable: Vec<String> = Vec::new();
+    // `{account}` in fs.write: the session's own account directories are writable (a CLI that keeps its
+    // login, session store and token refresh there). Without it they are bound read-only, last.
+    let account_rw = profile.fs.write.iter().any(|e| e.trim() == ACCOUNT);
     for entry in &profile.fs.write {
+        if entry.trim() == ACCOUNT {
+            continue;
+        }
         let path = expand(entry, ctx).map_err(|e| format!("sandbox {name}: fs.write '{entry}': {e}"))?;
         if entry.trim() == "{worktree}" && worktree_ro {
             read_only.push(path);
@@ -293,8 +302,26 @@ fn bwrap(profile: &Sandbox, ctx: &SandboxCtx, w: &mut Wrapper, read_only_worktre
             }
         }
         for entry in &profile.fs.read {
+            // The account directories are mounted below (read-only, or read-write with `{account}` in fs.write).
+            if entry.trim() == ACCOUNT {
+                continue;
+            }
             let path = expand(entry, ctx).map_err(|e| format!("sandbox {name}: fs.read '{entry}': {e}"))?;
-            if Path::new(&path).exists() {
+            let at = Path::new(&path);
+            if at.is_symlink() {
+                // A launcher such as `~/.local/bin/claude` is a symlink: the target is bound read-only and
+                // the link is recreated, so a program that resolves its own path (node, a versioned
+                // binary) finds its files where they really are.
+                match fs::canonicalize(at) {
+                    Ok(target) => {
+                        let target = target.display().to_string();
+                        let link = fs::read_link(at).map(|l| l.display().to_string()).unwrap_or_else(|_| target.clone());
+                        p.extend(["--ro-bind".to_string(), target.clone(), target]);
+                        p.extend(["--symlink".to_string(), link, path]);
+                    }
+                    Err(_) => w.notes.push(format!("fs.read {path}: a dangling link, not mounted")),
+                }
+            } else if at.exists() {
                 p.extend(["--ro-bind".to_string(), path.clone(), path]);
             } else {
                 w.notes.push(format!("fs.read {path}: not present, not mounted"));
@@ -343,9 +370,10 @@ fn bwrap(profile: &Sandbox, ctx: &SandboxCtx, w: &mut Wrapper, read_only_worktre
     // An account with no config directory (an API-key login such as opencode-go) has an empty path:
     // there is nothing to bind, and bubblewrap refuses an empty bind path (seen on the first generic
     // role run on DeepSeek, stream/intake 2026-11-18).
+    let account_flag = if account_rw { "--bind" } else { "--ro-bind" };
     for dir in ctx.account_dirs.iter().filter(|d| !d.as_os_str().is_empty()) {
         let d = dir.display().to_string();
-        p.extend(["--ro-bind".to_string(), d.clone(), d]);
+        p.extend([account_flag.to_string(), d.clone(), d]);
     }
     // With an empty root the directories that hold the binds are created inside a tmpfs, which is
     // writable. Remounting the root read-only after every bind closes that; the binds are submounts,

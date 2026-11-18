@@ -465,3 +465,146 @@ max_open = 1
 holds_slot_in_review = false
 needs = { ram_gb = 3.0 }
 note = "Port (rebase) jobs from train conflicts (stream/train)."
+
+# ---- stream/harness ----
+# The five duets the owner asked for (2026-11-18), one lane each, and single-model lanes for each harness.
+# All disabled: check one with `kads lane test <name>`, then `kads lane enable <name>`. Kind any (bugs and
+# features), every tier. A lane runs any model or pairing by changing its one `runner` line
+# (`kads lane set <name> runner='{ pairing = "glm-glm" }'`); a side whose provider is not the lane
+# account's runs under that provider's default_account (providers.toml), so the account line can stay.
+
+[[lane]]
+name = "duet-any-opus-haiku"
+# Opus 5.5 medium leads, Haiku 5.5 high works. Work account (personal at its weekly limit 2026-11-18).
+kind = "any"
+enabled = false
+runner = { pairing = "opus-haiku" }
+account = "work"
+tiers = ["haiku-max", "sonnet-high", "opus-medium", "opus-xhigh", "bug-easy", "bug", "bug-hard", "bug-urgent"]
+cost_rank = 3
+any_tier = true
+max_open = 0
+holds_slot_in_review = false
+needs = { ram_gb = 3.0 }
+
+[[lane]]
+name = "duet-any-opus-deepseek"
+# Opus 5.5 medium leads, DeepSeek V4.1 Flash works (OpenCode Go, the provider's default account).
+kind = "any"
+enabled = false
+runner = { pairing = "opus-deepseek" }
+account = "work"
+tiers = ["haiku-max", "sonnet-high", "opus-medium", "opus-xhigh", "bug-easy", "bug", "bug-hard", "bug-urgent"]
+cost_rank = 3
+any_tier = true
+max_open = 0
+holds_slot_in_review = false
+needs = { ram_gb = 3.0 }
+
+[[lane]]
+name = "duet-any-opus-glm"
+# Opus 5.5 medium leads, GLM 5.3 works (OpenCode Go).
+kind = "any"
+enabled = false
+runner = { pairing = "opus-glm" }
+account = "work"
+tiers = ["haiku-max", "sonnet-high", "opus-medium", "opus-xhigh", "bug-easy", "bug", "bug-hard", "bug-urgent"]
+cost_rank = 3
+any_tier = true
+max_open = 0
+holds_slot_in_review = false
+needs = { ram_gb = 3.0 }
+
+[[lane]]
+name = "duet-any-deepseek-haiku"
+# DeepSeek V4.1 Flash leads (OpenCode Go), Haiku 5.5 high works (anthropic default account: work).
+kind = "any"
+enabled = false
+runner = { pairing = "deepseek-haiku" }
+account = "opencode-go"
+tiers = ["haiku-max", "sonnet-high", "opus-medium", "opus-xhigh", "bug-easy", "bug", "bug-hard", "bug-urgent"]
+cost_rank = 1
+any_tier = true
+max_open = 0
+holds_slot_in_review = false
+needs = { ram_gb = 3.0 }
+
+[[lane]]
+name = "duet-any-glm-glm"
+# GLM 5.3 on both sides (OpenCode Go).
+kind = "any"
+enabled = false
+runner = { pairing = "glm-glm" }
+account = "opencode-go"
+tiers = ["haiku-max", "sonnet-high", "opus-medium", "opus-xhigh", "bug-easy", "bug", "bug-hard", "bug-urgent"]
+cost_rank = 1
+any_tier = true
+max_open = 0
+holds_slot_in_review = false
+needs = { ram_gb = 3.0 }
+
+[[lane]]
+name = "glm-1"
+# One GLM 5.3 session per unit (OpenCode Go).
+kind = "any"
+enabled = false
+runner = { model = "opencode-go/glm-5.3" }
+account = "opencode-go"
+tiers = ["haiku-max", "sonnet-high", "opus-medium", "opus-xhigh", "bug-easy", "bug", "bug-hard", "bug-urgent"]
+cost_rank = 1
+any_tier = true
+max_open = 0
+holds_slot_in_review = false
+needs = { ram_gb = 3.0 }
+
+[[lane]]
+name = "haiku-any"
+# One Claude Haiku 5.5 session per unit through the Claude Code CLI (claude-session jail).
+kind = "any"
+enabled = false
+runner = { model = "claude-haiku-5-5", effort = "low" }
+account = "work"
+tiers = ["haiku-max", "sonnet-high", "opus-medium", "opus-xhigh", "bug-easy", "bug", "bug-hard", "bug-urgent"]
+cost_rank = 1
+any_tier = true
+max_open = 0
+holds_slot_in_review = false
+needs = { ram_gb = 3.0 }
+
+[[lane]]
+name = "luna-any"
+# One GPT 6 Luna session per unit through the Codex CLI (codex-session jail).
+kind = "any"
+enabled = false
+runner = { model = "gpt-6-luna", effort = "low" }
+account = "codex"
+tiers = ["haiku-max", "sonnet-high", "opus-medium", "opus-xhigh", "bug-easy", "bug", "bug-hard", "bug-urgent"]
+cost_rank = 1
+any_tier = true
+max_open = 0
+holds_slot_in_review = false
+needs = { ram_gb = 3.0 }
+
+[[lane]]
+name = "sol-qa"
+# GPT 6.2 Sol reviews through the Codex CLI: a review lane on another harness than DeepSeek's.
+role = "review"
+kind = "any"
+enabled = false
+runner = { model = "gpt-6.2-sol", effort = "low" }
+account = "codex"
+max_open = 0
+holds_slot_in_review = false
+needs = { ram_gb = 1.5 }
+
+[[lane]]
+name = "haiku-qa"
+# Claude Haiku 5.5 reviews through the Claude Code CLI (read-only claude-session jail).
+role = "review"
+kind = "any"
+enabled = false
+runner = { model = "claude-haiku-5-5", effort = "low" }
+account = "work"
+max_open = 0
+holds_slot_in_review = false
+needs = { ram_gb = 1.5 }

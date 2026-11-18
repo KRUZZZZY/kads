@@ -27,9 +27,11 @@ brake_five_hour_pct = 40.0
 allow_full_window_ending_at_end = true
 
 [[account]]
-# Codex login used by the Luna reviewer and Sol and Terra sessions. No CLI config directory to check.
+# Codex login used by the Luna reviewer and Sol and Terra sessions. Its directory is the Codex home
+# (CODEX_HOME: auth.json and the CLI's state); the codex-session jail mounts it read-write.
 name = "codex"
 provider = "openai-codex"
+config_dir = "~/.codex"
 check_config_dir = false
 
 [[account]]

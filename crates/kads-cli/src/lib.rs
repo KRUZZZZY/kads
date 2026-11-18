@@ -10,6 +10,7 @@ pub mod doctor;
 pub mod import;
 pub mod init;
 pub mod lane;
+pub mod lane_test;
 pub mod log;
 pub mod mcp_cmds;
 pub mod ops_cmds;
@@ -117,6 +118,7 @@ pub fn run(cli: cli::Cli) -> anyhow::Result<i32> {
             ),
             LaneCmd::Remove { name } => lane::remove(&ctx, &name),
             LaneCmd::Clone { src, new } => lane::clone(&ctx, &src, &new),
+            LaneCmd::Test { name, json, timeout_s } => lane_test::run(&ctx, &name, json, timeout_s),
         },
         Cmd::Role { command } => match command {
             RoleCmd::List => roles_cmds::role_list(&ctx),

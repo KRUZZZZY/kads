@@ -174,3 +174,25 @@ lead = "deepseek-flash"
 worker = "deepseek-flash"
 duet_prompts = { plan = "prompts/duet-lead-plan.md", review = "prompts/duet-lead-review.md", retry = "prompts/duet-lead-retry.md", final = "prompts/duet-lead-final.md", worker = "agents/duet-worker.md" }
 why = "owner 2026-11-17: DeepSeek on both sides, for proving KADS on real sessions without Claude quota"
+
+# ---- stream/harness ----
+# GLM 5.3 (OpenCode Go) profiles and the two GLM pairings (owner 2026-11-18). opus-haiku, opus-deepseek
+# and deepseek-haiku above are the other three of the five duets the owner asked for.
+
+[profile.glm]
+model = "opencode-go/glm-5.3"
+# Cap on model requests per session, as deepseek-flash.
+max_requests = 90
+provider_route = "opencode-go"
+
+[pairing.opus-glm]
+lead = "opus-medium"
+worker = "glm"
+duet_prompts = { plan = "prompts/duet-lead-plan.md", review = "prompts/duet-lead-review.md", retry = "prompts/duet-lead-retry.md", final = "prompts/duet-lead-final.md", worker = "agents/duet-worker.md" }
+why = "owner 2026-11-18: Opus plans and reviews, GLM 5.3 writes the code (OpenCode Go GLM deal)"
+
+[pairing.glm-glm]
+lead = "glm"
+worker = "glm"
+duet_prompts = { plan = "prompts/duet-lead-plan.md", review = "prompts/duet-lead-review.md", retry = "prompts/duet-lead-retry.md", final = "prompts/duet-lead-final.md", worker = "agents/duet-worker.md" }
+why = "owner 2026-11-18: GLM 5.3 on both sides, no Claude or Codex quota"

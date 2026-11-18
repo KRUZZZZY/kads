@@ -1,8 +1,11 @@
-//! The `claude` adapter: drives the haiku-exec wrapper (area 06 section 2a).
+//! The `claude` adapter: drives Claude Code headless, either through the haiku-exec wrapper or the
+//! `claude` CLI itself (area 06 section 2a).
 //!
 //! Launch: `<provider.command> -C <cwd> -o <out.md> -s <sandbox> -` with the prompt on
 //! stdin, unless the provider command carries its own `{...}` placeholders, in which case
-//! the command is used as written. Everything else travels in `HAIKU_*` variables.
+//! the command is used as written (the direct form: `claude -p --model {model} ...`, see
+//! instances/zene/providers.toml). The wrapper reads everything else from `HAIKU_*` variables; the
+//! CLI ignores them.
 //! The stream is stream-JSON: assistant messages carry per-request usage, and a result
 //! event carries the authoritative output tokens and cost.
 
@@ -21,6 +24,12 @@ use crate::{parse_json, price_usd, session_argv, template_vars, transient_hit, u
 
 /// Appended to the provider command when it has no placeholders of its own.
 const DEFAULT_TAIL: [&str; 7] = ["-C", "{cwd}", "-o", "{out}", "-s", "{mode_sandbox}", "-"];
+
+/// The tools of a write session that names none: edit, build and test in the worktree.
+pub const LEAN_WRITE_TOOLS: &str = "Read,Edit,Write,Bash,Grep,Glob";
+/// The tools of a read-only session that names none (a reviewer): read, search and run read-only
+/// commands; the jail keeps the worktree read-only.
+pub const LEAN_READ_TOOLS: &str = "Read,Grep,Glob,Bash";
 
 /// Without a price table the claude adapter takes `total_cost_usd` as reported.
 #[derive(Debug, Clone, Default)]
@@ -54,9 +63,22 @@ impl Adapter for ClaudeAdapter {
     fn command(&self, req: &SessionRequest) -> CommandSpec {
         let session_out = req.run_dir.join("claude-session.json");
         let effort = req.effort.map(|e| e.to_string()).unwrap_or_default();
-        let vars = template_vars(req, effort.clone(), &session_out);
+        let mut vars = template_vars(req, effort.clone(), &session_out);
+        // A session that names no tools gets the lean set (haiku-exec's HAIKU_LEAN default), not the CLI's
+        // default set, which includes sub-agents, web access, schedulers and push notifications.
+        if vars.tools.is_empty() {
+            vars.tools = if req.write { LEAN_WRITE_TOOLS } else { LEAN_READ_TOOLS }.to_string();
+        }
 
-        let (program, args) = session_argv(req, &vars, &DEFAULT_TAIL);
+        let (program, mut args) = session_argv(req, &vars, &DEFAULT_TAIL);
+        // `--safe-mode` also drops the servers of `--mcp-config` (claude 2.1.326, checked 2026-11-18:
+        // init lists no server). A session that has an MCP config (an agent with KADS tools) keeps the
+        // lean start another way: only local settings (no user hooks or plug-ins) and no slash commands.
+        if !req.extra_args.is_empty() {
+            if let Some(at) = args.iter().position(|a| a == "--safe-mode") {
+                args.splice(at..=at, ["--setting-sources", "local", "--disable-slash-commands"].map(String::from));
+            }
+        }
 
         let mut env = BTreeMap::new();
         env.insert("HAIKU_MODEL".to_string(), req.model.clone());
@@ -126,6 +148,40 @@ impl Adapter for ClaudeAdapter {
         }
         transient_hit(rc, log_tail)
     }
+
+    /// A refused login: an error before any token was spent whose text names the login (an expired
+    /// OAuth token, an invalid key, "Please run /login").
+    fn auth_failure(&self, rc: i32, st: &StreamState, log_tail: &str) -> Option<String> {
+        if rc == 0 || st.usage.total_tokens() > 0 {
+            return None;
+        }
+        let said = format!("{}\n{}", st.last_text, last_lines(log_tail, 20));
+        auth_re().find(&said).map(|m| m.as_str().to_string())
+    }
+}
+
+/// The last `n` lines of `text`.
+fn last_lines(text: &str, n: usize) -> String {
+    let lines: Vec<&str> = text.lines().collect();
+    lines[lines.len().saturating_sub(n)..].join("\n")
+}
+
+/// The Claude CLI's plan-limit messages (the words haiku-exec matched, 2026-10-19).
+fn cli_limit_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"(?i)usage limit|session limit|weekly limit|hit your (\w+ )?limit|limit reached|usage_limit_reached|out of extra usage")
+            .expect("claude cli limit regex")
+    })
+}
+
+/// The Claude CLI's refused-login messages.
+fn auth_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"(?i)(invalid api key|please run /login|oauth token (has )?expired|failed to authenticate|authentication_error|not logged in)[^\n]*")
+            .expect("claude auth regex")
+    })
 }
 
 impl ClaudeAdapter {
@@ -147,6 +203,19 @@ impl ClaudeAdapter {
             st.limit_hint = Some(Outcome::Limit {
                 reason: "API error 429: rate limited".to_string(),
                 until: None,
+                window: None,
+            });
+        } else if is_error && cli_limit_re().is_match(text) {
+            // The CLI's own words for a plan limit ("You've hit your session limit · resets 3pm",
+            // "Claude AI usage limit reached|<epoch>"), seen only on an error result.
+            let until = text
+                .split_once('|')
+                .and_then(|(_, rest)| rest.trim().get(..10))
+                .and_then(|secs| secs.parse::<i64>().ok())
+                .and_then(|secs| Utc.timestamp_opt(secs, 0).single());
+            st.limit_hint = Some(Outcome::Limit {
+                reason: text.chars().take(200).collect(),
+                until,
                 window: None,
             });
         }
@@ -262,4 +331,58 @@ fn limit_re() -> &'static Regex {
     RE.get_or_init(|| {
         Regex::new(r"(?m)^haiku-exec: hit your usage limit.*$").expect("claude limit regex")
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn req(extra: Vec<String>) -> SessionRequest {
+        SessionRequest {
+            unit: "u".into(),
+            lane: "l".into(),
+            role: kads_core::model::LaneRole::Fix,
+            purpose: "t".into(),
+            model: "claude-haiku-5-5".into(),
+            effort: None,
+            prompt: "p".into(),
+            cwd: PathBuf::from("/w"),
+            run_dir: PathBuf::from("/r"),
+            write: true,
+            resume: None,
+            account: None,
+            caps: Caps::default(),
+            env: BTreeMap::new(),
+            command: ["claude", "-p", "--model", "{model}", "--tools", "{tools}", "--safe-mode", "--strict-mcp-config"]
+                .map(String::from)
+                .to_vec(),
+            tools: None,
+            extra_args: extra,
+            sandbox_prefix: Vec::new(),
+            env_allow: None,
+            duet: None,
+        }
+    }
+
+    #[test]
+    fn the_direct_cli_gets_the_lean_tools_and_keeps_safe_mode_without_mcp() {
+        let spec = ClaudeAdapter::default().command(&req(Vec::new()));
+        assert_eq!(spec.program, "claude");
+        assert!(spec.args.windows(2).any(|w| w[0] == "--tools" && w[1] == LEAN_WRITE_TOOLS), "{:?}", spec.args);
+        assert!(spec.args.contains(&"--safe-mode".to_string()), "{:?}", spec.args);
+        let mut ro = req(Vec::new());
+        ro.write = false;
+        let spec = ClaudeAdapter::default().command(&ro);
+        assert!(spec.args.windows(2).any(|w| w[0] == "--tools" && w[1] == LEAN_READ_TOOLS), "{:?}", spec.args);
+    }
+
+    #[test]
+    fn a_session_with_an_mcp_config_drops_safe_mode_so_the_server_starts() {
+        let spec = ClaudeAdapter::default().command(&req(vec!["--mcp-config".into(), "/r/.mcp.json".into()]));
+        assert!(!spec.args.contains(&"--safe-mode".to_string()), "{:?}", spec.args);
+        assert!(spec.args.windows(2).any(|w| w[0] == "--setting-sources" && w[1] == "local"), "{:?}", spec.args);
+        assert!(spec.args.contains(&"--disable-slash-commands".to_string()));
+        assert!(spec.args.windows(2).any(|w| w[0] == "--mcp-config" && w[1] == "/r/.mcp.json"), "{:?}", spec.args);
+    }
 }

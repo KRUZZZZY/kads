@@ -812,6 +812,16 @@ pub enum LaneCmd {
     Remove { name: String },
     /// Copy a lane under a new name; the copy is disabled.
     Clone { src: String, new: String },
+    /// Smoke-test a lane before enabling it: one trivial read-only prompt through each side of the
+    /// lane's exact runner (adapter, command, jail, account, model). Exit 0 when every side answers.
+    Test {
+        name: String,
+        #[arg(long)]
+        json: bool,
+        /// Longest one side may run, in seconds (default 300).
+        #[arg(long)]
+        timeout_s: Option<u64>,
+    },
 }
 
 #[derive(Debug, Subcommand)]
