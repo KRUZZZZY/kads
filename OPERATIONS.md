@@ -117,6 +117,7 @@ behaviour. There is no command that kills sessions immediately.
 | `kads autopilot on` / `kads autopilot off` | Clear or set the autopilot off switch. While set, an autopilot pass does nothing. |
 | `kads autopilot run` | One autopilot pass now; prints what it did. |
 | `kads doctor [--json]` | Health rules over config and store. Exit 1 when any finding is bad. Rules are listed in section 8. |
+| `kads prove [FILE] [--show] [--json]` | Prove the automation's rules by visiting every state they can reach (D-86): nothing gets stuck, no two rules contradict, and every written law holds; a broken law prints the shortest run that breaks it. With no FILE it proves the live configuration (written as a flow) and the home's `flows.toml`. `--show` prints the flow and stops. Exit 1 when anything is broken or a flow does not compile. Guide: `spec/FLOWS.md`. |
 | `kads backup <OUT_DIR>` | Snapshot trains, members, accepted ledger and events into `OUT_DIR`. Secret-scanned: a finding deletes the snapshot and fails. |
 
 CI is on (owner 2026-11-17): the `ci` schedule job (`ci-watch`, every 5m) submits the promoted fix base,
@@ -431,6 +432,7 @@ Findings are sorted bad first. Exit 1 means at least one bad finding. Rules and 
 | `dependencies` | warn | Units waiting on dependencies that do not exist. |
 | `lane-ready` | info | Per enabled fix lane: why it is or is not ready (same engine as `why`). |
 | `slot-group` | info | Slot group membership. |
+| `flow-proof` | warn | The live configuration written as a flow (D-86) has a broken check other than dead rule or dead state, or the translation has a note (a step nothing runs, a gate nothing satisfies), or it could not be written as a flow. Run `kads prove` for the shortest run. |
 
 ---
 

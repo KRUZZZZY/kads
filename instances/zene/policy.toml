@@ -136,6 +136,10 @@ item_filter = 'unit.cluster starts_with "gui-" or unit.angle == "gui-sweep"'
 exclusive_exempt = 'unit.kind == "feature" and (lane.account == "work" or lane.difficulty_ladder)'
 # SUMMARY.md each sweep writes ({kind} and {train} are filled in). Set by the Python sweep runner.
 summary = "/home/kruzzzzy/.local/share/zene-bunny-fix/terra-pilot/{kind}/runs/{train}/SUMMARY.md"
+# The command the `sweep` job (schedule.toml "terra-sweep") runs for each kind, as argv with {train} and
+# {kind} filled in as for `summary`. Unset: KADS runs no sweep and only records them. Example, not
+# checked against the scripts' expected --train form (full base or last segment):
+# commands = { buttons = ["python3", "/home/kruzzzzy/.local/share/zene-bunny-fix/terra-pilot/buttons/sweep.py", "run", "--train", "{train}"], session = ["python3", "/home/kruzzzzy/.local/share/zene-bunny-fix/terra-pilot/session/session.py", "run", "--train", "{train}"] }
 note = "Owner 2026-11-17: Terra must not block everything; a ranking preference, not a hold (advisory mode: no dispatch exclusivity, no train postponement; required Terra fixes still merge first). History, TERRA-PRIORITY.json. Owner 2026-11-05: after train 26 every Terra finding is fixed and accepted before the next train, at priority one, ordinary bug and feature work paused. Owner 2026-11-10: the Claude feature ladder may run and work-account feature sessions use spare capacity when no Terra job exists for that lane. No next-train gate relaxation."
 
 [[policy]]

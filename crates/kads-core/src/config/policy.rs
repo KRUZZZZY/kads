@@ -3,6 +3,7 @@
 
 use chrono::Duration;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 use crate::model::{LaneKind, LaneRole, Severity};
 use crate::timeutil::parse_duration;
@@ -65,6 +66,11 @@ pub struct SweepGateCfg {
     /// record what enforce mode would have done (owner decision 2026-11-17). Required Terra fixes
     /// still go first in a train. Any other value is refused by validation.
     pub mode: String,
+    /// The command that runs each sweep kind, as an argv template: `{train}` (the fix base's last
+    /// segment) and `{kind}` are filled in each argument, as in `summary`. The `sweep` job runs a
+    /// kind that has a command here and no finished record for the current base. Empty (the
+    /// default): KADS runs no sweep itself and only records them (`kads train sweep`).
+    pub commands: BTreeMap<String, Vec<String>>,
 }
 
 impl SweepGateCfg {
@@ -89,6 +95,7 @@ impl Default for SweepGateCfg {
             summary: String::new(),
             note: String::new(),
             mode: SWEEP_MODE_ENFORCE.into(),
+            commands: BTreeMap::new(),
         }
     }
 }

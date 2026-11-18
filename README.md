@@ -80,6 +80,7 @@ $K --home $H why                                      # per-lane: would start, o
 $K --home $H slots                                    # slot groups, occupancy, who holds what
 $K --home $H status                                   # queue counts, running sessions, recent events
 $K --home $H tui                                      # terminal view, keys 1-5 switch tabs, q quits
+$K --home $H prove                                    # prove the rules: nothing stuck, every flows.toml law holds
 ```
 
 `--home` defaults to `$KADS_HOME`, else `~/.config/kads/<instance>` (instance `zene` unless `--instance`).

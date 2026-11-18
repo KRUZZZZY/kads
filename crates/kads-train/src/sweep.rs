@@ -259,6 +259,87 @@ pub fn sweep_run(
     }
 }
 
+/// What the `sweep` job should do now for one fix base (see [`next_sweep`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SweepPick {
+    /// The gate is off, or not active for this base (before `activate_after_train`).
+    Off,
+    /// Run this kind with this argv (placeholders already filled in).
+    Run { kind: String, argv: Vec<String> },
+    /// Nothing to start; the reason is the job's summary.
+    Nothing(String),
+}
+
+/// One sweep command with `{train}` (the base's last segment) and `{kind}` filled in each argument,
+/// the same fill [`summary_path`] uses.
+pub fn fill_command(argv: &[String], base: &str, kind: &str) -> Vec<String> {
+    argv.iter().map(|a| a.replace("{train}", train_suffix(base)).replace("{kind}", kind)).collect()
+}
+
+/// The sweep the `sweep` job should start for `base`, if any. A kind runs when it has a command in
+/// `[sweep_gate].commands` and no record for this base, or only an `error` record (a crash or a
+/// failed start is not a finished sweep). A `complete` or `failed` record is a finished sweep and is
+/// not run again; a `running` record is never started over. The first kind in `kinds` order wins, so
+/// a job run starts at most one sweep. Advisory mode runs sweeps too: advisory only means the result
+/// blocks nothing. Reads only.
+pub fn next_sweep(store: &Store, cfg: &SweepGateCfg, base: &str) -> Result<SweepPick> {
+    if !active(cfg, base) {
+        return Ok(SweepPick::Off);
+    }
+    let suffix = train_suffix(base);
+    let mut running = Vec::new();
+    for kind in &cfg.kinds {
+        let Some(argv) = cfg.commands.get(kind) else { continue };
+        match sweep_record(store, base, kind)?.map(|r| r.status) {
+            // With no record, a SUMMARY already on disk means the sweep was done outside this job
+            // (the gate's snapshot counts it as done too), so it is not run a second time.
+            None if summary_path(cfg, base, kind).is_some_and(|p| p.exists()) => continue,
+            None => {}
+            Some(s) if s == "error" => {}
+            Some(s) if s == "running" => {
+                running.push(kind.clone());
+                continue;
+            }
+            Some(_) => continue,
+        }
+        return Ok(SweepPick::Run { kind: kind.clone(), argv: fill_command(argv, base, kind) });
+    }
+    Ok(SweepPick::Nothing(if running.is_empty() {
+        "nothing to sweep".to_string()
+    } else {
+        format!("sweep {} for {suffix} still running", running.join(", "))
+    }))
+}
+
+/// Runs one picked sweep through [`sweep_run`] and returns the job's one-line summary
+/// ("sweep buttons for m0-train-35: complete"). A sweep that ends in `error` is reported in the
+/// summary, not returned as an error: its record already says `error`, and the next job run retries it.
+pub fn run_picked(store: &Store, cfg: &SweepGateCfg, base: &str, kind: &str, argv: &[String], now: DateTime<Utc>) -> Result<String> {
+    let suffix = train_suffix(base);
+    Ok(match sweep_run(store, cfg, base, kind, argv, now) {
+        Ok(0) => format!("sweep {kind} for {suffix}: complete"),
+        Ok(code) => format!("sweep {kind} for {suffix}: failed (exit {code})"),
+        Err(e) => {
+            // sweep_run records `error` before it returns one, unless the `running` write itself failed.
+            let recorded = sweep_record(store, base, kind)?.is_some_and(|r| r.status == "error");
+            if !recorded {
+                return Err(e);
+            }
+            format!("sweep {kind} for {suffix}: error ({e:#})")
+        }
+    })
+}
+
+/// The `sweep` job, start to finish in the calling thread: picks the next sweep for `base` and runs
+/// it. Returns "gate off", "nothing to sweep", "... still running", or the run's summary.
+pub fn sweep_job(store: &Store, cfg: &SweepGateCfg, base: &str, now: DateTime<Utc>) -> Result<String> {
+    match next_sweep(store, cfg, base)? {
+        SweepPick::Off => Ok("gate off".to_string()),
+        SweepPick::Nothing(why) => Ok(why),
+        SweepPick::Run { kind, argv } => run_picked(store, cfg, base, &kind, &argv, now),
+    }
+}
+
 /// Accepted rows keyed by unit: the last accept verdict for each unit wins, as in the Python
 /// ACCEPTED.tsv read.
 fn accepted_by_unit(store: &Store) -> Result<BTreeMap<String, AcceptedRow>> {

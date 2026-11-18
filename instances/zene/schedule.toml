@@ -52,6 +52,13 @@ task = "import-new"
 every = "10m"
 
 [[job]]
+name = "terra-sweep"
+# Runs the next Terra sweep for the current fix base (needs [sweep_gate].commands in policy.toml). Off.
+task = "sweep"
+every = "10m"
+enabled = false
+
+[[job]]
 name = "doctor"
 # Health check of the queue.
 task = "doctor"

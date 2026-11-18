@@ -50,7 +50,7 @@ const STAGE_KINDS: &[&str] = &["finder", "triage", "classifier", "check", "metri
 const ON_FAIL: &[&str] = &["log", "hold", "notify"];
 const EFFECTS: &[&str] = &["block", "prefer"];
 const JOB_TASKS: &[&str] =
-    &["dispatch", "review", "quota-probe", "train", "train-watch", "autopilot", "digest", "ci", "backup", "doctor", "import-new"];
+    &["dispatch", "review", "quota-probe", "train", "train-watch", "autopilot", "digest", "ci", "backup", "doctor", "import-new", "sweep"];
 /// Terminal rungs that a ladder may name besides a tier.
 const LADDER_TERMINALS: &[&str] = &["human", "defer"];
 
@@ -955,6 +955,17 @@ impl Checker<'_> {
         if g.mode != SWEEP_MODE_ENFORCE && g.mode != SWEEP_MODE_ADVISORY {
             self.err(POLICY, &kv("mode", &g.mode),
                 format!("sweep_gate: mode '{}' must be \"enforce\" or \"advisory\"", g.mode));
+        }
+        // The `sweep` job's commands: each names a listed kind and has a program to run.
+        for (kind, argv) in &g.commands {
+            let needle = [lit(&format!("{kind} =")), lit(&format!("{kind}=")), lit("[sweep_gate]")].concat();
+            if !g.kinds.contains(kind) {
+                self.err(POLICY, &needle,
+                    format!("sweep_gate: commands names kind '{kind}', which is not one of kinds ({})", g.kinds.join(", ")));
+            }
+            if !argv.first().is_some_and(|p| !p.trim().is_empty()) {
+                self.err(POLICY, &needle, format!("sweep_gate: commands.{kind} must name a program to run"));
+            }
         }
         if !g.enabled {
             return;
@@ -2506,6 +2517,34 @@ net = \"deny\"
     }
 
     #[test]
+    fn sweep_gate_commands_name_listed_kinds_and_a_program() {
+        // Default: no commands; KADS only records sweeps.
+        let set = load(&[("policy.toml", POLICY)]).unwrap_or_else(|e| panic!("{e:#?}"));
+        assert!(set.policy.sweep_gate.commands.is_empty());
+
+        let ok = format!(
+            "{POLICY}\n[sweep_gate]\nenabled = true\nitem_filter = \"unit.terra\"\ncommands = {{ buttons = [\"python3\", \"sweep.py\", \"{{train}}\"], session = [\"true\"] }}\n"
+        );
+        let set = load(&[("policy.toml", &ok)]).unwrap_or_else(|e| panic!("{e:#?}"));
+        assert_eq!(set.policy.sweep_gate.commands["buttons"], vec!["python3", "sweep.py", "{train}"]);
+
+        let bad_key = format!("{POLICY}\n[sweep_gate]\ncommands = {{ clicks = [\"true\"] }}\n");
+        assert_error(&errors(&[("policy.toml", &bad_key)]), "policy.toml", "commands names kind 'clicks'");
+
+        let empty = format!("{POLICY}\n[sweep_gate]\ncommands = {{ buttons = [] }}\n");
+        assert_error(&errors(&[("policy.toml", &empty)]), "policy.toml", "commands.buttons must name a program");
+
+        let blank = format!("{POLICY}\n[sweep_gate]\ncommands = {{ session = [\" \", \"x\"] }}\n");
+        assert_error(&errors(&[("policy.toml", &blank)]), "policy.toml", "commands.session must name a program");
+    }
+
+    #[test]
+    fn sweep_is_a_job_task() {
+        let schedule = format!("{SCHEDULE}\n[[job]]\nname = \"terra-sweep\"\ntask = \"sweep\"\nevery = \"10m\"\nenabled = false\n");
+        load(&[("schedule.toml", &schedule)]).unwrap_or_else(|e| panic!("{e:#?}"));
+    }
+
+    #[test]
     fn pace_names_a_defined_account_and_known_kinds() {
         let ok = format!(
             "{POLICY}\n[[pace]]\naccount = \"work\"\nunpaced = [\"review\"]\nfix_only_when_others_out = true\nothers = [\"personal\"]\n"
@@ -2544,5 +2583,69 @@ net = \"deny\"
         for bug in ["bug", "bug-hard", "bug-easy", "bug-urgent"] {
             assert!(got.contains(&bug.to_string()), "{bug} in {got:?}");
         }
+    }
+
+    /// A door that can open, close and lock (D-86 flows.toml). Locking is for ever.
+    const FLOW: &str = r#"[flow]
+name = "door"
+
+[[process]]
+name = "door"
+states = ["closed", "open", "locked"]
+rest = ["closed", "open", "locked"]
+
+[[rule]]
+name = "open"
+process = "door"
+from = "closed"
+to = "open"
+
+[[rule]]
+name = "close"
+process = "door"
+from = "open"
+to = "closed"
+
+[[rule]]
+name = "lock"
+process = "door"
+from = "closed"
+to = "locked"
+"#;
+
+    #[test]
+    fn a_flow_whose_laws_hold_loads() {
+        let flows = format!("{FLOW}\n[[law]]\nname = \"never open and locked\"\nnever = 'door.state == \"open\" and door.state == \"locked\"'\n");
+        let set = load(&[("flows.toml", &flows)]).unwrap_or_else(|e| panic!("{e:#?}"));
+        assert_eq!(set.flows.process.len(), 1);
+        assert_eq!(set.flows.law.len(), 1);
+    }
+
+    #[test]
+    fn a_broken_law_in_flows_toml_is_a_config_error_with_its_run() {
+        let flows = format!("{FLOW}\n[[law]]\nname = \"the door can always open\"\nalways_possible = 'door.state == \"open\"'\n");
+        let errs = errors(&[("flows.toml", &flows)]);
+        let line = assert_error(&errs, "flows.toml", "the door can always open [always-possible]");
+        assert_eq!(line, flows.lines().position(|l| l == "name = \"the door can always open\"").map_or(0, |i| i + 1));
+        // The message carries the shortest run, starting with its first step.
+        assert_error(&errs, "flows.toml", "1. lock (door): door: closed -> locked");
+        assert!(errs.iter().all(|e| e.file == "flows.toml"), "{errs:#?}");
+    }
+
+    #[test]
+    fn a_flow_that_does_not_compile_is_a_config_error() {
+        let flows = FLOW.replacen("process = \"door\"", "process = \"gate\"", 1);
+        let errs = errors(&[("flows.toml", &flows)]);
+        assert!(errs.iter().any(|e| e.file == "flows.toml" && e.message.contains("rule `open`: no process `gate`")), "{errs:#?}");
+        // An unknown key is refused when the file is read.
+        let errs = errors(&[("flows.toml", &format!("{FLOW}\n[[law]]\nname = \"x\"\nsometimes = 'door.state == \"open\"'\n"))]);
+        assert!(errs.iter().any(|e| e.file == "flows.toml" && e.message.contains("sometimes")), "{errs:#?}");
+    }
+
+    #[test]
+    fn no_flows_toml_loads_as_before() {
+        let set = load(&[]).unwrap_or_else(|e| panic!("{e:#?}"));
+        assert!(set.flows.is_empty());
+        assert!(set.warnings.is_empty(), "{:?}", set.warnings);
     }
 }

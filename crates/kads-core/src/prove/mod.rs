@@ -143,7 +143,8 @@ pub struct RuleCfg {
     /// apply to one instance with different results: that is a contradiction.
     pub on: Option<String>,
     /// Other changes: name -> value. A value is a number, a named value, "+1" / "-1" (add to a
-    /// counter) or "=name" (copy another variable).
+    /// counter) or "=name" (copy another variable: both counters, or both with the same named values).
+    /// Every effect reads the state before the rule; `move` applies first, then `to`, then `set`.
     pub set: BTreeMap<String, toml::Value>,
     /// Move every instance of a process in one state to another, e.g. a train merging all accepted units.
     #[serde(rename = "move")]
@@ -208,6 +209,14 @@ impl Dom {
         match self {
             Dom::Enum(names) => names.iter().position(|n| n == name).map(|i| i as i16),
             Dom::Range(..) => None,
+        }
+    }
+    /// Whether a raw value means the same in both: two ranges, or two lists of the same names.
+    fn same_kind(&self, other: &Dom) -> bool {
+        match (self, other) {
+            (Dom::Range(..), Dom::Range(..)) => true,
+            (Dom::Enum(a), Dom::Enum(b)) => a == b,
+            _ => false,
         }
     }
     fn holds(&self, v: i64) -> bool {
@@ -539,7 +548,14 @@ impl Model {
                             errs.push(format!("{tw}: \"{s}\" does not name a variable"));
                             continue;
                         }
-                        Some(src) => Val::Copy(src),
+                        // A copy moves the raw value, so both sides must mean the same thing by it.
+                        Some(src) => match model.ref_dom(&src, proc) {
+                            Some(sd) if sd.same_kind(&dom) => Val::Copy(src),
+                            _ => {
+                                errs.push(format!("{tw}: \"{s}\" holds different values (copy between two counters, or two variables with the same named values)"));
+                                continue;
+                            }
+                        },
                     },
                     toml::Value::String(s)
                         if matches!(dom, Dom::Range(..))
@@ -655,6 +671,15 @@ impl Model {
             Ok(e)
         } else {
             Err(errs)
+        }
+    }
+
+    /// The domain a name reads, or None for a count.
+    fn ref_dom(&self, r: &Ref, proc: Option<usize>) -> Option<&Dom> {
+        match r {
+            Ref::Slot(i) => Some(&self.slots[*i].dom),
+            Ref::SelfOff(off) => Some(&self.slots[self.procs[proc?].base + off].dom),
+            Ref::Count(..) => None,
         }
     }
 

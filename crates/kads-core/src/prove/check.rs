@@ -82,6 +82,9 @@ impl Report {
     }
 }
 
+/// The rules that answered one event in one state: (rule, the state each produced).
+type Answers = Vec<(usize, Vec<i16>)>;
+
 struct Graph {
     states: Vec<Box<[i16]>>,
     /// (previous state, label) on a shortest path from the start. The start points at itself.
@@ -278,33 +281,109 @@ impl Graph {
         out
     }
 
-    /// A shortest loop from `start` back to itself that stays inside `comp`.
-    fn cycle(&self, m: &Model, start: u32, comp: &BTreeSet<u32>) -> Vec<String> {
+    /// A shortest path inside `comp` from `from` to `to`, as (label, state reached); at least one move,
+    /// so `from == to` gives a loop.
+    fn path(&self, from: u32, to: u32, comp: &BTreeSet<u32>) -> Vec<(u32, u32)> {
         let mut prev: HashMap<u32, (u32, u32)> = HashMap::new();
-        let mut queue = VecDeque::from([start]);
+        let mut queue = VecDeque::from([from]);
         while let Some(s) = queue.pop_front() {
             for (label, t) in &self.edges[s as usize] {
                 if !comp.contains(t) {
                     continue;
                 }
-                if *t == start {
-                    let mut names = vec![m.rules[(*label / INST) as usize].name.clone()];
+                if *t == to {
+                    let mut out = vec![(*label, *t)];
                     let mut at = s;
-                    while at != start {
+                    while at != from {
                         let (p, l) = prev[&at];
-                        names.push(m.rules[(l / INST) as usize].name.clone());
+                        out.push((l, at));
                         at = p;
                     }
-                    names.reverse();
-                    return names;
+                    out.reverse();
+                    return out;
                 }
-                if !prev.contains_key(t) {
+                if *t != from && !prev.contains_key(t) {
                     prev.insert(*t, (s, *label));
                     queue.push_back(*t);
                 }
             }
         }
         Vec::new()
+    }
+
+    /// A loop from `start` back to itself inside `comp` that a fair run can repeat for ever: for every
+    /// fair rule (and instance) that applies somewhere in `comp`, the loop either takes it or passes a
+    /// state where it does not apply. The shortest loop is not enough: it may leave a fair rule
+    /// applicable all the way round and never take it, which no fair run does. Built greedily, each
+    /// leg going to the nearest place that settles a rule not yet settled.
+    fn fair_loop(&self, m: &Model, start: u32, comp: &BTreeSet<u32>) -> Vec<String> {
+        let fair = |l: u32| m.rules[(l / INST) as usize].fair;
+        let enabled = |s: u32| -> BTreeSet<u32> { self.edges[s as usize].iter().map(|(l, _)| *l).filter(|l| fair(*l)).collect() };
+        let mut todo: BTreeSet<u32> = comp.iter().flat_map(|s| enabled(*s)).collect();
+        let visit = |s: u32, todo: &mut BTreeSet<u32>| {
+            let here = enabled(s);
+            todo.retain(|l| here.contains(l));
+        };
+        visit(start, &mut todo);
+        let mut taken: Vec<u32> = Vec::new();
+        let mut cur = start;
+        while !todo.is_empty() {
+            // Nearest state where an unsettled rule does not apply, or nearest move that takes one.
+            let mut prev: HashMap<u32, (u32, u32)> = HashMap::from([(cur, (cur, 0))]);
+            let mut queue = VecDeque::from([cur]);
+            let mut goal: Option<(u32, Option<(u32, u32)>)> = None;
+            'search: while let Some(s) = queue.pop_front() {
+                if s != cur && todo.iter().any(|l| !enabled(s).contains(l)) {
+                    goal = Some((s, None));
+                    break;
+                }
+                for (label, t) in &self.edges[s as usize] {
+                    if !comp.contains(t) {
+                        continue;
+                    }
+                    if todo.contains(label) {
+                        goal = Some((s, Some((*label, *t))));
+                        break 'search;
+                    }
+                    if !prev.contains_key(t) {
+                        prev.insert(*t, (s, *label));
+                        queue.push_back(*t);
+                    }
+                }
+            }
+            // The component was judged to hold a fair run, so a goal always exists.
+            let Some((s, edge)) = goal else { break };
+            let mut leg = Vec::new();
+            let mut at = s;
+            while at != cur {
+                let (p, l) = prev[&at];
+                leg.push((l, at));
+                at = p;
+            }
+            leg.reverse();
+            leg.extend(edge);
+            for (l, t) in leg {
+                taken.push(l);
+                todo.remove(&l);
+                visit(t, &mut todo);
+                cur = t;
+            }
+        }
+        if cur != start || taken.is_empty() {
+            taken.extend(self.path(cur, start, comp).into_iter().map(|(l, _)| l));
+        }
+        taken
+            .into_iter()
+            .map(|l| {
+                let who = m.who(l);
+                let name = &m.rules[(l / INST) as usize].name;
+                if who.is_empty() {
+                    name.clone()
+                } else {
+                    format!("{name} ({who})")
+                }
+            })
+            .collect()
     }
 }
 
@@ -322,7 +401,7 @@ pub fn check(m: &Model) -> Report {
         let state = g.states[at].clone();
         let mut edges = Vec::new();
         // (process instance, event) -> the rules that answered it here and what each produced.
-        let mut answers: BTreeMap<(String, &str), Vec<(usize, Vec<i16>)>> = BTreeMap::new();
+        let mut answers: BTreeMap<(String, &str), Answers> = BTreeMap::new();
         for (label, next) in m.successors(&state) {
             let ri = (label / INST) as usize;
             fired[ri] = true;
@@ -516,12 +595,12 @@ pub fn check(m: &Model) -> Report {
                 }
             }
             LawKind::LeadsTo(a, b) => {
-                if let Some((s, then)) = leads_to(m, &g, &sat(a), &sat(b)) {
+                if let Some((trace, then)) = leads_to(m, &g, &sat(a), &sat(b)) {
                     found.push(Finding {
                         check: "leads-to".into(),
                         law: law.name.clone(),
                         message: "the `when` condition holds and the `then` condition need never follow".into(),
-                        trace: g.trace(m, s),
+                        trace,
                         then,
                     });
                 }
@@ -533,8 +612,9 @@ pub fn check(m: &Model) -> Report {
 }
 
 /// A run on which `a` holds and `b` never follows, allowing only runs that are fair: a fair rule that
-/// stays applicable is taken in the end. Returns a state such a run reaches and what it then does.
-fn leads_to(m: &Model, g: &Graph, a: &[bool], b: &[bool]) -> Option<(u32, String)> {
+/// stays applicable is taken in the end. Returns the shortest run that passes a state where `a` holds
+/// and then, with `b` false all the way, reaches a place a fair run can stay in, and what it then does.
+fn leads_to(m: &Model, g: &Graph, a: &[bool], b: &[bool]) -> Option<(Vec<Step>, String)> {
     let n = g.states.len();
     // The states a run can be in after `a` held and before `b` holds.
     let mut inside = vec![false; n];
@@ -555,7 +635,9 @@ fn leads_to(m: &Model, g: &Graph, a: &[bool], b: &[bool]) -> Option<(u32, String
         }
     }
     let fair = |label: u32| m.rules[(label / INST) as usize].fair;
-    let mut best: Option<(u32, String)> = None;
+    // Component of every state a fair run can stay in for ever (or stop in) without `b`.
+    let mut bad: Vec<Option<usize>> = vec![None; n];
+    let mut comps: Vec<BTreeSet<u32>> = Vec::new();
     for comp in g.components(&inside) {
         let set: BTreeSet<u32> = comp.iter().copied().collect();
         let mut internal: BTreeSet<u32> = BTreeSet::new();
@@ -580,23 +662,62 @@ fn leads_to(m: &Model, g: &Graph, a: &[bool], b: &[bool]) -> Option<(u32, String
         if everywhere.unwrap_or_default().difference(&internal).next().is_some() {
             continue;
         }
-        let first = *comp.iter().min().unwrap_or(&0);
-        if best.as_ref().is_some_and(|(s, _)| *s <= first) {
-            continue;
+        for s in &comp {
+            bad[*s as usize] = Some(comps.len());
         }
-        let stays = g.edges[first as usize].iter().any(|(_, t)| set.contains(t));
-        let then = if stays {
-            let names = g.cycle(m, first, &set);
-            format!("the run can go round for ever: {}", names.join(" -> "))
-        } else {
-            let unfair: Vec<&str> = g.edges[first as usize].iter().map(|(l, _)| m.rules[(*l / INST) as usize].name.as_str()).collect();
-            if unfair.is_empty() {
-                "nothing more can happen".to_string()
-            } else {
-                format!("nothing more is certain to happen; only rules marked `fair = false` apply: {}", unfair.join(", "))
-            }
-        };
-        best = Some((first, then));
+        comps.push(set);
     }
-    best
+    if comps.is_empty() {
+        return None;
+    }
+    // Shortest run from the start that first passes a state where `a` holds and `b` does not, then
+    // stays out of `b` until it reaches a bad component. A node is `state * 2 + phase`, phase 1
+    // meaning `a` has held since `b` last did.
+    let phase = |s: usize| usize::from(a[s] && !b[s]);
+    let start = phase(0);
+    let mut prev: Vec<Option<(usize, u32)>> = vec![None; n * 2];
+    let mut visited = vec![false; n * 2];
+    visited[start] = true;
+    let mut queue: VecDeque<usize> = VecDeque::from([start]);
+    let mut end = None;
+    while let Some(node) = queue.pop_front() {
+        let (s, ph) = (node / 2, node % 2);
+        if ph == 1 && bad[s].is_some() {
+            end = Some(node);
+            break;
+        }
+        for (label, t) in &g.edges[s] {
+            let ti = *t as usize;
+            let next = if ph == 1 && !b[ti] { ti * 2 + 1 } else { ti * 2 + phase(ti) };
+            if !visited[next] {
+                visited[next] = true;
+                prev[next] = Some((node, *label));
+                queue.push_back(next);
+            }
+        }
+    }
+    // Every state of a bad component is inside, so it is reachable in phase 1.
+    let end = end?;
+    let mut trace = Vec::new();
+    let mut at = end;
+    while let Some((p, label)) = prev[at] {
+        trace.push(m.step(label, &g.states[p / 2], &g.states[at / 2]));
+        at = p;
+    }
+    trace.reverse();
+    let first = (end / 2) as u32;
+    let set = &comps[bad[end / 2].unwrap_or(0)];
+    let stays = g.edges[first as usize].iter().any(|(_, t)| set.contains(t));
+    let then = if stays {
+        let names = g.fair_loop(m, first, set);
+        format!("the run can go round for ever: {}", names.join(" -> "))
+    } else {
+        let unfair: Vec<&str> = g.edges[first as usize].iter().map(|(l, _)| m.rules[(*l / INST) as usize].name.as_str()).collect();
+        if unfair.is_empty() {
+            "nothing more can happen".to_string()
+        } else {
+            format!("nothing more is certain to happen; only rules marked `fair = false` apply: {}", unfair.join(", "))
+        }
+    };
+    Some((trace, then))
 }

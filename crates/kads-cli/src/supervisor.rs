@@ -561,6 +561,7 @@ impl Supervisor {
                 })
             }
             "ci" => ci_job(ctx, store, set, now),
+            "sweep" => self.start_sweep(ctx, store, set),
             task => match task.strip_prefix("stage:") {
                 Some(name) => stage_job(ctx, store, set, name, now),
                 None => bail!("unknown task '{task}'"),
@@ -600,6 +601,43 @@ impl Supervisor {
         });
         self.running.push(Running { kind: "train", handle, tokens: 0, builds: true });
         "started".to_string()
+    }
+
+    /// The Terra sweep job: picks the next sweep for the current fix base (the gate's base: kv
+    /// `fix_base`, else the configured one) and runs it on its own thread, so a long GUI sweep does not
+    /// hold up dispatch. At most one sweep runs at a time. The thread records the outcome through
+    /// `sweep_run` (`running`, then `complete`, `failed` or `error`) and notes the summary when done.
+    fn start_sweep(&mut self, ctx: &Ctx, store: &Store, set: &Arc<ConfigSet>) -> Result<String> {
+        use kads_train::sweep::{next_sweep, run_picked, SweepPick};
+        if self.running.iter().any(|r| r.kind == "sweep" && !r.handle.is_finished()) {
+            return Ok("previous sweep still running; skipped".to_string());
+        }
+        let cfg = &set.policy.sweep_gate;
+        let base = kads_train::train::current_fix_base(store, &set.repo)?;
+        let (kind, argv) = match next_sweep(store, cfg, &base)? {
+            SweepPick::Off => return Ok("gate off".to_string()),
+            SweepPick::Nothing(why) => return Ok(why),
+            SweepPick::Run { kind, argv } => (kind, argv),
+        };
+        let set = Arc::clone(set);
+        let db = ctx.db_path(&set);
+        let started = format!("started sweep {kind} for {}", kads_train::sweep::train_suffix(&base));
+        let handle = thread::spawn(move || {
+            let store = match Store::open(&db) {
+                Ok(store) => store,
+                Err(e) => {
+                    eprintln!("kads: sweep: cannot open store: {e}");
+                    return;
+                }
+            };
+            let summary = match run_picked(&store, &set.policy.sweep_gate, &base, &kind, &argv, Utc::now()) {
+                Ok(line) => line,
+                Err(e) => format!("sweep {kind} failed to record: {e:#}"),
+            };
+            note(&store, Utc::now(), summary);
+        });
+        self.running.push(Running { kind: "sweep", handle, tokens: 0, builds: false });
+        Ok(started)
     }
 
     /// Start a session for each start the tick plans. The runner is built first: a start whose

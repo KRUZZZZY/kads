@@ -3,7 +3,8 @@
 //!
 //! What is translated: the pipeline steps and their outcomes, each step's round limit, whether
 //! anything is switched on to run each step (an enabled lane, an enabled job), and the Terra sweep
-//! gate in enforce mode. What is not: prices, quotas, schedules and tiers, which delay work but do
+//! gate in enforce mode (whose sweeps KADS runs when an enabled `sweep` job has a command for every
+//! kind, and something outside KADS must record otherwise). What is not: prices, quotas, schedules and tiers, which delay work but do
 //! not change where a unit can go.
 
 use super::{FlowHead, FlowsFile, LawCfg, OneOrMany, ProcessCfg, RuleCfg};
@@ -152,24 +153,39 @@ pub fn derive(set: &ConfigSet) -> (FlowsFile, Vec<String>) {
     }];
     let mut law = Vec::new();
     if enforced {
-        // KADS records a finished sweep but starts none itself: `kads terra sweep` is run from outside.
-        notes.push(format!(
-            "the sweep gate is in enforce mode: a train waits for the {} sweep(s) of the current base, and no KADS job runs a sweep, so something outside KADS must",
-            gate.kinds.join(", ")
-        ));
+        // KADS runs the sweeps itself when an enabled `sweep` job exists and every kind has a command
+        // (`[sweep_gate].commands`). Otherwise it only records a finished sweep, and `kads train sweep`
+        // must be run from outside.
+        let kads_runs = job_on("sweep") && gate.kinds.iter().all(|k| gate.commands.contains_key(k));
+        if !kads_runs {
+            notes.push(format!(
+                "the sweep gate is in enforce mode: a train waits for the {} sweep(s) of the current base, and no KADS job runs a sweep, so something outside KADS must",
+                gate.kinds.join(", ")
+            ));
+        }
         process.push(ProcessCfg {
             name: "sweep".into(),
             states: vec!["pending".into(), "complete".into()],
             rest: vec!["pending".into(), "complete".into()],
             ..ProcessCfg::default()
         });
-        rules.push(RuleCfg {
-            name: "sweep recorded complete (from outside KADS)".into(),
-            process: Some("sweep".into()),
-            from: Some(OneOrMany::One("pending".into())),
-            to: Some("complete".into()),
-            fair: Some(false),
-            ..RuleCfg::default()
+        rules.push(if kads_runs {
+            RuleCfg {
+                name: "sweep runs".into(),
+                process: Some("sweep".into()),
+                from: Some(OneOrMany::One("pending".into())),
+                to: Some("complete".into()),
+                ..RuleCfg::default()
+            }
+        } else {
+            RuleCfg {
+                name: "sweep recorded complete (from outside KADS)".into(),
+                process: Some("sweep".into()),
+                from: Some(OneOrMany::One("pending".into())),
+                to: Some("complete".into()),
+                fair: Some(false),
+                ..RuleCfg::default()
+            }
         });
         law.push(LawCfg {
             name: "a train never depends on a person".into(),
@@ -186,4 +202,58 @@ pub fn derive(set: &ConfigSet) -> (FlowsFile, Vec<String>) {
         law,
     };
     (file, notes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::derive;
+    use crate::config::policy::SWEEP_MODE_ENFORCE;
+    use crate::config::ConfigSet;
+    use std::path::Path;
+
+    /// The live zene instance with the sweep gate in enforce mode and `sweep` jobs switched as asked.
+    fn zene(sweep_job: bool, commands: &[&str]) -> ConfigSet {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../instances/zene");
+        let mut set = ConfigSet::load(&dir).unwrap_or_else(|e| panic!("instances/zene: {e:#?}"));
+        let gate = &mut set.policy.sweep_gate;
+        gate.enabled = true;
+        gate.mode = SWEEP_MODE_ENFORCE.into();
+        gate.kinds = vec!["buttons".into(), "session".into()];
+        gate.commands = commands.iter().map(|k| (k.to_string(), vec!["true".to_string()])).collect();
+        set.schedule.job.retain(|j| j.task != "sweep");
+        if sweep_job {
+            let mut job = set.schedule.job[0].clone();
+            job.name = "terra-sweep".into();
+            job.task = "sweep".into();
+            job.enabled = true;
+            set.schedule.job.push(job);
+        }
+        set
+    }
+
+    fn sweep_rule(set: &ConfigSet) -> (String, Option<bool>, bool) {
+        let (flow, notes) = derive(set);
+        let rule = flow.rule.iter().find(|r| r.process.as_deref() == Some("sweep")).expect("a sweep rule");
+        assert!(flow.law.iter().any(|l| l.name == "a train never depends on a person"), "the law is kept");
+        let outside = notes.iter().any(|n| n.contains("something outside KADS must"));
+        (rule.name.clone(), rule.fair, outside)
+    }
+
+    #[test]
+    fn a_sweep_job_with_every_command_runs_the_sweep_inside_kads() {
+        let (name, fair, outside) = sweep_rule(&zene(true, &["buttons", "session"]));
+        assert_eq!(name, "sweep runs");
+        assert_eq!(fair, None, "fair is left unset (true)");
+        assert!(!outside);
+    }
+
+    #[test]
+    fn without_a_job_or_a_command_for_every_kind_the_sweep_stays_outside_kads() {
+        for set in [zene(false, &["buttons", "session"]), zene(true, &["buttons"]), zene(true, &[])] {
+            let (name, fair, outside) = sweep_rule(&set);
+            assert_eq!(name, "sweep recorded complete (from outside KADS)");
+            assert_eq!(fair, Some(false));
+            assert!(outside);
+        }
+    }
 }
