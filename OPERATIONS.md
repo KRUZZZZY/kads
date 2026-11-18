@@ -478,6 +478,12 @@ Findings are sorted bad first. Exit 1 means at least one bad finding. Rules and 
 
 ---
 
+## 10b. Difficulty bands (D-95)
+
+The Zene instance runs five fix duets in three difficulty bands (`policy.toml` `[[band]]`, lanes name one with `band`): top (`duet-top-opus-haiku`, `duet-top-opus-deepseek`), medium (`duet-mid-sonnet-haiku`, `duet-mid-sonnet-deepseek`), bottom (`duet-low-deepseek-haiku`), with `max_concurrent = 3`. Each unit is in exactly one band: by kind (CI is top, a port is medium), else tier, else difficulty `pct` (below 0.35 bottom, below 0.65 medium, else top), else medium. Inside a band the order is `[ranking]`.
+
+Slots: one running session per band when every band has work. A band with nothing it can start lends its free slot, nearest band first (bottom lends to medium then top, medium to top then bottom, top to medium then bottom), so with no easy work the system runs two medium and one top. A band whose lanes are all blocked (account at its limit, lane resting, RAM) lends too. A running session is never stopped; when work returns the share comes back as sessions finish. A lane only takes units of its own band, except that, after `[bands].takeover_after` (30m) with no start possible in an easier band, a lane of a harder band may take that band's units. `kads why <lane>` prints a `band:` line (slots, running, lent and borrowed) and the gate `band_capacity` names who lent or borrowed a slot; `kads why --unit` prints the unit's band and the signal that put it there; `kads agents` shows `lane [band]`. To change the split: `share` per band (2 top, 1 medium, 1 bottom needs `max_concurrent = 4`), `kads lane disable` for a lane, or remove the `[[band]]` tables to return to the plain single queue.
+
 ## 11. Watching it, and what keeps it safe (stream/observe, 2026-11-18)
 
 **What is working.** `kads agents` (or the `running sessions` block of `kads status`, the TUI Work tab and

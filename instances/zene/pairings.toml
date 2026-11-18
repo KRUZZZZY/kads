@@ -47,6 +47,13 @@ context_cap = 100000
 # Autocompact threshold, set equal to the cap.
 autocompact = 100000
 
+[profile.haiku-xhigh]
+# D-95: Haiku in the top and medium band pairings runs at xhigh (owner 2026-11-18). Same 100K cap.
+model = "claude-haiku-5-5"
+effort = "xhigh"
+context_cap = 100000
+autocompact = 100000
+
 [profile.haiku-max]
 model = "claude-haiku-5-5"
 effort = "max"
@@ -90,7 +97,7 @@ effort = "high"
 
 [pairing.opus-haiku]
 lead = "opus-medium"
-worker = "haiku-high"
+worker = "haiku-xhigh"
 duet_prompts = { plan = "prompts/duet-lead-plan.md", review = "prompts/duet-lead-review.md", retry = "prompts/duet-lead-retry.md", final = "prompts/duet-lead-final.md", worker = "agents/duet-worker.md" }
 why = "Fusion default: Opus plans and reviews, Haiku edits, builds and tests in short fresh packets"
 
@@ -118,7 +125,7 @@ why = "the reverse: DeepSeek drives and plans, Opus implements"
 
 [pairing.sonnet-haiku]
 lead = "sonnet-high"
-worker = "haiku-high"
+worker = "haiku-xhigh"
 duet_prompts = { plan = "prompts/duet-lead-plan.md", review = "prompts/duet-lead-review.md", retry = "prompts/duet-lead-retry.md", final = "prompts/duet-lead-final.md", worker = "agents/duet-worker.md" }
 
 [pairing.haiku-haiku]

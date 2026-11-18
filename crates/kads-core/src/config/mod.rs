@@ -4,6 +4,7 @@
 
 pub mod accounts;
 pub mod agents;
+pub mod bands;
 pub mod edit;
 pub mod intake_cfg;
 pub mod lanes;
@@ -247,6 +248,23 @@ impl ConfigSet {
 
     pub fn tier(&self, name: &str) -> Option<&Tier> {
         self.tiers.tier.iter().find(|t| t.name == name)
+    }
+
+    /// True when policy.toml writes `[[band]]` tables (D-95).
+    pub fn bands_on(&self) -> bool {
+        !self.policy.band.is_empty()
+    }
+
+    /// The band index (in `[[band]]` order, easiest first) a lane works for. None: no bands, or an
+    /// unbanded lane.
+    pub fn lane_band(&self, lane: &Lane) -> Option<usize> {
+        let name = lane.band.as_deref()?;
+        self.policy.band.iter().position(|b| b.name == name)
+    }
+
+    /// The band of a unit and the signal that decided it. None when no bands are written.
+    pub fn unit_band(&self, u: &crate::records::Unit) -> Option<(usize, bands::BandBy)> {
+        self.bands_on().then(|| bands::assign(&self.policy.band, &self.policy.bands.default, u))
     }
 
     pub fn policy_named(&self, name: &str) -> Option<&Policy> {

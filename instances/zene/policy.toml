@@ -5,7 +5,7 @@
 [global]
 # Fix sessions running at once across all lanes (LANES.json max_concurrent). This is the only
 # concurrency cap: lanes have no max_open or slot group, and models have no slots (owner 2026-11-17).
-max_concurrent = 5
+max_concurrent = 3
 # Review sessions running at once (LUNA-CAP qa=3).
 max_reviews = 3
 # Bug and feature rework rounds before escalation (the Python MAX_ROUNDS is 2).
@@ -285,6 +285,39 @@ action = "log"
 # kinds-scoped block policy (bugs-hold above) hold units instead of lanes. Rollback: mode = "split".
 [queue]
 mode = "single"
+
+# ---- difficulty bands (D-95) ----------------------------------------------------------------------
+# Every open unit is in exactly one band: by kind (a CI regression is top, a port is medium), else by tier
+# (a tier is the stronger signal: haiku-max and bug-easy bottom, sonnet-high medium, the Opus tiers top),
+# else by difficulty `pct` (Clef pairwise percentile, 0 = easiest), else the default band. Within a band
+# the order is [ranking]. A band's lanes are those with `band = "<name>"` in lanes.toml.
+[bands]
+default = "medium"
+# A band with nothing it can start lends its free slot, nearest band first (bottom: medium then top;
+# medium: top then bottom; top: medium then bottom). Running sessions are never stopped.
+lend = true
+# A harder band's lane may take an easier band's unit once that band has had work and no way to start
+# for this long. Never the other way round.
+takeover_after = "30m"
+
+[[band]]
+name = "bottom"
+below = 0.35
+tiers = ["haiku-max", "bug-easy"]
+share = 1
+
+[[band]]
+name = "medium"
+below = 0.65
+tiers = ["sonnet-high"]
+kinds = ["port"]
+share = 1
+
+[[band]]
+name = "top"
+tiers = ["opus-medium", "opus-xhigh", "ci-urgent"]
+kinds = ["ci"]
+share = 1
 
 # Intake (D-89): every incoming item is deduped and ranked by Clef (the local clef-flash service of
 # provider ollama-local) or, when Clef is down or answers garbage, by the rule (same file, title and line

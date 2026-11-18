@@ -23,6 +23,7 @@ use crate::select::select_agent;
 use serde::Serialize;
 use serde_json::{json, Map, Value};
 
+use crate::bands::{self, BandProbe};
 use crate::expr_ctx::{lane_view, policy_active, EvalCtx};
 use crate::rank::{self, Keyed, Spec};
 use crate::position::{
@@ -40,6 +41,7 @@ pub const GATES: &[&str] = &[
     "slot_group",
     "max_open",
     "global_cap",
+    "band_capacity",
     "build_pool",
     "review_backlog",
     "account_available",
@@ -160,6 +162,8 @@ struct Funnel {
     filtered_policies: BTreeSet<String>,
     /// Review candidates excluded because the fixer shares the reviewer's model family.
     same_family: usize,
+    /// Units of another band that this banded lane may not take (D-95).
+    other_band: usize,
     claimed: usize,
     tiers: String,
 }
@@ -178,6 +182,7 @@ impl Funnel {
         self.filtered_by_policy += other.filtered_by_policy;
         self.filtered_policies.extend(other.filtered_policies);
         self.same_family += other.same_family;
+        self.other_band += other.other_band;
         self.claimed += other.claimed;
     }
 }
@@ -195,6 +200,8 @@ struct Tick {
     claimed: BTreeMap<String, String>,
     starts: Vec<Start>,
     planned_ram_gb: f64,
+    /// Band state measured once at the start of the tick (D-95); None without `[[band]]`.
+    bands: Option<BandState>,
 }
 
 /// Everything one gate may read for one lane.
@@ -221,6 +228,9 @@ pub fn evaluate(cfg: &ConfigSet, w: &World) -> Plan {
     });
 
     let mut tick = Tick::default();
+    if cfg.bands_on() {
+        tick.bands = Some(band_state(cfg, w, &index));
+    }
     let mut results = Vec::with_capacity(order.len());
     let mut flow = Vec::new();
     for lane in order {
@@ -313,6 +323,24 @@ fn evaluate_lane(
                 "candidates": candidates,
                 "planned_ram_gb": tick.planned_ram_gb,
             });
+            if let (Some(bi), Some(map)) = (cfg.lane_band(lane), evidence.as_object_mut()) {
+                let mut info = json!({ "band": band_name(cfg, bi) });
+                if let Some(u) = picked {
+                    if let (Some((ub, by)), Some(o)) = (cfg.unit_band(u), info.as_object_mut()) {
+                        o.insert("unit_band".into(), json!(band_name(cfg, ub)));
+                        o.insert("unit_band_by".into(), json!(by.as_str()));
+                        o.insert("takeover".into(), json!(ub < bi));
+                    }
+                }
+                if let Some((running, alloc)) = band_allowance(cfg, w, tick) {
+                    if let Some(o) = info.as_object_mut() {
+                        o.insert("slots".into(), json!(alloc.allow[bi]));
+                        o.insert("running".into(), json!(running[bi]));
+                        o.insert("ledger".into(), json!(band_ledger(cfg, &alloc, bi).trim_start_matches(", ")));
+                    }
+                }
+                map.insert("band".into(), info);
+            }
             if let Some(c) = choice.as_ref().filter(|c| c.via_failover) {
                 if let Some(map) = evidence.as_object_mut() {
                     map.insert("failover_from".into(), json!(c.primary));
@@ -369,6 +397,7 @@ fn run_gate(gate: &str, ctx: &Ctx<'_>) -> GateOutcome {
         "slot_group" => gate_slot_group(ctx),
         "max_open" => gate_max_open(ctx),
         "global_cap" => gate_global_cap(ctx),
+        "band_capacity" => gate_band_capacity(ctx),
         "build_pool" => gate_build_pool(ctx),
         "review_backlog" => gate_review_backlog(ctx),
         "account_available" => gate_account_available(ctx),
@@ -1333,9 +1362,10 @@ fn gate_queue_has_work(ctx: &Ctx<'_>) -> GateOutcome {
             format!("lanes.toml: lane '{lane}' kind"),
         ));
     }
+    let band_note = if f.other_band > 0 { format!(", other band {}", f.other_band) } else { String::new() };
     Err(block(
         format!(
-            "queue has {} ready units, {} match tiers [{}] (kind ok {}, tier {}, urgent {}, pct {}, deps blocked {}, packet not ready {}, held by other lanes {}, filtered by policy {}){policy_note}",
+            "queue has {} ready units, {} match tiers [{}] (kind ok {}, tier {}, urgent {}, pct {}, deps blocked {}, packet not ready {}, held by other lanes {}, filtered by policy {}{band_note}){policy_note}",
             f.ready,
             f.tier_ok,
             f.tiers,
@@ -1358,6 +1388,7 @@ fn gate_queue_has_work(ctx: &Ctx<'_>) -> GateOutcome {
             "packet_not_ready": f.packet_not_ready,
             "held_by_other_lanes": f.held_by_other_lanes,
             "filtered_by_policy": f.filtered_by_policy,
+            "other_band": f.other_band,
             "claimed": f.claimed,
         }),
         format!("lanes.toml: lane '{lane}' tiers, kind, urgent_only or max_pct"),
@@ -1591,6 +1622,7 @@ fn fix_survivors<'a>(
     w: &'a World,
     index: &Index<'_>,
     lane: &Lane,
+    takeover: &[bool],
 ) -> (Vec<(Class, &'a Unit)>, Funnel) {
     let mut f = Funnel { tiers: tier_list(lane), ..Funnel::default() };
     let mut survivors: Vec<(Class, &Unit)> = Vec::new();
@@ -1616,6 +1648,10 @@ fn fix_survivors<'a>(
         // Single-queue mode (D-88): a unit with no tier has no difficulty to refuse it by.
         let untiered_ok = single && u.tier.is_none();
         if class != Class::Own && !untiered_ok && !tier_admits(lane, u.tier.as_deref()) && !takes_past_tiers(lane, &any_set, u) {
+            continue;
+        }
+        if class != Class::Own && !band_takes(cfg, lane, u, takeover) {
+            f.other_band += 1;
             continue;
         }
         f.tier_ok += 1;
@@ -1663,7 +1699,8 @@ fn fix_survivors<'a>(
 }
 
 fn select_fix(cfg: &ConfigSet, w: &World, index: &Index<'_>, lane: &Lane, tick: &Tick) -> Selection {
-    let (survivors, mut f) = fix_survivors(cfg, w, index, lane);
+    let takeover = tick.bands.as_ref().map(|b| b.takeover.as_slice()).unwrap_or(&[]);
+    let (survivors, mut f) = fix_survivors(cfg, w, index, lane, takeover);
     f.claimed = survivors.iter().filter(|(_, u)| claimed_now(w, tick, u)).count();
     let outcome = pick_fix(cfg, w, &survivors, tick);
     Selection { outcome, funnel: f }
@@ -1711,7 +1748,8 @@ pub struct Candidate {
 /// that ordered them. Claims are not applied: this is the static order.
 pub fn ranked_candidates(cfg: &ConfigSet, w: &World, lane: &Lane) -> (Vec<Candidate>, Vec<Spec>) {
     let index: Index = w.units.iter().map(|u| (u.id.as_str(), u)).collect();
-    let (survivors, _) = fix_survivors(cfg, w, &index, lane);
+    let takeover = if cfg.bands_on() { band_state(cfg, w, &index).takeover } else { Vec::new() };
+    let (survivors, _) = fix_survivors(cfg, w, &index, lane, &takeover);
     let specs = rank::specs(cfg);
     let mut out = Vec::new();
     for (class, ranked) in rank_by_class(cfg, &specs, &survivors) {
@@ -1878,4 +1916,153 @@ pub fn alias_holder(w: &World, planned: &[Start], u: &Unit) -> Option<AliasHolde
         .iter()
         .find(|o| o.status.is_running() && same(&o.id))
         .map(|o| AliasHolder { unit: o.id.clone(), lane: o.lane.clone() })
+}
+
+// ---------------------------------------------------------------------------------------------
+// Bands (D-95)
+// ---------------------------------------------------------------------------------------------
+
+/// What the tick measured about the bands before any lane was evaluated.
+#[derive(Debug, Clone)]
+struct BandState {
+    probes: Vec<BandProbe>,
+    /// Bands whose units a harder band's lane may take now.
+    takeover: Vec<bool>,
+}
+
+/// Whether the lane may take the unit by band: its own band's units, and the units of an easier
+/// band that is stuck (`takeover`), never the other way round. Lanes without a band take anything.
+fn band_takes(cfg: &ConfigSet, lane: &Lane, u: &Unit, takeover: &[bool]) -> bool {
+    let Some(mine) = cfg.lane_band(lane) else {
+        return true;
+    };
+    let Some((theirs, _)) = cfg.unit_band(u) else {
+        return true;
+    };
+    theirs == mine || (mine > theirs && takeover.get(theirs).copied().unwrap_or(false))
+}
+
+/// The banded fix lanes that count toward a band's slots.
+fn counted_band_lane(cfg: &ConfigSet, lane: &Lane) -> Option<usize> {
+    if bands::is_exempt(lane) || !is_work_kind_lane(cfg, lane) {
+        return None;
+    }
+    cfg.lane_band(lane)
+}
+
+/// Running plus planned sessions of each band's counted lanes.
+fn band_running(cfg: &ConfigSet, w: &World, tick: &Tick) -> Vec<usize> {
+    let mut out = vec![0usize; cfg.policy.band.len()];
+    let lanes = w.running.iter().map(|s| (&s.lane, s.role)).chain(tick.starts.iter().map(|s| (&s.lane, s.role)));
+    for (name, role) in lanes {
+        if let Some(lane) = cfg.lane(name) {
+            if counts_as_work(cfg, name, role) {
+                if let Some(b) = counted_band_lane(cfg, lane) {
+                    out[b] += 1;
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Probe every band: could a lane of it start a session now, every gate but the global cap and the
+/// band cap passing? Own-band units only (no takeover): lending is about the band's own work.
+fn band_probes(cfg: &ConfigSet, w: &World, index: &Index<'_>) -> Vec<BandProbe> {
+    let n = cfg.policy.band.len();
+    let none = vec![false; n];
+    let mut out = vec![BandProbe::default(); n];
+    for lane in cfg.lanes.lane.iter().filter(|l| l.enabled) {
+        let Some(b) = counted_band_lane(cfg, lane) else {
+            continue;
+        };
+        let tick = Tick { bands: Some(BandState { probes: Vec::new(), takeover: none.clone() }), ..Tick::default() };
+        let sel = select(cfg, w, index, lane, &tick);
+        if matches!(sel.outcome, Outcome::NoWork) {
+            continue;
+        }
+        out[b].has_work = true;
+        let ctx = Ctx { cfg, w, lane, tick: &tick, sel };
+        let ok = GATES
+            .iter()
+            .filter(|g| !matches!(**g, "global_cap" | "band_capacity"))
+            .all(|g| run_gate(g, &ctx).is_ok());
+        out[b].startable |= ok;
+    }
+    out
+}
+
+fn band_state(cfg: &ConfigSet, w: &World, index: &Index<'_>) -> BandState {
+    let probes = band_probes(cfg, w, index);
+    let running = band_running(cfg, w, &Tick::default());
+    let takeover = bands::stuck(cfg, w, &probes, &running);
+    BandState { probes, takeover }
+}
+
+fn band_name(cfg: &ConfigSet, i: usize) -> &str {
+    &cfg.policy.band[i].name
+}
+
+/// The slots of every band right now, from the tick's probes and the sessions running.
+fn band_allowance(cfg: &ConfigSet, w: &World, tick: &Tick) -> Option<(Vec<usize>, bands::Allowance)> {
+    let state = tick.bands.as_ref()?;
+    let running = band_running(cfg, w, tick);
+    let shares: Vec<u32> = cfg.policy.band.iter().map(|b| b.share).collect();
+    let alloc = bands::allowances(&shares, &running, &state.probes, &bands::orders(cfg), cfg.policy.bands.lend);
+    Some((running, alloc))
+}
+
+/// A short account of what band `b` lent and borrowed, for the reasons.
+fn band_ledger(cfg: &ConfigSet, alloc: &bands::Allowance, b: usize) -> String {
+    let mut parts = Vec::new();
+    for (to, n) in alloc.lent_by(b) {
+        parts.push(format!("lent {n} to {}", band_name(cfg, to)));
+    }
+    for (from, n) in alloc.borrowed(b) {
+        parts.push(format!("borrowed {n} from {}", band_name(cfg, from)));
+    }
+    if parts.is_empty() {
+        String::new()
+    } else {
+        format!(", {}", parts.join(", "))
+    }
+}
+
+/// A banded lane runs only while its band is below its slots: the band's share, less what it lent
+/// because it could start nothing, plus what the bands that could start nothing lent to it.
+fn gate_band_capacity(ctx: &Ctx<'_>) -> GateOutcome {
+    let Some(b) = counted_band_lane(ctx.cfg, ctx.lane) else {
+        return Ok(());
+    };
+    let Some((running, alloc)) = band_allowance(ctx.cfg, ctx.w, ctx.tick) else {
+        return Ok(());
+    };
+    if running[b] < alloc.allow[b] {
+        return Ok(());
+    }
+    let name = band_name(ctx.cfg, b);
+    let why_lent: Vec<String> = alloc
+        .lent_by(b)
+        .into_iter()
+        .map(|(to, _)| format!("{name} has no lane that can start now (no work, or its lanes are blocked), so its free slot went to {}", band_name(ctx.cfg, to)))
+        .collect();
+    Err(block(
+        format!(
+            "band '{name}' is at its slots: {} running of {} (share {}{}){}",
+            running[b],
+            alloc.allow[b],
+            ctx.cfg.policy.band[b].share,
+            band_ledger(ctx.cfg, &alloc, b),
+            if why_lent.is_empty() { String::new() } else { format!("; {}", why_lent.join("; ")) },
+        ),
+        json!({
+            "band": name,
+            "running": running[b],
+            "slots": alloc.allow[b],
+            "share": ctx.cfg.policy.band[b].share,
+            "lent": alloc.lent_by(b).into_iter().map(|(t, n)| json!({"to": band_name(ctx.cfg, t), "slots": n})).collect::<Vec<_>>(),
+            "borrowed": alloc.borrowed(b).into_iter().map(|(f, n)| json!({"from": band_name(ctx.cfg, f), "slots": n})).collect::<Vec<_>>(),
+        }),
+        "policy.toml [[band]] share, [bands] lend",
+    ))
 }

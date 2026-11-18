@@ -151,6 +151,9 @@ fn lane_block(cfg: &ConfigSet, w: &World, r: &GateResult, pad: usize) -> String 
             push_field(&mut out, "any_tier:", &note);
         }
     }
+    if let Some(band) = lane.and_then(|l| l.band.as_deref()) {
+        push_field(&mut out, "band:", &band_text(band, r));
+    }
     push_field(&mut out, "why:", &r.reason);
     push_field(&mut out, "clears:", &clears_text_at(r, w.now));
     push_field(&mut out, "change:", &r.fix_hint);
@@ -160,6 +163,26 @@ fn lane_block(cfg: &ConfigSet, w: &World, r: &GateResult, pad: usize) -> String 
         out.push_str(&format!("  note:   {line}\n"));
     }
     out
+}
+
+/// `medium: 2 of 2 slots running, borrowed 1 from bottom; unit is bottom (difficulty), taken by a harder band`:
+/// the lane's band (D-95) and, on a lane that would start, what the band's slots and the unit say.
+fn band_text(band: &str, r: &GateResult) -> String {
+    let Some(b) = r.evidence.get("band").filter(|b| b.get("slots").is_some()) else {
+        return band.to_string();
+    };
+    let n = |k: &str| b.get(k).and_then(Value::as_u64).unwrap_or(0);
+    let mut s = format!("{band}: {} running of {} slots", n("running"), n("slots"));
+    if let Some(l) = b.get("ledger").and_then(Value::as_str).filter(|l| !l.is_empty()) {
+        s.push_str(&format!(", {l}"));
+    }
+    if let (Some(ub), Some(by)) = (b.get("unit_band").and_then(Value::as_str), b.get("unit_band_by").and_then(Value::as_str)) {
+        s.push_str(&format!("; unit is {ub} (by {by})"));
+        if b.get("takeover").and_then(Value::as_bool) == Some(true) {
+            s.push_str(", taken by a harder band after its wait");
+        }
+    }
+    s
 }
 
 /// The advisory line of a lane (D-81, `[sweep_gate].mode = "advisory"`), when the tick set one.
@@ -259,6 +282,9 @@ pub fn render_unit_opts(cfg: &ConfigSet, w: &World, plan: &Plan, unit_id: &str, 
         None => "- (treated as 0.50 by max_pct)".to_string(),
     };
     row(&mut out, "pct", &pct);
+    if let Some((i, by)) = cfg.unit_band(u) {
+        row(&mut out, "band", &format!("{} (by {})", cfg.policy.band[i].name, by.as_str()));
+    }
     row(
         &mut out,
         "priority/urgent/ci",
