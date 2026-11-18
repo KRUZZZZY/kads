@@ -1607,3 +1607,26 @@ made through an unusual path, so confirm before relying on one.
 here and are now read: `[[provider]].long_notice_h`, `[[model]].slots`, `[[model]].slots_by_kind`,
 `[review].two_stage_features`, `[notify].min_severity`. `[[lane]].note` is documentation only, so
 it is not listed here either (see its row in the lanes table).
+
+
+## flows.toml: `[flow] drive` and bindings (D-97)
+
+`flows.toml` (optional) is proved at config load (D-86, `spec/FLOWS.md`). With `drive` the supervisor
+also runs from it.
+
+| Key | Where | Meaning |
+| --- | --- | --- |
+| `drive` | `[flow]` | `off` (default), `shadow` or `on`. |
+| `bind` | `[[process]]` | `unit`, `train` or `sweep`: the real kind of thing an instance stands for. A train and a sweep have one instance. |
+| `filter` | `[[process]]`, `bind = "unit"` | An expression over `unit.*` choosing which real units are instances. Empty: every unit. |
+| `[process.map]` | `[[process]]` | Flow state -> the real positions it stands for: `<step>:<state>` (`fix:running`), `hold:<reason>`, `complete`, `drop`, `fail`; `*` matches any run of characters (`hold:*`, `review:*`); a list for several; `[]` for a state only the model has. The first state in `states` order that matches wins. For a train: `idle`, `building`. For a sweep: `none` (also `error`), `running`, `complete`, `failed`. |
+| `[process.counters]` | `[[process]]` | Flow counter -> real counter: `rounds:<step>` (rounds entered at a step, `data.step_rounds`), `round`, `escalation`, `data:<key>`; for the train `failures` (the run of failed trains). |
+| `bind` | `[[var]]` | `running.work` (sessions counting against `max_concurrent`), `running.reviews`, `running.all`, `running.<role>`, `cap.work` (`max_concurrent`), `cap.reviews` (`max_reviews`), `trains.building`, `sweeps.running`. |
+| `action` | `[[rule]]` | The supervisor action the rule gates: `dispatch`, `dispatch:<step>`, `review-start`, `train-start`, `train-promote`, `sweep-start`. |
+
+When `drive` is not `off`, every state, counter and variable must be bound, and a guard (`when` of a rule
+with `action` or `on`) may read only bound things: `count.<process>.<state>`, `self.<counter>`, a bound
+variable or a train/sweep `state`/counter; a numbered instance (`unit.1.state`) is refused. A binding that
+does not resolve makes the config refuse to load. `pipeline.toml` keeps which role runs at which step;
+with `drive = "on"` its `next` routes must agree with the flow (a disagreement is a config error naming
+both). Example: `instances/zene/flows.toml`, `examples/flows/minimal-bound.toml (the minimal pipeline: copy it to the instance as flows.toml)`.

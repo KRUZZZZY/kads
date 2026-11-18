@@ -1,0 +1,540 @@
+# The Zene instance as a flow (D-86), bound to the real store (D-97). `kads prove` checks it; with
+# `drive = "shadow"` the supervisor compares every dispatch, route and train/sweep start with this
+# file's answer and records a disagreement; `drive = "on"` makes this file decide.
+#
+# What it describes, as the instance runs today (single queue, [queue] mode = "single"):
+#   - work units (bug, feature, port, claim): fix -> review -> accepted -> merged by the train;
+#     rework goes back to fix; two fix rounds, then held (pipeline.toml `max_rounds = 2`);
+#   - ci-triage (a hosted CI failure), repair-review (a Sol repair), patrol scans, train-watch;
+#   - holds, always with a reason, released only by the owner;
+#   - the merge train and the Terra sweep after a promotion (advisory gate: it holds nothing).
+#
+# The proof is SMALL-SCOPE: two units, counters to 3, the work cap 3. The supervisor evaluates the guards
+# over the real units, whatever their number (spec/FLOWS.md, "drive").
+
+[flow]
+name = "zene"
+drive = "shadow"
+max_states = 400000
+note = "Bound to pipeline.toml steps fix, review, integrate, patrol, ci-triage, repair-review, train-watch."
+
+# ---- shared quantities (bound to the store) -------------------------------------------------
+
+[[var]]
+name = "working"           # fix sessions running (what counts against max_concurrent)
+range = [0, 3]
+bind = "running.work"
+
+[[var]]
+name = "reviewing_now"     # review sessions running (what counts against max_reviews)
+range = [0, 3]
+bind = "running.reviews"
+
+[[var]]
+name = "cap_work"          # policy.toml [global] max_concurrent; the proof assumes 3
+range = [3, 3]
+bind = "cap.work"
+
+[[var]]
+name = "cap_reviews"       # policy.toml [global] max_reviews; the proof assumes 3
+range = [3, 3]
+bind = "cap.reviews"
+
+# ---- the things ------------------------------------------------------------------------------
+
+[[process]]
+name = "unit"
+count = 2
+bind = "unit"
+states = [
+  "none", "queued", "fixing", "awaiting-review", "reviewing", "accepted", "integrating", "merged",
+  "held", "failed", "dropped",
+  "scan-waiting", "scanning", "ci-waiting", "ci-triaging", "repair-waiting", "repair-reviewing",
+  "watch-waiting", "watching",
+]
+rest = ["none", "merged", "held", "failed", "dropped"]
+vars = { rounds = [0, 3] }
+note = "Every unit: a bug, feature, port or claim, a patrol, a CI failure, a Sol repair or a train watch."
+[process.map]
+none = []
+queued = ["fix:waiting", "fix:pending"]
+fixing = "fix:running"
+awaiting-review = ["review:waiting", "review:pending"]
+reviewing = "review:running"
+accepted = ["integrate:waiting", "integrate:pending"]
+integrating = "integrate:running"
+merged = "complete"
+held = "hold:*"
+failed = "fail"
+dropped = "drop"
+scan-waiting = ["patrol:waiting", "patrol:pending"]
+scanning = "patrol:running"
+ci-waiting = ["ci-triage:waiting", "ci-triage:pending"]
+ci-triaging = "ci-triage:running"
+repair-waiting = ["repair-review:waiting", "repair-review:pending"]
+repair-reviewing = "repair-review:running"
+watch-waiting = ["train-watch:waiting", "train-watch:pending"]
+watching = "train-watch:running"
+[process.counters]
+rounds = "rounds:fix"
+
+[[process]]
+name = "train"
+bind = "train"
+states = ["idle", "building"]
+rest = ["idle"]
+vars = { failures = [0, 2] }
+note = "The merge train. `failures` is the run of failed trains; a failing train excludes the member that broke it, so the run is bounded (kads-train exclude_member)."
+[process.map]
+idle = "idle"
+building = "building"
+[process.counters]
+failures = "failures"
+
+[[process]]
+name = "sweep"
+bind = "sweep"
+states = ["none", "running", "complete", "failed"]
+rest = ["none", "complete", "failed"]
+note = "The Terra sweep of the current fix base (buttons and session kinds taken together)."
+[process.map]
+none = ["none", "error"]
+running = "running"
+complete = "complete"
+failed = "failed"
+
+# ---- work arrives (not fair: nothing has to arrive) ---------------------------------------------
+
+[[rule]]
+name = "work arrives"
+process = "unit"
+from = "none"
+to = "queued"
+set = { "self.rounds" = 1 }
+fair = false
+
+[[rule]]
+name = "a sweep finding arrives"
+process = "unit"
+from = "none"
+to = "queued"
+when = 'sweep.state == "running"'
+set = { "self.rounds" = 1 }
+fair = false
+
+[[rule]]
+name = "a CI failure arrives"
+process = "unit"
+from = "none"
+to = "ci-waiting"
+fair = false
+
+[[rule]]
+name = "a Sol repair arrives"
+process = "unit"
+from = "none"
+to = "repair-waiting"
+fair = false
+
+[[rule]]
+name = "a patrol is requested"
+process = "unit"
+from = "none"
+to = "scan-waiting"
+fair = false
+
+[[rule]]
+name = "a train watch is submitted"
+process = "unit"
+from = "none"
+to = "watch-waiting"
+fair = false
+
+# ---- dispatch (the supervisor asks before it starts a session) -----------------------------------
+
+[[rule]]
+name = "start fix"
+action = "dispatch:fix"
+process = "unit"
+from = "queued"
+to = "fixing"
+when = "working < cap_work"
+set = { working = "+1" }
+
+[[rule]]
+name = "start review"
+action = "review-start"
+process = "unit"
+from = "awaiting-review"
+to = "reviewing"
+when = "reviewing_now < cap_reviews"
+set = { reviewing_now = "+1" }
+
+[[rule]]
+name = "start integrate"
+action = "dispatch:integrate"
+process = "unit"
+from = "accepted"
+to = "integrating"
+
+[[rule]]
+name = "start ci-triage"
+action = "dispatch:ci-triage"
+process = "unit"
+from = "ci-waiting"
+to = "ci-triaging"
+when = "reviewing_now < cap_reviews"
+set = { reviewing_now = "+1" }
+
+[[rule]]
+name = "start repair-review"
+action = "dispatch:repair-review"
+process = "unit"
+from = "repair-waiting"
+to = "repair-reviewing"
+when = "reviewing_now < cap_reviews"
+set = { reviewing_now = "+1" }
+
+[[rule]]
+name = "start patrol"
+action = "dispatch:patrol"
+process = "unit"
+from = "scan-waiting"
+to = "scanning"
+
+[[rule]]
+name = "start train-watch"
+action = "dispatch:train-watch"
+process = "unit"
+from = "watch-waiting"
+to = "watching"
+
+# ---- outcomes (the next position comes from the rule whose `when` holds) -------------------------
+# fix: next = { pass = "review", fail = "fix", escalate = "hold:escalated", hold = "hold:held" }, max_rounds = 2.
+# Entering fix again counts a round; a third entry holds (max-rounds:fix), so `fail` and `rework`
+# retry only while rounds < 2.
+
+[[rule]]
+name = "fix passes"
+process = "unit"
+on = "pass"
+from = "fixing"
+to = "awaiting-review"
+set = { working = "-1" }
+
+[[rule]]
+name = "fix fails, another round"
+process = "unit"
+on = "fail"
+from = "fixing"
+to = "queued"
+when = "self.rounds < 2"
+set = { working = "-1", "self.rounds" = "+1" }
+
+[[rule]]
+name = "fix fails, out of rounds"
+process = "unit"
+on = "fail"
+from = "fixing"
+to = "held"
+when = "self.rounds >= 2"
+set = { working = "-1" }
+
+[[rule]]
+name = "fix escalates"
+process = "unit"
+on = "escalate"
+from = "fixing"
+to = "held"
+set = { working = "-1" }
+
+[[rule]]
+name = "fix holds"
+process = "unit"
+on = "hold"
+from = "fixing"
+to = "held"
+set = { working = "-1" }
+
+[[rule]]
+name = "review accepts"
+process = "unit"
+on = "accept"
+from = "reviewing"
+to = "accepted"
+set = { reviewing_now = "-1" }
+
+[[rule]]
+name = "review asks for rework, another round"
+process = "unit"
+on = "rework"
+from = "reviewing"
+to = "queued"
+when = "self.rounds < 2"
+set = { reviewing_now = "-1", "self.rounds" = "+1" }
+
+[[rule]]
+name = "review asks for rework, out of rounds"
+process = "unit"
+on = "rework"
+from = "reviewing"
+to = "held"
+when = "self.rounds >= 2"
+set = { reviewing_now = "-1" }
+
+[[rule]]
+name = "review rejects"
+process = "unit"
+on = "reject"
+from = "reviewing"
+to = "held"
+set = { reviewing_now = "-1" }
+
+[[rule]]
+name = "review escalates"
+process = "unit"
+on = "escalate"
+from = "reviewing"
+to = "held"
+set = { reviewing_now = "-1" }
+
+[[rule]]
+name = "integrate passes"
+process = "unit"
+on = "pass"
+from = "integrating"
+to = "merged"
+
+[[rule]]
+name = "integrate fails"
+process = "unit"
+on = "fail"
+from = "integrating"
+to = "held"
+
+[[rule]]
+name = "integrate escalates"
+process = "unit"
+on = "escalate"
+from = "integrating"
+to = "held"
+
+[[rule]]
+name = "integrate holds"
+process = "unit"
+on = "hold"
+from = "integrating"
+to = "held"
+
+[[rule]]
+name = "ci-triage: a product failure goes to fix"
+process = "unit"
+on = "product"
+from = "ci-triaging"
+to = "queued"
+set = { reviewing_now = "-1", "self.rounds" = 1 }
+
+[[rule]]
+name = "ci-triage: infrastructure, the CI run is rerun"
+process = "unit"
+on = "infrastructure"
+from = "ci-triaging"
+to = "merged"
+set = { reviewing_now = "-1" }
+
+[[rule]]
+name = "ci-triage: a duplicate is dropped"
+process = "unit"
+on = "duplicate"
+from = "ci-triaging"
+to = "dropped"
+set = { reviewing_now = "-1" }
+
+[[rule]]
+name = "repair-review accepts"
+process = "unit"
+on = "accept"
+from = "repair-reviewing"
+to = "merged"
+set = { reviewing_now = "-1" }
+
+[[rule]]
+name = "repair-review rejects"
+process = "unit"
+on = "reject"
+from = "repair-reviewing"
+to = "merged"
+set = { reviewing_now = "-1" }
+
+[[rule]]
+name = "patrol finds work"
+process = "unit"
+on = "done"
+from = "scanning"
+to = "queued"
+set = { "self.rounds" = 1 }
+note = "pipeline.toml `next.done = fix`. With findings recorded as children (fan-out, D-30) the router moves the children to fix and the scan waits at patrol, which `advance` handles before this route is asked; the next rule completes it."
+
+[[rule]]
+name = "patrol finds nothing"
+process = "unit"
+on = "empty"
+from = "scanning"
+to = "merged"
+
+[[rule]]
+name = "the scan's children are settled"
+process = "unit"
+from = "scan-waiting"
+to = "merged"
+when = "count.unit.queued == 0 and count.unit.fixing == 0"
+note = "check_join: the parent completes once every child is settled."
+
+[[rule]]
+name = "train-watch is done"
+process = "unit"
+on = "done"
+from = "watching"
+to = "merged"
+
+[[rule]]
+name = "train-watch continues"
+process = "unit"
+on = "continue"
+from = "watching"
+to = "watch-waiting"
+
+# ---- a session that dies (driver-error, no-result, build-failed): the unit fails ---------------------
+
+[[rule]]
+name = "a fix session dies"
+process = "unit"
+from = "fixing"
+to = "failed"
+set = { working = "-1" }
+fair = false
+
+[[rule]]
+name = "a review session dies"
+process = "unit"
+from = ["reviewing", "ci-triaging", "repair-reviewing"]
+to = "failed"
+set = { reviewing_now = "-1" }
+fair = false
+
+[[rule]]
+name = "owner retries a failed unit"
+process = "unit"
+from = "failed"
+to = "queued"
+set = { "self.rounds" = 1 }
+fair = false
+
+# ---- holds: always with a reason, left only by the owner ------------------------------------------
+
+[[rule]]
+name = "owner releases a held unit"
+process = "unit"
+from = "held"
+to = "queued"
+set = { "self.rounds" = 1 }
+fair = false
+
+[[rule]]
+name = "owner drops a held unit"
+process = "unit"
+from = "held"
+to = "dropped"
+fair = false
+
+# ---- the merge train -------------------------------------------------------------------------------
+
+[[rule]]
+name = "train starts"
+action = "train-start"
+process = "train"
+from = "idle"
+to = "building"
+
+[[rule]]
+name = "train promotes"
+action = "train-promote"
+process = "train"
+from = "building"
+to = "idle"
+when = "count.unit.accepted > 0"
+set = { "self.failures" = 0 }
+move = [
+  { process = "unit", from = "accepted", to = "merged" },
+  { process = "sweep", from = "complete", to = "none" },
+  { process = "sweep", from = "failed", to = "none" },
+]
+
+[[rule]]
+name = "train ends without promoting (not due, postponed)"
+process = "train"
+from = "building"
+to = "idle"
+when = "count.unit.accepted == 0"
+
+[[rule]]
+name = "train fails a gate"
+process = "train"
+from = "building"
+to = "idle"
+when = "self.failures < 2"
+set = { "self.failures" = "+1" }
+fair = false
+
+# ---- the Terra sweep after a promotion (advisory: it holds nothing) --------------------------------
+
+[[rule]]
+name = "sweep starts"
+action = "sweep-start"
+process = "sweep"
+from = "none"
+to = "running"
+
+[[rule]]
+name = "sweep completes"
+process = "sweep"
+from = "running"
+to = "complete"
+
+[[rule]]
+name = "sweep fails"
+process = "sweep"
+from = "running"
+to = "failed"
+fair = false
+
+# ---- laws ----------------------------------------------------------------------------------------------
+
+[[law]]
+name = "work can always finish or be held"
+always_possible = """count.unit.queued == 0 and count.unit.fixing == 0 and count.unit.awaiting-review == 0
+  and count.unit.reviewing == 0 and count.unit.accepted == 0 and count.unit.integrating == 0"""
+
+[[law]]
+name = "the train can always run again"
+always_possible = 'train.state == "building"'
+
+[[law]]
+name = "an accepted unit is eventually merged or sent back"
+leads_to = { when = 'unit.1.state == "accepted"', then = 'unit.1.state != "accepted"' }
+
+[[law]]
+name = "a CI failure is always picked up"
+leads_to = { when = 'unit.1.state == "ci-waiting"', then = 'unit.1.state != "ci-waiting"' }
+
+[[law]]
+name = "a sweep always ends"
+leads_to = { when = 'sweep.state == "running"', then = 'sweep.state != "running"' }
+
+[[law]]
+name = "fix sessions never exceed the cap"
+never = "working > cap_work"
+
+[[law]]
+name = "review sessions never exceed the cap"
+never = "reviewing_now > cap_reviews"

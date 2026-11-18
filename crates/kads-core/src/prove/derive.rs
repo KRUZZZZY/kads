@@ -204,6 +204,7 @@ pub fn derive(set: &ConfigSet) -> (FlowsFile, Vec<String>) {
         rest,
         vars,
         note: "Two units, so every order in which two pieces of work can interleave is covered.".into(),
+        ..ProcessCfg::default()
     }];
     let mut law = Vec::new();
     if enforced {

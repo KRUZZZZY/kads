@@ -376,3 +376,35 @@ fn short_not_attempt_and_invalid_output_counts_fail_the_scenario() {
         assert!(stdout.contains(want), "{stdout}");
     }
 }
+
+/// D-97: the minimal pipeline with its bound flow. The same scenario (a rework cycle) runs with the
+/// flow off, in shadow and on; every run ends with the unit done, and the flow compared its
+/// decisions and never disagreed.
+#[test]
+fn the_minimal_flow_gives_the_same_result_in_every_drive_mode_and_never_disagrees() {
+    let minimal = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/pipelines/minimal");
+    for mode in ["off", "shadow", "on"] {
+        let tmp = scratch();
+        let dir = tmp.path().join("inst");
+        copy_tree(&minimal, &dir);
+        let flows = dir.join("flows.toml");
+        let text = fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/flows/minimal-bound.toml")).unwrap().replace("drive = \"shadow\"", &format!("drive = \"{mode}\""));
+        fs::write(&flows, text).unwrap();
+        let out = sim(&dir, &dir.join("scenarios/basic.toml"), &["--keep"]);
+        let stdout = text_of(&out);
+        assert!(out.status.success(), "drive = {mode}: {stdout}");
+        if mode == "off" {
+            continue;
+        }
+        let home = stdout.lines().find_map(|l| l.strip_prefix("home: ")).expect("home line").trim().to_string();
+        let status = kads(&["--home", &home, "flow", "status"]);
+        let s = text_of(&status);
+        assert!(s.contains("disagreements: 0; faults: 0"), "drive = {mode}: {s}");
+        assert!(!s.contains("compared since start: 0"), "{s}");
+        assert!(s.contains("every real unit maps to a flow state"), "{s}");
+    }
+}
+
+fn text_of(o: &Output) -> String {
+    format!("{}{}", text(&o.stdout), text(&o.stderr))
+}

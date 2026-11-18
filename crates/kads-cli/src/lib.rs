@@ -7,6 +7,7 @@ pub mod cli;
 pub mod ctx;
 pub mod dispatch_cmds;
 pub mod doctor;
+pub mod flow_cmd;
 pub mod import;
 pub mod init;
 pub mod lane;
@@ -34,7 +35,7 @@ pub mod ui_cmds;
 pub mod usage;
 pub mod observe;
 
-use cli::{AgentCmd, Cmd, ConfigCmd, LaneCmd, PipelineCmd, PolicyCmd, PromptCmd, RoleCmd, StepCmd};
+use cli::{AgentCmd, Cmd, ConfigCmd, FlowCmd, LaneCmd, PipelineCmd, PolicyCmd, PromptCmd, RoleCmd, StepCmd};
 use ctx::Ctx;
 
 /// Run one parsed command line. Returns the process exit code: 0 on success, 1 when the command
@@ -259,6 +260,9 @@ pub fn run(cli: cli::Cli) -> anyhow::Result<i32> {
         Cmd::Digest { since, weekly } => ops_cmds::digest(&ctx, now.as_deref(), since.as_deref(), weekly),
         Cmd::Backup { out_dir } => ops_cmds::backup(&ctx, now.as_deref(), &out_dir),
         Cmd::Doctor { json } => doctor::run(&ctx, now.as_deref(), json),
+        Cmd::Flow { command } => match command {
+            FlowCmd::Status { db, json } => flow_cmd::status(&ctx, db.as_deref(), json),
+        },
         Cmd::Prove { file, show, json } => prove_cmd::run(&ctx, file.as_deref(), show, json),
         Cmd::Sim {
             dir,

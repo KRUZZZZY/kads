@@ -47,6 +47,7 @@
 
 mod check;
 mod derive;
+pub mod drive;
 
 pub use check::{check, Finding, Report, Step};
 pub use derive::derive;
@@ -80,6 +81,9 @@ pub struct FlowHead {
     pub name: String,
     /// Stop with an error after this many states (0 means [`DEFAULT_MAX_STATES`]).
     pub max_states: usize,
+    /// D-97: `off` (the default), `shadow` or `on`. With `shadow` the supervisor compares every
+    /// decision it makes with the flow's answer; with `on` the flow decides (see [`drive`]).
+    pub drive: String,
     pub note: String,
 }
 
@@ -92,6 +96,9 @@ pub struct VarCfg {
     pub range: Option<[i64; 2]>,
     /// Starting value. Unset means the first of `values` or the low end of `range`.
     pub init: Option<toml::Value>,
+    /// D-97: the real quantity this variable stands for (`sessions.work`, `cap.work`, ...). Required
+    /// when the flow drives; see [`drive::VAR_BINDINGS`].
+    pub bind: Option<String>,
     pub note: String,
 }
 
@@ -108,6 +115,15 @@ pub struct ProcessCfg {
     pub rest: Vec<String>,
     /// Counters each instance carries: name -> [low, high]. They start at low.
     pub vars: BTreeMap<String, [i64; 2]>,
+    /// D-97: the real kind of thing an instance stands for: `unit`, `train` or `sweep`.
+    pub bind: Option<String>,
+    /// D-97, `bind = "unit"` only: which real units are instances of this process (an expression
+    /// over `unit.*`). Empty means every unit.
+    pub filter: String,
+    /// D-97: flow state -> the real states it stands for (patterns, see [`drive`]).
+    pub map: BTreeMap<String, OneOrMany>,
+    /// D-97: counter -> the real counter it stands for (`round`, `rounds:fix`, `port_attempts`, ...).
+    pub counters: BTreeMap<String, String>,
     pub note: String,
 }
 
@@ -119,7 +135,7 @@ pub enum OneOrMany {
 }
 
 impl OneOrMany {
-    fn list(&self) -> Vec<&str> {
+    pub fn list(&self) -> Vec<&str> {
         match self {
             OneOrMany::One(s) => vec![s.as_str()],
             OneOrMany::Many(v) => v.iter().map(String::as_str).collect(),
@@ -152,6 +168,10 @@ pub struct RuleCfg {
     /// False for something that may never happen (a person stepping in, a new bug arriving). True
     /// (the default) means: if the rule stays possible, it does happen in the end.
     pub fair: Option<bool>,
+    /// D-97: the supervisor action this rule gates (`dispatch`, `review-start`, `train-start`,
+    /// `train-promote`, `sweep-start`). Before taking it the supervisor evaluates `from` and `when`
+    /// against the live store.
+    pub action: Option<String>,
     pub note: String,
 }
 
@@ -300,6 +320,24 @@ pub struct Model {
     pub(crate) rules: Vec<Rule>,
     pub(crate) laws: Vec<Law>,
     pub(crate) names: BTreeMap<String, Ref>,
+    /// D-97 completeness: states where a role reports outcomes, each of which must be answered.
+    pub(crate) expect: Vec<Expect>,
+}
+
+/// A process state in which a role can report `outcomes`; exactly one rule must answer each one.
+#[derive(Debug, Clone)]
+pub struct Expect {
+    pub proc: usize,
+    pub state: i16,
+    pub outcomes: Vec<String>,
+}
+
+impl Model {
+    /// Add the completeness expectations (see [`drive::Drive::expectations`]).
+    pub fn with_expect(mut self, expect: Vec<Expect>) -> Model {
+        self.expect = expect;
+        self
+    }
 }
 
 fn int16(v: i64, what: &str) -> Result<i16, String> {
@@ -471,6 +509,7 @@ impl Model {
             rules: Vec::new(),
             laws: Vec::new(),
             names,
+            expect: Vec::new(),
         };
 
         let mut seen: BTreeMap<&str, ()> = BTreeMap::new();

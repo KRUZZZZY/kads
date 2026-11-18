@@ -1,0 +1,147 @@
+# The examples/pipelines/minimal pipeline as a bound flow (copy it to the instance as flows.toml) (D-97). With `drive = "shadow"` the supervisor compares every
+# dispatch and every route with this file; set `drive = "on"` and this file decides. `kads sim` runs
+# the scenario either way and the unit takes the same positions.
+
+[flow]
+name = "minimal"
+drive = "shadow"
+
+[[var]]
+name = "working"
+range = [0, 1]
+bind = "running.all"
+
+[[process]]
+name = "unit"
+bind = "unit"
+states = ["none", "queued", "working", "to-review", "reviewing", "done", "held"]
+rest = ["none", "done", "held"]
+vars = { rounds = [0, 3] }
+[process.map]
+none = []
+queued = ["work:waiting", "work:pending"]
+working = "work:running"
+to-review = ["review:waiting", "review:pending"]
+reviewing = "review:running"
+done = "complete"
+held = "hold:*"
+[process.counters]
+rounds = "rounds:work"
+
+[[rule]]
+name = "work arrives"
+process = "unit"
+from = "none"
+to = "queued"
+set = { "self.rounds" = 1 }
+fair = false
+
+[[rule]]
+name = "start work"
+action = "dispatch:work"
+process = "unit"
+from = "queued"
+to = "working"
+when = "working < 1"
+set = { working = "+1" }
+
+[[rule]]
+name = "start review"
+action = "dispatch:review"
+process = "unit"
+from = "to-review"
+to = "reviewing"
+when = "working < 1"
+set = { working = "+1" }
+
+[[rule]]
+name = "work passes"
+process = "unit"
+on = "pass"
+from = "working"
+to = "to-review"
+set = { working = "-1" }
+
+[[rule]]
+name = "work fails, another round"
+process = "unit"
+on = "fail"
+from = "working"
+to = "queued"
+when = "self.rounds < 3"
+set = { working = "-1", "self.rounds" = "+1" }
+
+[[rule]]
+name = "work fails, out of rounds"
+process = "unit"
+on = "fail"
+from = "working"
+to = "held"
+when = "self.rounds >= 3"
+set = { working = "-1" }
+
+[[rule]]
+name = "work escalates"
+process = "unit"
+on = "escalate"
+from = "working"
+to = "held"
+set = { working = "-1" }
+
+[[rule]]
+name = "work holds"
+process = "unit"
+on = "hold"
+from = "working"
+to = "held"
+set = { working = "-1" }
+
+[[rule]]
+name = "review accepts"
+process = "unit"
+on = "accept"
+from = "reviewing"
+to = "done"
+set = { working = "-1" }
+
+[[rule]]
+name = "review rejects, another round"
+process = "unit"
+on = "reject"
+from = "reviewing"
+to = "queued"
+when = "self.rounds < 3"
+set = { working = "-1", "self.rounds" = "+1" }
+
+[[rule]]
+name = "review rejects, out of rounds"
+process = "unit"
+on = "reject"
+from = "reviewing"
+to = "held"
+when = "self.rounds >= 3"
+set = { working = "-1" }
+
+[[rule]]
+name = "review has no route for rework or escalate"
+process = "unit"
+on = "rework"
+from = "reviewing"
+to = "held"
+set = { working = "-1" }
+
+[[rule]]
+name = "review escalates"
+process = "unit"
+on = "escalate"
+from = "reviewing"
+to = "held"
+set = { working = "-1" }
+
+[[law]]
+name = "work can always finish or be held"
+always_possible = "count.unit.queued == 0 and count.unit.working == 0 and count.unit.to-review == 0 and count.unit.reviewing == 0"
+
+[[law]]
+name = "one session at a time"
+never = "working > 1"

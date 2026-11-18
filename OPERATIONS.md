@@ -122,6 +122,7 @@ behaviour. There is no command that kills sessions immediately.
 | `kads autopilot run` | One autopilot pass now; prints what it did. |
 | `kads doctor [--json]` | Health rules over config and store. Exit 1 when any finding is bad. Rules are listed in section 8. |
 | `kads prove [FILE] [--show] [--json]` | Prove the automation's rules by visiting every state they can reach (D-86): nothing gets stuck, no two rules contradict, and every written law holds; a broken law prints the shortest run that breaks it. With no FILE it proves the live configuration (written as a flow) and the home's `flows.toml`. `--show` prints the flow and stops. Exit 1 when anything is broken or a flow does not compile. Guide: `spec/FLOWS.md`. |
+| `kads flow status [--db FILE] [--json]` | The flow that drives the supervisor (D-97): its mode (`[flow] drive` in `flows.toml`: `off`, `shadow`, `on`), what each process, state, counter and variable is bound to, how many real units are in each flow state, decisions compared with the engine's since start, disagreements and faults, the last five, and every real state the flow does not describe. `--db` reads a copy of the store (`sqlite3 kads.db ".backup copy.db"`) instead of the instance's. Exit 1 when the flow is broken, disagrees, faulted, or leaves real state undescribed. `kads health` shows the same as the `flow` check: amber for shadow disagreements, red when `on` and the flow cannot be evaluated. `kads why` names the flow rule and the false condition when the flow holds a dispatch (gate `flow`). |
 | `kads backup <OUT_DIR>` | Snapshot trains, members, accepted ledger and events into `OUT_DIR`. Secret-scanned: a finding deletes the snapshot and fails. |
 
 CI is on (owner 2026-11-17): the `ci` schedule job (`ci-watch`, every 5m) submits the promoted fix base,
@@ -477,6 +478,25 @@ Findings are sorted bad first. Exit 1 means at least one bad finding. Rules and 
   triggers are part of the audit story.
 
 ---
+
+## 10a. The flow drives the supervisor (D-97)
+
+`flows.toml` can be the thing the supervisor runs from, so that what `kads prove` proves is what happens.
+`[flow] drive = "off"` (the default) keeps it a checked description. Roll out in this order:
+
+1. `drive = "shadow"`: the engine decides exactly as before; for every dispatch start, every outcome
+   route, every train start and promotion and every sweep start the flow's answer is computed beside it.
+   A difference is an event `flow_disagreement` (a fault is `flow_fault`), counted in `kads flow status`.
+   Look at `kads flow status` and `kads log --kind flow_disagreement` until it shows none over real work.
+2. Where they differ, decide which is wrong and fix that one: the flow rule (`flows.toml`) or the engine.
+3. `drive = "on"`: the flow decides. A dispatch no bound rule allows is not started (`kads why` shows
+   the rule and the condition that is false). An outcome follows the flow rule whose `when` holds. If the
+   flow cannot be evaluated the engine's decision stands, the fault is recorded and `kads health` is red
+   until it is fixed.
+
+The change from shadow to on is one line in `flows.toml`: `drive = "shadow"` -> `drive = "on"` (the
+supervisor applies it at the next config reload). Back: set it to `shadow` or `off`. Details and the
+binding syntax: `spec/FLOWS.md`, "Driving the supervisor".
 
 ## 10b. Difficulty bands (D-95)
 

@@ -212,6 +212,30 @@ fn age(now: DateTime<Utc>, t: DateTime<Utc>) -> String {
 
 /// Run every check at `now`. `world` is the dispatch world (it holds the published in-flight
 /// sessions). `pid_alive` says whether the supervisor named by the pid file runs (None: no pid file).
+fn flow_check(cfg: &ConfigSet, store: &Store, world: &World, now: DateTime<Utc>, checks: &mut Vec<Check>) {
+    let st = kads_dispatch::flow::status(cfg, store, world);
+    if st.mode == "off" {
+        return;
+    }
+    let fix = "kads flow status; fix the flow rule it names (or the engine, whichever is wrong), then restart";
+    let fault_recent = kv_time(store, kads_dispatch::flow::KV_FAULT_AT).is_some_and(|t| now - t < Duration::hours(1));
+    if st.mode == "on" && (st.broken.is_some() || fault_recent) {
+        let why = st.broken.clone().unwrap_or_else(|| "a decision could not be evaluated in the last hour; the engine's answer was used".into());
+        checks.push(Check::bad("flow", format!("drive is on and the flow cannot be evaluated: {why}"), fix, true));
+    } else if st.disagreements > 0 || !st.unmapped.is_empty() || st.faults > 0 || st.broken.is_some() {
+        checks.push(Check::warn(
+            "flow",
+            format!(
+                "drive {}: {} disagreement(s) and {} fault(s) in {} decisions; {} real state(s) the flow does not describe",
+                st.mode, st.disagreements, st.faults, st.compared, st.unmapped.len()
+            ),
+            fix,
+        ));
+    } else {
+        checks.push(Check::ok("flow", format!("drive {}: {} decisions compared, none disagree", st.mode, st.compared)));
+    }
+}
+
 pub fn health(cfg: &ConfigSet, store: &Store, world: &World, now: DateTime<Utc>, pid_alive: Option<bool>) -> Health {
     let mut checks = Vec::new();
 
@@ -233,6 +257,10 @@ pub fn health(cfg: &ConfigSet, store: &Store, world: &World, now: DateTime<Utc>,
         )),
         (Some(t), _) => checks.push(Check::ok("supervisor", format!("ticked {}", age(now, t)))),
     }
+
+    // 1b. The flow (D-97): amber on shadow disagreements and undescribed state, red when the flow
+    // drives and cannot be evaluated.
+    flow_check(cfg, store, world, now, &mut checks);
 
     // 2. Config: running on the files on disk, not on the last good copy.
     if let Ok(Some(text)) = store.kv_get(CONFIG_REJECTED_KEY) {

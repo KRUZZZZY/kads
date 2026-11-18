@@ -347,6 +347,13 @@ pub enum Cmd {
         /// Directory that receives the snapshot.
         out_dir: PathBuf,
     },
+    /// The flow that drives the supervisor (D-97): `status` shows the mode, the bindings, how many
+    /// decisions were compared with the engine's, the last disagreements, and any real state the
+    /// flow does not describe.
+    Flow {
+        #[command(subcommand)]
+        command: FlowCmd,
+    },
     /// Prove the automation's rules by visiting every state they can reach (D-86): nothing gets
     /// stuck, no two rules contradict, and every written law holds. With no FILE it proves the live
     /// configuration and the instance's flows.toml. A broken law prints the shortest run that
@@ -407,6 +414,19 @@ pub enum Cmd {
     Sandbox {
         #[command(subcommand)]
         command: SandboxCmd,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum FlowCmd {
+    /// Mode, bindings, decisions compared, disagreements, undescribed state. Exit 1 when the flow
+    /// is broken, disagrees with the engine, or leaves real state undescribed.
+    Status {
+        /// Read this store file (a copy of the live one, say) instead of the instance's.
+        #[arg(long)]
+        db: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
     },
 }
 

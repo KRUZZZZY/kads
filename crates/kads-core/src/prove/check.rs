@@ -395,6 +395,7 @@ pub fn check(m: &Model) -> Report {
     let mut fired = vec![false; m.rules.len()];
     let mut overflow: BTreeMap<String, u32> = BTreeMap::new();
     let mut clashes: BTreeMap<(String, String), (u32, String)> = BTreeMap::new();
+    let mut incomplete: BTreeMap<String, u32> = BTreeMap::new();
 
     let mut at = 0usize;
     while at < g.states.len() {
@@ -434,6 +435,36 @@ pub fn check(m: &Model) -> Report {
                     if na != nb {
                         let key = (m.rules[*ra].name.clone(), m.rules[*rb].name.clone());
                         clashes.entry(key).or_insert((at as u32, format!("event `{on}` on {who}")));
+                    }
+                }
+            }
+        }
+        for ex in &m.expect {
+            let p = &m.procs[ex.proc];
+            for inst in 0..p.count {
+                let base = p.base + inst * p.width;
+                if state[base] != ex.state {
+                    continue;
+                }
+                for outcome in &ex.outcomes {
+                    let hits: Vec<usize> = (0..m.rules.len())
+                        .filter(|ri| {
+                            let r = &m.rules[*ri];
+                            r.proc == Some(ex.proc)
+                                && r.on.as_deref() == Some(outcome.as_str())
+                                && (r.from.is_empty() || r.from.contains(&state[base]))
+                                && m.holds(&r.when, &state, r.proc, base)
+                        })
+                        .collect();
+                    if hits.len() != 1 {
+                        let who = if p.count > 1 { format!("{}.{}", p.name, inst + 1) } else { p.name.clone() };
+                        let msg = if hits.is_empty() {
+                            format!("no rule answers outcome `{outcome}` for {who} in state `{}`", p.states[ex.state as usize])
+                        } else {
+                            let names: Vec<&str> = hits.iter().map(|h| m.rules[*h].name.as_str()).collect();
+                            format!("{} rules answer outcome `{outcome}` for {who} in state `{}`: {}", hits.len(), p.states[ex.state as usize], names.join(", "))
+                        };
+                        incomplete.entry(msg).or_insert(at as u32);
                     }
                 }
             }
@@ -486,6 +517,21 @@ pub fn check(m: &Model) -> Report {
         })
         .collect();
     pass(&mut report, "no two rules contradict", found);
+
+    // Completeness (D-97): every outcome a role can report is answered by exactly one rule.
+    if !m.expect.is_empty() {
+        let found = incomplete
+            .iter()
+            .map(|(msg, s)| Finding {
+                check: "completeness".into(),
+                law: "every outcome has exactly one answer".into(),
+                message: msg.clone(),
+                trace: g.trace(m, *s),
+                then: String::new(),
+            })
+            .collect();
+        pass(&mut report, "every outcome has exactly one answer", found);
+    }
 
     // Deadlock: nothing can change and something is not at rest.
     let stuck = (0..n).find(|s| g.edges[*s].iter().all(|(_, t)| *t as usize == *s) && !m.all_rest(&g.states[*s]));
