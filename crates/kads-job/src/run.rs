@@ -26,6 +26,7 @@ use serde_json::{json, Value};
 use crate::brief;
 use crate::checks::{self, failures, git, Negctl, SubmitInput};
 use crate::escalate;
+use crate::proof;
 use crate::scope_guard;
 use crate::ledger::{self, Gate, LedgerKind};
 use crate::status;
@@ -542,9 +543,13 @@ fn attempt(store: &mut Store, ctx: &Ctx, prev: &Unit) -> Result<FixOutcome> {
         return Ok(FixOutcome::Escalated { to });
     }
 
-    // 10b. Submit checks, then the negative control.
-    if !flag(&unit, "precheck_bounced") {
-        let items = checks::submit_check(&SubmitInput {
+    // 10b. Submit checks, then the negative control. Both are cheap next to a review and decide
+    // without a model, so they run before any reviewer sees the unit. With `[checks]
+    // on_repeat_failure = "escalate"` they run on every round, and a unit that keeps failing them is
+    // moved up the ladder instead of reaching review (STRUCTURE.md item c).
+    let strict = cfg.policy.checks.on_repeat_failure == "escalate";
+    if strict || !flag(&unit, "precheck_bounced") {
+        let mut items = checks::submit_check(&SubmitInput {
             wt: &wt,
             base: &base,
             unit_id,
@@ -559,6 +564,31 @@ fn attempt(store: &mut Store, ctx: &Ctx, prev: &Unit) -> Result<FixOutcome> {
             timeout: Duration::from_secs(cfg.repo.negctl.timeout_s),
             scope: scope_guard::scope_for(&cfg.repo.scope_guard, unit.kind, &unit.data),
         });
+        if cfg.repo.proof.enabled {
+            let res = proof::check(&proof::ProofInput {
+                cfg: &cfg.repo.proof,
+                cfg_dir: &cfg.dir,
+                wt: &wt,
+                base: &base,
+                unit_id,
+                verdict: fixer_verdict.as_deref(),
+                run_dir: &run_dir,
+                test_globs: &cfg.repo.negctl.test_globs,
+                product_globs: &cfg.repo.negctl.product_globs,
+                not_product_globs: &cfg.repo.negctl.not_product_globs,
+            });
+            set_data(
+                &mut unit,
+                "proof",
+                json!({
+                    "path": res.path.as_ref().map(|p| p.display().to_string()),
+                    "needed": res.needed,
+                    "ok": res.item.level != checks::Level::Fail,
+                    "detail": res.item.detail,
+                }),
+            );
+            items.push(res.item);
+        }
         let fails = failures(&items);
         if !fails.is_empty() {
             let text = fails
@@ -566,24 +596,16 @@ fn attempt(store: &mut Store, ctx: &Ctx, prev: &Unit) -> Result<FixOutcome> {
                 .map(|i| format!("- {}: {}", i.label, i.detail))
                 .collect::<Vec<_>>()
                 .join("\n");
-            set_data(&mut unit, "precheck_bounced", json!(true));
-            bounce(store, cfg, &mut unit, "submit", text, now)?;
-            return Ok(FixOutcome::Bounced {
-                check: "submit".to_string(),
-            });
+            return check_failed(store, cfg, &mut unit, "submit", text, now);
         }
     }
 
-    if !flag(&unit, "negctl_bounced") && !cfg.repo.negctl.test_command.trim().is_empty() {
+    if (strict || !flag(&unit, "negctl_bounced")) && !cfg.repo.negctl.test_command.trim().is_empty() {
         let res = checks::negctl(&wt, &base, &cfg.repo.negctl, &run_dir);
         set_data(&mut unit, "negctl", serde_json::to_value(&res)?);
         if let Negctl::NotProven { detail } = &res.verdict {
             set_data(&mut unit, "negctl_bounced", json!(true));
-            set_data(&mut unit, "precheck_bounced", json!(true));
-            bounce(store, cfg, &mut unit, "negctl", detail.clone(), now)?;
-            return Ok(FixOutcome::Bounced {
-                check: "negctl".to_string(),
-            });
+            return check_failed(store, cfg, &mut unit, "negctl", detail.clone(), now);
         }
     }
 
@@ -660,6 +682,46 @@ pub(crate) fn rest_lane(store: &Store, cfg: &ConfigSet, lane: &str, reason: &str
         rest_model(store, &model, secs, reason, now)?;
     }
     Ok(())
+}
+
+/// A failed submit check or negative control. The unit is bounced back to its fixer; with `[checks]
+/// on_repeat_failure = "escalate"` a unit past `max_bounces` is moved up the ladder instead, so a
+/// result that fails a deterministic check never reaches a reviewer (STRUCTURE.md item c).
+fn check_failed(
+    store: &mut Store,
+    cfg: &ConfigSet,
+    unit: &mut Unit,
+    check: &str,
+    notes: String,
+    now: DateTime<Utc>,
+) -> Result<FixOutcome> {
+    // One event per failed check, with the labels of the failed rows: the prevention job groups
+    // recurring ones (STRUCTURE.md item b).
+    let failed: Vec<String> = notes
+        .lines()
+        .filter_map(|l| l.strip_prefix("- ").and_then(|r| r.split_once(':')).map(|(label, _)| label.trim().to_string()))
+        .collect();
+    store.append_event(
+        &EventRecord::new(EventKind::Gate, "check", format!("{check} check failed on {}", unit.id))
+            .at(now)
+            .unit(unit.id.as_str())
+            .data(json!({"check": check, "failed": if failed.is_empty() { vec![check.to_string()] } else { failed }, "notes": notes})),
+    )?;
+    if cfg.policy.checks.on_repeat_failure == "escalate" {
+        let n = unit.data.get("check_bounces").and_then(Value::as_u64).unwrap_or(0) + 1;
+        set_data(unit, "check_bounces", json!(n));
+        let max = u64::from(cfg.policy.checks.max_bounces.max(1));
+        if n > max {
+            unit.round += 1;
+            store.upsert_unit(unit)?;
+            let reason = format!("the {check} check failed again after {max} bounce(s); not sent to review:\n{notes}");
+            let to = escalate::escalate(cfg, store, &unit.id, &reason, now)?;
+            return Ok(FixOutcome::Escalated { to });
+        }
+    }
+    set_data(unit, "precheck_bounced", json!(true));
+    bounce(store, cfg, unit, check, notes, now)?;
+    Ok(FixOutcome::Bounced { check: check.to_string() })
 }
 
 /// A bounce from a check: the unit goes back to `Precheck` with the failures as its notes.

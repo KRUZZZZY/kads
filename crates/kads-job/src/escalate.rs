@@ -11,6 +11,25 @@ use kads_core::records::EventRecord;
 use kads_store::Store;
 use serde_json::{json, Value};
 
+/// The rung `unit` would move to: the next one on its ladder, or `"human"` past the end.
+pub fn next_rung(cfg: &ConfigSet, unit: &kads_core::records::Unit) -> String {
+    let ladder = if unit.kind == UnitKind::Feature {
+        &cfg.tiers.ladder.feature
+    } else {
+        &cfg.tiers.ladder.bug
+    };
+    let pos: i64 = unit
+        .tier
+        .as_deref()
+        .and_then(|t| ladder.iter().position(|rung| rung.as_str() == t))
+        .map_or(-1, |p| p as i64);
+    usize::try_from(pos + 1)
+        .ok()
+        .and_then(|i| ladder.get(i))
+        .cloned()
+        .unwrap_or_else(|| "human".to_string())
+}
+
 /// Move `unit_id` to the next rung and return that rung's name.
 ///
 /// * `"human"` (or past the end of the ladder): status `HumanQueue` plus a pipeline `Notify`.
@@ -29,21 +48,7 @@ pub fn escalate(
     let mut unit = store
         .get_unit(unit_id)?
         .ok_or_else(|| anyhow!("no unit '{unit_id}'"))?;
-    let ladder = if unit.kind == UnitKind::Feature {
-        &cfg.tiers.ladder.feature
-    } else {
-        &cfg.tiers.ladder.bug
-    };
-    let pos: i64 = unit
-        .tier
-        .as_deref()
-        .and_then(|t| ladder.iter().position(|rung| rung.as_str() == t))
-        .map_or(-1, |p| p as i64);
-    let to = usize::try_from(pos + 1)
-        .ok()
-        .and_then(|i| ladder.get(i))
-        .cloned()
-        .unwrap_or_else(|| "human".to_string());
+    let to = next_rung(cfg, &unit);
     let from = unit.tier.clone().unwrap_or_default();
 
     let previous_notes = unit

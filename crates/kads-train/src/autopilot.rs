@@ -42,6 +42,12 @@ pub struct AutopilotReport {
     pub bar_jobs: Option<(u32, u32)>,
     pub alerts: Vec<String>,
     pub skipped: Vec<String>,
+    /// Stale-base holds sent back to their fix lane (`[self_heal]`).
+    pub requeued_stale: Vec<String>,
+    /// Budget-exhausted units moved up one rung with extra sessions (`[self_heal]`).
+    pub escalated_exhausted: Vec<String>,
+    /// Budget-exhausted units parked with their evidence after their one escalation (`[self_heal]`).
+    pub parked: Vec<String>,
 }
 
 /// One autopilot pass. `current_base_sha` returns the fix base's head (None when unknown);
@@ -63,6 +69,10 @@ pub fn run_autopilot(
     retry_blocked_diagnostics(store, cfg, now, &mut report)?;
     if last_train_oom {
         adapt_bar_jobs(store, cfg, now, &mut report)?;
+    }
+    if cfg.policy.self_heal.enabled {
+        requeue_stale_base(store, cfg, now, &mut report)?;
+        heal_exhausted(store, cfg, now, &mut report)?;
     }
     stall_alerts(store, now, &mut report)?;
 
@@ -140,6 +150,76 @@ fn revive_blocked_builds(
         )?;
         store.kv_set(&key, &n.to_string(), now)?;
         report.revived.push(id);
+    }
+    Ok(())
+}
+
+/// The words the merge train writes into the reason of a unit it holds for conflicting with too many
+/// trains (train.rs, `max_port_attempts`). Its only problem is a stale base.
+const STALE_BASE_MARK: &str = "max_port_attempts";
+
+/// `[self_heal]` (STRUCTURE.md item e): a unit held because its branch kept conflicting with trains is
+/// sent back to its fix lane to merge the current fix base, at most `stale_base_requeues` times. The
+/// fix run merges the fix base into the worktree before the session, so the session's job is to
+/// resolve the conflicts. The train's conflict count is reset so the next train tries it again.
+fn requeue_stale_base(store: &mut Store, cfg: &ConfigSet, now: DateTime<Utc>, report: &mut AutopilotReport) -> Result<()> {
+    let max = cfg.policy.self_heal.stale_base_requeues;
+    for mut unit in store.units_with_status(&[UnitStatus::Held])? {
+        if !unit.status_reason.contains(STALE_BASE_MARK) {
+            continue;
+        }
+        let id = unit.id.clone();
+        let key = format!("autopilot.stale_requeues.{id}");
+        let used = read_count(store, &key)?;
+        if used >= max {
+            report.skipped.push(format!("{id}: stale-base requeues spent ({used}/{max})"));
+            continue;
+        }
+        let note = format!(
+            "Self-heal: this branch conflicted with the merge train too often ({}). Merge the current fix base into \
+             this branch, resolve the conflicts at their cause, rebuild and rerun the focused tests. Change nothing else.",
+            unit.status_reason
+        );
+        if !unit.data.is_object() {
+            unit.data = json!({});
+        }
+        unit.data["notes"] = json!(note);
+        store.upsert_unit(&unit)?;
+        store.kv_set(&format!("train.conflicts.{}", kads_core::records::issue_id(&id)), "0", now)?;
+        kads_job::status::set(store, cfg, &id, UnitStatus::Rework, &format!("autopilot: stale base, requeued ({}/{max})", used + 1), ACTOR, now)?;
+        store.kv_set(&key, &(used + 1).to_string(), now)?;
+        report.requeued_stale.push(id);
+    }
+    Ok(())
+}
+
+/// `[self_heal]`: a budget-exhausted unit moves one rung up its ladder once, with `extra_sessions`
+/// more work sessions. When it is exhausted again, or there is no rung above it, it is parked with
+/// its evidence (the last run directory and its reviews). Nobody is asked: a parked unit waits for a
+/// person to pick it up from the queue, and the digest lists it.
+fn heal_exhausted(store: &mut Store, cfg: &ConfigSet, now: DateTime<Utc>, report: &mut AutopilotReport) -> Result<()> {
+    use kads_job::ledger::EXTRA_SESSIONS_KEY;
+    for mut unit in store.units_with_status(&[UnitStatus::Exhausted])? {
+        let id = unit.id.clone();
+        let granted = unit.data.get(EXTRA_SESSIONS_KEY).is_some();
+        let next = kads_job::escalate::next_rung(cfg, &unit);
+        if granted || next == "human" || next == "defer" {
+            let evidence = unit.data.get("fix_run_dir").and_then(Value::as_str).unwrap_or("-").to_string();
+            let reviews = unit.data.get("reviews").and_then(Value::as_array).map_or(0, Vec::len);
+            let why = if granted { "budget spent again after one escalation" } else { "budget spent on the top rung" };
+            let reason = format!("{why} ({}); evidence: last run {evidence}, {reviews} review(s)", unit.status_reason);
+            kads_job::status::set(store, cfg, &id, UnitStatus::Parked, &reason, ACTOR, now)?;
+            report.parked.push(id);
+            continue;
+        }
+        if !unit.data.is_object() {
+            unit.data = json!({});
+        }
+        unit.data[EXTRA_SESSIONS_KEY] = json!(cfg.policy.self_heal.extra_sessions);
+        store.upsert_unit(&unit)?;
+        let reason = format!("budget exhausted ({}); one self-heal escalation with {} more session(s)", unit.status_reason, cfg.policy.self_heal.extra_sessions);
+        kads_job::escalate::escalate(cfg, store, &id, &reason, now)?;
+        report.escalated_exhausted.push(id);
     }
     Ok(())
 }

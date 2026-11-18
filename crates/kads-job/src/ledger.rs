@@ -187,6 +187,9 @@ fn latest_covered(store: &Store, issue: &str) -> Result<i64> {
     }
 }
 
+/// `unit.data` key: work sessions a unit was granted past `max_new_sessions` (`[self_heal]`).
+pub const EXTRA_SESSIONS_KEY: &str = "budget_extra_sessions";
+
 /// Decide whether the next session may run, must be a diagnostic, or is refused.
 pub fn gate(
     store: &Store,
@@ -198,18 +201,23 @@ pub fn gate(
     if !budgets.enabled {
         return Ok(Gate::Run);
     }
+    // Work sessions granted on top of the budget by one self-heal escalation (`[self_heal]`).
+    let mut extra = 0u32;
     if let Some(unit) = store.get_unit(unit_id)? {
         if matches!(unit.status, UnitStatus::BlockedBuild | UnitStatus::BlockedDiagnostic) {
             return Ok(Gate::Blocked { reason: unit.status_reason });
         }
+        extra = unit
+            .data
+            .get(EXTRA_SESSIONS_KEY)
+            .and_then(serde_json::Value::as_u64)
+            .map_or(0, |n| u32::try_from(n).unwrap_or(u32::MAX));
     }
     let c = counts(store, &issue_id(unit_id))?;
-    if c.new_sessions >= budgets.max_new_sessions {
+    let max_new = budgets.max_new_sessions.saturating_add(extra);
+    if c.new_sessions >= max_new {
         return Ok(Gate::Exhausted {
-            reason: format!(
-                "{} of {} work sessions used",
-                c.new_sessions, budgets.max_new_sessions
-            ),
+            reason: format!("{} of {} work sessions used", c.new_sessions, max_new),
         });
     }
     if integration_request {
