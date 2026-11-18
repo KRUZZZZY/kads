@@ -146,6 +146,11 @@ pub enum Cmd {
         /// Print the status view model (the Zene Status JSON shape plus a `kads` object), pretty.
         #[arg(long, conflicts_with = "json")]
         view_model: bool,
+        /// Print the compact panel read-out on one line: headline, level, what needs the owner,
+        /// working agents, queue, accepted in 24 h, train and usage, and a tooltip. For desktop
+        /// panel widgets; prints JSON (level bad) even when the store cannot be read.
+        #[arg(long, conflicts_with_all = ["json", "view_model"])]
+        panel: bool,
     },
     /// Every agent working right now (phase dispatched, preparing, running or reviewing; unit,
     /// lane, model, harness, account, elapsed, tokens and cost so far) and the last finished.

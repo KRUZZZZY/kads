@@ -30,6 +30,27 @@ pub fn print_view_model(ctx: &Ctx, now_arg: Option<&str>) -> Result<i32> {
     Ok(0)
 }
 
+/// `kads status --panel`: the compact panel read-out on one line. Always prints JSON: when the
+/// view model cannot be built the read-out says so with level bad, and the exit code is 0 so a
+/// panel widget shows the error instead of going blank.
+pub fn print_panel(ctx: &Ctx, now_arg: Option<&str>) -> Result<i32> {
+    let out = match view_model(ctx, now_arg) {
+        Ok(vm) => {
+            let state_dir = crate::observe::config_for_reading(ctx)
+                .map(|(set, _)| ctx.home.join(&set.repo.paths.state_dir))
+                .unwrap_or_else(|_| ctx.home.join("state"));
+            kads_ui::panel::panel(&vm, crate::supervisor::supervisor_state(&state_dir))
+        }
+        Err(e) => {
+            let now = chrono::Utc::now();
+            let at = now.with_timezone(&chrono::Local).format("%H:%M:%S").to_string();
+            kads_ui::panel::panel_error(&format!("{e:#}"), now.timestamp_millis() as f64 / 1000.0, &at)
+        }
+    };
+    println!("{}", serde_json::to_string(&out)?);
+    Ok(0)
+}
+
 /// `kads status` (text): the view model as four text sections.
 pub fn print_status_text(ctx: &Ctx, now_arg: Option<&str>) -> Result<i32> {
     let vm = view_model(ctx, now_arg)?;

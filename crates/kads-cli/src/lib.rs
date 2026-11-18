@@ -193,7 +193,13 @@ pub fn run(cli: cli::Cli) -> anyhow::Result<i32> {
             PolicyCmd::Disable { name } => policy::set_enabled(&ctx, &name, false),
             PolicyCmd::Explain { name } => policy::explain(&ctx, &name),
         },
-        Cmd::Status { json, view_model } => status::run(&ctx, json, view_model, now.as_deref()),
+        Cmd::Status { json, view_model, panel } => {
+            if panel {
+                ui_cmds::print_panel(&ctx, now.as_deref())
+            } else {
+                status::run(&ctx, json, view_model, now.as_deref())
+            }
+        }
         Cmd::Tui { refresh } => ui_cmds::tui(&ctx, &refresh),
         Cmd::Agents { json, recent } => observe::agents(&ctx, now.as_deref(), json, recent),
         Cmd::Health { json } => observe::run_health(&ctx, now.as_deref(), json),

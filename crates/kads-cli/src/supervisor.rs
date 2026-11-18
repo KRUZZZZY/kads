@@ -1942,6 +1942,19 @@ pub fn stop(ctx: &Ctx, now_arg: Option<&str>, queue: bool) -> Result<i32> {
 }
 
 /// One line for `kads status` when a pid file exists.
+/// The supervisor state of a home whose state directory is `state_dir`: running, stopped (no pid
+/// file) or stale (the pid file names a process that is not a running `kads run`).
+pub fn supervisor_state(state_dir: &Path) -> kads_ui::panel::Supervisor {
+    use kads_ui::panel::Supervisor;
+    let Ok(text) = fs::read_to_string(state_dir.join(PID_FILE)) else {
+        return Supervisor::Stopped;
+    };
+    match text.trim().parse::<u32>() {
+        Ok(pid) if is_kads_run(pid) => Supervisor::Running,
+        _ => Supervisor::Stale,
+    }
+}
+
 pub fn status_line(ctx: &Ctx) -> Option<String> {
     let set = ctx.load_set().ok()?;
     let text = fs::read_to_string(ctx.home.join(&set.repo.paths.state_dir).join(PID_FILE)).ok()?;
