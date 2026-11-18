@@ -7,5 +7,11 @@ Write `{{ unit.data.logs | default("<log folder>") }}/{{ vars.proof_file | repla
 - ALREADY-FIXED or FALSE-POSITIVE: a `code-reference` (repository file and line that show it).
 - A change under src/gui: also a `screenshot` or `recording` from the GUI harness (the control socket's window.screenshot), with its `sha256`.
 - A change to transport, recording or undo state: also a `state-sequence` with the states a test drove, in order, and the test's name.
+Use exactly these field names; the schema refuses others (a first real trial run with a manifest that used `type` and `commands` was bounced). Example for a bug fix:
+```json
+{"unit": "<unit id>", "worktree": "<absolute worktree>", "commit": "<sha>", "claim": "<one sentence>",
+ "artifacts": [{"kind": "regression-test", "test_file": "tests/test_x.py", "test": "test_name",
+                "red_command": "<command>", "red_exit": 1, "green_command": "<command>", "green_exit": 0}]}
+```
 Make the commit last: product code changed after the commit the manifest names fails the check. BLOCKED and NEEDS-CONTEXT reports need no manifest.
 {% endif -%}
