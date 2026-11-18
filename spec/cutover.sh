@@ -29,6 +29,9 @@ rm -f "$Q/STOP-FIX" "$Q/STOP-QA"
 echo "== 3. home and final import"
 mkdir -p "$(dirname "$H")"; cp -r "$root/instances/zene" "$H"
 sed -i -E "s/^max_concurrent = [0-9]+/max_concurrent = $N/" "$H/policy.toml"
+# The merge train starts switched off: it is turned on by hand once a first unit has gone through
+# fix and review on the live home (`sed -i` the same line back, or edit schedule.toml; KADS reloads).
+sed -i 's/^name = "merge-train"$/name = "merge-train"\nenabled = false/' "$H/schedule.toml"
 "$K" --home "$H" config check | head -3
 "$K" --home "$H" import-legacy "$Q" | tail -22
 
