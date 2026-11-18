@@ -108,7 +108,15 @@ impl ProviderSandbox {
             git_write,
             extra_ro,
         };
-        let wrapped = if rw { wrap(&self.profile, &ctx) } else { wrap_read_only_worktree(&self.profile, &ctx) };
+        // A duet turn runs in `<run>/duet/<NN-side>`, but the duet prompts send its logs to the brief's
+        // log folder `<run>/logs` (haiku-exec bound it as HAIKU_EXTRA_DIRS). Seen denied in the first
+        // real GLM duet, 2026-11-18.
+        let mut profile = self.profile.clone();
+        if let Some(logs) = duet_log_dir(&req.run_dir) {
+            std::fs::create_dir_all(&logs).map_err(|e| AdapterError::Other(format!("sandbox: {}: {e}", logs.display())))?;
+            profile.fs.write.push(logs.display().to_string());
+        }
+        let wrapped = if rw { wrap(&profile, &ctx) } else { wrap_read_only_worktree(&profile, &ctx) };
         let wrapper = wrapped.map_err(|e| AdapterError::Other(format!("sandbox: {e}")))?;
         req.sandbox_prefix = wrapper.prefix;
         let mut allow = wrapper.env_allow.unwrap_or_default();
@@ -147,6 +155,12 @@ impl ProviderSandbox {
     fn inner_name(&self) -> String {
         self.profile.name.clone()
     }
+}
+
+/// The brief's log folder of a duet turn: `<run>/logs` for a turn directory `<run>/duet/<turn>`.
+fn duet_log_dir(turn_dir: &Path) -> Option<PathBuf> {
+    let duet = turn_dir.parent()?;
+    (duet.file_name()? == "duet").then(|| duet.parent().map(|run| run.join("logs")))?
 }
 
 impl SessionRunner for ProfileRunner {
@@ -574,6 +588,18 @@ mod tests {
             assert!(rw.sandbox_prefix.windows(3).any(|t| t[0] == "--bind" && t[1] == wt), "{model}: writer writes");
             assert!(ro.caps.wall_s > 0, "{model}: the jail's wall limit applies");
         }
+    }
+
+    #[test]
+    fn a_duet_turn_may_write_the_runs_log_folder_and_nothing_else_of_the_run() {
+        let cfg = instance();
+        let dir = scratch("duet-logs");
+        let mut req = request(&dir, None, true);
+        req.run_dir = dir.join("run.r1").join("duet").join("02-worker");
+        let got = shaped(&cfg, "opencode-go/glm-5.3", &req);
+        let logs = dir.join("run.r1").join("logs").display().to_string();
+        assert!(got.sandbox_prefix.windows(3).any(|t| t[0] == "--bind" && t[1] == logs), "{:?}", got.sandbox_prefix);
+        assert_eq!(duet_log_dir(&dir.join("run.r1")), None, "a plain run gets no extra folder");
     }
 
     #[test]
