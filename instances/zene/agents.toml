@@ -292,6 +292,8 @@ runner = { model = "clef-flash" }
 account = "ollama-local"
 tools = ["kads_task_get", "kads_findings_list", "kads_decision_submit"]
 sandbox = "in-process"
+# No child process runs (one loopback HTTP request), so there is nothing to jail.
+unsandboxed = true
 note = "Triage decision model (Clef flash on the local model server). Adapter clef: no worktree, no tools, no MCP; see spec/REAL-TRIAL.md Clef contract."
 
 [[agent]]

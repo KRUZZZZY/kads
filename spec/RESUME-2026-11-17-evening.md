@@ -1,7 +1,8 @@
 # Resume note: 2026-11-17 evening session (owner: "finish it off, get it working, DeepSeek lanes for testing")
 
 Read after `spec/HANDOVER-2026-11-17.md`. Everything is committed in this repository (`git log`). The Python
-pipeline is STILL THE LIVE ONE: no cutover was done, no Python unit was stopped, nothing was pushed.
+pipeline was the live one when this note was first written. **CUTOVER WAS DONE on 2026-11-18 at 00:41 UTC; see
+"Live since 2026-11-18" at the end, which overrides anything above that says otherwise.**
 
 ## Proved with real DeepSeek V4.1 Flash sessions (OpenCode Go, opencode 2.2.6, no Claude quota)
 Trial: `spec/trial/mk-trial.sh` builds `~/kads-trial/{repo,home}` (scratch repo `statkit` with two planted bugs; the
@@ -78,3 +79,28 @@ Order of work:
    only, train job left off, CI as the instance has it; watch one unit through prepare, session, checks, review.
    If the first unit does not get through, roll back (unmask and start the Python units) and write down why.
 7. Commit, update this note, one `notify-me` line.
+
+## Live since 2026-11-18 00:41 UTC (owner 2026-11-18: "disable the Python train, focus purely on the Rust rewrite, have it running on Zene asap")
+- `spec/cutover.sh` ran (log `~/.local/share/kads/cutover-20261118T004022Z.log`). KADS runs as the user unit
+  `kads-zene.service` (`~/.local/bin/kads`, release build) on the home `~/.config/kads/zene`. Rollback:
+  `spec/rollback.sh` (moves the home aside, restarts the Python loops; nothing is deleted).
+- Python units stopped and disabled: zene-fix, zene-qa, and the timers autopilot, digest, daily-review,
+  merge-train, train-watch, train-ci, train-backup, worker-views, control-snapshot, reset-reserve. Kept running:
+  zene-jobserver, zene-usage-monitor.timer, zene-task-pipeline, zene-triage, zene-t3.
+- Live settings that differ from `instances/zene`: `[global] max_concurrent = 1`; schedule job `merge-train` has
+  `enabled = false`. Raise the first and remove the second once a live unit has gone through fix and review.
+- DeepSeek is blocked 01:00-04:00 and 06:00-10:00 UTC on weekdays with a 45 min lead (the owner's peak-price rule,
+  `providers.toml` `[[model.block]]`), so the first live session starts at 04:00 UTC. `kads why` says so.
+- Proved before cutover, all with real DeepSeek sessions: trial train promote; a trial feature unit through
+  duet, code review and feature verification; on the REAL Zene repo in an isolated home (`~/kads-zene-test`,
+  `spec/trial/mk-zene-test.sh`): prepare (cmake configure + build), a 20 min jailed session with real builds and
+  ctest, submit check, negative control, code review ACCEPT-NOTE.
+- Fixed on the way: fixes kept branching from the configured base after a promotion (D-83); `import-new` bridge
+  job for newly prepared tasks, every 10 min (D-84); merged units' KADS worktrees are removed (D-85); the jail
+  denied git's `packed-refs.lock` and the ccache temp dir; a relative `--home` broke the jail's binds.
+- Still not run for real: a review that sends work back (rework round); a real Zene train (dry run on the real
+  state: would merge 2, 38 conflicts among the first 40 accepted branches); Claude and Codex adapters (their
+  lanes are off); Clef adapter against the live endpoint; hosted CI push (on in the instance, never exercised).
+- Left on disk from testing: branch `feat/050-feature-20261118000418-14fa-oc` and worktree
+  `kads-feature-20261118000418-14fa` in the product checkout (the smoke unit; safe to remove), `~/kads-trial`,
+  `~/kads-zene-test`.
