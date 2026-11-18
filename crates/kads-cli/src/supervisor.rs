@@ -651,7 +651,12 @@ impl Supervisor {
         let mut lines = h.actionable();
         lines.sort();
         let text = lines.join("\n");
-        let last = store.kv_get(HEALTH_NOTIFIED).ok().flatten().unwrap_or_default();
+        // On a home's first evaluation, what is already wrong is the starting point, not news: it is
+        // recorded and shown by `kads health`, and only a later change is sent.
+        let Some(last) = store.kv_get(HEALTH_NOTIFIED).ok().flatten() else {
+            let _ = store.kv_set(HEALTH_NOTIFIED, &text, now);
+            return;
+        };
         if text == last {
             return;
         }
