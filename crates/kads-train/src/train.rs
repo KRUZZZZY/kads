@@ -372,7 +372,7 @@ fn run_locked(repo: &RepoFile, store: &mut Store, o: Opts<'_>, w: &mut Work) -> 
     }
     w.name = Some(name.clone());
     w.started = Some(o.now);
-    w.logs = log_dir(repo, o.now);
+    w.logs = log_dir(repo, o.cfg, o.now);
     w.bar_log = w.logs.join("bar.log");
     w.base_commit = base_commit.clone();
     git(&wt, &["checkout", "-b", name.as_str(), base.as_str()])?;
@@ -784,10 +784,12 @@ fn bar_phase(
                     continue;
                 }
                 Bisected::Base => {
-                    let reason = format!(
-                        "new failure {name} also fails on the fix base {}; no merge is blamed (fix it, or list it in {})",
-                        w.base, repo.train.baseline_file
-                    );
+                    let listed = if repo.train.baseline_file.trim().is_empty() {
+                        "set [train] baseline_file and list it there".to_string()
+                    } else {
+                        format!("list it in {}", repo.train.baseline_file)
+                    };
+                    let reason = format!("new failure {name} also fails on the fix base {}; no merge is blamed (fix it, or {listed})", w.base);
                     ensure_testfix(store, o.now, name)?;
                     return finish_failed(store, o.now, w, reason).map(Bar::Verdict);
                 }
@@ -1339,10 +1341,16 @@ fn branch_exists(wt: &Path, name: &str) -> Result<bool> {
     Ok(git_rc(wt, &["rev-parse", "--verify", "--quiet", full.as_str()])?.rc == 0)
 }
 
-fn log_dir(repo: &RepoFile, now: DateTime<Utc>) -> PathBuf {
-    PathBuf::from(&repo.paths.runs_dir)
-        .join("train")
-        .join(now.format("%Y%m%dT%H%M%S%3fZ").to_string())
+/// The attempt's log directory. A relative `[paths] runs_dir` is under the instance's state directory
+/// (as every other run's), never under the process's working directory: the trial found a train
+/// started from another directory writing its logs there (stream/train).
+fn log_dir(repo: &RepoFile, cfg: Option<&ConfigSet>, now: DateTime<Utc>) -> PathBuf {
+    let runs = PathBuf::from(&repo.paths.runs_dir);
+    let root = match cfg {
+        Some(set) if runs.is_relative() => set.dir.join(&repo.paths.state_dir).join(runs),
+        _ => runs,
+    };
+    root.join("train").join(now.format("%Y%m%dT%H%M%S%3fZ").to_string())
 }
 
 // ----- build, bar, gates helpers ---------------------------------------------------------
