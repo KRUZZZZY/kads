@@ -24,7 +24,7 @@ use kads_core::config::watch::{ConfigWatcher, WatchOutcome};
 use kads_core::config::{active_pause, from_sources, parse_file, ConfigError, ConfigSet, JobCfg, PauseTarget, RepoFile, RoleKind};
 use kads_core::diff::sources_diff;
 use kads_core::model::{EventKind, LaneRole};
-use kads_core::records::{EventRecord, Rest};
+use kads_core::records::{EventRecord, Rest, SessionRecord};
 use kads_core::timeutil::{fmt_local, parse_duration, TimeWindow};
 use kads_dispatch::position::session_builds;
 use kads_dispatch::world::World;
@@ -139,6 +139,10 @@ struct Running {
     tokens: u32,
     /// True for a merge train or a session that builds: it counts against `max_builds` (D-66).
     builds: bool,
+    /// For a session thread: the session record its start will write, stamped with the dispatch
+    /// time. Until the thread writes it (after the claim, the gate and the prepare step), this
+    /// stands in for it in the dispatch world, so the caps count the session from dispatch on.
+    dispatched: Option<SessionRecord>,
 }
 
 /// The loop's state. The config is read through `watcher`; `live` is the last config that
@@ -599,7 +603,7 @@ impl Supervisor {
             };
             note(&store, Utc::now(), summary);
         });
-        self.running.push(Running { kind: "train", handle, tokens: 0, builds: true });
+        self.running.push(Running { kind: "train", handle, tokens: 0, builds: true, dispatched: None });
         "started".to_string()
     }
 
@@ -636,7 +640,7 @@ impl Supervisor {
             };
             note(&store, Utc::now(), summary);
         });
-        self.running.push(Running { kind: "sweep", handle, tokens: 0, builds: false });
+        self.running.push(Running { kind: "sweep", handle, tokens: 0, builds: false, dispatched: None });
         Ok(started)
     }
 
@@ -645,7 +649,8 @@ impl Supervisor {
     /// `note_dispatch` and no thread. Otherwise each start gets a Dispatch event, a
     /// `note_dispatch`, and a thread.
     fn dispatch(&mut self, ctx: &Ctx, store: &mut Store, set: &Arc<ConfigSet>, now: DateTime<Utc>) -> Result<()> {
-        let (world, plan) = tick_with(set, store, now, self.trains_building())?;
+        let in_flight = self.in_flight(store)?;
+        let (world, plan) = tick_with(set, store, now, self.trains_building(), in_flight)?;
         store.record_tick(now, &plan.results)?;
         let runs_root = ctx.home.join(&set.repo.paths.state_dir).join(&set.repo.paths.runs_dir);
         let db = ctx.db_path(set);
@@ -702,10 +707,38 @@ impl Supervisor {
             }
             store.append_event(&event)?;
             store.note_dispatch(&start.lane, now)?;
+            let dispatched = Some(placeholder(&start, &built.1, pick.as_ref(), now));
             let handle = spawn_session(Arc::clone(set), db.clone(), runs_root.clone(), start, built, pick, now);
-            self.running.push(Running { kind: "session", handle, tokens, builds });
+            self.running.push(Running { kind: "session", handle, tokens, builds, dispatched });
         }
         Ok(())
+    }
+
+    /// Sessions this process dispatched whose thread is alive but has not written its session
+    /// record yet: the unit is being claimed, gated, or its tree prepared (D-74, a configure and
+    /// build that can take minutes). The store does not list them as running, so without these the
+    /// next tick would see their slots free and start more. A thread's record is found by lane,
+    /// unit and start time: every job stamps it with the dispatch time (millisecond precision in
+    /// the store).
+    fn in_flight(&self, store: &Store) -> Result<Vec<SessionRecord>> {
+        let mut out = Vec::new();
+        for r in &self.running {
+            let Some(rec) = &r.dispatched else {
+                continue;
+            };
+            if r.handle.is_finished() {
+                continue;
+            }
+            let at = rec.started.timestamp_millis();
+            let written = store
+                .sessions_for_unit(&rec.unit)?
+                .iter()
+                .any(|s| s.lane == rec.lane && s.started.timestamp_millis() >= at);
+            if !written {
+                out.push(rec.clone());
+            }
+        }
+        Ok(out)
     }
 
     /// Merge trains running in this process (D-66).
@@ -758,6 +791,33 @@ impl Supervisor {
 /// A runner as [`build_runner`] returns it: the runner, its label (model id or `pairing:<name>`),
 /// and the lane's caps.
 type Built = (Box<dyn SessionRunner>, String, Caps);
+
+/// The stand-in for the session record a dispatched start will write: its lane, unit, role,
+/// account and model label as the job records them, started at the dispatch time. It counts in
+/// the dispatch world until the real record exists (see [`Supervisor::in_flight`]).
+fn placeholder(start: &Start, label: &str, pick: Option<&GenericPick>, now: DateTime<Utc>) -> SessionRecord {
+    let account = pick.and_then(|p| p.account.clone()).or_else(|| start.account.clone());
+    SessionRecord {
+        id: 0,
+        unit: start.unit.clone(),
+        lane: start.lane.clone(),
+        role: start.role,
+        purpose: "dispatched".to_string(),
+        account,
+        model: label.to_string(),
+        adapter: String::new(),
+        started: now,
+        finished: None,
+        state: "running".to_string(),
+        rc: None,
+        run_dir: None,
+        cost_usd: None,
+        input_tokens: None,
+        output_tokens: None,
+        pid: Some(std::process::id()),
+        detail: "dispatched; no session record yet (claim or prepare)".to_string(),
+    }
+}
 
 /// A start the supervisor cannot run because its runner cannot be built. Records one Supervisor
 /// event, and a rest on each of the lane's models, so the `provider_resting` gate holds the lane

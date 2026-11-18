@@ -661,6 +661,58 @@ fn live_loop_rejects_a_bad_edit_then_applies_the_fix() {
     assert!(!pid_path.exists());
 }
 
+/// A live loop with two queued units and a prepare step that outlasts several dispatch ticks.
+/// The first unit is dispatched and sits in prepare, with no session record yet; the caps under
+/// test allow one fix session, so the second unit must not be dispatched while the first prepares.
+/// Returns the dispatch events seen while the first unit was still in prepare.
+fn dispatches_during_prepare(policy_extra: &str, max_open: u32) -> Vec<Value> {
+    let fx = fixture();
+    write_config(&fx, policy_extra);
+    let repo_toml = fx.home.join("repo.toml");
+    let mut repo = fs::read_to_string(&repo_toml).unwrap();
+    repo.push_str("\n[commands]\nprepare = \"sleep 6\"\n");
+    write(&repo_toml, &repo);
+    let lanes = LANES.replace("max_pct = 1.0", &format!("max_pct = 1.0\nmax_open = {max_open}"));
+    write(&fx.home.join("lanes.toml"), &lanes);
+    write_fake(&fx, vec![fix_step()]);
+    for id in ["B1", "B2"] {
+        let out = kads(&fx.home, Some(T0), &["unit", "add", id, "--kind", "bug", "--title", "t"]);
+        assert_eq!(code(&out), 0, "unit add {id}: {}{}", text(&out.stdout), text(&out.stderr));
+    }
+
+    let mut live = Command::new(env!("CARGO_BIN_EXE_kads"))
+        .arg("--home")
+        .arg(&fx.home)
+        .arg("run")
+        .spawn()
+        .expect("start kads run");
+    let dispatches = || store_events_of(&fx.home, EventKind::Dispatch);
+    assert!(wait_until(|| !dispatches().is_empty(), 10), "the first unit is dispatched");
+    // Three more ticks (tick = 1s) while the first unit is still in its 6 s prepare.
+    std::thread::sleep(std::time::Duration::from_millis(3000));
+    let seen = dispatches();
+    let sessions = store(&fx.home).running_sessions().unwrap();
+    assert!(sessions.is_empty(), "the first unit is still in prepare: {sessions:?}");
+
+    let out = kads(&fx.home, None, &["stop"]);
+    assert_eq!(code(&out), 0, "stop: {}", text(&out.stderr));
+    let status = wait_exit(&mut live, 60).expect("loop exits after stop");
+    assert!(status.success(), "clean exit after stop");
+    seen
+}
+
+#[test]
+fn a_unit_in_prepare_holds_its_global_max_concurrent_slot() {
+    let seen = dispatches_during_prepare("max_concurrent = 1\n", 0);
+    assert_eq!(seen.len(), 1, "max_concurrent 1: one dispatch while the first unit prepares: {seen:?}");
+}
+
+#[test]
+fn a_unit_in_prepare_holds_its_lane_max_open_slot() {
+    let seen = dispatches_during_prepare("", 1);
+    assert_eq!(seen.len(), 1, "max_open 1: one dispatch while the first unit prepares: {seen:?}");
+}
+
 fn wait_until(mut cond: impl FnMut() -> bool, secs: u64) -> bool {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(secs);
     while std::time::Instant::now() < deadline {

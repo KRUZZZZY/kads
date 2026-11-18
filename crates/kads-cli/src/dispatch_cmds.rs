@@ -5,7 +5,7 @@ use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use kads_core::config::ConfigSet;
 use kads_core::model::EventKind;
-use kads_core::records::{EventRecord, Unit};
+use kads_core::records::{EventRecord, SessionRecord, Unit};
 use kads_core::timeutil::fmt_local_full;
 use kads_dispatch::explain::{render_slots_opts, render_unit_opts, start_lines};
 use kads_dispatch::rank;
@@ -56,20 +56,25 @@ fn open(ctx: &Ctx) -> Result<(ConfigSet, Store)> {
 
 /// The world at `now`, and the plan a tick would make on it. Reads only.
 pub(crate) fn tick(set: &ConfigSet, store: &Store, now: DateTime<Utc>) -> Result<(World, Plan)> {
-    tick_with(set, store, now, 0)
+    tick_with(set, store, now, 0, Vec::new())
 }
 
-/// `tick`, with the merge trains the supervisor has running (D-66). The store records a train only
-/// when it finishes, so only the supervisor knows about a running one.
+/// `tick`, with the merge trains the supervisor has running (D-66) and the sessions it has
+/// dispatched that have no session record yet (`in_flight`: the unit is being claimed or its tree
+/// prepared, D-74). The store knows of neither, so only the supervisor can pass them in. The
+/// in-flight sessions count as running, so every cap (`max_concurrent`, `max_open`, model slots,
+/// pace) holds their slots from dispatch on.
 pub(crate) fn tick_with(
     set: &ConfigSet,
     store: &Store,
     now: DateTime<Utc>,
     build_trains: usize,
+    in_flight: Vec<SessionRecord>,
 ) -> Result<(World, Plan)> {
     // The Terra sweep gate (D-57) reaches dispatch as a signal set by the shared world loader (D-60).
     let mut w = kads_train::sweep::dispatch_world(set, store, now, kads_ui::live_resources(set))?;
     w.build_trains = build_trains;
+    w.running.extend(in_flight);
     let plan = evaluate(set, &w);
     Ok((w, plan))
 }

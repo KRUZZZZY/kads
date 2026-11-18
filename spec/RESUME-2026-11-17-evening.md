@@ -117,3 +117,18 @@ Order of work:
   against the cap between dispatch and `session_start` (the prepare build). Look at `kads-dispatch` cap counting.
 - `max_concurrent` left at 1 and the merge-train job left off: no live accept yet.
 - Hosted CI: `ci/m0-train-35` build failed; KADS does not resubmit the same sha.
+
+## 2026-11-18 morning and midday
+
+- First live accepts: Q050-401 (04:53 UTC) and Q050-492 (05:11 UTC), both features, fix through review and
+  feature verification. Q050-498.1 committed at 06:20 and went to review.
+- 09:12 UTC: service restarted onto the duet diagnostic fix; `max_concurrent` raised to 3. Train job still off.
+- D-86 built: `kads prove`, the flow language (`spec/FLOWS.md`, `examples/flows/terra-train.toml`), flows.toml
+  proved at config load, live config proved by `kads prove` and `kads doctor`. Flows do not drive the supervisor.
+- `sweep` job added (off; `[sweep_gate].commands` empty; gate still advisory).
+- Concurrency cap fault fixed: a dispatched session held no slot until its session record was written, after the
+  prepare build, so each tick started another (7 running with cap 3). The supervisor now counts dispatched
+  sessions from dispatch on. Binary installed at `~/.local/bin/kads`; the service has NOT been restarted (sessions
+  were running). Restart when idle: `systemctl --user restart kads-zene.service`.
+- Open: enable the merge train (`kads prove` reports accepted work stuck at integrate); first live rework round;
+  failed hosted build of `ci/m0-train-35`; Claude, Codex and Clef lanes unverified.
