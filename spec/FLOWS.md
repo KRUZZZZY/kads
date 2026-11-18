@@ -207,6 +207,93 @@ grows fast. The Terra example has 49,842 states with two findings, two bugs and 
   duplicate or a refusal; a may, never a must). Nothing else: everything else you want proved goes in `flows.toml` by hand.
 - A flow is a hand-written model. When the code changes, the flow does not follow on its own.
 
+## Driving the supervisor (D-97)
+
+With `[flow] drive = "shadow"` or `"on"` the flow is no longer only a description: the supervisor runs
+from it. What is proved is what happens, within the proof's scope (below).
+
+### Bindings
+
+A process is bound to a real kind of thing; its states, counters and the shared variables to real state:
+
+```toml
+[flow]
+drive = "shadow"            # off | shadow | on
+
+[[var]]
+name = "working"
+range = [0, 3]
+bind = "running.work"       # sessions that count against max_concurrent
+
+[[process]]
+name = "unit"
+count = 2                   # the proof's bound; the supervisor counts the real units
+bind = "unit"
+filter = 'unit.kind == "bug"'   # optional: which real units are instances
+states = ["queued", "fixing", "held"]
+rest = ["held"]
+vars = { rounds = [0, 3] }
+[process.map]
+queued = ["fix:waiting", "fix:pending"]
+fixing = "fix:running"
+held = "hold:*"
+[process.counters]
+rounds = "rounds:fix"
+
+[[rule]]
+name = "start fix"
+action = "dispatch:fix"     # bound to the supervisor's own action
+process = "unit"
+from = "queued"
+to = "fixing"
+when = "working < 3"
+```
+
+Real positions are `<step>:<state>` (pipeline steps; classic statuses reach them through
+`[status_map]`), `hold:<reason>` for any held unit, and `complete`, `drop`, `fail`. Bindings, the
+real counters and variables, and the actions are tabulated in `CONFIG.md`.
+
+### The abstraction
+
+One function, `Drive::abstract_snapshot` (`crates/kads-core/src/prove/drive.rs`), turns the real store
+into flow states. A real unit that maps to no flow state is reported ("unit X is at `p`, which no state
+of process `unit` describes"), and so is a counter outside the proved range. `kads flow status` lists
+them; `kads health` is amber while any exist.
+
+### Actions, outcomes, completeness
+
+- **Controlled actions ask the flow.** Before a bound action the supervisor evaluates the bound rule's
+  `from` and `when` against the abstraction of the live store. A dispatch start looks for `dispatch:<step>`,
+  then `review-start` (a review session), then `dispatch`. If no rule allows it, `drive = "on"` does not
+  take the action and `kads why` shows the rule and the false condition. The train start and promotion
+  and the sweep start are gated the same way (`train-start`, `train-promote`, `sweep-start`).
+- **Outcomes route by the flow.** When a session reports an outcome, the rule with that `on` whose `from`
+  and `when` hold gives the next flow state. In `on` mode the router follows it when it leads to a
+  different flow state than the pipeline's `next` would; a `hold:<reason>` state gives its reason, a
+  wildcard hold gets `hold:flow:<rule>`. `set` and `move` are used by the proof only: real counters come
+  from the store.
+- **Completeness (always checked when a process is bound).** For every state that stands for
+  `<step>:running`, every outcome the step's role can report (`Role::declared_outcomes`) is answered by
+  exactly one rule in every reachable state, counters included. A missing or doubled answer is a
+  `completeness` finding with the run that reaches it.
+- **Agreement.** With `drive = "on"`, a `next` route in `pipeline.toml` must be one some answering rule
+  also leads to; otherwise the config does not load and the error names both files.
+
+### Modes and failure
+
+| Mode | What happens |
+| --- | --- |
+| `off` | Nothing. The flow is proved at load and describes. |
+| `shadow` | The engine decides as before. Every decision's flow answer is computed beside it; a difference is event `flow_disagreement` (once per distinct answer), counted. `kads health` is amber. |
+| `on` | The flow decides. If it cannot be evaluated (a bound quantity the store did not supply, say) the engine's decision for that action stands, the fault is recorded (`flow_fault`) and `kads health` is red with the fix. The flow layer never blocks the pipeline. |
+
+### The small-scope caveat
+
+The proof visits every state of the MODEL: `count` instances per process, counters in their ranges,
+variables in theirs. The supervisor evaluates guards over the real units, however many there are, and
+counters beyond the proved range are reported. A passing proof therefore covers the rules as written for
+the model's size; it does not cover every size. `kads prove` says so when `drive` is not `off`.
+
 ## Workflow
 
 1. Edit `flows.toml` in the instance home, next to the other config files (or a file of your own for a

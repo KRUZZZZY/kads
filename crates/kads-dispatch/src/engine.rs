@@ -79,7 +79,7 @@ pub struct Plan {
     pub at: Option<DateTime<Utc>>,
     pub results: Vec<GateResult>,
     pub starts: Vec<Start>,
-    /// D-93: the flow's answer beside the engine's for every start considered (drive shadow or on).
+    /// D-97: the flow's answer beside the engine's for every start considered (drive shadow or on).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub flow: Vec<crate::flow::FlowCheck>,
 }
@@ -284,7 +284,7 @@ fn evaluate_lane(
                 via_failover,
                 models: cfg.lane_models(lane).into_iter().map(|(_, m, _)| m).collect(),
             };
-            // D-93: the flow's answer for this start. Shadow records a disagreement; on refuses.
+            // D-97: the flow's answer for this start. Shadow records a disagreement; on refuses.
             let mut check = None;
             if let Some(d) = crate::flow::drive_of(cfg) {
                 let engine = format!("start {unit} on {}", lane.name);

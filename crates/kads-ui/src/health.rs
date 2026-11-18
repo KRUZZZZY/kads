@@ -258,7 +258,7 @@ pub fn health(cfg: &ConfigSet, store: &Store, world: &World, now: DateTime<Utc>,
         (Some(t), _) => checks.push(Check::ok("supervisor", format!("ticked {}", age(now, t)))),
     }
 
-    // 1b. The flow (D-93): amber on shadow disagreements and undescribed state, red when the flow
+    // 1b. The flow (D-97): amber on shadow disagreements and undescribed state, red when the flow
     // drives and cannot be evaluated.
     flow_check(cfg, store, world, now, &mut checks);
 

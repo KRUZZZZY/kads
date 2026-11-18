@@ -512,7 +512,7 @@ fn run_locked(repo: &RepoFile, store: &mut Store, o: Opts<'_>, w: &mut Work) -> 
         return Ok(TrainVerdict::Postponed { reason, clears: SWEEP_CLEARS.into() });
     }
     let name = w.name.clone().unwrap_or_default();
-    // D-93: the flow's answer for the promotion. Shadow records a disagreement; on postpones.
+    // D-97: the flow's answer for the promotion. Shadow records a disagreement; on postpones.
     if let Some(cfg) = o.cfg {
         if let Some(why) = kads_dispatch::flow::gate_action(store, cfg, o.now, "train-promote", "train", &format!("promote {name}"), true) {
             return Ok(TrainVerdict::Postponed { reason: why, clears: "the flow rule's condition (kads flow status)".into() });

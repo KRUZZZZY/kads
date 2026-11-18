@@ -1,4 +1,4 @@
-# The Zene instance as a flow (D-86), bound to the real store (D-93). `kads prove` checks it; with
+# The Zene instance as a flow (D-86), bound to the real store (D-97). `kads prove` checks it; with
 # `drive = "shadow"` the supervisor compares every dispatch, route and train/sweep start with this
 # file's answer and records a disagreement; `drive = "on"` makes this file decide.
 #

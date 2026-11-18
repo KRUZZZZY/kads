@@ -347,7 +347,7 @@ pub enum Cmd {
         /// Directory that receives the snapshot.
         out_dir: PathBuf,
     },
-    /// The flow that drives the supervisor (D-93): `status` shows the mode, the bindings, how many
+    /// The flow that drives the supervisor (D-97): `status` shows the mode, the bindings, how many
     /// decisions were compared with the engine's, the last disagreements, and any real state the
     /// flow does not describe.
     Flow {

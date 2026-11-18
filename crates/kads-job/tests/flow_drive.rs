@@ -1,4 +1,4 @@
-//! D-93: the flow drives the router. The same outcomes are reported with the flow off, in shadow
+//! D-97: the flow drives the router. The same outcomes are reported with the flow off, in shadow
 //! and on, and the unit goes through the same positions; a disagreement is recorded in shadow and
 //! corrected in `on`; a flow that cannot be evaluated never stops the router.
 

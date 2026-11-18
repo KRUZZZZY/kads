@@ -1,4 +1,4 @@
-//! D-93: the flow gates dispatch. With `drive = "on"` a rule bound to `dispatch:fix` that carries a
+//! D-97: the flow gates dispatch. With `drive = "on"` a rule bound to `dispatch:fix` that carries a
 //! `when` the engine does not have holds the start, and the refusal names the rule and the false
 //! condition (what `kads why` prints); in shadow the engine starts and the disagreement is in the plan.
 

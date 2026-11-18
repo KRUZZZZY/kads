@@ -149,7 +149,7 @@ pub fn advance(store: &mut Store, cfg: &ConfigSet, unit_id: &str, outcome: &str,
         .filter(|c| c.state == Some(StepState::Pending))
         .collect();
     if pending.is_empty() {
-        // D-93: the flow's answer to this outcome, before the move. In `on` mode it decides when it
+        // D-97: the flow's answer to this outcome, before the move. In `on` mode it decides when it
         // leads somewhere other than the engine's route; in `shadow` it is only compared afterwards.
         let pre = kads_dispatch::flow::route_pre(router.store, cfg, &unit, outcome);
         let mut target = target;

@@ -1,4 +1,4 @@
-//! D-93: the flow as the supervisor reads it. Turns the world into a [`Snapshot`] of the flow's
+//! D-97: the flow as the supervisor reads it. Turns the world into a [`Snapshot`] of the flow's
 //! bound processes, and answers whether a dispatch is allowed. The pure parts are in
 //! `kads_core::prove::drive`.
 

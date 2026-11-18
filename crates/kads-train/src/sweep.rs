@@ -183,7 +183,7 @@ pub fn sweep_record(store: &Store, base: &str, kind: &str) -> Result<Option<Swee
     }
 }
 
-/// The sweep of a base as the flow sees it (D-93): `running` when any kind runs, `failed` when any
+/// The sweep of a base as the flow sees it (D-97): `running` when any kind runs, `failed` when any
 /// kind failed, `complete` when every kind completed, else `none` (also `error`, which is due again).
 pub fn phase(store: &Store, cfg: &SweepGateCfg, base: &str) -> String {
     let mut all_complete = !cfg.kinds.is_empty();

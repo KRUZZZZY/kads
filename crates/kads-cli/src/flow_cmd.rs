@@ -1,5 +1,5 @@
 //! `kads flow status`: what the flow is bound to, how many decisions it has been compared on, and
-//! every real state it does not describe (D-93). Read only.
+//! every real state it does not describe (D-97). Read only.
 
 use std::path::Path;
 

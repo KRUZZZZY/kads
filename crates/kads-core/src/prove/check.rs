@@ -518,7 +518,7 @@ pub fn check(m: &Model) -> Report {
         .collect();
     pass(&mut report, "no two rules contradict", found);
 
-    // Completeness (D-93): every outcome a role can report is answered by exactly one rule.
+    // Completeness (D-97): every outcome a role can report is answered by exactly one rule.
     if !m.expect.is_empty() {
         let found = incomplete
             .iter()

@@ -11,7 +11,7 @@ use serde_json::json;
 
 use crate::ctx::Ctx;
 
-/// Compile, bind (D-93) and check. With bindings, the completeness check is added from the roles of
+/// Compile, bind (D-97) and check. With bindings, the completeness check is added from the roles of
 /// `set` (the steps the bound states stand for). The notes carry the small-scope caveat when driving.
 fn prove_file(file: &FlowsFile, label: &str, set: Option<&ConfigSet>, notes: &mut Vec<String>) -> std::result::Result<Report, Vec<String>> {
     let mut model = Model::compile(file)?;

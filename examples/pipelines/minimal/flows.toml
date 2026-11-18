@@ -1,4 +1,4 @@
-# The minimal pipeline as a bound flow (D-93). With `drive = "shadow"` the supervisor compares every
+# The minimal pipeline as a bound flow (D-97). With `drive = "shadow"` the supervisor compares every
 # dispatch and every route with this file; set `drive = "on"` and this file decides. `kads sim` runs
 # the scenario either way and the unit takes the same positions.
 

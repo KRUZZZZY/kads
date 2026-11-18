@@ -377,7 +377,7 @@ fn short_not_attempt_and_invalid_output_counts_fail_the_scenario() {
     }
 }
 
-/// D-93: the minimal pipeline with its bound flow. The same scenario (a rework cycle) runs with the
+/// D-97: the minimal pipeline with its bound flow. The same scenario (a rework cycle) runs with the
 /// flow off, in shadow and on; every run ends with the unit done, and the flow compared its
 /// decisions and never disagreed.
 #[test]
