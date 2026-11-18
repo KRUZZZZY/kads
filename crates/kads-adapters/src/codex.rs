@@ -63,7 +63,22 @@ impl Adapter for CodexAdapter {
             .unwrap_or_else(|| DEFAULT_EFFORT.to_string());
         let vars = template_vars(req, effort, &session_out);
 
-        let (program, args) = session_argv(req, &vars, &DEFAULT_TAIL);
+        // The direct `codex` CLI takes the session's MCP server as `-c mcp_servers.kads.*` overrides,
+        // read from the file the MCP writer made (`KADS_CODEX_MCP_CONFIG`). The luna-exec wrapper is left
+        // as it was (it rejects `-c`).
+        let direct = req
+            .command
+            .first()
+            .and_then(|p| std::path::Path::new(p).file_name())
+            .is_some_and(|n| n == "codex");
+        let mcp_args = if direct { req.env.get("KADS_CODEX_MCP_CONFIG").map(|f| mcp_overrides(f)).unwrap_or_default() } else { Vec::new() };
+        let (program, args) = if mcp_args.is_empty() {
+            session_argv(req, &vars, &DEFAULT_TAIL)
+        } else {
+            let mut with_mcp = req.clone();
+            with_mcp.extra_args.extend(mcp_args);
+            session_argv(&with_mcp, &vars, &DEFAULT_TAIL)
+        };
 
         let mut env: BTreeMap<String, String> = account_env(req);
         env.insert("LUNA_MODEL".to_string(), req.model.clone());
@@ -116,6 +131,43 @@ impl Adapter for CodexAdapter {
     }
 }
 
+/// `-c` overrides for every key of the `[mcp_servers.*]` tables in the Codex MCP file at `path`, each
+/// value written back as TOML. Empty when the file cannot be read or parsed.
+pub fn mcp_overrides(path: &str) -> Vec<String> {
+    let Ok(text) = std::fs::read_to_string(path) else { return Vec::new() };
+    let Ok(doc) = text.parse::<toml::Table>() else { return Vec::new() };
+    let Some(servers) = doc.get("mcp_servers").and_then(|v| v.as_table()) else { return Vec::new() };
+    let mut out = Vec::new();
+    for (name, server) in servers {
+        let Some(table) = server.as_table() else { continue };
+        for (key, value) in table {
+            out.push("-c".to_string());
+            out.push(format!("mcp_servers.{name}.{key}={}", inline_toml(value)));
+        }
+    }
+    out
+}
+
+/// A TOML value on one line (tables inline), as `-c key=value` takes it.
+fn inline_toml(value: &toml::Value) -> String {
+    match value {
+        toml::Value::Table(t) => {
+            let parts: Vec<String> = t.iter().map(|(k, v)| format!("{} = {}", inline_key(k), inline_toml(v))).collect();
+            format!("{{ {} }}", parts.join(", "))
+        }
+        toml::Value::Array(a) => format!("[{}]", a.iter().map(inline_toml).collect::<Vec<_>>().join(", ")),
+        other => other.to_string(),
+    }
+}
+
+fn inline_key(key: &str) -> String {
+    if !key.is_empty() && key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') {
+        key.to_string()
+    } else {
+        toml::Value::String(key.to_string()).to_string()
+    }
+}
+
 fn auth_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
@@ -157,6 +209,25 @@ fn limit_re() -> &'static Regex {
 #[cfg(test)]
 mod usage_tests {
     use super::*;
+
+    #[test]
+    fn the_mcp_file_becomes_inline_overrides() {
+        let dir = std::env::temp_dir().join(format!("kads-codex-mcp-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("codex-config.toml");
+        std::fs::write(&file, "[mcp_servers.kads]\ncommand = \"/opt/kads\"\nargs = [\"mcp\", \"--stdio\"]\nenv = { KADS_SESSION = \"tok\" }\n").unwrap();
+        let args = mcp_overrides(file.to_str().unwrap());
+        assert_eq!(
+            args,
+            vec![
+                "-c", "mcp_servers.kads.args=[\"mcp\", \"--stdio\"]",
+                "-c", "mcp_servers.kads.command=\"/opt/kads\"",
+                "-c", "mcp_servers.kads.env={ KADS_SESSION = \"tok\" }",
+            ]
+        );
+        assert!(mcp_overrides("/definitely/not/here.toml").is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn the_count_is_read_when_the_answer_lands_between_label_and_number() {

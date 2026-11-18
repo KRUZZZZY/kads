@@ -53,6 +53,7 @@ into `repo.train.worktree` (default: the repo path).
 | `kads lane add <NAME> (--pairing P \| --model M [--effort E]) [--account A]` | Add a new disabled lane. |
 | `kads lane remove <NAME>` | Remove a lane. |
 | `kads lane clone <SRC> <NEW>` | Copy a lane under a new name; the copy is disabled. |
+| `kads lane test <NAME> [--json] [--timeout-s N]` | Smoke-test a lane before enabling it: one trivial read-only prompt through each side of the lane's exact runner (adapter, command, jail, account, model, effort); a pairing tests its lead and its worker alone, a lane with no runner tests its roles' agents. PASS needs exit 0 and the answer `KADS-LANE-OK`; a FAIL prints the precise reason and the log tail. Exit 0 all pass, 1 a failure, 2 no such lane. Real model calls (a few thousand tokens per side); runs under `<home>/<state_dir>/lane-test/`. |
 | `kads policy list [--json]` | Named policies and their state. |
 | `kads policy enable <NAME>` / `kads policy disable <NAME>` | Set `enabled` on a policy. |
 | `kads policy explain <NAME>` | A policy and the lanes it blocks right now. |

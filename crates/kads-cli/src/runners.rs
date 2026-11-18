@@ -495,6 +495,132 @@ mod tests {
         ConfigSet::load(&dir).unwrap_or_else(|e| panic!("{e:#?}"))
     }
 
+    /// Records the request it is given and answers nothing.
+    #[derive(Default)]
+    struct Recorder(std::sync::Arc<std::sync::Mutex<Option<SessionRequest>>>);
+
+    impl SessionRunner for Recorder {
+        fn run(&self, req: &SessionRequest, _cancel: &CancelToken) -> Result<SessionResult, AdapterError> {
+            *self.0.lock().unwrap() = Some(req.clone());
+            Err(AdapterError::Other("recorded".into()))
+        }
+        fn name(&self) -> String {
+            "recorder".into()
+        }
+    }
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/tmp/kads-cli-runners").join(name);
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("wt")).unwrap();
+        dir
+    }
+
+    fn request(dir: &Path, account: Option<AccountSpec>, write: bool) -> SessionRequest {
+        SessionRequest {
+            unit: "u".into(),
+            lane: "l".into(),
+            role: kads_core::model::LaneRole::Review,
+            purpose: "review".into(),
+            model: "m".into(),
+            effort: None,
+            prompt: "p".into(),
+            cwd: dir.join("wt"),
+            run_dir: dir.join("run"),
+            write,
+            resume: None,
+            account,
+            caps: Caps::default(),
+            env: BTreeMap::new(),
+            command: Vec::new(),
+            tools: None,
+            extra_args: Vec::new(),
+            sandbox_prefix: Vec::new(),
+            env_allow: None,
+            duet: None,
+        }
+    }
+
+    /// The request a model's runner hands its adapter, for `req`.
+    fn shaped(cfg: &ConfigSet, model: &str, req: &SessionRequest) -> SessionRequest {
+        let parts = model_parts(cfg, model).unwrap();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let runner = ProfileRunner {
+            inner: Box::new(Recorder(seen.clone())),
+            effort: None,
+            caps: parts.caps,
+            command: parts.command,
+            env: parts.env,
+            sandbox: parts.sandbox,
+            side_account: Some(parts.side_account),
+        };
+        let _ = runner.run(req, &CancelToken::default());
+        let got = seen.lock().unwrap().clone();
+        got.expect("the inner runner saw a request")
+    }
+
+    #[test]
+    fn a_reviewer_gets_its_worktree_read_only_and_a_writer_gets_it_writable() {
+        let cfg = instance();
+        let dir = scratch("review-ro");
+        let wt = dir.join("wt").display().to_string();
+        for model in ["claude-haiku-5-5", "gpt-6.2-sol", "opencode-go/glm-5.3"] {
+            let ro = shaped(&cfg, model, &request(&dir, None, false));
+            let p = &ro.sandbox_prefix;
+            assert_eq!(p.first().map(String::as_str), Some("bwrap"), "{model}: jailed");
+            assert!(p.windows(3).any(|t| t[0] == "--ro-bind" && t[1] == wt), "{model}: worktree read-only: {p:?}");
+            assert!(!p.windows(3).any(|t| t[0] == "--bind" && t[1] == wt), "{model}: reviewer must not write: {p:?}");
+            let rw = shaped(&cfg, model, &request(&dir, None, true));
+            assert!(rw.sandbox_prefix.windows(3).any(|t| t[0] == "--bind" && t[1] == wt), "{model}: writer writes");
+            assert!(ro.caps.wall_s > 0, "{model}: the jail's wall limit applies");
+        }
+    }
+
+    #[test]
+    fn each_side_runs_under_its_own_providers_account() {
+        let cfg = instance();
+        let dir = scratch("side-account");
+        let opencode = account_spec(&cfg, "opencode-go");
+        let work = account_spec(&cfg, "work");
+        // A Haiku side of a lane on the OpenCode account runs under anthropic's default account (work).
+        let haiku = shaped(&cfg, "claude-haiku-5-5", &request(&dir, opencode.clone(), true));
+        assert_eq!(haiku.account.as_ref().map(|a| a.name.as_str()), Some("work"));
+        // A GLM side of a lane on the work account runs under the OpenCode account.
+        let glm = shaped(&cfg, "opencode-go/glm-5.3", &request(&dir, work.clone(), true));
+        assert_eq!(glm.account.as_ref().map(|a| a.name.as_str()), Some("opencode-go"));
+        // A side on its own provider keeps the lane's account.
+        let opus = shaped(&cfg, "claude-opus-5-5", &request(&dir, work, true));
+        assert_eq!(opus.account.as_ref().map(|a| a.name.as_str()), Some("work"));
+        assert_eq!(side_account_name(&cfg, Some("opencode-go"), "claude-haiku-5-5").as_deref(), Some("work"));
+        assert_eq!(side_account_name(&cfg, Some("personal"), "claude-haiku-5-5").as_deref(), Some("personal"));
+        assert_eq!(side_account_name(&cfg, Some("work"), "gpt-6-luna").as_deref(), Some("codex"));
+    }
+
+    #[test]
+    fn a_lane_points_at_any_model_or_pairing_by_its_runner_line_alone() {
+        let cfg = instance();
+        let lane = cfg.lane("duet-any-glm-glm").expect("lane").clone();
+        let mut swapped = lane.clone();
+        for runner in [
+            Runner { model: Some("claude-opus-5-5".into()), pairing: None, effort: None },
+            Runner { model: Some("gpt-6.2-sol".into()), pairing: None, effort: None },
+            Runner { model: None, pairing: Some("opus-haiku".into()), effort: None },
+            Runner { model: None, pairing: Some("deepseek-haiku".into()), effort: None },
+        ] {
+            swapped.runner = Some(runner.clone());
+            let built = build_runner(&cfg, &swapped);
+            assert!(built.is_ok(), "{runner:?}: {:?}", built.err());
+            let sides = runner_sides(&cfg, &runner, "test").unwrap();
+            for side in sides {
+                assert!(
+                    side_account_name(&cfg, lane.account.as_deref(), &side.model).is_some(),
+                    "{runner:?}: side {} has an account",
+                    side.side
+                );
+            }
+        }
+    }
+
     #[test]
     fn a_pairings_duet_prompts_apply_when_the_agent_names_none() {
         let cfg = instance();

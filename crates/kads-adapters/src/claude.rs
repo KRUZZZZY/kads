@@ -70,7 +70,15 @@ impl Adapter for ClaudeAdapter {
             vars.tools = if req.write { LEAN_WRITE_TOOLS } else { LEAN_READ_TOOLS }.to_string();
         }
 
-        let (program, args) = session_argv(req, &vars, &DEFAULT_TAIL);
+        let (program, mut args) = session_argv(req, &vars, &DEFAULT_TAIL);
+        // `--safe-mode` also drops the servers of `--mcp-config` (claude 2.1.326, checked 2026-11-18:
+        // init lists no server). A session that has an MCP config (an agent with KADS tools) keeps the
+        // lean start another way: only local settings (no user hooks or plug-ins) and no slash commands.
+        if !req.extra_args.is_empty() {
+            if let Some(at) = args.iter().position(|a| a == "--safe-mode") {
+                args.splice(at..=at, ["--setting-sources", "local", "--disable-slash-commands"].map(String::from));
+            }
+        }
 
         let mut env = BTreeMap::new();
         env.insert("HAIKU_MODEL".to_string(), req.model.clone());
@@ -323,4 +331,58 @@ fn limit_re() -> &'static Regex {
     RE.get_or_init(|| {
         Regex::new(r"(?m)^haiku-exec: hit your usage limit.*$").expect("claude limit regex")
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn req(extra: Vec<String>) -> SessionRequest {
+        SessionRequest {
+            unit: "u".into(),
+            lane: "l".into(),
+            role: kads_core::model::LaneRole::Fix,
+            purpose: "t".into(),
+            model: "claude-haiku-5-5".into(),
+            effort: None,
+            prompt: "p".into(),
+            cwd: PathBuf::from("/w"),
+            run_dir: PathBuf::from("/r"),
+            write: true,
+            resume: None,
+            account: None,
+            caps: Caps::default(),
+            env: BTreeMap::new(),
+            command: ["claude", "-p", "--model", "{model}", "--tools", "{tools}", "--safe-mode", "--strict-mcp-config"]
+                .map(String::from)
+                .to_vec(),
+            tools: None,
+            extra_args: extra,
+            sandbox_prefix: Vec::new(),
+            env_allow: None,
+            duet: None,
+        }
+    }
+
+    #[test]
+    fn the_direct_cli_gets_the_lean_tools_and_keeps_safe_mode_without_mcp() {
+        let spec = ClaudeAdapter::default().command(&req(Vec::new()));
+        assert_eq!(spec.program, "claude");
+        assert!(spec.args.windows(2).any(|w| w[0] == "--tools" && w[1] == LEAN_WRITE_TOOLS), "{:?}", spec.args);
+        assert!(spec.args.contains(&"--safe-mode".to_string()), "{:?}", spec.args);
+        let mut ro = req(Vec::new());
+        ro.write = false;
+        let spec = ClaudeAdapter::default().command(&ro);
+        assert!(spec.args.windows(2).any(|w| w[0] == "--tools" && w[1] == LEAN_READ_TOOLS), "{:?}", spec.args);
+    }
+
+    #[test]
+    fn a_session_with_an_mcp_config_drops_safe_mode_so_the_server_starts() {
+        let spec = ClaudeAdapter::default().command(&req(vec!["--mcp-config".into(), "/r/.mcp.json".into()]));
+        assert!(!spec.args.contains(&"--safe-mode".to_string()), "{:?}", spec.args);
+        assert!(spec.args.windows(2).any(|w| w[0] == "--setting-sources" && w[1] == "local"), "{:?}", spec.args);
+        assert!(spec.args.contains(&"--disable-slash-commands".to_string()));
+        assert!(spec.args.windows(2).any(|w| w[0] == "--mcp-config" && w[1] == "/r/.mcp.json"), "{:?}", spec.args);
+    }
 }

@@ -13,6 +13,8 @@ chrono.workspace = true
 libc.workspace = true
 thiserror.workspace = true
 regex.workspace = true
+# Codex MCP overrides (codex.rs); already a workspace crate (kads-core).
+toml.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

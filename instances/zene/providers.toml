@@ -73,7 +73,9 @@ adapter = "codex"
 # --dangerously-bypass-approvals-and-sandbox: KADS's bwrap jail is the sandbox (Codex's own cannot nest);
 # --ignore-user-config/--ignore-rules: the user's ~/.codex/config.toml (approval policy, MCP servers,
 # trusted projects) does not apply; --ephemeral: no session files (a Codex session is never resumed).
-command = ["codex", "exec", "--model", "{model}", "-c", "model_reasoning_effort=\"{effort}\"", "--dangerously-bypass-approvals-and-sandbox", "--ignore-user-config", "--ignore-rules", "--skip-git-repo-check", "--ephemeral", "-C", "{cwd}", "-o", "{out}", "-"]
+# --disable: the account's cloud connectors (apps: TickTick, Hevy, ...), plug-ins, browser and computer use,
+# image generation, sub-agents and hooks are off in a work session (codex features list, 0.169.0).
+command = ["codex", "exec", "--disable", "apps", "--disable", "plugins", "--disable", "remote_plugin", "--disable", "browser_use", "--disable", "computer_use", "--disable", "image_generation", "--disable", "multi_agent", "--disable", "hooks", "--model", "{model}", "-c", "model_reasoning_effort=\"{effort}\"", "--dangerously-bypass-approvals-and-sandbox", "--ignore-user-config", "--ignore-rules", "--skip-git-repo-check", "--ephemeral", "-C", "{cwd}", "-o", "{out}", "-"]
 sandbox = "codex-session"
 quiet_s = 1500
 # A Codex session cannot be resumed after a restart; each review starts fresh.

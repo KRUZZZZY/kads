@@ -1240,6 +1240,7 @@ Two kinds of template exist. They use different rules.
 | `{mode_sandbox}` | `danger-full-access` in write mode, `read-only` otherwise |
 | `{readonly_flag}` | empty in write mode, `--read-only` otherwise |
 | `{resume}` | the resume id, empty when there is none |
+| `{tools}` | the session's tools joined with commas (a duet lead's read-only set), empty when it names none; the claude adapter then uses its lean set (`Read,Edit,Write,Bash,Grep,Glob`, or `Read,Grep,Glob,Bash` read-only) |
 
 - Substitution is a single left-to-right pass. A substituted value is never rescanned for
   placeholders. Unknown placeholders such as `{nope}` are left as written.
@@ -1448,8 +1449,8 @@ not in `FILES`, so `kads init` still writes exactly the ten files.
 | `[[sandbox]]`.worktree.from | enum | `unit-base` | `unit-base`, `integration-tip` or `fix-base`. |
 | `[[sandbox]]`.worktree.branch | string | `""` | Branch name pattern. |
 | `[[sandbox]]`.worktree.readonly | bool | `false` | Read-only worktree. |
-| `[[sandbox]]`.fs.read | array of strings | `[]` | Paths readable inside the sandbox. |
-| `[[sandbox]]`.fs.write | array of strings | `[]` | Paths writable inside the sandbox. |
+| `[[sandbox]]`.fs.read | array of strings | `[]` | Paths readable inside the sandbox. Empty: the whole filesystem is readable. Set: the root is empty and only `/usr /bin /lib /lib64 /etc /opt` and these paths are visible (bwrap). A symlink (a launcher in `~/.local/bin`) is followed: its target is bound and the link recreated. A path that does not exist is skipped with a note. |
+| `[[sandbox]]`.fs.write | array of strings | `[]` | Paths writable inside the sandbox. `{account}` mounts the session's own account directory read-write (a CLI's login and token refresh); without it that directory is mounted read-only. |
 | `[[sandbox]]`.net | string | `deny` | `deny`, `loopback`, `allow` or `allowlist:[...]`. |
 | `[[sandbox]]`.env.allow | array of strings | `[]` | Environment variables passed through. |
 | `[[sandbox]]`.env.from_account | bool | `true` | Mount the account's credential directory read-only. |
@@ -1457,7 +1458,7 @@ not in `FILES`, so `kads init` still writes exactly the ten files.
 | `[[sandbox]]`.limits.mem_gb | f64 | unset | Memory, in GB. |
 | `[[sandbox]]`.limits.procs | u32 | unset | Process count. |
 | `[[sandbox]]`.limits.disk_gb | f64 | unset | Disk, in GB. |
-| `[[sandbox]]`.limits.wall | duration | unset | Wall-clock limit, for example `90m`. |
+| `[[sandbox]]`.limits.wall | duration | unset | Wall-clock limit, for example `90m`. Enforced for a provider's jail (`[[provider]].sandbox`): a session past it is stopped and ends `Stalled` (not an attempt; the model rests). The other limits are parsed only. |
 | `[[sandbox]]`.note | string | `""` | Free text for people. |
 
 ---
