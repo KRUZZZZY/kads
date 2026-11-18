@@ -132,3 +132,28 @@ Order of work:
   were running). Restart when idle: `systemctl --user restart kads-zene.service`.
 - Open: enable the merge train (`kads prove` reports accepted work stuck at integrate); first live rework round;
   failed hosted build of `ci/m0-train-35`; Claude, Codex and Clef lanes unverified.
+
+## 2026-11-18 afternoon: the owner's full list, built in four streams and merged
+
+Owner's list (2026-11-18): Sol watching train and CI and repairing them, with its repairs reviewed; duets
+Opus+Haiku, Opus+DeepSeek, Opus+GLM 5.3, DeepSeek+Haiku, GLM+GLM; any agent in any harness, interchangeable;
+automatic pickup; Clef rank and dedupe on intake; Luna reviews; code sweeps; Terra UI sweep after a train;
+automatic train; hosted CI on each train with failures reviewed then fixed; one queue; agents view; usage and
+machine tracking; fail safe.
+
+- Merged on master (1,560 tests pass, clippy clean): `stream/intake` (D-88..D-92), `stream/observe`,
+  `stream/train`, `stream/harness`. Each stream's report is summarised in the session transcript; the
+  worktrees are `~/kads-wt/{intake,observe,train,harness}` and the trial homes `~/kads-trials/*`.
+- Queue review: 410 units parked as cut or duplicate (`spec/queue-review-2026-11-18.jsonl`).
+- Deployed 12:13 UTC: binary and config installed on the live home (backup in
+  `~/.local/share/kads/deploy-20261118T121240Z`, with the old binary and a store backup). Live choices:
+  `max_concurrent = 3`; `[queue] mode = "single"`; merge-train job on; clef-pass on; lanes on: the five
+  `duet-any-*`, `glm-1`, `luna-qa`, plus the stream/train lanes; `clef` lane off; patrol and terra-sweep
+  jobs off; `[repair] enabled = false`; `luna-fix-off` still on; sweep gate advisory.
+- `kads lane test` passed live for deepseek-1, glm-1, luna-qa, train-sol (after the sol-repair jail fix),
+  duet-any-glm-glm, duet-any-opus-deepseek.
+- 12:14 UTC: `kads stop` sent to the old supervisor; a background watcher starts the service when it exits.
+- Not done: the new systemd unit (Type=notify, watchdog) from `spec/cutover.sh` is not installed; KADS does
+  not pin the build after a promotion (the Terra sweep preflight waits for it); `[[budget]]` for OpenCode Go
+  needs the real balance and prices; a model rests for every lane after one refused session; Codex web
+  search still on; Opus+Haiku never ran as a full duet; no real Zene train yet.
