@@ -83,6 +83,31 @@ pub fn run(ctx: &Ctx, now_arg: Option<&str>, json: bool) -> Result<i32> {
     let pid_path = ctx.home.join(&set.repo.paths.state_dir).join(crate::supervisor::PID_FILE);
     let pid = pid_file_state(&pid_path);
     let mut findings = collect(&set, &store, now, matches!(pid, PidFile::Alive))?;
+    // D-86: the live configuration, written as a flow and searched exhaustively.
+    let (live, notes) = kads_core::prove::derive(&set);
+    match kads_core::prove::Model::compile(&live) {
+        Ok(model) => {
+            let report = kads_core::prove::check(&model);
+            let stuck: Vec<&kads_core::prove::Finding> =
+                report.findings.iter().filter(|f| !matches!(f.check.as_str(), "dead-rule" | "dead-state")).collect();
+            if !stuck.is_empty() || !notes.is_empty() {
+                let mut lines: Vec<String> = notes.clone();
+                lines.extend(stuck.iter().map(|f| format!("{} [{}]: {}", f.law, f.check, f.message)));
+                findings.push(finding(
+                    Severity::Warn,
+                    "flow-proof",
+                    format!("the rules as configured cannot always finish work: {}", lines.join("; ")),
+                    "run `kads prove` for the shortest run that shows it",
+                ));
+            }
+        }
+        Err(errs) => findings.push(finding(
+            Severity::Warn,
+            "flow-proof",
+            format!("the live configuration could not be written as a flow: {}", errs.join("; ")),
+            "run `kads prove --show`",
+        )),
+    }
     if let PidFile::Stale(text) = &pid {
         findings.push(finding(
             Severity::Warn,

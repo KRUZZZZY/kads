@@ -15,6 +15,7 @@ pub mod mcp_cmds;
 pub mod ops_cmds;
 pub mod pipeline_cmds;
 pub mod policy;
+pub mod prove_cmd;
 pub mod reliability;
 pub mod render;
 pub mod roles_cmds;
@@ -243,6 +244,7 @@ pub fn run(cli: cli::Cli) -> anyhow::Result<i32> {
         Cmd::Digest { since, weekly } => ops_cmds::digest(&ctx, now.as_deref(), since.as_deref(), weekly),
         Cmd::Backup { out_dir } => ops_cmds::backup(&ctx, now.as_deref(), &out_dir),
         Cmd::Doctor { json } => doctor::run(&ctx, now.as_deref(), json),
+        Cmd::Prove { file, show, json } => prove_cmd::run(&ctx, file.as_deref(), show, json),
         Cmd::Sim {
             dir,
             scenario,

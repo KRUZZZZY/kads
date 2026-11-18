@@ -68,8 +68,11 @@ pub const ROLE_FILES: [&str; 4] = ["agents.toml", "roles.toml", "pipeline.toml",
 const CLASSIC: &str = include_str!("classic.toml");
 
 /// Every file the config set reads, in load order.
+/// The flow file (D-86): the automation's rules and laws, proved when the config loads. Optional.
+pub const FLOW_FILE: &str = "flows.toml";
+
 fn all_files() -> impl Iterator<Item = &'static str> {
-    FILES.iter().copied().chain(ROLE_FILES.iter().copied())
+    FILES.iter().copied().chain(ROLE_FILES.iter().copied()).chain(std::iter::once(FLOW_FILE))
 }
 
 /// Shape of classic.toml: roles and pipeline sections in one file.
@@ -156,6 +159,8 @@ pub struct ConfigSet {
     pub roles: RolesFile,
     pub pipeline: PipelineFile,
     pub sandboxes: SandboxesFile,
+    /// flows.toml (D-86). Empty when the file is absent.
+    pub flows: crate::prove::FlowsFile,
     /// True when neither roles.toml nor pipeline.toml exists: `roles` and `pipeline` are then the
     /// embedded classic set (D-26).
     pub classic_default: bool,
@@ -568,6 +573,7 @@ pub fn from_sources(dir: &Path, sources: &BTreeMap<String, String>) -> Result<Co
     let schedule = take(&sources, "schedule.toml", &mut errs);
     let agents = take(&sources, "agents.toml", &mut errs);
     let sandboxes = take(&sources, "sandboxes.toml", &mut errs);
+    let flows = take(&sources, FLOW_FILE, &mut errs);
 
     // roles.toml and pipeline.toml are a pair. Neither present means the classic pipeline.
     let has_roles = sources.contains_key("roles.toml");
@@ -607,6 +613,7 @@ pub fn from_sources(dir: &Path, sources: &BTreeMap<String, String>) -> Result<Co
         roles,
         pipeline,
         sandboxes,
+        flows,
         classic_default,
         sources,
         warnings: Vec::new(),

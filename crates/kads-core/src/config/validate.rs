@@ -221,6 +221,7 @@ pub fn validate(set: &ConfigSet) -> Result<Vec<String>, Vec<ConfigError>> {
     c.sandboxes();
     c.cross_warnings();
     c.sandbox_warnings();
+    c.flows();
     // The embedded classic (DESIGN-ROLES D-26) is not checked here: a unit test runs the same
     // checks on it, so a load of the default set does not repeat them.
     if !set.classic_default {
@@ -1845,6 +1846,37 @@ impl Checker<'_> {
 
     /// Warnings about isolation: an agent with no sandbox and not `unsandboxed`, and a sandbox
     /// whose backend is `none`.
+    /// flows.toml (D-86): the flow must compile and every law must hold. A broken law is an error
+    /// and carries the shortest run that breaks it, so a config with contradictory rules does not load.
+    fn flows(&mut self) {
+        const FLOWS: &str = crate::config::FLOW_FILE;
+        let file = &self.set.flows;
+        if file.is_empty() {
+            return;
+        }
+        let model = match crate::prove::Model::compile(file) {
+            Ok(m) => m,
+            Err(errs) => {
+                for e in errs {
+                    self.err(FLOWS, &[], e);
+                }
+                return;
+            }
+        };
+        let report = crate::prove::check(&model);
+        for f in &report.findings {
+            let mut msg = format!("{} [{}]: {}", f.law, f.check, f.message);
+            for (i, s) in f.trace.iter().enumerate() {
+                let who = if s.who.is_empty() { String::new() } else { format!(" ({})", s.who) };
+                msg.push_str(&format!("\n    {}. {}{who}: {}", i + 1, s.rule, s.changes.join("; ")));
+            }
+            if !f.then.is_empty() {
+                msg.push_str(&format!("\n    then: {}", f.then));
+            }
+            self.err(FLOWS, &kv("name", &f.law), msg);
+        }
+    }
+
     fn sandbox_warnings(&mut self) {
         let set = self.set;
         for a in set.agents.agent.iter().filter(|a| a.sandbox.is_none() && !a.unsandboxed) {

@@ -1,0 +1,189 @@
+//! The live configuration written out as a flow (D-86), so the checker proves the instance that is
+//! actually running and not only a hand-written flow file.
+//!
+//! What is translated: the pipeline steps and their outcomes, each step's round limit, whether
+//! anything is switched on to run each step (an enabled lane, an enabled job), and the Terra sweep
+//! gate in enforce mode. What is not: prices, quotas, schedules and tiers, which delay work but do
+//! not change where a unit can go.
+
+use super::{FlowHead, FlowsFile, LawCfg, OneOrMany, ProcessCfg, RuleCfg};
+use crate::config::ConfigSet;
+use crate::model::LaneRole;
+use std::collections::BTreeMap;
+
+fn running(step: &str) -> String {
+    format!("{step} (running)")
+}
+
+fn counter(step: &str) -> String {
+    let safe: String = step.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect();
+    format!("rounds_{safe}")
+}
+
+/// The live configuration as a flow, and one line for each thing the translation wants said in
+/// words (a step nothing runs, a gate nothing satisfies).
+pub fn derive(set: &ConfigSet) -> (FlowsFile, Vec<String>) {
+    let mut notes = Vec::new();
+    let job_on = |task: &str| set.schedule.job.iter().any(|j| j.enabled && j.task == task);
+    let lane_on = |role: LaneRole| set.lanes.lane.iter().any(|l| l.enabled && l.role == role);
+
+    // Why a step cannot start, or None when something is switched on to run it.
+    let unstaffed = |role: &str| -> Option<String> {
+        let engine = set.roles.role.iter().find(|r| r.name == role).map_or("", |r| r.engine.as_str());
+        match engine {
+            "builtin:fix" if !job_on("dispatch") => Some("no enabled job runs the `dispatch` task".into()),
+            "builtin:fix" if !lane_on(LaneRole::Fix) => Some("no fix lane is enabled".into()),
+            "builtin:review" if !job_on("review") => Some("no enabled job runs the `review` task".into()),
+            "builtin:review" if !lane_on(LaneRole::Review) => Some("no review lane is enabled".into()),
+            "internal:train" if !job_on("train") => Some("no enabled job runs the `train` task (the merge train is off)".into()),
+            _ => None,
+        }
+    };
+
+    let gate = &set.policy.sweep_gate;
+    let enforced = gate.enabled && !gate.advisory() && !gate.kinds.is_empty();
+
+    let mut states = vec!["new".to_string()];
+    let mut rest = vec!["new".to_string()];
+    let mut vars: BTreeMap<String, [i64; 2]> = BTreeMap::new();
+    let mut rules = Vec::new();
+    for s in &set.pipeline.step {
+        states.push(s.name.clone());
+        states.push(running(&s.name));
+    }
+    let target = |t: &str, states: &mut Vec<String>, rest: &mut Vec<String>| -> String {
+        let name = match t {
+            "complete" => "complete".to_string(),
+            "drop" => "dropped".to_string(),
+            "fail" => "failed".to_string(),
+            other => other.to_string(),
+        };
+        if !states.contains(&name) {
+            states.push(name.clone());
+            rest.push(name.clone());
+        }
+        name
+    };
+
+    let head = set.pipeline.pipeline.as_ref();
+    let mut entries: Vec<String> = head.map(|h| h.entry.clone()).unwrap_or_default();
+    if entries.is_empty() {
+        entries.extend(set.pipeline.step.first().map(|s| s.name.clone()));
+    }
+    for entry in &entries {
+        rules.push(RuleCfg {
+            name: format!("submit at {entry}"),
+            process: Some("unit".into()),
+            from: Some(OneOrMany::One("new".into())),
+            to: Some(entry.clone()),
+            fair: Some(false),
+            ..RuleCfg::default()
+        });
+    }
+    for s in &set.pipeline.step {
+        let limit = s.max_rounds.filter(|n| *n > 0);
+        let train_step = set.roles.role.iter().any(|r| r.name == s.role && r.engine == "internal:train");
+        match unstaffed(&s.role) {
+            Some(why) => notes.push(format!("step `{}` can never start: {why}", s.name)),
+            None => {
+                let mut when = Vec::new();
+                let mut set_ = BTreeMap::new();
+                if let Some(n) = limit {
+                    vars.insert(counter(&s.name), [0, i64::from(n)]);
+                    when.push(format!("self.{} < {n}", counter(&s.name)));
+                    set_.insert(format!("self.{}", counter(&s.name)), toml::Value::String("+1".into()));
+                }
+                if train_step && enforced {
+                    when.push("sweep.state == \"complete\"".to_string());
+                }
+                rules.push(RuleCfg {
+                    name: format!("start {}", s.name),
+                    process: Some("unit".into()),
+                    from: Some(OneOrMany::One(s.name.clone())),
+                    to: Some(running(&s.name)),
+                    when: when.join(" and "),
+                    set: set_,
+                    ..RuleCfg::default()
+                });
+            }
+        }
+        if let Some(n) = limit {
+            let held = target("hold:rounds-spent", &mut states, &mut rest);
+            rules.push(RuleCfg {
+                name: format!("{}: round limit reached", s.name),
+                process: Some("unit".into()),
+                from: Some(OneOrMany::One(s.name.clone())),
+                to: Some(held),
+                when: format!("self.{} == {n}", counter(&s.name)),
+                ..RuleCfg::default()
+            });
+        }
+        if !s.when.is_empty() && !s.r#else.is_empty() {
+            let to = target(&s.r#else, &mut states, &mut rest);
+            rules.push(RuleCfg {
+                name: format!("{}: condition false", s.name),
+                process: Some("unit".into()),
+                from: Some(OneOrMany::One(s.name.clone())),
+                to: Some(to),
+                fair: Some(false),
+                ..RuleCfg::default()
+            });
+        }
+        for (outcome, t) in &s.next {
+            let to = target(t, &mut states, &mut rest);
+            rules.push(RuleCfg {
+                name: format!("{}: {outcome}", s.name),
+                process: Some("unit".into()),
+                from: Some(OneOrMany::One(running(&s.name))),
+                to: Some(to),
+                ..RuleCfg::default()
+            });
+        }
+    }
+
+    let mut process = vec![ProcessCfg {
+        name: "unit".into(),
+        count: Some(2),
+        states,
+        init: Some("new".into()),
+        rest,
+        vars,
+        note: "Two units, so every order in which two pieces of work can interleave is covered.".into(),
+    }];
+    let mut law = Vec::new();
+    if enforced {
+        // KADS records a finished sweep but starts none itself: `kads terra sweep` is run from outside.
+        notes.push(format!(
+            "the sweep gate is in enforce mode: a train waits for the {} sweep(s) of the current base, and no KADS job runs a sweep, so something outside KADS must",
+            gate.kinds.join(", ")
+        ));
+        process.push(ProcessCfg {
+            name: "sweep".into(),
+            states: vec!["pending".into(), "complete".into()],
+            rest: vec!["pending".into(), "complete".into()],
+            ..ProcessCfg::default()
+        });
+        rules.push(RuleCfg {
+            name: "sweep recorded complete (from outside KADS)".into(),
+            process: Some("sweep".into()),
+            from: Some(OneOrMany::One("pending".into())),
+            to: Some("complete".into()),
+            fair: Some(false),
+            ..RuleCfg::default()
+        });
+        law.push(LawCfg {
+            name: "a train never depends on a person".into(),
+            leads_to: Some(super::LeadsTo { when: "sweep.state == \"pending\"".into(), then: "sweep.state == \"complete\"".into() }),
+            ..LawCfg::default()
+        });
+    }
+
+    let file = FlowsFile {
+        flow: FlowHead { name: format!("live configuration ({})", head.map_or("classic", |h| h.name.as_str())), ..FlowHead::default() },
+        var: Vec::new(),
+        process,
+        rule: rules,
+        law,
+    };
+    (file, notes)
+}

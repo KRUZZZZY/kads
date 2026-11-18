@@ -317,6 +317,19 @@ pub enum Cmd {
         /// Directory that receives the snapshot.
         out_dir: PathBuf,
     },
+    /// Prove the automation's rules by visiting every state they can reach (D-86): nothing gets
+    /// stuck, no two rules contradict, and every written law holds. With no FILE it proves the live
+    /// configuration and the instance's flows.toml. A broken law prints the shortest run that
+    /// breaks it. Exit 1 when anything is broken.
+    Prove {
+        /// A flow file to prove instead of the instance.
+        file: Option<PathBuf>,
+        /// Print the flow being proved (the live configuration written as a flow) and stop.
+        #[arg(long)]
+        show: bool,
+        #[arg(long)]
+        json: bool,
+    },
     /// Health rules over the config and the store. Exit 1 when any finding is bad.
     Doctor {
         #[arg(long)]

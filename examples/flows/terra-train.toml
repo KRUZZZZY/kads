@@ -1,0 +1,205 @@
+# The owner's example (2026-11-18), written as a flow and proved by `kads prove examples/flows/terra-train.toml`.
+#
+# - After each train, Terra sweeps the new build and files what it finds.
+# - Every sweep finding must be fixed and accepted before the next train.
+# - Ordinary bugs go round the usual loop: fix, review, rework, give up after two failed reviews.
+# - A sweep finding that fails review twice is held, and a held finding blocks the train until the
+#   owner releases it.
+# - Two lanes fix in parallel; one reviewer.
+
+[flow]
+name = "terra-train"
+
+[[var]]
+name = "fixing"          # lanes busy fixing
+range = [0, 2]
+
+[[var]]
+name = "reviewing"       # reviewer busy
+range = [0, 1]
+
+[[process]]
+name = "train"
+states = ["idle", "sweeping"]
+rest = ["idle"]
+
+[[process]]
+name = "finding"         # something the Terra sweep found
+count = 2
+states = ["none", "open", "fixing", "in-review", "reviewing", "accepted", "held"]
+rest = ["none", "accepted", "held"]
+vars = { fails = [0, 2] }
+
+[[process]]
+name = "bug"             # ordinary queue work
+count = 2
+states = ["queued", "fixing", "in-review", "reviewing", "accepted", "merged", "held"]
+rest = ["accepted", "merged", "held"]
+vars = { fails = [0, 2] }
+
+# ---- the train ----------------------------------------------------------------
+
+[[rule]]
+name = "promote"
+process = "train"
+from = "idle"
+to = "sweeping"
+# Nothing from the last sweep may still be open, in work or held, and there must be something to merge.
+when = """count.finding.open == 0 and count.finding.fixing == 0 and count.finding.in-review == 0
+          and count.finding.reviewing == 0 and count.finding.held == 0
+          and (count.bug.accepted > 0 or count.finding.accepted > 0)"""
+move = [
+  { process = "bug", from = "accepted", to = "merged" },
+  { process = "finding", from = "accepted", to = "none" },
+]
+
+[[rule]]
+name = "sweep finds a problem"
+process = "finding"
+from = "none"
+to = "open"
+when = 'train.state == "sweeping"'
+set = { "self.fails" = 0 }
+fair = false             # a sweep may find nothing
+
+[[rule]]
+name = "sweep ends"
+process = "train"
+from = "sweeping"
+to = "idle"
+
+# ---- sweep findings: first call on the lanes ------------------------------------
+
+[[rule]]
+name = "finding: start fix"
+process = "finding"
+from = "open"
+to = "fixing"
+when = "fixing < 2"
+set = { fixing = "+1" }
+
+[[rule]]
+name = "finding: fix done"
+process = "finding"
+from = "fixing"
+to = "in-review"
+set = { fixing = "-1" }
+
+[[rule]]
+name = "finding: start review"
+process = "finding"
+from = "in-review"
+to = "reviewing"
+when = "reviewing < 1"
+set = { reviewing = "+1" }
+
+[[rule]]
+name = "finding: accepted"
+process = "finding"
+from = "reviewing"
+to = "accepted"
+set = { reviewing = "-1" }
+
+[[rule]]
+name = "finding: sent back"
+process = "finding"
+from = "reviewing"
+to = "open"
+on = "review fails"
+when = "self.fails < 1"
+set = { reviewing = "-1", "self.fails" = "+1" }
+
+[[rule]]
+name = "finding: failed too often"
+process = "finding"
+from = "reviewing"
+to = "held"
+on = "review fails"
+when = "self.fails >= 1"
+set = { reviewing = "-1", "self.fails" = 2 }
+
+[[rule]]
+name = "owner releases a held finding"
+process = "finding"
+from = "held"
+to = "open"
+set = { "self.fails" = 0 }
+fair = false             # a person, so not certain
+
+# ---- ordinary bugs: the usual loop, behind the findings ---------------------------
+
+[[rule]]
+name = "bug: start fix"
+process = "bug"
+from = "queued"
+to = "fixing"
+# Findings go first: a bug starts only when no finding is waiting for a lane.
+when = "fixing < 2 and count.finding.open == 0"
+set = { fixing = "+1" }
+
+[[rule]]
+name = "bug: fix done"
+process = "bug"
+from = "fixing"
+to = "in-review"
+set = { fixing = "-1" }
+
+[[rule]]
+name = "bug: start review"
+process = "bug"
+from = "in-review"
+to = "reviewing"
+when = "reviewing < 1 and count.finding.in-review == 0"
+set = { reviewing = "+1" }
+
+[[rule]]
+name = "bug: accepted"
+process = "bug"
+from = "reviewing"
+to = "accepted"
+set = { reviewing = "-1" }
+
+[[rule]]
+name = "bug: sent back"
+process = "bug"
+from = "reviewing"
+to = "queued"
+on = "review fails"
+when = "self.fails < 1"
+set = { reviewing = "-1", "self.fails" = "+1" }
+
+[[rule]]
+name = "bug: given up"
+process = "bug"
+from = "reviewing"
+to = "held"
+on = "review fails"
+when = "self.fails >= 1"
+set = { reviewing = "-1", "self.fails" = 2 }
+
+[[rule]]
+name = "new bug arrives"
+process = "bug"
+from = ["merged", "held"]
+to = "queued"
+set = { "self.fails" = 0 }
+fair = false             # the queue may stay empty
+
+# ---- laws --------------------------------------------------------------------
+
+[[law]]
+name = "one review at a time"
+never = "count.finding.reviewing > 0 and count.bug.reviewing > 0"
+
+[[law]]
+name = "the train can always run again"
+always_possible = 'train.state == "sweeping"'
+
+[[law]]
+name = "an open finding is always picked up"
+# Written for finding 1; the two findings follow the same rules, so it holds for either.
+leads_to = { when = 'finding.1.state == "open"', then = 'finding.1.state != "open"' }
+
+[[law]]
+name = "a sweep always ends"
+leads_to = { when = 'train.state == "sweeping"', then = 'train.state == "idle"' }

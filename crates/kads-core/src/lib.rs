@@ -7,5 +7,6 @@ pub mod expr;
 pub mod jsonschema;
 pub mod model;
 pub mod prompt;
+pub mod prove;
 pub mod records;
 pub mod timeutil;
