@@ -16,6 +16,9 @@ pub const SUPERSEDED: &str = "superseded";
 pub const REVIEW: &str = "review";
 /// Verified and then rejected by its review: never applied.
 pub const REJECTED: &str = "rejected";
+/// Pending, then found not to apply to a train (it conflicts with the merges or the base moved under
+/// it): taken out of the way so it cannot stop every later train. Never applied.
+pub const SET_ASIDE: &str = "set-aside";
 
 const REPAIR_COLS: &str = "id, base, base_name, train, source_head, commit_sha, branch, worktree, \
      summary, paths, checks, status, supersedes, superseded_by, promoted_train, created, updated";

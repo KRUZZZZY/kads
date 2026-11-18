@@ -356,6 +356,10 @@ pub struct TrainCfg {
     /// train never promotes without a full bar on its final tree, so a bar still failing after this many
     /// runs fails the train.
     pub max_bar_runs: u32,
+    /// Files the train merges with git's `union` driver (gitattributes patterns): append-only lists
+    /// (registries) where both sides' added lines are kept. Given to git as `core.attributesFile`
+    /// for the train's merges only; the repository's own attributes are not changed (stream/train).
+    pub union_files: Vec<String>,
 }
 
 /// `[train.freshness]`: thresholds of the conflict forecast (kads-train `forecast`).
@@ -502,6 +506,7 @@ impl Default for TrainCfg {
             max_port_attempts: 3,
             scan_factor: 3,
             max_bar_runs: 3,
+            union_files: Vec::new(),
         }
     }
 }

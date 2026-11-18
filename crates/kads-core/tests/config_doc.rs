@@ -71,6 +71,7 @@ const CONFIG_FIELDS: &[&str] = &[
     "max_bar_runs",
     "max_port_attempts",
     "scan_factor",
+    "union_files",
     "review_step",
     "max_review_rounds",
     "triage_step",

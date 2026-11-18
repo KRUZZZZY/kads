@@ -521,6 +521,46 @@ pub fn apply(wt: &Path, train: &str, pending: &[RepairRecord]) -> Result<Vec<Str
     Ok(pending.iter().map(|r| r.id.clone()).collect())
 }
 
+/// [`apply`] that never stops the train (stream/train): a pending repair that does not apply (it
+/// conflicts with the merges, or another repair took its place) is aborted, set aside (status
+/// `set-aside`, once) and reported with a notice, and the next one is tried. Returns the repairs
+/// applied, in order. Imported repairs that overlap each other would otherwise abort every train.
+pub fn apply_or_set_aside(
+    store: &mut Store,
+    wt: &Path,
+    train: &str,
+    pending: &[RepairRecord],
+    now: DateTime<Utc>,
+    notes: &mut Vec<String>,
+) -> Result<Vec<RepairRecord>> {
+    use kads_core::model::EventKind;
+    use kads_core::records::EventRecord;
+    let mut applied = Vec::new();
+    for row in pending {
+        let r = git_rc(wt, &["cherry-pick", "--keep-redundant-commits", "-x", row.commit.as_str()])?;
+        if r.rc == 0 {
+            applied.push(row.clone());
+            continue;
+        }
+        let files = git(wt, &["diff", "--name-only", "--diff-filter=U"]).unwrap_or_default();
+        let _ = git_rc(wt, &["cherry-pick", "--abort"]);
+        ensure_clean(wt)?;
+        let files: Vec<String> = lines(&files);
+        let why = if files.is_empty() { tail(r.stderr.trim(), 300) } else { files.join(", ") };
+        if store.set_repair_status(&row.id, REPAIR_PENDING, kads_store::REPAIR_SET_ASIDE, now)? {
+            let text = format!("Train repair {} ({}) does not apply to {train} and was set aside: {why}", row.id, row.summary);
+            store.append_event(&EventRecord::new(EventKind::Train, "train", text.clone()).at(now).data(json!({ "repair": row.id })))?;
+            store.append_event(
+                &EventRecord::new(EventKind::Notify, "train", text)
+                    .at(now)
+                    .data(json!({ "severity": "pipeline", "category": "train" })),
+            )?;
+        }
+        notes.push(format!("repair {} set aside: does not apply ({why})", row.id));
+    }
+    Ok(applied)
+}
+
 /// Marks the applied repairs promoted by `train`. Only pending rows on `base_commit` change.
 pub fn mark_promoted(store: &mut Store, base_commit: &str, train: &str, applied: &[String], now: DateTime<Utc>) -> Result<usize> {
     if applied.is_empty() {

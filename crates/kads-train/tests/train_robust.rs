@@ -333,3 +333,56 @@ fn a_dead_lock_is_taken_over_at_once() {
     assert_eq!(kads_train::train::lock_owner(&format!("999999999 {} 1", now.to_rfc3339())), kads_train::train::LockOwner::Gone);
     assert_eq!(kads_train::train::lock_owner(&format!("999 {}", now.to_rfc3339())), kads_train::train::LockOwner::Unknown);
 }
+
+/// A pending repair that no longer applies is set aside (with a notice) instead of aborting this and
+/// every later train; the repairs that apply are applied and promoted.
+#[test]
+fn a_pending_repair_that_does_not_apply_is_set_aside() {
+    use kads_store::{RepairRecord, REPAIR_PENDING};
+    let f = fixture();
+    let repo = cfg(&f);
+    let base = git(&f.repo, &["rev-parse", "fix"]);
+    // Two repairs on top of the base that both rewrite shared.txt: the second cannot apply after the first.
+    let mut commits = Vec::new();
+    for (i, text) in ["one\n", "two\n"].iter().enumerate() {
+        git(&f.repo, &["checkout", "-q", "--detach", "fix"]);
+        write(&f.repo, "shared.txt", text);
+        commits.push(commit(&f.repo, &format!("repair {i}")));
+    }
+    git(&f.repo, &["checkout", "-q", "fix"]);
+    let mut store = Store::open_in_memory().unwrap();
+    for (i, c) in commits.iter().enumerate() {
+        store
+            .insert_repair(&RepairRecord {
+                id: format!("r{i}"),
+                base: base.clone(),
+                base_name: "fix".into(),
+                train: "t".into(),
+                source_head: base.clone(),
+                commit: c.clone(),
+                branch: format!("fix/r{i}"),
+                worktree: String::new(),
+                summary: format!("repair {i}"),
+                paths: vec!["shared.txt".into()],
+                checks: serde_json::json!([]),
+                status: REPAIR_PENDING.into(),
+                supersedes: vec![],
+                superseded_by: None,
+                promoted_train: None,
+                created: Utc::now() + Duration::seconds(i as i64),
+                updated: Utc::now(),
+            })
+            .unwrap();
+    }
+    let v = run(&repo, &mut store);
+    assert!(matches!(v, TrainVerdict::Promoted { .. }), "{v:?}");
+    assert_eq!(store.repair("r0").unwrap().unwrap().status, "promoted");
+    assert_eq!(store.repair("r1").unwrap().unwrap().status, "set-aside");
+    let notices: Vec<String> = store
+        .events(&kads_store::EventFilter { kind: Some(kads_core::model::EventKind::Notify), ..Default::default() })
+        .unwrap()
+        .into_iter()
+        .map(|e| e.summary)
+        .collect();
+    assert!(notices.iter().any(|n| n.contains("r1") && n.contains("set aside")), "{notices:?}");
+}

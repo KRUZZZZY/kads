@@ -637,6 +637,11 @@ fn train_run(ctx: &Ctx, now_arg: Option<&str>, dry_run: bool, force: bool) -> Re
         sweep: Some(&set.policy.sweep_gate),
     })?;
     println!("{}", serde_json::to_string_pretty(&verdict)?);
+    if dry_run {
+        for line in kads_train::train::take_dry_run_report() {
+            println!("{line}");
+        }
+    }
     if !dry_run {
         let flags = if force { " (forced)" } else { "" };
         store.append_event(&operator(now, format!("train run by operator{flags}: {}", verdict.label())))?;

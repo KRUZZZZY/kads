@@ -139,6 +139,12 @@ worktree = "/home/kruzzzzy/Documents/AI_KOS_PROJECT/projects/zene-studio-program
 # Per-process memory budget of a train command, in MiB (PY merge_train default 6144). A process over
 # it is killed and the train fails as a RESOURCE FAILURE. ZENE_TRAIN_PROCESS_RSS_MB overrides it.
 process_rss_mb = 6144
+# ---- stream/train (keys added to [train]) ----
+# The registries every change appends to (AGENTS.md: register new files in the same commit) are merged
+# with git's union driver, so two branches that each add lines no longer conflict there. 64 of the 118
+# conflicts of the 2026-11-18 dry run on the real state named tests/upstream-modifications.txt. The
+# registry gates in the bar and the gates still check the merged lists.
+union_files = ["tests/upstream-modifications.txt", "tests/fork-sources.txt", "tests/all-sources.txt"]
 
 # Failure hand-off (D-63; PY owner 2026-11-03 SOL-QUEUE): a failed or aborted train goes once to the
 # train-supervise role (Sol) as a train-watch unit, and the doctor ladder does not run while it is on.

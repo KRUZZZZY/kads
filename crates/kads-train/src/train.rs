@@ -300,6 +300,7 @@ fn run_locked(repo: &RepoFile, store: &mut Store, o: Opts<'_>, w: &mut Work) -> 
     } else {
         cands
     };
+    let union = union_args(repo)?;
     let mut plan: Vec<Planned> = Vec::new();
     let mut conflicts: Vec<(AcceptedRow, Vec<String>)> = Vec::new();
     let mut unscanned = 0usize;
@@ -308,7 +309,7 @@ fn run_locked(repo: &RepoFile, store: &mut Store, o: Opts<'_>, w: &mut Work) -> 
             unscanned += 1;
             continue;
         }
-        match merge_tree(&wt, &base, &row.head)? {
+        match merge_tree(&wt, &base, &row.head, &union)? {
             Tree::Clean => plan.push(Planned { row, generated: false }),
             Tree::Conflict(files) => {
                 let generated_only = !files.is_empty()
@@ -339,8 +340,23 @@ fn run_locked(repo: &RepoFile, store: &mut Store, o: Opts<'_>, w: &mut Work) -> 
         }
     }
 
-    // 6. Dry run stops here.
+    // 6. Dry run stops here. What it would do, branch by branch, is kept for `kads train run --dry-run`
+    // to print ([`take_dry_run_report`]); the verdict keeps its one line.
     if o.dry_run {
+        let mut lines: Vec<String> = plan
+            .iter()
+            .map(|p| format!("merge     {} ({}){}", p.row.branch, p.row.unit, if p.generated { " [generated files: -X ours]" } else { "" }))
+            .collect();
+        for (row, files) in &conflicts {
+            let n = conflict_count(store, &row.unit).unwrap_or(0);
+            let next = if n >= repo.train.max_port_attempts { "held (port attempts spent)" } else { "sent back for a rebase" };
+            lines.push(format!("conflict  {} ({}): {} -> {next}", row.branch, row.unit, summarize(files)));
+        }
+        lines.extend(pending.iter().map(|r| format!("repair    {} ({}) would be applied after the merges, or set aside if it does not apply", r.id, r.summary.chars().take(80).collect::<String>())));
+        lines.extend(w.notes.iter().map(|n| format!("note      {n}")));
+        if let Ok(mut slot) = DRY_RUN_REPORT.lock() {
+            *slot = lines;
+        }
         let held: Vec<String> = conflicts
             .iter()
             .filter(|(row, _)| conflict_count(store, &row.unit).unwrap_or(0) >= repo.train.max_port_attempts)
@@ -393,11 +409,19 @@ fn run_locked(repo: &RepoFile, store: &mut Store, o: Opts<'_>, w: &mut Work) -> 
     }
 
     // 8a. Verified repairs (D-58), applied after the candidate merges as the Python train did. A
-    // conflicting repair errors here: the attempt aborts, the tree goes back to the base, and the
-    // repair stays pending.
-    let applied_repairs = repair::apply(&wt, &name, &pending)?;
+    // repair that does not apply is set aside with a notice (stream/train): a stale pending repair
+    // used to abort every later train.
+    let applied = repair::apply_or_set_aside(store, &wt, &name, &pending, o.now, &mut w.notes)?;
+    let applied_repairs: Vec<String> = applied.iter().map(|r| r.id.clone()).collect();
     if !applied_repairs.is_empty() {
         w.notes.push(format!("applied verified repairs: {}", applied_repairs.join(", ")));
+    }
+    if w.merged.is_empty() && applied.is_empty() {
+        git(&wt, &["checkout", "-q", base.as_str()])?;
+        return Ok(TrainVerdict::Postponed {
+            reason: "nothing left to merge: every candidate conflicted and every pending repair was set aside".into(),
+            clears: "a candidate that applies lands, or the fix base moves".into(),
+        });
     }
 
     // 8b. Terra merged gate (D-57): the merged set must hold every required fix, and the gate must
@@ -413,7 +437,7 @@ fn run_locked(repo: &RepoFile, store: &mut Store, o: Opts<'_>, w: &mut Work) -> 
     let mut bar_runs: u32 = 0;
     let mut pushed = String::new();
     loop {
-        if let Some(v) = build_phase(store, repo, o, w, &mut budget, &pending)? {
+        if let Some(v) = build_phase(store, repo, o, w, &mut budget, &applied)? {
             return Ok(v);
         }
         // 9b. Hosted CI candidate push (D-82): the candidate as built, before the bar, whatever the bar
@@ -436,7 +460,7 @@ fn run_locked(repo: &RepoFile, store: &mut Store, o: Opts<'_>, w: &mut Work) -> 
             break;
         }
         bar_runs += 1;
-        match bar_phase(store, repo, o, w, &mut budget, &pending, bar_runs)? {
+        match bar_phase(store, repo, o, w, &mut budget, &applied, bar_runs)? {
             Bar::Passed => break,
             Bar::Verdict(v) => return Ok(v),
             Bar::Dropped => {
@@ -900,7 +924,9 @@ fn merge_one(
 ) -> Result<()> {
     let wt = w.wt.clone();
     let before = rev_parse(&wt, "HEAD")?;
-    let mut args = vec!["merge", "--no-ff", "--no-edit"];
+    let union = union_args(repo)?;
+    let mut args: Vec<&str> = union.iter().map(String::as_str).collect();
+    args.extend(["merge", "--no-ff", "--no-edit"]);
     if generated {
         args.extend(["-X", "ours"]);
     }
@@ -975,6 +1001,14 @@ fn route_conflict(
     }
     port_pending(store, map, unit, reason, base, now, notes)?;
     Ok("excluded")
+}
+
+/// The last dry run's plan in this process, one line per branch and note.
+static DRY_RUN_REPORT: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// Takes the plan of the last dry run in this process (empty when none ran or it stopped early).
+pub fn take_dry_run_report() -> Vec<String> {
+    DRY_RUN_REPORT.lock().map(|mut v| std::mem::take(&mut *v)).unwrap_or_default()
 }
 
 // ----- crash recovery and locks (stream/train) --------------------------------------------
@@ -1229,8 +1263,28 @@ fn select(store: &Store, repo: &RepoFile, wt: &Path, base: &str) -> Result<Selec
     })
 }
 
-fn merge_tree(wt: &Path, base: &str, head: &str) -> Result<Tree> {
-    let o = git_rc(wt, &["merge-tree", "--write-tree", base, head])?;
+/// The `-c core.attributesFile=...` pair that gives the train's merges the `union` driver for
+/// `[train] union_files`, or nothing when the list is empty. The file is written once per list, under
+/// the temp directory, named by the list's hash.
+fn union_args(repo: &RepoFile) -> Result<Vec<String>> {
+    let files = &repo.train.union_files;
+    if files.is_empty() {
+        return Ok(Vec::new());
+    }
+    use sha2::{Digest, Sha256};
+    let text: String = files.iter().map(|f| format!("{} merge=union\n", f.trim())).collect();
+    let hash: String = Sha256::digest(text.as_bytes()).iter().take(8).map(|b| format!("{b:02x}")).collect();
+    let path = std::env::temp_dir().join(format!("kads-train-union-{hash}.attributes"));
+    if fs::read_to_string(&path).ok().as_deref() != Some(text.as_str()) {
+        fs::write(&path, &text).with_context(|| format!("writing {}", path.display()))?;
+    }
+    Ok(vec!["-c".into(), format!("core.attributesFile={}", path.display())])
+}
+
+fn merge_tree(wt: &Path, base: &str, head: &str, union: &[String]) -> Result<Tree> {
+    let mut args: Vec<&str> = union.iter().map(String::as_str).collect();
+    args.extend(["merge-tree", "--write-tree", base, head]);
+    let o = git_rc(wt, &args)?;
     match o.rc {
         0 => Ok(Tree::Clean),
         1 => {
