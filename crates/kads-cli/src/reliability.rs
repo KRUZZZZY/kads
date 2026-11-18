@@ -66,7 +66,16 @@ pub fn check_stalls(store: &Store, set: &ConfigSet, now: DateTime<Utc>) -> anyho
     let (world, plan) = tick(set, store, now)?;
     let ready = ready_count(set, &world);
     let free = free_lanes(set, &world, &plan);
-    let watching = ready > 0 && !free.is_empty();
+    // Work that waits because the owner paused dispatch, or because every slot is in use, is not a
+    // stall: nothing is wrong and nobody needs to act. Only a wait with some other cause is watched.
+    let by_design = !free.is_empty()
+        && free.iter().all(|name| {
+            plan.results
+                .iter()
+                .find(|r| &r.lane == name)
+                .is_some_and(|r| !r.passed && matches!(r.gate.as_str(), "pause_window" | "global_cap" | "band_capacity"))
+        });
+    let watching = ready > 0 && !free.is_empty() && !by_design;
 
     if !watching {
         store.kv_delete(WATCH_KEY)?;

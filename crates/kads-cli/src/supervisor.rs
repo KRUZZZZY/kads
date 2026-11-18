@@ -253,6 +253,11 @@ pub fn run(ctx: &Ctx, once: bool, now_override: Option<DateTime<Utc>>) -> Result
         history_until: store.conn().query_row("SELECT COALESCE(MAX(id), 0) FROM events", [], |r| r.get(0)).unwrap_or(0),
     };
     let started = clock(now_override);
+    // The config on disk loaded: a rejection recorded by an earlier supervisor (for instance one
+    // running an older binary that did not know a new key) no longer holds.
+    if rejected.is_none() {
+        let _ = store.kv_delete(kads_ui::health::CONFIG_REJECTED_KEY);
+    }
     // A supervisor that died mid-work left claims behind; this one owns nothing yet, so its
     // predecessor's in-flight sessions, train lock and running sweeps are released now, each with
     // an event (stream/observe).
