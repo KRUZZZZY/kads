@@ -65,3 +65,84 @@ backend = "none"
 worktree = { mode = "none" }
 fs.write = ["{run_dir}"]
 net = "loopback"
+
+# ---- stream/harness ----
+# Least-privilege jails for the real harnesses (Claude Code, Codex, OpenCode). Unlike the profiles above,
+# each names `fs.read`: the root is empty and only the system directories (/usr /bin /lib /lib64 /etc
+# /opt), the harness's own install, the repository and the paths below are visible, so a session cannot
+# read ~/.ssh, ~/.config/kads, another harness's login or another account's directory. `{account}` in
+# fs.write mounts the session's own account directory read-write (its login, session store and token
+# refresh); an account with no directory mounts nothing. A symlink in fs.read (a launcher in
+# ~/.local/bin) is followed: its target is bound and the link recreated. Paths that do not exist on this
+# machine are skipped (the Zene paths in the trial, for example). Check one with
+# `kads sandbox test <name>` and a lane with `kads lane test <lane>`.
+
+[[sandbox]]
+# Claude Code (`claude -p`, providers.toml anthropic). The login is the account's CLAUDE_CONFIG_DIR.
+name = "claude-session"
+backend = "bwrap"
+fs.read = [
+  "~/.local/bin/claude", "~/.local/share/claude/versions",
+  "~/.gitconfig", "~/.config/git",
+  "{repo.root}",
+  # Zene: the guard shims and tools on the session PATH, and the local dependency prefix.
+  "~/.local/share/zene-bunny-fix", "~/.local/zene-deps",
+]
+fs.write = [
+  "{worktree}", "{run_dir}", "{tmp}", "{account}",
+  "~/.cache/ccache-bunny", "~/.cache/zene-tmp",
+  "~/.local/share/zene-bunny-fix/dsh/home/ccache-tmp-r6",
+  "~/.local/share/zene-bunny-fix/bunny/locks",
+  "~/.local/share/zene-bunny-fix/bunny/build-pool.lock",
+  "~/.local/share/zene-bunny-fix/bunny/make-jobserver.fifo",
+]
+# The model is remote. Pushes are blocked by the session environment (no-push git config).
+net = "allow"
+env = { allow = ["PATH", "HOME", "LANG", "LC_ALL", "TERM", "USER"], from_account = true }
+limits = { wall = "3h" }
+
+[[sandbox]]
+# Codex (`codex exec`, providers.toml openai-codex). The login is the account's CODEX_HOME (~/.codex).
+name = "codex-session"
+backend = "bwrap"
+fs.read = [
+  "~/.local/bin/codex", "~/.local/lib/node_modules/@openai/codex", "~/.local/bin/node",
+  "~/.gitconfig", "~/.config/git",
+  "{repo.root}",
+  "~/.local/share/zene-bunny-fix", "~/.local/zene-deps",
+]
+fs.write = [
+  "{worktree}", "{run_dir}", "{tmp}", "{account}",
+  "~/.cache/ccache-bunny", "~/.cache/zene-tmp",
+  "~/.local/share/zene-bunny-fix/dsh/home/ccache-tmp-r6",
+  "~/.local/share/zene-bunny-fix/bunny/locks",
+  "~/.local/share/zene-bunny-fix/bunny/build-pool.lock",
+  "~/.local/share/zene-bunny-fix/bunny/make-jobserver.fifo",
+]
+net = "allow"
+env = { allow = ["PATH", "HOME", "LANG", "LC_ALL", "TERM", "USER"], from_account = false }
+limits = { wall = "3h" }
+
+[[sandbox]]
+# OpenCode (`opencode run --standalone`, providers.toml opencode-go and opencode-zen): opencode-session
+# with the read side narrowed. OpenCode keeps its login in ~/.local/share/opencode (auth.json).
+name = "opencode-jail"
+backend = "bwrap"
+fs.read = [
+  "~/.local/bin/opencode", "~/.local/lib/opencode-v2",
+  "~/.gitconfig", "~/.config/git",
+  "{repo.root}",
+  "~/.local/share/zene-bunny-fix", "~/.local/zene-deps",
+]
+fs.write = [
+  "{worktree}", "{run_dir}", "{tmp}",
+  "~/.local/share/opencode", "~/.local/state/opencode", "~/.cache/opencode",
+  "~/.cache/ccache-bunny", "~/.cache/zene-tmp",
+  "~/.local/share/zene-bunny-fix/dsh/home/ccache-tmp-r6",
+  "~/.local/share/zene-bunny-fix/bunny/locks",
+  "~/.local/share/zene-bunny-fix/bunny/build-pool.lock",
+  "~/.local/share/zene-bunny-fix/bunny/make-jobserver.fifo",
+]
+net = "allow"
+env = { allow = ["PATH", "HOME", "LANG", "LC_ALL", "TERM", "USER"], from_account = false }
+limits = { wall = "3h" }

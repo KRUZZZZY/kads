@@ -107,6 +107,7 @@ fn vars(write: bool, resume: Option<&str>) -> TemplateVars {
         mode: TemplateVars::mode_for(write).into(),
         resume: resume.map(str::to_string),
         session_out: "/run/s.json".into(),
+        tools: String::new(),
     }
 }
 

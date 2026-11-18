@@ -1,7 +1,8 @@
 //! Command-template expansion for provider commands (`providers.toml` `command = [...]`).
 //!
 //! Placeholders are `{model} {effort} {cwd} {out} {mode} {mode_sandbox} {readonly_flag}
-//! {session_out} {resume}`. Unknown `{...}` text is left as it is.
+//! {session_out} {resume} {tools}`. `{tools}` is the session's tool list joined with commas (a duet lead's
+//! read-only set, for example), and empty when the session names none. Unknown `{...}` text is left as it is.
 //!
 //! Dropping rules, applied after substitution:
 //! - an element containing `{resume}` is dropped when there is no resume id;
@@ -23,6 +24,8 @@ pub struct TemplateVars {
     pub mode: String,
     pub resume: Option<String>,
     pub session_out: String,
+    /// The session's tools joined with commas; empty when the session names none (the CLI's default set).
+    pub tools: String,
 }
 
 impl TemplateVars {
@@ -46,6 +49,7 @@ impl TemplateVars {
             "mode_sandbox" => if write { "danger-full-access" } else { "read-only" }.to_string(),
             "readonly_flag" => if write { "" } else { "--read-only" }.to_string(),
             "session_out" => self.session_out.clone(),
+            "tools" => self.tools.clone(),
             "resume" => self.resume.clone().unwrap_or_default(),
             _ => return None,
         })
@@ -122,6 +126,7 @@ mod tests {
             mode: TemplateVars::mode_for(write).into(),
             resume: resume.map(str::to_string),
             session_out: "/run/s.json".into(),
+            tools: String::new(),
         }
     }
 
@@ -191,6 +196,15 @@ mod tests {
         v.cwd = "{resume}".into();
         let t = s(&["{cwd}"]);
         assert_eq!(expand(&t, &v), s(&["{resume}"]));
+    }
+
+    #[test]
+    fn tools_expand_to_the_list_and_drop_their_flag_when_empty() {
+        let t = s(&["claude", "--tools", "{tools}", "-p"]);
+        let mut v = vars(true, None);
+        assert_eq!(expand(&t, &v), s(&["claude", "-p"]));
+        v.tools = "Read,Grep,Glob".into();
+        assert_eq!(expand(&t, &v), s(&["claude", "--tools", "Read,Grep,Glob", "-p"]));
     }
 
     #[test]

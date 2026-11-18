@@ -73,6 +73,13 @@ pub trait Adapter: Send + Sync {
         elapsed_s: u64,
         caps: &Caps,
     ) -> Option<Outcome>;
+    /// The login the session ran under was refused (an expired or revoked login, a missing key), from
+    /// the finished stream and the log tail. `Some` makes the run an account error
+    /// ([`AdapterError::AccountMismatch`]): nothing was spent, and the caller blocks the account with
+    /// the reason. The default finds nothing.
+    fn auth_failure(&self, _rc: i32, _st: &StreamState, _log_tail: &str) -> Option<String> {
+        None
+    }
     /// A session that needs no child process (adapter `clef`: one HTTP exchange). `proof` is what
     /// `effective_account` returned. `None`, the default, sends the session through the subprocess
     /// runner (`command`, `on_line`, `detect_limit`).
@@ -245,12 +252,17 @@ pub fn run(
     let Watch { st, stop, .. } = w;
 
     let outcome = match stop {
-        Some(r @ (StopReason::FirstEventTimeout { .. } | StopReason::Quiet { .. })) => {
+        Some(r @ (StopReason::FirstEventTimeout { .. } | StopReason::Quiet { .. } | StopReason::WallTimeout { .. })) => {
             Outcome::Stalled { reason: r }
         }
         Some(r) => Outcome::Killed { reason: r },
         None => {
             let tail_text = tail(&log_path, LOG_TAIL_BYTES);
+            if let Some(why) = adapter.auth_failure(rc, &st, &tail_text) {
+                let account = req.account.as_ref().map_or("(none)", |a| a.name.as_str());
+                append_log(&log, &format!("[kads] login refused: {why}"));
+                return Err(AdapterError::AccountMismatch(format!("account {account}: login refused: {why}")));
+            }
             match adapter.detect_limit(rc, &st, &tail_text, elapsed_s, &req.caps) {
                 Some(o) => o,
                 None => Outcome::Completed { rc },
@@ -263,10 +275,14 @@ pub fn run(
                 && st.usage.total_tokens() == 0
                 && elapsed_s < req.caps.refuse_window_s =>
         {
-            Outcome::Refused {
-                reason: format!("exited rc={rc} with no tokens within {elapsed_s}s"),
-                until: None,
-            }
+            // The CLI's own last words, when it printed any, say why (an unknown model id, a bad flag).
+            let said: String = st.last_text.trim().chars().take(240).collect();
+            let reason = if said.is_empty() {
+                format!("exited rc={rc} with no tokens within {elapsed_s}s")
+            } else {
+                format!("exited rc={rc} with no tokens within {elapsed_s}s: {said}")
+            };
+            Outcome::Refused { reason, until: None }
         }
         other => other,
     };
@@ -427,6 +443,11 @@ impl Watch<'_> {
             return;
         }
         let now = Instant::now();
+        let wall = self.caps.wall_s;
+        if wall > 0 && now.duration_since(start) >= Duration::from_secs(wall) {
+            self.stop = Some(StopReason::WallTimeout { secs: wall });
+            return;
+        }
         let first = self.caps.first_event_s;
         let quiet = self.caps.quiet_s;
         let reason = match self.last_line {

@@ -97,6 +97,7 @@ pub(crate) fn template_vars(req: &SessionRequest, effort: String, session_out: &
         mode: TemplateVars::mode_for(req.write).to_string(),
         resume: req.resume.clone(),
         session_out: session_out.display().to_string(),
+        tools: req.tools.as_ref().map(|t| t.join(",")).unwrap_or_default(),
     }
 }
 

@@ -31,6 +31,34 @@ pub struct ProfileRunner {
     pub env: BTreeMap<String, String>,
     /// The provider's sandbox (D-73). A request that brings its own prefix (an agent's sandbox) keeps it.
     pub sandbox: Option<ProviderSandbox>,
+    /// Which account this model's sessions run under when the request's account is not on its
+    /// provider (one side of a mixed duet, such as a DeepSeek lead with a Haiku worker). `None` keeps
+    /// the request's account as it is.
+    pub side_account: Option<SideAccount>,
+}
+
+/// The account rule of one model in a runner that mixes providers: a session keeps the request's
+/// account when that account is on the model's provider, and otherwise runs under the provider's
+/// `default_account` (none when the provider names none). So each side of a duet logs in with its
+/// own provider's login, and a lane's runner can name any model or pairing whatever its account.
+#[derive(Debug, Clone)]
+pub struct SideAccount {
+    pub provider: String,
+    /// accounts.toml: account name -> provider.
+    pub account_provider: BTreeMap<String, String>,
+    pub default: Option<AccountSpec>,
+}
+
+impl SideAccount {
+    fn apply(&self, req: &mut SessionRequest) {
+        let on_provider = req
+            .account
+            .as_ref()
+            .is_some_and(|a| self.account_provider.get(&a.name) == Some(&self.provider));
+        if !on_provider {
+            req.account = self.default.clone();
+        }
+    }
 }
 
 /// The jail a provider's sessions run in (`[[provider]].sandbox`, D-73), with the paths its
@@ -51,15 +79,29 @@ impl ProviderSandbox {
         let wt = req.cwd.clone();
         let rw = req.write && writes_worktree(&self.profile);
         let git_write = git_write_paths(&wt);
-        let extra_ro: Vec<PathBuf> = git_config_path(&wt).into_iter().collect();
+        let mut extra_ro: Vec<PathBuf> = git_config_path(&wt).into_iter().collect();
+        // A session with an MCP server (an agent's session) starts the kads binary inside the jail.
+        if let Some(bin) = req.env.get("KADS_BIN").filter(|b| !b.is_empty()) {
+            extra_ro.push(PathBuf::from(bin));
+        }
         let tmp = req.run_dir.join("tmp");
+        // The session's own login directory (`{account}` in the profile): read-only, or read-write when
+        // fs.write names it. An account with no directory (OpenCode, Codex with the default home)
+        // mounts nothing.
+        let account_dirs: Vec<PathBuf> = req
+            .account
+            .as_ref()
+            .map(|a| a.config_dir.clone())
+            .filter(|d| !d.as_os_str().is_empty() && d.is_dir())
+            .into_iter()
+            .collect();
         let ctx = SandboxCtx {
             worktree: Some(wt),
             run_dir: req.run_dir.clone(),
             tmp: tmp.clone(),
             repo_root: self.repo_root.clone(),
             instance: self.instance.clone(),
-            account_dirs: Vec::new(),
+            account_dirs,
             unit_branch: String::new(),
             adapter: self.inner_name(),
             unsandboxed: false,
@@ -74,7 +116,32 @@ impl ProviderSandbox {
         allow.push("TMPDIR".to_string());
         req.env_allow = Some(allow);
         req.env.insert("TMPDIR".to_string(), tmp.display().to_string());
+        // A jail that names fs.read hides ~/.config (other tools' settings and service passwords); a
+        // tool that insists on a config home (OpenCode creates ~/.config/opencode) gets an empty private one.
+        if !self.profile.fs.read.is_empty() && !req.env.contains_key("XDG_CONFIG_HOME") {
+            let config_home = tmp.join("xdg-config");
+            std::fs::create_dir_all(&config_home)
+                .map_err(|e| AdapterError::Other(format!("sandbox: {}: {e}", config_home.display())))?;
+            req.env.insert("XDG_CONFIG_HOME".to_string(), config_home.display().to_string());
+            if let Some(allow) = req.env_allow.as_mut() {
+                allow.push("XDG_CONFIG_HOME".to_string());
+            }
+        }
+        // The profile's wall-clock limit stops a session that runs too long (it ends Stalled: not an
+        // attempt, the unit goes back, the model rests).
+        if let Some(wall) = self.wall_s() {
+            if req.caps.wall_s == 0 || wall < req.caps.wall_s {
+                req.caps.wall_s = wall;
+            }
+        }
         Ok(())
+    }
+
+    /// The profile's `limits.wall` in seconds, when it sets one that parses.
+    pub fn wall_s(&self) -> Option<u64> {
+        let text = self.profile.limits.wall.as_deref()?;
+        let d = kads_core::timeutil::parse_duration(text).ok()?;
+        u64::try_from(d.num_seconds()).ok().filter(|s| *s > 0)
     }
 
     fn inner_name(&self) -> String {
@@ -94,6 +161,9 @@ impl SessionRunner for ProfileRunner {
         }
         for (key, value) in &self.env {
             shaped.env.entry(key.clone()).or_insert_with(|| value.clone());
+        }
+        if let Some(side) = &self.side_account {
+            side.apply(&mut shaped);
         }
         if let Some(sandbox) = self.sandbox.as_ref().filter(|_| shaped.sandbox_prefix.is_empty()) {
             sandbox.apply(&mut shaped, &self.env)?;
@@ -134,6 +204,7 @@ struct ModelParts {
     command: Vec<String>,
     env: BTreeMap<String, String>,
     sandbox: Option<ProviderSandbox>,
+    side_account: SideAccount,
 }
 
 fn model_parts(cfg: &ConfigSet, model_id: &str) -> Result<ModelParts> {
@@ -203,13 +274,73 @@ fn model_parts(cfg: &ConfigSet, model_id: &str) -> Result<ModelParts> {
     // The repository's session environment first (D-75); the provider's own values win.
     let mut env = cfg.repo.session_env_resolved();
     env.extend(provider.env.clone());
+    let side_account = SideAccount {
+        provider: provider.name.clone(),
+        account_provider: cfg.accounts.account.iter().map(|a| (a.name.clone(), a.provider.clone())).collect(),
+        default: provider.default_account.as_deref().and_then(|name| account_spec(cfg, name)),
+    };
     Ok(ModelParts {
         runner,
         caps,
         command: provider.command.clone(),
         env,
         sandbox,
+        side_account,
     })
+}
+
+/// The runner of one pairing profile: its model's runner shaped by the profile's effort, caps and
+/// autocompact setting, in its provider's jail and under its provider's account rule.
+fn profile_runner(cfg: &ConfigSet, profile: &Profile) -> Result<Box<dyn SessionRunner>> {
+    let parts = model_parts(cfg, &profile.model)?;
+    let model_max = cfg.model(&profile.model).and_then(|m| m.max_requests);
+    let mut env = parts.env;
+    if let Some(n) = profile.autocompact {
+        env.insert("HAIKU_AUTOCOMPACT".to_string(), n.to_string());
+    }
+    Ok(Box::new(ProfileRunner {
+        inner: parts.runner,
+        effort: profile.effort,
+        caps: profile_caps(&parts.caps, profile, model_max),
+        command: parts.command,
+        env,
+        sandbox: parts.sandbox,
+        side_account: Some(parts.side_account),
+    }))
+}
+
+/// One session-starting side of a runner block, for checks that run each side alone
+/// (`kads lane test`): a single model is one side; a pairing is its lead and its worker.
+pub struct Side {
+    /// `model`, `lead` or `worker`.
+    pub side: String,
+    pub model: String,
+    pub runner: Box<dyn SessionRunner>,
+    pub caps: Caps,
+}
+
+/// The sides of `runner`, each built exactly as a session of that side is built (adapter, command,
+/// jail, account rule, effort and caps). `who` names the block in errors.
+pub fn runner_sides(cfg: &ConfigSet, runner: &Runner, who: &str) -> Result<Vec<Side>> {
+    if let Some(pairing) = &runner.pairing {
+        let p = cfg.pairing(pairing).ok_or_else(|| anyhow!("{who}: no pairing '{pairing}' in pairings.toml"))?;
+        let mut out = Vec::new();
+        for (side, name) in [("lead", &p.lead), ("worker", &p.worker)] {
+            let profile = cfg
+                .profile(name)
+                .ok_or_else(|| anyhow!("{who}: pairing '{pairing}' {side} profile '{name}' is not in pairings.toml"))?;
+            let caps = model_parts(cfg, &profile.model)?.caps;
+            out.push(Side {
+                side: side.to_string(),
+                model: profile.model.clone(),
+                runner: profile_runner(cfg, profile)?,
+                caps,
+            });
+        }
+        return Ok(out);
+    }
+    let (runner, model, caps) = build_runner_for(cfg, runner, who)?;
+    Ok(vec![Side { side: "model".to_string(), model, runner, caps }])
 }
 
 /// The caps a pairing profile runs under: the model's, with the profile's overrides.
@@ -264,22 +395,7 @@ fn build_runner_with(
     duet_prompts: Option<&DuetPrompts>,
 ) -> Result<(Box<dyn SessionRunner>, String, Caps)> {
     if let Some(pairing) = &runner.pairing {
-        let make = |profile: &Profile| -> Result<Box<dyn SessionRunner>> {
-            let parts = model_parts(cfg, &profile.model)?;
-            let model_max = cfg.model(&profile.model).and_then(|m| m.max_requests);
-            let mut env = parts.env;
-            if let Some(n) = profile.autocompact {
-                env.insert("HAIKU_AUTOCOMPACT".to_string(), n.to_string());
-            }
-            Ok(Box::new(ProfileRunner {
-                inner: parts.runner,
-                effort: profile.effort,
-                caps: profile_caps(&parts.caps, profile, model_max),
-                command: parts.command,
-                env,
-                sandbox: parts.sandbox,
-            }))
-        };
+        let make = |profile: &Profile| profile_runner(cfg, profile);
         let mut duet = duet_from_config(cfg, pairing, &make)?;
         duet.templates = duet_templates(cfg, pairing, duet_prompts);
         let lead = cfg
@@ -302,8 +418,20 @@ fn build_runner_with(
         command: parts.command,
         env: parts.env,
         sandbox: parts.sandbox,
+        side_account: Some(parts.side_account),
     };
     Ok((Box::new(shaped), model.clone(), caps))
+}
+
+/// The account a session of `model` runs under when its lane or agent names `account` (the
+/// [`SideAccount`] rule): `account` when it is on the model's provider, else the provider's
+/// `default_account`.
+pub fn side_account_name(cfg: &ConfigSet, account: Option<&str>, model: &str) -> Option<String> {
+    let provider = cfg.model_provider(model)?;
+    match account.filter(|a| cfg.account(a).is_some_and(|acc| acc.provider == provider.name)) {
+        Some(a) => Some(a.to_string()),
+        None => provider.default_account.clone(),
+    }
 }
 
 /// The accounts.toml entry `name` as the adapters take it. `~/` in its config dir is expanded
