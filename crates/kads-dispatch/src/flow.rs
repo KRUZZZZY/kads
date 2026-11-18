@@ -100,8 +100,8 @@ pub struct Extras {
     pub train_building: Option<bool>,
     /// `none`, `running`, `complete` or `failed` for the sweep of the current fix base.
     pub sweep_phase: String,
-    /// Sessions planned earlier in the same tick: `(unit id, step)`; they count as running.
-    pub planned: Vec<(String, String)>,
+    /// Sessions planned earlier in the same tick; they count as running.
+    pub planned: Vec<Start>,
 }
 
 /// The world as the flow's bound processes see it.
@@ -115,8 +115,8 @@ pub fn snapshot(cfg: &ConfigSet, d: &Drive, w: &World, ex: &Extras) -> Snapshot 
                 .filter(|u| is_member(cfg, &pb.filter, u))
                 .map(|u| {
                     let mut position = unit_position(cfg, u);
-                    if let Some((_, step)) = ex.planned.iter().find(|(id, _)| *id == u.id) {
-                        position = format!("{step}:running");
+                    if let Some(st) = ex.planned.iter().find(|st| st.unit == u.id) {
+                        position = format!("{}:running", st.step);
                     }
                     RealItem { id: u.id.clone(), position, counters: unit_counters(u) }
                 })
@@ -132,40 +132,57 @@ pub fn snapshot(cfg: &ConfigSet, d: &Drive, w: &World, ex: &Extras) -> Snapshot 
         };
         snap.items.insert(pb.process.clone(), items);
     }
+    use crate::position::{counts_as_review, counts_as_work};
     let mut running: BTreeMap<String, i64> = BTreeMap::new();
+    let (mut work, mut reviews) = (0i64, 0i64);
     for s in &w.running {
         *running.entry(format!("running.{}", s.role.as_str())).or_default() += 1;
+        work += i64::from(counts_as_work(cfg, &s.lane, s.role));
+        reviews += i64::from(counts_as_review(cfg, &s.lane, s.role));
     }
-    let all = w.running.len() as i64 + ex.planned.len() as i64;
-    snap.vars.insert("running.all".into(), all);
+    for st in &ex.planned {
+        *running.entry(format!("running.{}", st.role.as_str())).or_default() += 1;
+        work += i64::from(counts_as_work(cfg, &st.lane, st.role));
+        reviews += i64::from(counts_as_review(cfg, &st.lane, st.role));
+    }
+    snap.vars.insert("running.all".into(), (w.running.len() + ex.planned.len()) as i64);
+    snap.vars.insert("running.work".into(), work);
+    snap.vars.insert("running.reviews".into(), reviews);
+    snap.vars.insert("cap.work".into(), i64::from(cfg.policy.global.max_concurrent));
+    snap.vars.insert("cap.reviews".into(), i64::from(cfg.policy.global.max_reviews));
     snap.vars.extend(running);
     snap.vars.insert("trains.building".into(), i64::from(ex.train_building.unwrap_or(w.build_trains > 0)));
     snap.vars.insert("sweeps.running".into(), i64::from(ex.sweep_phase == "running"));
     snap
 }
 
-/// The action a start is gated by: `review-start` for a review session, else `dispatch:<step>`
-/// (which falls back to `dispatch`).
-pub fn action_for(start: &Start) -> String {
+/// The actions a start may be gated by, most specific first: `dispatch:<step>`, then `review-start`
+/// for a review session, then `dispatch`.
+pub fn action_candidates(start: &Start) -> Vec<String> {
     use kads_core::model::LaneRole;
-    if start.role == LaneRole::Review {
-        "review-start".to_string()
-    } else if start.step.is_empty() {
-        "dispatch".to_string()
-    } else {
-        format!("dispatch:{}", start.step)
+    let mut v = Vec::new();
+    if !start.step.is_empty() {
+        v.push(format!("dispatch:{}", start.step));
     }
+    if start.role == LaneRole::Review {
+        v.push("review-start".to_string());
+    }
+    v.push("dispatch".to_string());
+    v
+}
+
+/// The action that gates a start in this flow: the first candidate some rule is bound to (else `dispatch`).
+pub fn action_for(d: &Drive, start: &Start) -> String {
+    let c = action_candidates(start);
+    c.iter().find(|a| d.has_action(a)).cloned().unwrap_or_else(|| "dispatch".to_string())
 }
 
 /// The flow's answer for one planned start. `planned` are the starts already planned this tick.
 pub fn check_start(cfg: &ConfigSet, d: &Drive, w: &World, planned: &[Start], start: &Start) -> Result<(Verdict, Abs), String> {
-    let ex = Extras { planned: planned.iter().map(|s| (s.unit.clone(), s.step.clone())).collect(), ..Extras::default() };
-    let mut snap = snapshot(cfg, d, w, &ex);
-    for s in planned {
-        *snap.vars.entry(format!("running.{}", s.role.as_str())).or_default() += 1;
-    }
+    let ex = Extras { planned: planned.to_vec(), ..Extras::default() };
+    let snap = snapshot(cfg, d, w, &ex);
     let abs = d.abstract_snapshot(&snap);
-    let verdict = d.action(&abs, &action_for(start), Some(&start.unit))?;
+    let verdict = d.action(&abs, &action_for(d, start), Some(&start.unit))?;
     Ok((verdict, abs))
 }
 

@@ -76,14 +76,14 @@ impl Kind {
 pub const ACTIONS: &[&str] = &["dispatch", "review-start", "train-start", "train-promote", "sweep-start"];
 
 /// Real quantities a `[[var]]` can be bound to (`running.<role>` is any role name).
-pub const VAR_BINDINGS: &[&str] = &["running.all", "running.<role>", "trains.building", "sweeps.running"];
+pub const VAR_BINDINGS: &[&str] = &["running.work", "running.reviews", "running.all", "running.<role>", "cap.work", "cap.reviews", "trains.building", "sweeps.running"];
 
 pub fn valid_action(a: &str) -> bool {
     ACTIONS.contains(&a) || a.strip_prefix("dispatch:").is_some_and(|s| !s.is_empty())
 }
 
 fn valid_var_binding(b: &str) -> bool {
-    matches!(b, "running.all" | "trains.building" | "sweeps.running") || b.strip_prefix("running.").is_some_and(|r| !r.is_empty())
+    matches!(b, "running.all" | "cap.work" | "cap.reviews" | "trains.building" | "sweeps.running") || b.strip_prefix("running.").is_some_and(|r| !r.is_empty())
 }
 
 fn valid_unit_counter(c: &str) -> bool {
@@ -257,9 +257,7 @@ impl Drive {
                 match p.map.get(s) {
                     Some(m) => {
                         let pats: Vec<String> = m.list().iter().map(|x| (*x).to_string()).collect();
-                        if pats.is_empty() {
-                            errs.push(format!("{what}: map of state `{s}` is empty"));
-                        }
+                        // An empty list is allowed: a state only the model has (`none`, before a thing exists).
                         states.push((s.clone(), pats));
                     }
                     None => {
@@ -430,6 +428,11 @@ impl Drive {
         let (p, field) = name.split_once('.').ok_or_else(|| format!("unknown name `{name}`"))?;
         let items = abs.procs.get(p).ok_or_else(|| format!("`{name}`: process `{p}` is not bound"))?;
         Ok(items.first().and_then(|i| if field == "state" { Some(Value::Str(i.state.clone())) } else { i.counters.get(field).map(|v| Value::Num(*v as f64)) }))
+    }
+
+    /// Whether some rule is bound to `action`.
+    pub fn has_action(&self, action: &str) -> bool {
+        self.rules.iter().any(|r| r.action.as_deref() == Some(action))
     }
 
     /// May `action` be taken for `subject` (a unit id; ignored for the train and the sweep)? A rule

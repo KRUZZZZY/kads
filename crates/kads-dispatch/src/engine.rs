@@ -278,7 +278,7 @@ fn evaluate_lane(
             let mut check = None;
             if let Some(d) = crate::flow::drive_of(cfg) {
                 let engine = format!("start {unit} on {}", lane.name);
-                let action = crate::flow::action_for(&start);
+                let action = crate::flow::action_for(&d, &start);
                 match crate::flow::check_start(cfg, &d, w, &tick.starts, &start) {
                     Ok((v, _)) => {
                         check = Some(crate::flow::FlowCheck {
