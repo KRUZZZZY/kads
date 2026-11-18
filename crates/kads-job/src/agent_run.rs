@@ -396,15 +396,19 @@ fn attempt_in(store: &mut Store, ctx: &Ctx, role: &Role, lease: &mut Option<Leas
             wt = path;
             has_tree = true;
         }
-        _ if !writes && role.kind == RoleKind::Supervise && supervisor_tree(cfg, &unit).is_some() => {
-            // stream/train: a supervise session (Sol) works in the private repair checkout the hand-off
-            // made for its incident, never in the train worktree. Its profile decides whether it may
-            // write there.
-            if let Some(path) = supervisor_tree(cfg, &unit) {
-                head0 = head(&path)?;
-                wt = path;
-                has_tree = true;
+        _ if !writes && role.kind == RoleKind::Supervise && profile.is_some_and(writes_worktree) => {
+            // stream/train: a supervise session (Sol) whose profile writes a worktree works in the
+            // private repair checkout the hand-off made for its incident, never in the train worktree.
+            // With no checkout (`[repair]` off) its worktree is its own run directory: it can read the
+            // repository and report, and has nothing of the product to write to.
+            match supervisor_tree(cfg, &unit) {
+                Some(path) => {
+                    head0 = head(&path)?;
+                    wt = path;
+                }
+                None => wt = writer.dir.clone(),
             }
+            has_tree = true;
         }
         _ => {
             if writes {

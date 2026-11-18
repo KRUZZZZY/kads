@@ -1207,15 +1207,19 @@ fn notify(store: &Store, set: &ConfigSet, now: DateTime<Utc>) -> Result<()> {
     let cursor = match store.kv_get(NOTIFY_CURSOR)? {
         Some(text) => text.parse::<i64>().unwrap_or(0),
         None => {
-            // First start on this home: notices already in the log are history, not news.
-            let newest = events.last().map_or(0, |e| e.id);
+            // First start on this home: notices already in the log are history, not news. Only those
+            // recorded before this cycle are history: the cycle's own jobs ran first, and their notices
+            // are news (stream/train: the first live cycle's "urgent CI bug queued" was never sent).
+            // Events are stored to the millisecond; this cycle's are stamped with its `now`.
+            let cycle = now.timestamp_millis();
+            let newest = events.iter().filter(|e| e.at.timestamp_millis() < cycle).map(|e| e.id).max().unwrap_or(0);
             store.kv_set(NOTIFY_CURSOR, &newest.to_string(), now)?;
             note(
                 store,
                 now,
                 format!("notify cursor set to {newest}: notices recorded before this start are not sent"),
             );
-            return Ok(());
+            newest
         }
     };
     let mut sent = 0usize;
@@ -1590,6 +1594,19 @@ mod notice_tests {
                     .data(json!({"severity": "pipeline", "category": category})),
             )
             .unwrap();
+    }
+
+    #[test]
+    fn the_first_cycle_sends_its_own_notices_and_not_the_history() {
+        let (dir, _) = config("", "");
+        let log = dir.path().join("notify.log");
+        let policy = format!("[notify]\ncommand = [\"{}\"]\n", script(dir.path(), "notify.sh", &log));
+        let (_keep, set) = config(&policy, "");
+        let store = Store::open_in_memory().unwrap();
+        notice(&store, "pipeline", "an old notice from an import", t_quiet() - chrono::Duration::minutes(5));
+        notice(&store, "pipeline", "urgent CI bug queued", t_quiet());
+        notify(&store, &set, t_quiet()).unwrap();
+        assert_eq!(lines(&log), vec!["urgent CI bug queued"]);
     }
 
     #[test]
