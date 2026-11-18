@@ -365,6 +365,8 @@ pub struct ImportNew {
     pub duplicates: usize,
     /// New units intake refused (D-89).
     pub rejected: usize,
+    /// Legacy rows the plan could not read (each listed in one `import` event).
+    pub skipped: usize,
 }
 
 /// The policy intake reads when the caller has no configuration (defaults: rules, no Clef).
@@ -411,6 +413,27 @@ pub fn import_new(store: &mut Store, src: &Path, now: DateTime<Utc>, cfg: Option
             }
             Some(_) => {}
         }
+    }
+    // D-89: a legacy row that could not be read is never lost silently: one event per changed source
+    // lists every row the plan skipped, with its reason.
+    // A legacy file that is absent is not a row; only rows (and unreadable files) count.
+    let skipped: Vec<&Skipped> = report.skipped.iter().filter(|s| !s.reason.starts_with("missing or unreadable")).collect();
+    out.skipped = skipped.len();
+    if let Some(first) = skipped.first() {
+        store.append_event(
+            &EventRecord::new(
+                EventKind::Import,
+                "import-new",
+                format!(
+                    "import-new: {} legacy row(s) not taken in (first: {}: {})",
+                    skipped.len(),
+                    first.file,
+                    first.reason
+                ),
+            )
+            .at(now)
+            .data(serde_json::to_value(&skipped)?),
+        )?;
     }
     store.kv_set(KEY, &fingerprint, now)?;
     Ok(out)

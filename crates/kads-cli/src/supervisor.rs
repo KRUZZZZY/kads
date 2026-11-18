@@ -573,8 +573,8 @@ impl Supervisor {
                 let got = crate::import::import_new(store, &dir, now, Some(set))?;
                 Ok(if got.changed {
                     format!(
-                        "{} new unit(s), {} waiting feature(s) now ready; intake: {} duplicate(s), {} refused",
-                        got.added, got.readied, got.duplicates, got.rejected
+                        "{} new unit(s), {} waiting feature(s) now ready; intake: {} duplicate(s), {} refused; {} unreadable row(s)",
+                        got.added, got.readied, got.duplicates, got.rejected, got.skipped
                     )
                 } else {
                     "legacy files unchanged".to_string()

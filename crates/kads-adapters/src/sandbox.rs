@@ -340,7 +340,10 @@ fn bwrap(profile: &Sandbox, ctx: &SandboxCtx, w: &mut Wrapper, read_only_worktre
             }
         }
     }
-    for dir in &ctx.account_dirs {
+    // An account with no config directory (an API-key login such as opencode-go) has an empty path:
+    // there is nothing to bind, and bubblewrap refuses an empty bind path (seen on the first generic
+    // role run on DeepSeek, stream/intake 2026-11-18).
+    for dir in ctx.account_dirs.iter().filter(|d| !d.as_os_str().is_empty()) {
         let d = dir.display().to_string();
         p.extend(["--ro-bind".to_string(), d.clone(), d]);
     }
@@ -507,6 +510,15 @@ mod tests {
         assert_eq!(p.last().unwrap(), "--");
         assert!(c.run_dir.is_dir() && c.tmp.is_dir(), "run dir and tmp are created");
         assert!(w.notes.is_empty(), "{:?}", w.notes);
+    }
+
+    #[test]
+    fn an_account_without_a_config_dir_binds_nothing() {
+        let dir = tmp_dir("no-account-dir");
+        let mut c = ctx(&dir);
+        c.account_dirs = vec![PathBuf::new()];
+        let w = wrap(&profile("bwrap"), &c).unwrap();
+        assert!(!w.prefix.iter().any(|a| a.is_empty()), "no empty argument: {:?}", w.prefix);
     }
 
     #[test]
