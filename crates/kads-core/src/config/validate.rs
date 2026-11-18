@@ -1988,6 +1988,17 @@ impl Checker<'_> {
                     let role = set.role(&set.step(step)?.role)?;
                     Some(role.declared_outcomes())
                 });
+                if drive.mode == crate::prove::drive::Mode::On {
+                    let routes: Vec<(String, String, String)> = set
+                        .pipeline
+                        .step
+                        .iter()
+                        .flat_map(|st| st.next.iter().filter(|(o, _)| !matches!(o.as_str(), "*" | "exhausted")).map(|(o, t)| (st.name.clone(), o.clone(), t.clone())))
+                        .collect();
+                    for msg in drive.agreement(&routes) {
+                        self.err(FLOWS, &[], msg);
+                    }
+                }
                 drive.model.with_expect(expect)
             }
             Err(errs) => {

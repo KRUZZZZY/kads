@@ -149,7 +149,20 @@ pub fn advance(store: &mut Store, cfg: &ConfigSet, unit_id: &str, outcome: &str,
         .filter(|c| c.state == Some(StepState::Pending))
         .collect();
     if pending.is_empty() {
+        // D-93: the flow's answer to this outcome, before the move. In `on` mode it decides when it
+        // leads somewhere other than the engine's route; in `shadow` it is only compared afterwards.
+        let pre = kads_dispatch::flow::route_pre(router.store, cfg, &unit, outcome);
+        let mut target = target;
+        if let Some(pre) = &pre {
+            let reaches = engine_position(cfg, &unit, &target);
+            if let Some(value) = kads_dispatch::flow::route_override(pre, &reaches) {
+                target = parse_target(&value);
+            }
+        }
         router.route(&mut unit, target, &format!("outcome {outcome} at {from}"), 0)?;
+        if let Some(pre) = &pre {
+            kads_dispatch::flow::route_post(router.store, cfg, now, pre, &unit, outcome, &from);
+        }
         return Ok(placed(&unit, Vec::new()));
     }
     let moved = router.fan_out(&mut unit, &from, pending, target, outcome)?;
@@ -654,6 +667,32 @@ impl Router<'_> {
             self.route(parent, target, &format!("outcome {outcome} at {from}"), 0)?;
         }
         Ok(moved)
+    }
+}
+
+/// The position (`step:state`, `hold:<reason>`, a terminal) the engine's route would put `unit` at,
+/// worked out before the move: a step is entered waiting, unless its round bound is already spent
+/// (then its `exhausted` route, else a `max-rounds` hold) or it is a human step (held).
+fn engine_position(cfg: &ConfigSet, unit: &Unit, target: &Target) -> String {
+    match target {
+        Target::Complete => "complete".to_string(),
+        Target::Drop => "drop".to_string(),
+        Target::Fail => "fail".to_string(),
+        Target::Hold(why) => format!("hold:{why}"),
+        Target::Step(name) => {
+            let Some(step) = cfg.step(name) else { return format!("{name}:waiting") };
+            let rounds = unit.data.get("step_rounds").and_then(|r| r.get(name)).and_then(Value::as_u64).unwrap_or(0) + 1;
+            if step.max_rounds.is_some_and(|m| rounds > u64::from(m)) {
+                return match step.next.get("exhausted") {
+                    Some(text) => engine_position(cfg, unit, &parse_target(text)),
+                    None => format!("hold:max-rounds:{name}"),
+                };
+            }
+            if cfg.role(&step.role).is_some_and(|r| r.kind == RoleKind::Human) {
+                return format!("hold:awaiting human: {} ({name})", step.role);
+            }
+            format!("{name}:waiting")
+        }
     }
 }
 

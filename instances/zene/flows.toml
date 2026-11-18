@@ -371,8 +371,9 @@ name = "patrol finds work"
 process = "unit"
 on = "done"
 from = "scanning"
-to = "scan-waiting"
-note = "The findings enter fix as children; the scan waits for them (fan-out), then completes."
+to = "queued"
+set = { "self.rounds" = 1 }
+note = "pipeline.toml `next.done = fix`. With findings recorded as children (fan-out, D-30) the router moves the children to fix and the scan waits at patrol, which `advance` handles before this route is asked; the next rule completes it."
 
 [[rule]]
 name = "patrol finds nothing"

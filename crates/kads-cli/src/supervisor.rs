@@ -965,6 +965,12 @@ impl Supervisor {
         if self.running.iter().any(|r| r.kind == "train" && !r.handle.is_finished()) {
             return "previous train still running; skipped".to_string();
         }
+        // D-93: ask the flow before the train starts.
+        if let Ok(store) = Store::open(&ctx.db_path(set)) {
+            if let Some(why) = kads_dispatch::flow::gate_action(&store, set, now, "train-start", "train", "start the merge train", false) {
+                return format!("not started: {why}");
+            }
+        }
         let set = Arc::clone(set);
         let db = ctx.db_path(&set);
         let handle = thread::spawn(move || {
@@ -1045,6 +1051,12 @@ impl Supervisor {
             lines.push(format!("sweep {kind} not started: {why}"));
             return Ok(lines.join("; "));
         }
+        // D-93: ask the flow before the sweep starts (the phase of this base, read fresh).
+        let _ = store.kv_set(kads_dispatch::flow::KV_SWEEP_PHASE, &kads_train::sweep::phase(store, cfg, &base), now);
+        if let Some(why) = kads_dispatch::flow::gate_action(store, set, now, "sweep-start", "sweep", &format!("start sweep {kind}"), false) {
+            lines.push(format!("sweep {kind} not started: {why}"));
+            return Ok(lines.join("; "));
+        }
         let set = Arc::clone(set);
         let db = ctx.db_path(&set);
         let started = format!("started sweep {kind} for {}", kads_train::sweep::train_suffix(&base));
@@ -1091,6 +1103,11 @@ impl Supervisor {
         let in_flight = self.in_flight(store)?;
         let (world, plan) = tick_with(set, store, now, self.trains_building(), in_flight)?;
         store.record_tick(now, &plan.results)?;
+        if kads_dispatch::flow::mode(set) != kads_core::prove::drive::Mode::Off {
+            if let Ok(base) = kads_train::train::current_fix_base(store, &set.repo) {
+                let _ = store.kv_set(kads_dispatch::flow::KV_SWEEP_PHASE, &kads_train::sweep::phase(store, &set.policy.sweep_gate, &base), now);
+            }
+        }
         for check in &plan.flow {
             kads_dispatch::flow::record(store, now, check);
         }

@@ -100,17 +100,30 @@ pub struct Extras {
     pub train_building: Option<bool>,
     /// `none`, `running`, `complete` or `failed` for the sweep of the current fix base.
     pub sweep_phase: String,
+    /// The run of failed trains (kv `doctor.streak`).
+    pub train_failures: i64,
     /// Sessions planned earlier in the same tick; they count as running.
     pub planned: Vec<Start>,
 }
 
 /// The world as the flow's bound processes see it.
 pub fn snapshot(cfg: &ConfigSet, d: &Drive, w: &World, ex: &Extras) -> Snapshot {
+    snapshot_parts(cfg, d, &w.units, &w.running, w.build_trains, ex)
+}
+
+/// [`snapshot`] from its parts, for callers with no world (the router reads the store directly).
+pub fn snapshot_parts(
+    cfg: &ConfigSet,
+    d: &Drive,
+    units: &[Unit],
+    running_sessions: &[kads_core::records::SessionRecord],
+    build_trains: usize,
+    ex: &Extras,
+) -> Snapshot {
     let mut snap = Snapshot::default();
     for pb in &d.procs {
         let items = match pb.kind {
-            Kind::Unit => w
-                .units
+            Kind::Unit => units
                 .iter()
                 .filter(|u| is_member(cfg, &pb.filter, u))
                 .map(|u| {
@@ -122,8 +135,12 @@ pub fn snapshot(cfg: &ConfigSet, d: &Drive, w: &World, ex: &Extras) -> Snapshot 
                 })
                 .collect(),
             Kind::Train => {
-                let building = ex.train_building.unwrap_or(w.build_trains > 0);
-                vec![RealItem { id: "train".into(), position: if building { "building" } else { "idle" }.into(), counters: BTreeMap::new() }]
+                let building = ex.train_building.unwrap_or(build_trains > 0);
+                vec![RealItem {
+                    id: "train".into(),
+                    position: if building { "building" } else { "idle" }.into(),
+                    counters: BTreeMap::from([("failures".to_string(), ex.train_failures)]),
+                }]
             }
             Kind::Sweep => {
                 let phase = if ex.sweep_phase.is_empty() { "none" } else { ex.sweep_phase.as_str() };
@@ -135,7 +152,7 @@ pub fn snapshot(cfg: &ConfigSet, d: &Drive, w: &World, ex: &Extras) -> Snapshot 
     use crate::position::{counts_as_review, counts_as_work};
     let mut running: BTreeMap<String, i64> = BTreeMap::new();
     let (mut work, mut reviews) = (0i64, 0i64);
-    for s in &w.running {
+    for s in running_sessions {
         *running.entry(format!("running.{}", s.role.as_str())).or_default() += 1;
         work += i64::from(counts_as_work(cfg, &s.lane, s.role));
         reviews += i64::from(counts_as_review(cfg, &s.lane, s.role));
@@ -145,13 +162,13 @@ pub fn snapshot(cfg: &ConfigSet, d: &Drive, w: &World, ex: &Extras) -> Snapshot 
         work += i64::from(counts_as_work(cfg, &st.lane, st.role));
         reviews += i64::from(counts_as_review(cfg, &st.lane, st.role));
     }
-    snap.vars.insert("running.all".into(), (w.running.len() + ex.planned.len()) as i64);
+    snap.vars.insert("running.all".into(), (running_sessions.len() + ex.planned.len()) as i64);
     snap.vars.insert("running.work".into(), work);
     snap.vars.insert("running.reviews".into(), reviews);
     snap.vars.insert("cap.work".into(), i64::from(cfg.policy.global.max_concurrent));
     snap.vars.insert("cap.reviews".into(), i64::from(cfg.policy.global.max_reviews));
     snap.vars.extend(running);
-    snap.vars.insert("trains.building".into(), i64::from(ex.train_building.unwrap_or(w.build_trains > 0)));
+    snap.vars.insert("trains.building".into(), i64::from(ex.train_building.unwrap_or(build_trains > 0)));
     snap.vars.insert("sweeps.running".into(), i64::from(ex.sweep_phase == "running"));
     snap
 }
@@ -299,7 +316,7 @@ pub fn status(cfg: &ConfigSet, store: &kads_store::Store, w: &World) -> FlowStat
     for r in drive.rules.iter().filter(|r| r.action.is_some()) {
         st.bindings.push(format!("rule {} gates {}", r.name, r.action.as_deref().unwrap_or("")));
     }
-    let snap = snapshot(cfg, &drive, w, &Extras::default());
+    let snap = snapshot(cfg, &drive, w, &store_extras(store));
     let abs = drive.abstract_snapshot(&snap);
     for (p, items) in &abs.procs {
         let mut per: BTreeMap<&str, usize> = BTreeMap::new();
@@ -357,4 +374,126 @@ impl FlowStatus {
         }
         o
     }
+}
+
+/// kv keys the supervisor keeps current for readers that have no access to the train crate.
+pub const KV_SWEEP_PHASE: &str = "flow.sweep_phase";
+const STREAK_KEY: &str = "doctor.streak";
+
+/// The extras the store knows: the sweep phase the supervisor published and the failed-train run.
+pub fn store_extras(store: &kads_store::Store) -> Extras {
+    let streak = store
+        .kv_get(STREAK_KEY)
+        .ok()
+        .flatten()
+        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+        .and_then(|v| v.get("count").and_then(serde_json::Value::as_i64))
+        .unwrap_or(0);
+    Extras { sweep_phase: store.kv_get(KV_SWEEP_PHASE).ok().flatten().unwrap_or_default(), train_failures: streak, ..Extras::default() }
+}
+
+/// Ask the flow before a train or sweep action (`train-start`, `train-promote`, `sweep-start`).
+/// `engine` says what the supervisor is about to do. Records the comparison; returns the refusal
+/// text only when the flow drives (`on`) and says no. A fault never refuses: the engine's decision
+/// stands and the fault is recorded.
+pub fn gate_action(
+    store: &kads_store::Store,
+    cfg: &ConfigSet,
+    now: chrono::DateTime<chrono::Utc>,
+    action: &str,
+    subject: &str,
+    engine: &str,
+    train_building: bool,
+) -> Option<String> {
+    let d = drive_of(cfg)?;
+    let w = World::load(store, now, crate::world::Resources::default()).ok();
+    let mut ex = store_extras(store);
+    ex.train_building = Some(train_building);
+    let check = |flow: String, rule: Option<String>, disagree: bool, fault: bool| FlowCheck {
+        unit: subject.to_string(),
+        action: action.to_string(),
+        engine: engine.to_string(),
+        flow,
+        rule,
+        disagree,
+        fault,
+    };
+    let result = match &w {
+        Some(w) => {
+            let abs = d.abstract_snapshot(&snapshot(cfg, &d, w, &ex));
+            d.action(&abs, action, Some(subject))
+        }
+        None => Err("the world could not be loaded from the store".to_string()),
+    };
+    match result {
+        Ok(v) => {
+            record(store, now, &check(if v.allowed { v.why.clone() } else { format!("refuse: {}", v.why) }, v.rule.clone(), !v.allowed, false));
+            (!v.allowed && d.mode == Mode::On).then_some(v.why)
+        }
+        Err(fault) => {
+            record(store, now, &check(format!("cannot be evaluated: {fault}"), None, false, true));
+            None
+        }
+    }
+}
+
+/// What the flow answered to an outcome, taken before the router moves the unit.
+pub struct RoutePre {
+    pub drive: Arc<Drive>,
+    pub process: String,
+    pub answer: Result<kads_core::prove::drive::RouteAnswer, String>,
+}
+
+/// The flow's answer for `outcome` reported by `unit`, over the live store. `None` when the flow
+/// does not drive or the unit is not an instance of a bound process (then there is nothing to
+/// compare). A fault is carried in the answer.
+pub fn route_pre(store: &kads_store::Store, cfg: &ConfigSet, unit: &Unit, outcome: &str) -> Option<RoutePre> {
+    let d = drive_of(cfg)?;
+    let units = store.list_units().ok()?;
+    let running = store.running_sessions().ok()?;
+    let ex = store_extras(store);
+    let abs = d.abstract_snapshot(&snapshot_parts(cfg, &d, &units, &running, 0, &ex));
+    let (process, _) = d.process_of(&abs, &unit.id)?;
+    let process = process.to_string();
+    let answer = d.route(&abs, &process, &unit.id, outcome);
+    Some(RoutePre { drive: d, process, answer })
+}
+
+/// In `on` mode: the route value to follow instead of the engine's, when the flow's answer leads to
+/// a different flow state than the position the engine's route would reach (`engine_position`).
+/// `None` keeps the engine's route.
+pub fn route_override(pre: &RoutePre, engine_position: &str) -> Option<String> {
+    use kads_core::prove::drive::RouteAnswer;
+    if pre.drive.mode != Mode::On {
+        return None;
+    }
+    let Ok(RouteAnswer::One { rule, to }) = &pre.answer else { return None };
+    let guess = pre.drive.classify(&pre.process, engine_position);
+    if guess.as_deref() == Some(to.as_str()) {
+        return None;
+    }
+    Some(pre.drive.target_of(&pre.process, to).unwrap_or_else(|| format!("hold:flow:{rule}")))
+}
+
+/// Compare the flow's answer with where the router actually put the unit; record the result.
+pub fn route_post(
+    store: &kads_store::Store,
+    cfg: &ConfigSet,
+    now: chrono::DateTime<chrono::Utc>,
+    pre: &RoutePre,
+    unit: &Unit,
+    outcome: &str,
+    from: &str,
+) {
+    use kads_core::prove::drive::RouteAnswer;
+    let position = unit_position(cfg, unit);
+    let engine_state = pre.drive.classify(&pre.process, &position);
+    let engine = format!("{outcome} at {from} -> {position} ({})", engine_state.as_deref().unwrap_or("no flow state"));
+    let (flow, rule, disagree, fault) = match &pre.answer {
+        Ok(RouteAnswer::One { rule, to }) => (format!("rule `{rule}` -> {to}"), Some(rule.clone()), engine_state.as_deref() != Some(to.as_str()), false),
+        Ok(RouteAnswer::None(why)) => (why.clone(), None, true, false),
+        Ok(RouteAnswer::Many(rules)) => (format!("several rules answer: {}", rules.join(", ")), None, true, false),
+        Err(e) => (format!("cannot be evaluated: {e}"), None, false, true),
+    };
+    record(store, now, &FlowCheck { unit: unit.id.clone(), action: format!("outcome:{outcome}"), engine, flow, rule, disagree, fault });
 }

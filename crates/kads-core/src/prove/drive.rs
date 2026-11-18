@@ -82,6 +82,17 @@ pub fn valid_action(a: &str) -> bool {
     ACTIONS.contains(&a) || a.strip_prefix("dispatch:").is_some_and(|s| !s.is_empty())
 }
 
+/// The position a route value (`fix`, `complete`, `hold:escalated`) leads to, as far as it can be
+/// known without the store: a step is entered waiting.
+pub fn route_position(value: &str) -> String {
+    match value.trim() {
+        v @ ("complete" | "drop" | "fail") => v.to_string(),
+        "hold" => "hold:held".to_string(),
+        v if v.starts_with("hold:") => v.replace("hold: ", "hold:"),
+        step => format!("{step}:waiting"),
+    }
+}
+
 fn valid_var_binding(b: &str) -> bool {
     matches!(b, "running.all" | "cap.work" | "cap.reviews" | "trains.building" | "sweeps.running") || b.strip_prefix("running.").is_some_and(|r| !r.is_empty())
 }
@@ -430,6 +441,46 @@ impl Drive {
         Ok(items.first().and_then(|i| if field == "state" { Some(Value::Str(i.state.clone())) } else { i.counters.get(field).map(|v| Value::Num(*v as f64)) }))
     }
 
+    /// The flow state a real position stands for in a process (the first match), if any.
+    pub fn classify(&self, process: &str, position: &str) -> Option<String> {
+        let pb = self.proc_bind(process)?;
+        pb.states.iter().find(|(_, pats)| pats.iter().any(|p| glob(p, position))).map(|(s, _)| s.clone())
+    }
+
+    /// The route value (`fix`, `complete`, `hold:escalated`, ...) a flow state stands for, when its
+    /// map names one: a `<step>:waiting` or `<step>:pending` pattern, a terminal, or a `hold:<reason>`
+    /// with no wildcard. `None` for a state that is not a place a unit can be sent to.
+    pub fn target_of(&self, process: &str, state: &str) -> Option<String> {
+        let pb = self.proc_bind(process)?;
+        let (_, pats) = pb.states.iter().find(|(s, _)| s == state)?;
+        for p in pats {
+            match p.as_str() {
+                "complete" | "drop" | "fail" => return Some(p.clone()),
+                _ => {}
+            }
+            if p.contains('*') {
+                continue;
+            }
+            if let Some(r) = p.strip_prefix("hold:") {
+                return Some(format!("hold:{r}"));
+            }
+            if let Some(step) = p.strip_suffix(":waiting").or_else(|| p.strip_suffix(":pending")) {
+                return Some(step.to_string());
+            }
+        }
+        None
+    }
+
+    /// The unit process (and flow state) a real unit is an instance of in this abstraction.
+    pub fn process_of<'a>(&'a self, abs: &'a Abs, id: &str) -> Option<(&'a str, &'a AbsItem)> {
+        for pb in self.procs.iter().filter(|p| p.kind == Kind::Unit) {
+            if let Some(i) = abs.procs.get(&pb.process).and_then(|v| v.iter().find(|i| i.id == id)) {
+                return Some((pb.process.as_str(), i));
+            }
+        }
+        None
+    }
+
     /// Whether some rule is bound to `action`.
     pub fn has_action(&self, action: &str) -> bool {
         self.rules.iter().any(|r| r.action.as_deref() == Some(action))
@@ -499,6 +550,41 @@ impl Drive {
             _ if hits.iter().all(|h| h.1 == hits[0].1) => RouteAnswer::One { rule: hits[0].0.name.clone(), to: hits[0].1.clone() },
             _ => RouteAnswer::Many(hits.iter().map(|h| h.0.name.clone()).collect()),
         })
+    }
+
+    /// With drive on, `pipeline.toml` keeps which role runs at which step, but its `next` routes must
+    /// agree with the flow: for each `(step, outcome, route)`, some rule answering `outcome` from a
+    /// state standing for `<step>:running` must lead to the flow state the route reaches. Returns one
+    /// message per disagreement, naming both files.
+    pub fn agreement(&self, routes: &[(String, String, String)]) -> Vec<String> {
+        let mut out = Vec::new();
+        for (step, outcome, route) in routes {
+            let running = format!("{step}:running");
+            for pb in self.procs.iter().filter(|p| p.kind == Kind::Unit) {
+                let from: Vec<&str> = pb.states.iter().filter(|(_, pats)| pats.iter().any(|p| p == &running)).map(|(s, _)| s.as_str()).collect();
+                if from.is_empty() {
+                    continue;
+                }
+                let want = self.classify(&pb.process, &route_position(route));
+                let answers: Vec<&RuleBind> = self
+                    .rules
+                    .iter()
+                    .filter(|r| r.process.as_deref() == Some(pb.process.as_str()) && r.on.as_deref() == Some(outcome.as_str()) && r.from.iter().any(|f| from.contains(&f.as_str())))
+                    .collect();
+                if answers.is_empty() {
+                    continue; // completeness reports a missing answer
+                }
+                if !answers.iter().any(|r| r.to.as_deref().is_some_and(|t| Some(t) == want.as_deref())) {
+                    let leads: Vec<String> = answers.iter().map(|r| format!("`{}` -> {}", r.name, r.to.as_deref().unwrap_or("(stays)"))).collect();
+                    out.push(format!(
+                        "pipeline.toml: step `{step}` routes outcome `{outcome}` to `{route}` ({}), but flows.toml: {} (drive is on, so they must agree: change `next` or drop it)",
+                        want.map_or("no flow state".to_string(), |w| format!("flow state `{w}`")),
+                        leads.join(", ")
+                    ));
+                }
+            }
+        }
+        out
     }
 
     /// For the completeness check: every unit process state that stands for `<step>:running`, with
@@ -715,5 +801,16 @@ set = { fixing = "-1" }
         let f: Vec<_> = report.findings.iter().filter(|f| f.check == "completeness").collect();
         assert!(f.iter().any(|f| f.message.contains("no rule answers outcome `escalate`")), "{f:?}");
         assert!(!f.iter().any(|f| f.message.contains("`pass`") || f.message.contains("`fail`")), "{f:?}");
+    }
+
+    #[test]
+    fn a_pipeline_route_must_agree_with_the_flow_when_driving() {
+        let d = drive("").unwrap();
+        let ok = vec![("fix".to_string(), "fail".to_string(), "fix".to_string()), ("fix".to_string(), "pass".to_string(), "review".to_string())];
+        assert!(d.agreement(&ok).is_empty());
+        let bad = vec![("fix".to_string(), "fail".to_string(), "complete".to_string())];
+        let msgs = d.agreement(&bad);
+        assert_eq!(msgs.len(), 1, "{msgs:?}");
+        assert!(msgs[0].contains("pipeline.toml") && msgs[0].contains("flows.toml") && msgs[0].contains("fix fails, retry"), "{}", msgs[0]);
     }
 }

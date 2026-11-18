@@ -183,6 +183,28 @@ pub fn sweep_record(store: &Store, base: &str, kind: &str) -> Result<Option<Swee
     }
 }
 
+/// The sweep of a base as the flow sees it (D-93): `running` when any kind runs, `failed` when any
+/// kind failed, `complete` when every kind completed, else `none` (also `error`, which is due again).
+pub fn phase(store: &Store, cfg: &SweepGateCfg, base: &str) -> String {
+    let mut all_complete = !cfg.kinds.is_empty();
+    let mut failed = false;
+    for kind in &cfg.kinds {
+        match sweep_record(store, base, kind).ok().flatten().map(|r| r.status) {
+            Some(s) if s == "running" => return "running".into(),
+            Some(s) if s == "failed" => failed = true,
+            Some(s) if s == "complete" => {}
+            _ => all_complete = false,
+        }
+    }
+    if failed {
+        "failed".into()
+    } else if all_complete {
+        "complete".into()
+    } else {
+        "none".into()
+    }
+}
+
 /// Writes one sweep record. `status` must be one of [`SWEEP_STATUSES`].
 /// kv key that names the process running a sweep while its record says `running`
 /// (`sweepowner.<train>.<kind>`, the pid as text). Kept apart from the record so its shape is
