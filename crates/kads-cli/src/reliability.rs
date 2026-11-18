@@ -328,6 +328,8 @@ pub fn recover_after_restart(
             if !claimed || has_row {
                 continue;
             }
+            // Claimed after the dispatch: the thread was past its claim, preparing the tree.
+            let phase = if unit.updated_at >= e.record.started { "preparing" } else { e.phase.as_str() };
             let outcome = restore_lost(store, cfg, &e.record, unit, now)?;
             store.append_event(
                 &EventRecord::new(
@@ -335,13 +337,13 @@ pub fn recover_after_restart(
                     ACTOR,
                     format!(
                         "{} on {} was {} when supervisor pid {} stopped: {outcome}",
-                        e.record.unit, e.record.lane, e.phase, prev.pid
+                        e.record.unit, e.record.lane, phase, prev.pid
                     ),
                 )
                 .at(now)
                 .lane(e.record.lane.as_str())
                 .unit(e.record.unit.as_str())
-                .data(json!({ "phase": e.phase, "pid": prev.pid, "dispatched": e.record.started.to_rfc3339() })),
+                .data(json!({ "phase": phase, "pid": prev.pid, "dispatched": e.record.started.to_rfc3339() })),
             )?;
             released += 1;
         }
@@ -355,6 +357,10 @@ pub fn recover_after_restart(
         }
     }
     released += release_owners(store, now, &|pid| pid != me && live(pid), true)?;
+    // A late schedule job of the dead supervisor died with it.
+    for (key, _) in store.kv_prefix(kads_ui::health::JOB_LATE_PREFIX)? {
+        store.kv_delete(&key)?;
+    }
     Ok(released)
 }
 

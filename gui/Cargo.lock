@@ -1760,9 +1760,28 @@ dependencies = [
  "chrono",
  "kads-core",
  "rusqlite",
+ "serde",
  "serde_json",
  "sha2",
  "thiserror 1.0.69",
+]
+
+[[package]]
+name = "kads-train"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "flate2",
+ "kads-adapters",
+ "kads-core",
+ "kads-dispatch",
+ "kads-job",
+ "kads-store",
+ "regex",
+ "serde",
+ "serde_json",
+ "sha2",
 ]
 
 [[package]]
@@ -1776,7 +1795,9 @@ dependencies = [
  "kads-dispatch",
  "kads-job",
  "kads-quota",
+ "kads-stages",
  "kads-store",
+ "kads-train",
  "ratatui",
  "serde_json",
 ]

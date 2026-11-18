@@ -24,6 +24,10 @@ pub const FAILED_STARTS: usize = 3;
 pub const FAILED_STATES: &[&str] = &["driver-error", "killed", "transient", "lost", "refused"];
 /// kv key the supervisor sets while the config on disk is rejected (cleared when one is applied).
 pub const CONFIG_REJECTED_KEY: &str = "config.rejected";
+/// kv prefix the supervisor sets while a schedule job's run outlives its wait (`job.late.<name>`).
+pub const JOB_LATE_PREFIX: &str = "job.late.";
+/// A job run still going this long after the loop stopped waiting is stuck.
+const JOB_STUCK_MIN: i64 = 60;
 /// A claimed unit with no session row and no in-flight entry for this long is stuck.
 const CLAIMED_NO_SESSION_MIN: i64 = 10;
 /// A train lock older than this is stuck.
@@ -258,6 +262,19 @@ pub fn health(cfg: &ConfigSet, store: &Store, world: &World, now: DateTime<Utc>,
                 &format!("job {}", j.name),
                 format!("job '{}' last run failed: {}", j.name, cut(text, 160)),
                 format!("kads log --kind supervisor | grep \"job '{}'\"", j.name),
+            ));
+        }
+    }
+    for (key, since) in store.kv_prefix(JOB_LATE_PREFIX).unwrap_or_default() {
+        let name = key.trim_start_matches(JOB_LATE_PREFIX);
+        let Some(t) = DateTime::parse_from_rfc3339(since.trim()).ok().map(|t| t.with_timezone(&Utc)) else { continue };
+        if now - t > Duration::minutes(JOB_STUCK_MIN) {
+            late += 1;
+            checks.push(Check::bad(
+                &format!("job {name}"),
+                format!("job '{name}' has been running for {} (it outlived its wait at {})", fmt_duration(now - t), t.format("%H:%M UTC")),
+                "a hung job thread cannot be killed from inside: restart the service when no session runs (kads agents)",
+                true,
             ));
         }
     }
