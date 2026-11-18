@@ -592,3 +592,18 @@ Optimisation notes (per prompt; "rules" are PROMPT-GUIDE rule numbers where a Cl
 - `qwen-fix-claude-run-note.md` now gives the reason for each line. New `qwen-fix-plain-run-note.md` is the OpenCode and Codex variant (`roles.toml prompt_by_adapter`); it is explicit and stepwise, and it is not backed by vendor guidance (the guide is verified for Claude only).
 - Not touched: duet and agent prompts (duet and GLM lanes are off), patrol prompts (contract strings), `faithful/` and `legacy/`.
 - New sources: a web search on 2026-11-18 found no new Anthropic page; third-party summaries of Opus guidance were not used (unverified).
+
+## Round 4 (2026-11-18, master): duet prompts reworded
+
+Owner request, after every work lane became a duet (D-95). Files: `agents/duet-lead.md`, `agents/duet-worker.md`, `prompts/duet-lead-{plan,review,final,retry}.md`. All JSON shapes, verdict words, the four testing rules, the report shape and every template variable are unchanged.
+
+- Rule 10: the opening "designer and long term maintainer ... its design is up to you" sentence is gone from the lead. The lanes are mostly bug fixes, and the guide records that this cue causes unrequested changes. Replaced by a scope paragraph: the design of the change the task needs is the lead's; anything else goes in notes.
+- Rule 1: lead and worker open with role, task and done-condition; each turn prompt opens with "This turn:".
+- Rule 21: the lead is told nobody is watching (the worker already was).
+- Rule 14: the lead is told not to start subagents.
+- Rules 2, 3: capitals (LEAD, WORKER) and "you are killed" removed; reasons added for the read-only role, the small worker context and the scope limit.
+- Rule 11: the review turn sends back every correctness problem, not only serious ones; an unrequested change in the diff is one.
+- Rule 13: packets must carry the brief's limits and a done check as a command and its result.
+- Rule 20: the retry text says what a readable reply looks like.
+- Proof manifest (STRUCTURE.md a): the plan makes it the last packet; the review requires it before done; the final report lists every change, with a command and exit code per check claim.
+- Not tested on real cases yet (checklist item 14): the first band-lane runs after the 2026-11-19 03:00 pause are the test.

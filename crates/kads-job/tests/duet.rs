@@ -809,7 +809,7 @@ fn the_shipped_instance_prompts_render_for_every_turn() {
     assert!(plan[0].contains("<brief>\nAdd a.txt and b.txt.\n</brief>"), "{}", plan[0]);
     assert!(plan[0].contains("Give at most 6 packets now."), "{}", plan[0]);
     let workers = prompts_of(&fx.run, "worker");
-    assert!(workers[0].contains("You are the WORKER."), "{}", workers[0]);
+    assert!(workers[0].contains("You are the worker of a two-model team."), "{}", workers[0]);
     assert!(workers[0].contains("\"id\": \"P1\""), "{}", workers[0]);
     assert!(workers[0].contains(&fx.repo.display().to_string()), "{}", workers[0]);
     assert!(workers[0].contains("hard stop at 60 model requests"), "{}", workers[0]);

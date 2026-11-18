@@ -10,12 +10,14 @@
 {{ duet.brief | default("") }}
 </brief>
 
-Read what you need, then plan. Include as packets the verification the brief demands: a regression test first where it asks for RED/GREEN evidence, then tests, gates, and the evidence the report needs.
+This turn: read what you need, then give the first packets of a plan that ends with the brief's acceptance met and shown. If the brief cannot be carried out as written, say blocked and give what you checked.
+
+Include as packets the verification the brief demands: a regression test first where it asks for RED/GREEN evidence, then tests, gates, and the evidence the report needs. Where the brief asks for a proof manifest, make writing it the last packet, after the final commit and the last green run, and give that packet the exact path, the field names from the brief, and the commands and exit codes to record. A manifest that names a commit older than the last product change is refused by a check.
 
 Testing rules. Earlier work came back because its tests proved nothing, so every plan must meet these:
 - Every new or changed test must fail with the product change reversed. Plan a packet that reverses the change and shows the test RED, with the command and its exit code.
 - A checker must be run against a deliberately mutated input for each acceptance detail it claims to enforce.
-- A test for a race or threading fix must force the interleaving deterministically. No sleeps, no luck.
+- A test for a race or threading fix must force the interleaving deterministically. A sleep, or a test that passes only on a lucky schedule, does not count.
 - A test must go through the surface the acceptance criterion names: the real UI or edit path, or display-rate polling that checks the values change. A side door that only shares the same name does not count.
 
 Later packets can be added after each review, so plan only as far as you can see clearly. Give at most {% if vars.max_packets_per_plan is defined %}{{ vars.max_packets_per_plan }}{% else %}6{% endif %} packets now.

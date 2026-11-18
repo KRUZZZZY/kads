@@ -37,12 +37,16 @@ NOTE: duet stopped the worker early ({{ duet.worker_stopped }}). Treat the packe
 
 Remaining planned packets: {% if duet.queue is defined %}{{ duet.queue }}{% else %}none{% endif %}
 
-Check the result against the packet and the brief. Where the report or the diff is not enough evidence, read the files or logs yourself. Trust evidence, not claims.
+This turn: decide what happens next. Check the result against the packet and the brief. The worker's report is a claim; the diff, the commits and the logs are the evidence. Where they are not enough, read the files or logs yourself.
+
+Send back every correctness problem you find in the diff, small ones included, as a fix packet. Do not keep only the serious ones: a reviewer after you sees the whole diff, and a problem you let through costs a full round later. A change in the diff that the packet did not ask for is such a problem; send a packet that takes it out.
 
 Before you say done, check the tests. For each test or checker the worker added, find evidence that it fails with the product change reversed (or on a mutated input), and that it exercises the surface the acceptance criterion names. A green test without that evidence does not verify anything. Put a packet for it first.
+
+Where the brief asks for a proof manifest, done also needs that file to exist at the path the brief gives, with the brief's field names, naming a commit that holds the last product change. A check reads it when the run ends and sends the whole result back if it does not fit.
 
 Reply with exactly one JSON object and nothing else, as short as possible:
 {"verdict": "next" | "done" | "blocked", "notes": "<= 2 sentences", "packets": [ ...packets to run next, only if needed... ], "keep_queue": true | false}
 - next: continue. Put any fix for this packet first in "packets". keep_queue false drops the remaining planned packets.
 - done: the whole task is complete and verified the way the brief demands. The final report comes next.
-- blocked: it cannot be finished. Say why in notes.
+- blocked: it cannot be finished. Say why in notes, with what you checked. Blocked is the right answer when it is true; a done that the evidence does not carry comes back from review.
