@@ -61,9 +61,6 @@ pub struct IntakeCfg {
     pub line_window: u32,
     /// The `clef` rank term's value for a unit Clef has not ranked (0 least, 1 most urgent).
     pub default_rank: f64,
-    /// The step an admitted finding of a pipeline is placed at (it leaves its channel for this step).
-    /// Empty: `fix` when the pipeline has it, else entry[0].
-    pub entry_step: String,
     /// Units the `clef-pass` job re-asks per run.
     pub pass_batch: u32,
     /// The `clef-pass` job also ranks open queued units that were never ranked (oldest first).
@@ -84,7 +81,6 @@ impl Default for IntakeCfg {
             max_candidates: 5,
             line_window: 10,
             default_rank: 0.5,
-            entry_step: String::new(),
             pass_batch: 20,
             backfill: false,
             context: "A software project. One work item follows.".into(),

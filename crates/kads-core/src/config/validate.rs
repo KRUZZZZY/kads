@@ -1022,10 +1022,6 @@ impl Checker<'_> {
                 self.err(POLICY, &[intake.clone(), kv(key, "")].concat(), format!("intake: {key} {v} must be in [0, 1]"));
             }
         }
-        if !i.entry_step.trim().is_empty() && set.step(&i.entry_step).is_none() {
-            self.err(POLICY, &[intake.clone(), kv("entry_step", &i.entry_step)].concat(),
-                format!("intake: entry_step '{}' is not a step in pipeline.toml", i.entry_step));
-        }
         let pt = &p.patrol;
         let patrol = lit("[patrol]");
         if let Some(op) = &pt.off_peak {

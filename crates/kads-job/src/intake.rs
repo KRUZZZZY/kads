@@ -132,8 +132,11 @@ pub struct Intake<'a> {
     actor: &'static str,
 }
 
-/// The fields `data.intake` carries.
+/// The actor of intake's events.
 const ACTOR: &str = "intake";
+
+/// A duplicate found: the original's id, who decided (`clef` or `rule`), why, and Clef's `same`.
+type Dup = (String, &'static str, String, Option<f64>);
 
 impl<'a> Intake<'a> {
     pub fn new(cfg: &'a ConfigSet) -> Intake<'a> {
@@ -325,7 +328,7 @@ impl<'a> Intake<'a> {
     }
 
     /// The duplicate of `unit` among the units open, accepted or merged: `(of, by, why, p)`.
-    fn find_duplicate(&mut self, store: &Store, unit: &Unit) -> Result<Option<(String, &'static str, String, Option<f64>)>> {
+    fn find_duplicate(&mut self, store: &Store, unit: &Unit) -> Result<Option<Dup>> {
         let window = self.cfg.intake.line_window;
         let max = self.cfg.intake.max_candidates as usize;
         let threshold = self.cfg.intake.same_threshold;

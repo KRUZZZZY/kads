@@ -754,7 +754,6 @@ Levels (the Python `luna_pace.py` levels): 0 everything as the ceiling says; 1 s
 | `[intake].max_candidates` | integer | `5` | D-89. Existing units compared with one item, closest first (same file and line window, same title, then title overlap). |
 | `[intake].line_window` | integer | `10` | D-89. The rule's "same place": same file (one path a suffix of the other on a `/`) and lines at most this far apart, or a line unknown; plus the same normalised title. |
 | `[intake].default_rank` | f64 | `0.5` | D-89. What the `clef` rank term reads for a unit Clef has not ranked, so the existing queue keeps its order. |
-| `[intake].entry_step` | step name | `""` | D-89. Reserved: the step an admitted scan finding goes to. Today the scan step's `next` decides (its pending children follow the scan's route). |
 | `[intake].pass_batch` | integer | `20` | D-89. Units the `clef-pass` job ranks per run (flagged units first, oldest first). |
 | `[intake].backfill` | bool | `false` | D-89. The `clef-pass` job also ranks open ready units that were never ranked. |
 | `[intake].context` | string | `"A software project. One work item follows."` | D-89. One sentence about the product, sent to Clef with every item. |

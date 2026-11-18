@@ -315,7 +315,6 @@ const CONFIG_FIELDS: &[&str] = &[
     "max_candidates",
     "line_window",
     "default_rank",
-    "entry_step",
     "pass_batch",
     "backfill",
     "context",
