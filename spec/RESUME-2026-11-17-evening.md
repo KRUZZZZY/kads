@@ -104,3 +104,16 @@ Order of work:
 - Left on disk from testing: branch `feat/050-feature-20261118000418-14fa-oc` and worktree
   `kads-feature-20261118000418-14fa` in the product checkout (the smoke unit; safe to remove), `~/kads-trial`,
   `~/kads-zene-test`.
+
+## Live checks 2026-11-18 04:03 and 04:27 UTC
+
+- 04:00 the peak block ended. `deepseek-1` ran a diagnostic on Q050-492 (approved, checkpoint 224, 6 min), then
+  started the fix session at 04:06:51. The duet lane started Q050-498.1 (04:06:34) and Q050-401 (04:07:07).
+  At 04:27 all three sessions were still running; nothing has reached checks or review yet, nothing is held.
+- Fault found and fixed: a diagnostic on a pairing lane failed with "no unit context" (04:00:21). Commit `7cc649b`
+  makes a read-only request run the lead alone. The binary is installed at `~/.local/bin/kads` but the service has
+  NOT been restarted (it would kill three live sessions). Restart when no session is running.
+- Open fault, not fixed: three fix sessions run although `[global] max_concurrent` is 1. Sessions seem not to count
+  against the cap between dispatch and `session_start` (the prepare build). Look at `kads-dispatch` cap counting.
+- `max_concurrent` left at 1 and the merge-train job left off: no live accept yet.
+- Hosted CI: `ci/m0-train-35` build failed; KADS does not resubmit the same sha.
