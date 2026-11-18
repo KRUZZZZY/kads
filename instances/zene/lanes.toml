@@ -375,9 +375,9 @@ note = "Sol train supervisor. Not reachable by submit yet: pipeline.toml declare
 
 [[lane]]
 name = "deepseek-1"
-# One DeepSeek session per unit. Features only: bug work is held (owner 2026-10-30, every bug lane is off).
+# One DeepSeek session per unit. DISABLED 2026-11-18 (D-95): no solo DeepSeek fix lanes; the band duet lanes below replace it.
 kind = "feature"
-enabled = true
+enabled = false
 runner = { model = "opencode-go/deepseek-v4.1-flash" }
 account = "opencode-go"
 tiers = ["haiku-max", "sonnet-high"]
@@ -438,30 +438,34 @@ note = "Review of Sol's repairs (stream/train)."
 
 [[lane]]
 name = "ci-deepseek"
-# Fixes hosted CI failures once triage says they are product failures. Kind ci and tier ci-urgent, so it
+# Now a duet (D-95): Opus leads, DeepSeek works; top band, outside the band slots (band_exempt) so a running band session never holds up a CI fix. Fixes hosted CI failures once triage says they are product failures. Kind ci and tier ci-urgent, so it
 # takes CI units and nothing else (bug work stays held for everything else).
 kind = "ci"
 enabled = true
-runner = { model = "opencode-go/deepseek-v4.1-flash" }
-account = "opencode-go"
+runner = { pairing = "opus-deepseek" }
+account = "personal"
 tiers = ["ci-urgent"]
-cost_rank = 1
+cost_rank = 3
 max_open = 1
+band = "top"
+flags = ["band_exempt"]
 holds_slot_in_review = false
 needs = { ram_gb = 3.0 }
 note = "CI failure fixes (stream/train)."
 
 [[lane]]
 name = "port-deepseek"
-# Rebases a branch the train found conflicting (its port unit, kads-train port.rs) onto the current fix
+# Now a duet (D-95): Sonnet leads, DeepSeek works; medium band, outside the band slots (band_exempt). Rebases a branch the train found conflicting (its port unit, kads-train port.rs) onto the current fix
 # base. Port units have no tier. One at a time; each issue is bounded by [train] max_port_attempts.
 kind = "integration"
 enabled = true
-runner = { model = "opencode-go/deepseek-v4.1-flash" }
-account = "opencode-go"
+runner = { pairing = "sonnet-deepseek" }
+account = "personal"
 any_tier = true
-cost_rank = 1
+cost_rank = 2
 max_open = 1
+band = "medium"
+flags = ["band_exempt"]
 holds_slot_in_review = false
 needs = { ram_gb = 3.0 }
 note = "Port (rebase) jobs from train conflicts (stream/train)."
@@ -608,3 +612,80 @@ account = "work"
 max_open = 0
 holds_slot_in_review = false
 needs = { ram_gb = 1.5 }
+
+# ---- stream/bands (D-95): the five fix lanes, one band each ---------------------------------------
+# Owner 2026-11-18: no solo DeepSeek fix lanes; an Anthropic model leads every fix duet except the bottom
+# band, where DeepSeek leads on purpose (Haiku cannot hold more than 100K context and that band is about
+# cost; the lead carries the long context). Bands and their shares are in policy.toml [[band]]. Account:
+# personal first, failing over one-way to work (accounts.toml [[failover]]; work carries its 40% brake).
+# Kind any: bugs and features, every tier; the unit's band, not its tier, decides which lane takes it.
+
+[[lane]]
+name = "duet-top-opus-haiku"
+# Top band: Opus medium leads, Haiku (xhigh, 100K cap) works.
+kind = "any"
+enabled = true
+runner = { pairing = "opus-haiku" }
+account = "personal"
+band = "top"
+cost_rank = 3
+any_tier = true
+max_open = 1
+holds_slot_in_review = false
+needs = { ram_gb = 3.0 }
+
+[[lane]]
+name = "duet-top-opus-deepseek"
+# Top band: Opus medium leads, DeepSeek works.
+kind = "any"
+enabled = true
+runner = { pairing = "opus-deepseek" }
+account = "personal"
+band = "top"
+cost_rank = 3
+any_tier = true
+max_open = 1
+holds_slot_in_review = false
+needs = { ram_gb = 3.0 }
+
+[[lane]]
+name = "duet-mid-sonnet-haiku"
+# Medium band: Sonnet high leads, Haiku (xhigh, 100K cap) works.
+kind = "any"
+enabled = true
+runner = { pairing = "sonnet-haiku" }
+account = "personal"
+band = "medium"
+cost_rank = 2
+any_tier = true
+max_open = 1
+holds_slot_in_review = false
+needs = { ram_gb = 3.0 }
+
+[[lane]]
+name = "duet-mid-sonnet-deepseek"
+# Medium band: Sonnet high leads, DeepSeek works.
+kind = "any"
+enabled = true
+runner = { pairing = "sonnet-deepseek" }
+account = "personal"
+band = "medium"
+cost_rank = 2
+any_tier = true
+max_open = 1
+holds_slot_in_review = false
+needs = { ram_gb = 3.0 }
+
+[[lane]]
+name = "duet-low-deepseek-haiku"
+# Bottom band: DeepSeek leads, Haiku (high, 100K cap) works.
+kind = "any"
+enabled = true
+runner = { pairing = "deepseek-haiku" }
+account = "personal"
+band = "bottom"
+cost_rank = 1
+any_tier = true
+max_open = 1
+holds_slot_in_review = false
+needs = { ram_gb = 3.0 }

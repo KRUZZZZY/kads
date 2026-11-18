@@ -62,6 +62,10 @@ pub struct Lane {
     /// `urgent_only`, `max_pct`, deps and policies still apply.
     #[serde(default)]
     pub any_tier: bool,
+    /// The difficulty band this lane works for (D-95, policy.toml `[[band]]`). A banded lane takes
+    /// the units of its band and runs within the band's share of the global slots.
+    #[serde(default)]
+    pub band: Option<String>,
     #[serde(default)]
     pub note: String,
 }
@@ -89,6 +93,7 @@ impl Default for Lane {
             roles: None,
             cost_rank: None,
             any_tier: false,
+            band: None,
             note: String::new(),
         }
     }

@@ -37,6 +37,10 @@ pub struct PolicyFile {
     pub intake: IntakeCfg,
     /// `[patrol]` (D-90): the scheduled bug-finding scan. Off by default.
     pub patrol: PatrolCfg,
+    /// `[bands]` and `[[band]]` (D-95): difficulty bands, each with a share of the global slots.
+    /// No `[[band]]` table: no bands, and dispatch is unchanged.
+    pub bands: super::bands::BandsCfg,
+    pub band: Vec<super::bands::Band>,
 }
 
 pub use super::intake_cfg::{
