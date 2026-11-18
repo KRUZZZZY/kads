@@ -7,8 +7,8 @@
 //! * **Fully populated from KADS data (K):** `at`, `day`, `epoch`, `lanes`, `sessions`,
 //!   `accounts`, `quotas`, `progress`, `v24`, `totals`, `numbers`, `queue_line`, `ladder`,
 //!   `tiers`, `events`, `attention`, `headline`.
-//! * **Partially populated (K with A/Z parts):** `health` (two chips from lane counts, three
-//!   empty chips for the merge train, hosted CI and task prep); `machine` (RAM and disk only, with
+//! * **Partially populated (K with A/Z parts):** `health` (two chips from lane counts; the merge
+//!   train, hosted CI and task prep chips read their schedule jobs, stream/observe); `machine` (RAM and disk only, with
 //!   `pct` null because the store holds no totals); `schedule` (active rests only, not the
 //!   MODEL-SCHEDULE or OpenCode hold files).
 //! * **Empty, neutral values (Z, no KADS equivalent yet):** `train` (state `""`, level `off`,
@@ -555,7 +555,9 @@ fn job_chip(cfg: &ConfigSet, store: &Store, now: DateTime<Utc>, label: &str, tas
     let (summary, failed) = job.last_summary.clone().unwrap_or_default();
     let summary: String = summary.chars().take(80).collect();
     let train_busy = task == "train" && store.kv_get("train.lock").ok().flatten().is_some();
-    let level = if job.overdue.is_some() || failed {
+    // CI's own runs can fail while the job itself is fine: its summary says so ("watch: failed").
+    let run_failed = task == "ci" && summary.contains("failed");
+    let level = if job.overdue.is_some() || failed || run_failed {
         "warn"
     } else if train_busy {
         "busy"
