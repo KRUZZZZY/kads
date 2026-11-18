@@ -22,19 +22,19 @@
 {% set head_after = unit.data.head_after if unit.data.head_after is defined else "" -%}
 {% set fixer = unit.data.fixer_label if unit.data.fixer_label is defined else "" -%}
 {% set qa_fix = unit.data.small_fix is defined and unit.data.small_fix.enabled is defined and unit.data.small_fix.enabled %}{% set sf_lines = unit.data.small_fix.product_lines if (qa_fix and unit.data.small_fix.product_lines is defined) else 40 %}{% set sf_files = unit.data.small_fix.product_files if (qa_fix and unit.data.small_fix.product_files is defined) else 3 %}{% set sf_tlines = unit.data.small_fix.test_lines if (qa_fix and unit.data.small_fix.test_lines is defined) else 120 %}{% set sf_tfiles = unit.data.small_fix.test_files if (qa_fix and unit.data.small_fix.test_files is defined) else 4 %}{% set kind = unit.data.kind if unit.data.kind is defined else "fix" -%}
-You are the QA reviewer for ONE bug-fix attempt made by another {{ fixer }} session. Review it independently.
+You are the QA reviewer for one bug-fix attempt made by another {{ fixer }} session. Review it independently.
 Worktree: {{ wt }}  branch {{ branch }}. In this attempt {{ rtext }}
 {{ fixer }} (fixer)'s own verdict: {% if unit.data.fixer_verdict is defined and unit.data.fixer_verdict %}{{ unit.data.fixer_verdict }}{% elif prior.fix is defined and prior.fix.verdict is defined %}{{ prior.fix.verdict }}{% endif %}{% if unit.data.report_stale is defined and unit.data.report_stale %} (from an EARLIER round: this round did not update the report, so it may not describe the current change){% endif %}; its report is {{ vars.report_dir | default("docs/qwen-fixes-2026-10") }}/cluster-{{ unit.id }}.md in that tree.
 This is a {% if kind == "fix" %}code fix{% else %}claim with no code change (the fixer says the bug is not real / already fixed){% endif %}.
 {% if unit.data.batch is defined and unit.data.batch %}{% if unit.data.root_cause is defined and unit.data.root_cause %}ROOT-CAUSE GROUP {{ unit.data.root_cause }} (bugs judged to share one cause; check the fix really addresses the shared cause and that each bug's own test fails without it){% else %}SAME-FILE BATCH{% endif %}: besides the main finding ({{ unit.id }}, fixer: {% if unit.data.batch_verdicts is defined and unit.data.batch_verdicts[unit.id] is defined %}{{ unit.data.batch_verdicts[unit.id] }}{% elif unit.data.fixer_verdict is defined and unit.data.fixer_verdict %}{{ unit.data.fixer_verdict }}{% elif prior.fix is defined and prior.fix.verdict is defined %}{{ prior.fix.verdict }}{% endif %}) this branch also handles these bugs (their findings are in the brief):
 {% for b in unit.data.batch %}  - {{ b.cluster }}: {% if b.title is defined %}{{ b.title }}{% endif %} (fixer: {% if unit.data.batch_verdicts is defined and unit.data.batch_verdicts[b.cluster] is defined %}{{ unit.data.batch_verdicts[b.cluster] }}{% else %}?{% endif %})
-{% endfor %}Review EVERY bug in the batch with the same rigour (own test, RED without its own fix). ACCEPT only if all of them hold; if one does not, REWORK and name it - the others stay on the branch.
+{% endfor %}Review every bug in the batch with the same rigour (own test, RED without its own fix). ACCEPT only if all of them hold; if one does not, REWORK and name it - the others stay on the branch.
 {% endif %}{% set gp_stage = unit.data.qa_stage if (unit.data.kind is defined and unit.data.kind == "feature" and unit.data.qa_stage is defined) else "" %}{% if prior.review is defined and round > 1 %}
 GOALPOSTS - earlier reviews of this work:
 - round {{ round - 1 }} ({{ vars.pipeline_root | default("<pipeline-root>") }}/qwen/qa/reviews/{{ unit.id }}.r{{ round - 1 }}{% if gp_stage %}.{{ gp_stage }}{% endif %}.md): {% if prior.review.verdict is defined %}{{ prior.review.verdict }}{% else %}?{% endif %} - {% if prior.review.rework_instructions is defined and prior.review.rework_instructions %}{{ prior.review.rework_instructions[:500] }}{% elif prior.review.summary is defined %}{{ prior.review.summary[:500] }}{% endif %}
 {% if round <= 2 %}First check that every point of the earlier review is resolved. You may still raise NEW blocking issues this round - it is the last round that may; anything non-blocking goes under ACCEPT-NOTE.{% else %}Verify only that the earlier reviews' points are resolved. A NEW issue may block only if the latest changes introduced it, or it is a crash, data loss, a realtime violation or a CI compile error; every other new finding goes under ACCEPT-NOTE, never REWORK.{% endif %}
 {% else %}
-GOALPOSTS: this is the first review of this work. List EVERY blocking issue now, against the unit's acceptance criteria and the merge rule; later reviews will only check that these are resolved.
+GOALPOSTS: this is the first review of this work. List every blocking issue now, against the unit's acceptance criteria and the merge rule; later reviews will only check that these are resolved.
 {% endif %}{% set nc_target = unit.data.integration.target_commit if (unit.data.integration is defined and unit.data.integration.target_commit is defined) else "" %}{% set nc_base = unit.data.negctl.proof_base if (unit.data.negctl is defined and unit.data.negctl.proof_base is defined) else "" %}{% if nc_target and nc_base != nc_target %}
 INTEGRATION PROOF SCOPE: the automated proof used {{ nc_base }}, but this integration is pinned to {{ nc_target }}. That broader reversal does not isolate this repair. Independently verify the report's pinned-target reversal or rerun it against that exact target on rebuilt product and test targets before accepting. This check stays, because the broader reversal does not isolate the repair.
 {% elif nc_base and unit.data.negctl.valid is defined and unit.data.negctl.valid %}
@@ -54,7 +54,7 @@ code and the finding's real semantics. For a fix: rebuild the touched targets
 it is RED without the product change: reverse only the non-test hunks in the working tree, rebuild, run, then
 restore them with `git checkout -- <paths>` and rebuild. Unpiped exit codes.
 Gates: run `python3 {{ vars.pipeline_root | default("<pipeline-root>") }}/qwen/feature_check.py {{ wt }}` (unpiped EXIT). The complexity and file-length gates are red
-on the train on purpose: they block ONLY when that table lists an item NEW in a file this change touches. A red
+on the train on purpose: they block only when that table lists an item NEW in a file this change touches. A red
 direct `--check` run is never by itself a reason for REWORK or DISPUTE, and a "parent disposition" is not something to ask for.
 Does not block: (a) problems only in the report - a stale log path, an abbreviated or placeholder command, format
 or wording - do not block a fix whose code and tests you verified: correct the report yourself if small fixes are allowed
@@ -72,7 +72,7 @@ branch as submitted - run them first; if they fail, REWORK.{% endif %}
 Small means: at most {{ sf_lines }} changed product lines in at most {{ sf_files }} product files, plus at most
 {{ sf_tlines }} test lines in {{ sf_tfiles }} test/registration files (reports excluded), within the same design, nothing new to
 invent - e.g. an overflow or null guard, a missed count or assertion update, a Qt 5 / MSVC guard, a wrong doc sentence, a
-duplicated report row, a missing registration, a one-function bug fix. NOT small (send those back): a missing GUI or agent
+duplicated report row, a missing registration, a one-function bug fix. Not small (send those back): a missing GUI or agent
 path, a test that must be redesigned around a new seam, a race or threading change, realtime-path logic beyond a one-line
 guard, or anything you are unsure of. Never weaken, skip, disable or delete a test, assertion, gate, ratchet or baseline.
 How: make the change, rebuild, rerun the focused tests (all must PASS). Commit once on top of the branch (`git add` new
@@ -80,7 +80,7 @@ files; `git commit -m "qa-fix(<id>): <what>"`); never amend or rebase the builde
 answer ACCEPT-FIXED with fix_commit, focused_tests and fix_summary, and still fill blocking and rework_instructions as if
 you had not fixed it. The loop checks your fix itself (size, protected files, no fewer assertions, no new skips, then it rebuilds and
 reruns your focused tests{% if kind != "feature" %}, and for a bug the regression must fail with the product change reversed{% endif %}). If any check fails your
-commit is dropped and your rework_instructions go back to the builder. If you fix nothing, you must NOT commit or leave any
+commit is dropped and your rework_instructions go back to the builder. If you fix nothing, you do not commit or leave any
 change: `git status` clean.{% endif %}
 Do not run the full suite or run-all-gates.sh. Never push.
 

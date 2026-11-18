@@ -14,7 +14,7 @@ engine = "builtin:fix"
 # D-55: the brief is this prompt (feature or bug, by kind), rendered with the unit context.
 prompt = "prompts/fix-brief.md"
 # D-61: a Claude session gets the commit trailer and the run note after the brief (PY: qwenfix.py:1763-1767).
-prompt_by_adapter = { claude = ["prompts/qwen-claude-trailer.md", "prompts/qwen-fix-claude-run-note.md"] }
+prompt_by_adapter = { claude = ["prompts/qwen-claude-trailer.md", "prompts/qwen-fix-claude-run-note.md"], opencode = "prompts/qwen-fix-plain-run-note.md", codex = "prompts/qwen-fix-plain-run-note.md" }
 note = "Implementation session for one unit (the fix outcome table stays in the built-in engine)."
 
 [[role]]

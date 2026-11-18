@@ -66,3 +66,9 @@ reviews_dir = "@T@/reviews"
 max_packets_per_plan = "6"
 worker_max_requests = "60"
 scope_max_product_lines = "200"
+
+# The proof manifest (spec/STRUCTURE.md item a); the trial is pure Python, so no UI or state globs.
+[proof]
+enabled = true
+file = "logs/proof.json"
+schema = "schemas/proof.json"

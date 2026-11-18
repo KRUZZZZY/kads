@@ -8,14 +8,14 @@
 {# PORT-GAP: the feature/bug choice was unit id starts with "Q050-"; mapped to unit.kind == "feature" (assumption: KADS feature units carry kind feature). #}
 {# PORT-GAP: the audio-thread ask carries two computed additions: " (your diff touches audio-path code - name the functions and say why each is safe)" when the diff matches AUDIO_HINT (unit.data.audio_hint, a flag) and " FLAGGED lines: ..." with up to 6 added lines found inside audio-path functions (unit.data.rt_flagged, pre-joined with "; "). The sibling ask lists up to 15 sibling command ids (unit.data.sibling_commands, pre-joined with ", ") and exists only for bug units when siblings exist. #}
 {# PORT-GAP: the report directory docs/qwen-fixes-2026-10 and the self-check header "## Self-check" are legacy report conventions; kept as written in the text. #}
-AUTOMATED PRE-REVIEW CHECK: your work is not complete yet, so it has NOT gone to the reviewers. Fix every FAIL below, answer every ? item in the report's `## Self-check` section, commit, then finish with the same final report.
+AUTOMATED PRE-REVIEW CHECK: your work is not complete yet, so it has not gone to the reviewers. Fix every FAIL below, answer every ? item in the report's `## Self-check` section, commit, then finish with the same final report.
 
 PRE-SUBMIT CHECK for {{ unit.id }}
 {% if unit.data.check_rows is defined %}{{ unit.data.check_rows }}
 {% endif %}ASK (answer each in the report's 'Self-check' section, with the evidence):
 {% if unit.kind == "feature" %}  ?     Each new test FAILS with your product change reverted (reverse the non-test hunks, rebuild, run: exit code?), then PASSES restored.
   ?     Every acceptance criterion is proven by a test you ran yourself (name the test and its exit code per criterion).
-  ?     Each edit is ONE undo step, and every new or changed command has an honest reversibility class.
+  ?     Each edit is one undo step, and every new or changed command has an honest reversibility class.
   ?     Nothing you added runs on the audio thread and allocates, frees, locks, waits, does I/O or emits a signal{% if unit.data.audio_hint is defined %} (your diff touches audio-path code - name the functions and say why each is safe){% endif %}{% if unit.data.rt_flagged is defined %} FLAGGED lines: {{ unit.data.rt_flagged }}{% endif %}. Past send-backs: Qt signals emitted by a model setter that automation drives on the render thread; NotePlayHandleManager::acquire/release or any QReadWriteLock on the audio path; a mutex also held by the UI/engine thread; an SPSC queue given several producers; deleting objects inside renderNextPeriod; a UI-thread trigger touching a list the audio thread iterates.
   ?     Old projects still load and render exactly as before; new data round-trips through save and load.
   ?     Completeness: walk each acceptance criterion through the REAL user path and the agent path and say which edge case you tried (the commonest send-back, 105 blockers: an unmet criterion or a missed edge such as renamed/missing targets, undo/redo shifting rows, a stale generation, reopen after save).

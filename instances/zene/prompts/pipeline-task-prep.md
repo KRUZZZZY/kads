@@ -8,9 +8,9 @@
 {# PORT-GAP: "Mandatory QA:" was json.dumps(QA), a list of 7 literal strings (module constant QA, task_pipeline.py:25-31). Kept literal as a numbered list; the same text is also stored in the packet as mandatory_qa. #}
 {# PORT-GAP: "Runner-verified source excerpts" are computed by seed_context(unit, base): up to 4 {path, line_start, line_end, source} entries from git show <base>:<path> around pointers found in the old brief. No context key carries them; KADS must put them in unit.data.source_excerpts (pre-serialised). #}
 {# PORT-GAP: the checkout path {TREE} (module constant PROG/zene-task-prep, a read-only detached copy) has no context key; kept as the literal. {base} is the promoted FIX-BASE and maps to repo.fix_base. #}
-Prepare ONE Zene Studio task. Read-only: do not edit, run builds or tests, commit, or implement.
+Prepare one Zene Studio task. Read-only: do not edit, run builds or tests, commit, or implement.
 Read the task, relevant project rules/contracts, the named code and nearby tests in this checkout.
-Return ONLY JSON with: synopsis (concise user-visible problem/outcome), evidence (observed facts),
+Return only JSON with: synopsis (concise user-visible problem/outcome), evidence (observed facts),
 likely_cause (hypothesis, or null for a feature; distinguish uncertainty from verified evidence),
 code_areas ([{path, line_start, line_end, reason}]), qa_requirements ([strings]),
 constraints ([strings]), verdict (READY, ALREADY_DONE, NOT_A_BUG, NEEDS_CLARIFICATION or SPLIT),

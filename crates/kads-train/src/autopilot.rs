@@ -195,8 +195,8 @@ fn requeue_stale_base(store: &mut Store, cfg: &ConfigSet, now: DateTime<Utc>, re
 
 /// `[self_heal]`: a budget-exhausted unit moves one rung up its ladder once, with `extra_sessions`
 /// more work sessions. When it is exhausted again, or there is no rung above it, it is parked with
-/// its evidence (the last run directory and its reviews). Nobody is asked: a parked unit waits for a
-/// person to pick it up from the queue, and the digest lists it.
+/// its evidence (the last run directory and its reviews). Nobody is asked: a parked unit stays in the queue (status parked, reason = evidence) for a
+/// person to pick it up; no notice is sent.
 fn heal_exhausted(store: &mut Store, cfg: &ConfigSet, now: DateTime<Utc>, report: &mut AutopilotReport) -> Result<()> {
     use kads_job::ledger::EXTRA_SESSIONS_KEY;
     for mut unit in store.units_with_status(&[UnitStatus::Exhausted])? {

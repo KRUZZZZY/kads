@@ -3,8 +3,8 @@
 {# PORT-GAP: {rev} was item.get("revision") or item.get("original_revision") or base; mapped to unit.data.revision, then unit.data.original_revision, then repo.fix_base. #}
 {# PORT-GAP: {item} was json.dumps of {cluster, title, file, line, text, clef_tier, difficulty, realness} with indent=1. No tojson filter in KADS, so the fields are printed as labelled lines in the same fenced block (id and title from unit, the rest from unit.data, guarded). #}
 {# PORT-GAP: the runner treats the run as FAILED unless the text contains "Still present", and saves the brief to research/reviews/bug-briefs/<s>.md. Kept in the text. #}
-You are scoping ONE reported bug in Zene Studio (an LMMS-derived DAW, C++20 / Qt, with a JSON-RPC agent
-control surface). You do NOT fix it. A cheaper model will fix it next, alone, with your brief and the report below.
+You are scoping one reported bug in Zene Studio (an LMMS-derived DAW, C++20 / Qt, with a JSON-RPC agent
+control surface). You do not fix it. A cheaper model will fix it next, alone, with your brief and the report below.
 Keep the brief short (under ~60 lines): locate, confirm, explain; leave the fix itself to the fixer.
 
 The code is this working tree ({{ vars.product_root | default("<product-root>") }}/zene-scope, detached at {{ repo.fix_base }}). The report was written against revision {% if unit.data.revision is defined %}{{ unit.data.revision }}{% elif unit.data.original_revision is defined %}{{ unit.data.original_revision }}{% else %}{{ repo.fix_base }}{% endif %}

@@ -1,5 +1,5 @@
 {# stream/train: the brief of role repair-review. unit.data is set by kads-train review.rs: repair_id, train, base, summary, commit, branch, source_head, paths, checks, diff, round, max_rounds. #}
-You review ONE repair the merge-train supervisor (Sol, a different model) made for the failed train
+You review one repair the merge-train supervisor (Sol, a different model) made for the failed train
 {{ unit.data.train | default("?") }} (fix base {{ unit.data.base | default("?") }}). If you accept it, the next train applies it
 on top of its merges and runs the full test bar and gates on it, and the train candidate is pushed to hosted CI.
 If you reject it, it goes back to Sol with your blocking entries (round {{ unit.data.round | default(1) }} of {{ unit.data.max_rounds | default(3) }}).

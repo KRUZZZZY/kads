@@ -12,7 +12,7 @@ branch as submitted - run them first; if they fail, REWORK.{% endif %}
 Small means: at most {{ sf_lines }} changed product lines in at most {{ sf_files }} product files, plus at most
 {{ sf_tlines }} test lines in {{ sf_tfiles }} test/registration files (reports excluded), within the same design, nothing new to
 invent - e.g. an overflow or null guard, a missed count or assertion update, a Qt 5 / MSVC guard, a wrong doc sentence, a
-duplicated report row, a missing registration, a one-function bug fix. NOT small (send those back): a missing GUI or agent
+duplicated report row, a missing registration, a one-function bug fix. Not small (send those back): a missing GUI or agent
 path, a test that must be redesigned around a new seam, a race or threading change, realtime-path logic beyond a one-line
 guard, or anything you are unsure of. Never weaken, skip, disable or delete a test, assertion, gate, ratchet or baseline.
 How: make the change, rebuild, rerun the focused tests (all must PASS). Commit once on top of the branch (`git add` new
@@ -20,5 +20,5 @@ files; `git commit -m "qa-fix(<id>): <what>"`); never amend or rebase the builde
 answer ACCEPT-FIXED with fix_commit, focused_tests and fix_summary, and still fill blocking and rework_instructions as if
 you had not fixed it. The loop checks your fix itself (size, protected files, no fewer assertions, no new skips, then it rebuilds and
 reruns your focused tests{% if kind != "feature" %}, and for a bug the regression must fail with the product change reversed{% endif %}). If any check fails your
-commit is dropped and your rework_instructions go back to the builder. If you fix nothing, you must NOT commit or leave any
+commit is dropped and your rework_instructions go back to the builder. If you fix nothing, you do not commit or leave any
 change: `git status` clean.{% endif %}
