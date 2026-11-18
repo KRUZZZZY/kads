@@ -18,6 +18,7 @@ pub mod gate;
 pub mod handoff;
 pub mod port;
 pub mod repair;
+pub mod review;
 pub mod sweep;
 pub mod train;
 pub mod verdict;

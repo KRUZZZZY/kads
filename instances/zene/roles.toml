@@ -86,3 +86,28 @@ max_restarts_per_day = 5
 cost_ceiling_usd_per_day = 20.0
 # Concurrent sessions of this role (its serving lane's max_open must not be smaller).
 max_sessions = 1
+
+# ---- stream/train ----
+[[role]]
+name = "ci-triage"
+# Reviews a hosted CI failure before a fix lane takes it: product failure, infrastructure, or a
+# duplicate of an open CI unit. Read-only.
+kind = "review"
+agents = ["ci-triage-deepseek"]
+prompt = "prompts/ci-triage.md"
+output = "schemas/ci-triage.json"
+outcomes = ["product", "infrastructure", "duplicate"]
+timeout = "30m"
+note = "CI failure triage (stream/train). Infrastructure reruns the CI; product goes to the ci lane."
+
+[[role]]
+name = "repair-review"
+# Reviews a verified supervisor (Sol) repair before any train applies it. A different model from Sol's.
+kind = "review"
+agents = ["repair-reviewer"]
+prompt = "prompts/repair-review.md"
+output = "schemas/review-verdict.json"
+outcomes = ["accept", "reject"]
+evidence = true
+timeout = "45m"
+note = "Review of Sol's train and CI repairs (stream/train)."

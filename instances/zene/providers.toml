@@ -167,3 +167,11 @@ family = "openai"
 id = "clef-flash"
 provider = "ollama-local"
 family = "clef"
+
+# ---- stream/train ----
+[[model]]
+# GPT-6.2-Sol: the owner's "GPT 6.2 Sol". Slug from the Codex CLI's own model list
+# (~/.codex/models_cache.json, slug "gpt-6.2-sol", display name "GPT-6.2-Sol"), read 2026-11-18.
+id = "gpt-6.2-sol"
+provider = "openai-codex"
+family = "openai"

@@ -84,7 +84,9 @@ fn last_real_run(store: &Store) -> Result<Option<DateTime<Utc>>> {
 /// `[train.watch]` is absent.
 pub fn tick(store: &mut Store, set: &ConfigSet, now: DateTime<Utc>) -> Result<String> {
     let Some(watch) = set.repo.train.watch.clone() else {
-        return Ok("disabled (no [train.watch])".to_string());
+        // The repair reviews do not depend on the alerts (stream/train).
+        let done = crate::review::reconcile(store, set, now)?;
+        return Ok(if done.is_empty() { "disabled (no [train.watch])".to_string() } else { done.join("; ") });
     };
     let base = current_fix_base(store, &set.repo)?;
     let mut notes: Vec<String> = Vec::new();
@@ -134,6 +136,9 @@ pub fn tick(store: &mut Store, set: &ConfigSet, now: DateTime<Utc>) -> Result<St
     } else {
         store.kv_delete(REPEAT_TOLD)?;
     }
+
+    // Supervisor repairs waiting for their review (stream/train).
+    notes.extend(crate::review::reconcile(store, set, now)?);
 
     Ok(if notes.is_empty() { "no alert".to_string() } else { notes.join("; ") })
 }

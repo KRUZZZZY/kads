@@ -19,7 +19,7 @@ use kads_adapters::{filter_env, no_push_env};
 use kads_core::config::repo::RepairCfg;
 use kads_core::config::sandboxes::Sandbox;
 use kads_job::checks::{git, sh};
-use kads_store::{RepairRecord, Store, REPAIR_PENDING};
+use kads_store::{RepairRecord, Store, REPAIR_PENDING, REPAIR_REVIEW};
 use regex::Regex;
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -485,7 +485,9 @@ pub fn queue(
         summary: spec.summary,
         paths,
         checks: json!(proof),
-        status: REPAIR_PENDING.into(),
+        // stream/train: with a review step, a verified repair waits for its review before any train
+        // may apply it (`crate::review`).
+        status: if cfg.review_step.trim().is_empty() { REPAIR_PENDING.into() } else { REPAIR_REVIEW.into() },
         supersedes: spec.supersedes,
         superseded_by: None,
         promoted_train: None,

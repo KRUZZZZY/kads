@@ -1,0 +1,44 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "CI failure triage",
+  "description": "The reviewer's verdict on one failed hosted CI run, before a fix lane takes it (stream/train).",
+  "type": "object",
+  "required": [
+    "outcome",
+    "summary",
+    "evidence"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "outcome": {
+      "enum": [
+        "product",
+        "infrastructure",
+        "duplicate"
+      ],
+      "description": "product: the code or a test is wrong; a fix lane takes it. infrastructure: the runner, network, cache or service failed; the CI is rerun. duplicate: an open CI unit already covers it."
+    },
+    "summary": {
+      "type": "string",
+      "description": "Two sentences: what failed and why you classified it so."
+    },
+    "evidence": {
+      "type": "string",
+      "description": "The log line(s) or file:line that decide it."
+    },
+    "kind": {
+      "enum": [
+        "compile",
+        "test",
+        "gate",
+        "packaging",
+        "other"
+      ],
+      "description": "For a product failure: what kind."
+    },
+    "duplicate_of": {
+      "type": "string",
+      "description": "For a duplicate: the open unit id."
+    }
+  }
+}

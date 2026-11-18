@@ -1723,12 +1723,14 @@ mod oom_flag_tests {
 }
 
 /// The `ci` schedule job (D-62). Its gates and its summary are in `kads_train::ci::job_summary`.
-fn ci_job(ctx: &Ctx, store: &Store, set: &Arc<ConfigSet>, now: DateTime<Utc>) -> Result<String> {
+fn ci_job(ctx: &Ctx, store: &mut Store, set: &Arc<ConfigSet>, now: DateTime<Utc>) -> Result<String> {
     if !set.policy.ci.enabled {
         return Ok(format!("skipped: {}", ci::DISABLED));
     }
     let world = kads_train::sweep::dispatch_world(set, store, now, kads_dispatch::Resources::default())?;
     let active = ci::policy_active(set, &world);
     let state_dir = ctx.home.join(&set.repo.paths.state_dir).join("ci");
-    Ok(ci::job_summary(store, &set.repo, &set.policy, &active, &state_dir, now))
+    // stream/train: the watch routes CI failures through triage, reruns infrastructure failures and
+    // reports a CI unit no lane can take.
+    Ok(ci::job_summary_cfg(store, set, &active, &state_dir, now))
 }

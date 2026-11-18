@@ -9,6 +9,7 @@ use crate::ci::{
     last_record, notify, run_read, save_record, short, ts, values, watch_allowed, CiEnv, CiRecord, Step, HANDLED_PREFIX,
 };
 use crate::train::current_fix_base;
+use kads_core::config::ConfigSet;
 use kads_core::model::{EventKind, UnitKind};
 use kads_core::records::{EventRecord, Unit};
 use kads_store::Store;
@@ -164,16 +165,228 @@ pub fn tail(text: &str, max: usize) -> &str {
 /// classified once each (kv `ci.handled.<run>:<attempt>`). Only when the candidate is still the fix
 /// base. A read error is returned and changes nothing, so the next poll tries again.
 pub fn poll(store: &Store, env: &CiEnv) -> Result<Step, String> {
+    poll_inner(store, env, None).map(|(step, _)| step)
+}
+
+/// A CI failure unit the poll queued, with what routing it needs.
+#[derive(Debug, Clone)]
+pub struct Queued {
+    pub unit: String,
+    pub train: String,
+    pub sha: String,
+    pub run_name: String,
+    pub url: String,
+    pub log: String,
+    pub excerpt: String,
+}
+
+/// The poll with the instance config (stream/train): each new CI failure unit carries `[ci] fix_tier`,
+/// enters `[ci] triage_step` to be reviewed before a fix lane takes it, and (with `[ci] handoff_sol`)
+/// is handed to the supervisor. Then a triage verdict of infrastructure reruns the CI, and a CI unit
+/// no enabled lane can take is reported once, since it would otherwise wait unseen.
+pub fn poll_cfg(store: &mut Store, env: &CiEnv, set: &ConfigSet) -> Result<Step, String> {
+    let (step, queued) = poll_inner(store, env, Some(set))?;
+    let mut notes: Vec<String> = Vec::new();
+    for q in &queued {
+        notes.extend(route_unit(store, env, set, q)?);
+    }
+    notes.extend(triage_followups(store, env)?);
+    notes.extend(unserved(store, env, set)?);
+    Ok(match step {
+        Step::Ran(text) if !notes.is_empty() => Step::Ran(format!("{text}; {}", notes.join("; "))),
+        Step::Skipped(text) if !notes.is_empty() => Step::Ran(format!("{text}; {}", notes.join("; "))),
+        other => other,
+    })
+}
+
+/// Puts a new CI failure unit at the triage step and hands it to the supervisor, as configured.
+fn route_unit(store: &mut Store, env: &CiEnv, set: &ConfigSet, q: &Queued) -> Result<Vec<String>, String> {
+    let mut notes = Vec::new();
+    let ci = &env.policy.ci;
+    let step = ci.triage_step.trim();
+    if !step.is_empty() {
+        if let Some(head) = set.pipeline.pipeline.as_ref() {
+            let mut unit = store.get_unit(&q.unit).map_err(s)?.ok_or_else(|| format!("CI unit {} vanished", q.unit))?;
+            unit.pipeline = Some(head.name.clone());
+            store.upsert_unit(&unit).map_err(s)?;
+            kads_job::pipeline::enter(store, set, &q.unit, step, env.now, "CI failure: reviewed before a fix lane takes it")
+                .map_err(|e| format!("{e:#}"))?;
+            notes.push(format!("{} at {step}", q.unit));
+        }
+    }
+    if ci.handoff_sol && set.repo.train.handoff.enabled {
+        let inc = crate::handoff::CiIncident {
+            train: q.train.clone(),
+            sha: q.sha.clone(),
+            run_name: q.run_name.clone(),
+            url: q.url.clone(),
+            unit: q.unit.clone(),
+            log: q.log.clone(),
+            excerpt: q.excerpt.clone(),
+        };
+        if let Some(id) = crate::handoff::ci_failure(store, set, &set.repo, &inc, env.now).map_err(|e| format!("{e:#}"))? {
+            notes.push(format!("supervisor {id}"));
+        }
+    }
+    Ok(notes)
+}
+
+/// kv key of the rerun count of one candidate sha.
+fn reruns_key(sha: &str) -> String {
+    format!("ci.reruns.{sha}")
+}
+
+/// Reruns the failed jobs of one run through `[ci] rerun_command`, at most `max_reruns` times per sha.
+/// Returns the line for the notes, or None when no rerun is configured or the reruns are spent (a
+/// person is then needed). A rerun is a GitHub request, never a push.
+fn rerun(store: &Store, env: &CiEnv, rec_train: &str, sha: &str, reference: &str, run_id: i64, run_name: &str) -> Result<Option<String>, String> {
+    let ci = &env.policy.ci;
+    if ci.rerun_command.is_empty() {
+        return Ok(None);
+    }
+    let used: u32 = store.kv_get(&reruns_key(sha)).map_err(s)?.and_then(|v| v.parse().ok()).unwrap_or(0);
+    if used >= ci.max_reruns {
+        return Ok(None);
+    }
+    let mut vals = values(rec_train, sha, reference);
+    vals.push(("run_id", run_id.to_string()));
+    let argv = crate::ci::render(&ci.rerun_command, &vals)?;
+    let log = env.state_dir.join(sha).join(format!("rerun-{run_id}-{}.log", used + 1));
+    let repo = PathBuf::from(&env.repo.repo.path);
+    match run_read(&argv, Some(&repo), Some(&log)) {
+        Ok(_) => {
+            store.kv_set(&reruns_key(sha), &(used + 1).to_string(), env.now).map_err(s)?;
+            store
+                .append_event(
+                    &EventRecord::new(
+                        EventKind::Train,
+                        "ci",
+                        format!("CI {run_name} at {} failed on infrastructure: rerun {} of {} requested", short(sha), used + 1, ci.max_reruns),
+                    )
+                    .at(env.now),
+                )
+                .map_err(s)?;
+            Ok(Some(format!("{run_name} rerun ({}/{})", used + 1, ci.max_reruns)))
+        }
+        // A rerun that cannot be requested (GitHub unreachable, a bad token) is recorded, and the caller
+        // tells a person: nothing else would retry it.
+        Err(e) => {
+            store
+                .append_event(&EventRecord::new(EventKind::Train, "ci", format!("CI {run_name} at {}: rerun request failed: {e}", short(sha))).at(env.now))
+                .map_err(s)?;
+            Ok(None)
+        }
+    }
+}
+
+/// CI failure units whose triage said infrastructure: their run is rerun once each (bounded per sha),
+/// or a person is told when no rerun is possible.
+fn triage_followups(store: &mut Store, env: &CiEnv) -> Result<Vec<String>, String> {
+    let step = env.policy.ci.triage_step.trim();
+    if step.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut notes = Vec::new();
+    for mut unit in store.list_units().map_err(s)? {
+        if !unit.ci || unit.data.get("ci_run").is_none() || unit.data.get("ci_rerun_done").is_some() {
+            continue;
+        }
+        let prev_step = unit.data.pointer("/prev/step").and_then(Value::as_str).unwrap_or("");
+        let outcome = unit.data.pointer("/prev/outcome").and_then(Value::as_str).unwrap_or("");
+        if prev_step != step || outcome != "infrastructure" {
+            continue;
+        }
+        let sha = unit.data.get("ci_source_sha").and_then(Value::as_str).unwrap_or("").to_string();
+        let train = unit.data.get("ci_train").and_then(Value::as_str).unwrap_or("").to_string();
+        let run_id = unit.data.get("ci_run").and_then(Value::as_i64).unwrap_or(0);
+        let run_name = unit.data.get("ci_run_name").and_then(Value::as_str).unwrap_or("").to_string();
+        let reference = crate::ci::render_ref(&env.policy.ci.ref_template, &train, &sha).unwrap_or_default();
+        let line = rerun(store, env, &train, &sha, &reference, run_id, &run_name)?;
+        let done = match line {
+            Some(line) => line,
+            None => {
+                notify(
+                    store,
+                    env.now,
+                    &format!("CI triage says {run_name} at {} failed on infrastructure, and no rerun is left ([ci] rerun_command, max_reruns): a person is needed", short(&sha)),
+                )?;
+                format!("{} infrastructure, no rerun left", unit.id)
+            }
+        };
+        if let Some(obj) = unit.data.as_object_mut() {
+            obj.insert("ci_rerun_done".into(), json!(ts(env.now)));
+        }
+        store.upsert_unit(&unit).map_err(s)?;
+        notes.push(done);
+    }
+    Ok(notes)
+}
+
+/// CI failure units that no enabled lane can take, each reported once: the unit would otherwise wait
+/// without anything happening (seen live on 2026-11-18: a CI bug queued while every bug lane was off).
+fn unserved(store: &Store, env: &CiEnv, set: &ConfigSet) -> Result<Vec<String>, String> {
+    let mut notes = Vec::new();
+    for unit in store.list_units().map_err(s)? {
+        if !unit.ci || unit.data.get("ci_source_sha").is_none() || unit.status.is_final() {
+            continue;
+        }
+        let key = format!("ci.unserved.{}", unit.id);
+        if store.kv_get(&key).map_err(s)?.is_some() {
+            continue;
+        }
+        let at_step = unit.step.clone().unwrap_or_default();
+        let role = set.step(&at_step).map(|st| st.role.clone());
+        let served = set.lanes.lane.iter().filter(|l| l.enabled).any(|l| match &role {
+            // A generic step: some lane serves its role.
+            Some(r) if set.role(r).is_some_and(|r| !r.engine.starts_with("builtin:") && !r.engine.starts_with("internal:")) => {
+                set.lane_roles(l).contains(r)
+            }
+            // The fix step or a classic unit: a fix lane that takes the kind and the tier.
+            _ => {
+                l.role == kads_core::model::LaneRole::Fix
+                    && l.runner.is_some()
+                    && l.kind.accepts(unit.kind, unit.ci)
+                    && unit.tier.as_ref().is_none_or(|t| l.tiers.is_empty() || l.tiers.contains(t) || l.any_tier)
+            }
+        });
+        if served {
+            continue;
+        }
+        let place = if at_step.is_empty() { unit.status.to_string() } else { at_step };
+        notify(
+            store,
+            env.now,
+            &format!(
+                "CI failure {} ({}) waits at {place} and no enabled lane can take it (kind {}, tier {}): enable or add a lane",
+                unit.id,
+                unit.title,
+                unit.kind,
+                unit.tier.as_deref().unwrap_or("-")
+            ),
+        )?;
+        store.kv_set(&key, &ts(env.now), env.now).map_err(s)?;
+        notes.push(format!("{} unserved", unit.id));
+    }
+    Ok(notes)
+}
+
+fn s<E: std::fmt::Display>(e: E) -> String {
+    e.to_string()
+}
+
+/// The poll itself. With `set`, new CI units carry `[ci] fix_tier`, and the queued ones are returned
+/// for routing.
+fn poll_inner(store: &Store, env: &CiEnv, set: Option<&ConfigSet>) -> Result<(Step, Vec<Queued>), String> {
     if let Err(why) = watch_allowed(env.policy, env.active) {
-        return Ok(Step::Skipped(why));
+        return Ok((Step::Skipped(why), Vec::new()));
     }
     let Some(mut rec) = last_record(store)? else {
-        return Ok(Step::Skipped("nothing has been submitted yet".into()));
+        return Ok((Step::Skipped("nothing has been submitted yet".into()), Vec::new()));
     };
     let fix_base = current_fix_base(store, env.repo).map_err(|e| e.to_string())?;
     // A candidate (D-82) is watched like a promoted fix base while it is the last submitted record.
     if rec.train != fix_base && !rec.candidate {
-        return Ok(Step::Skipped(format!("{} is no longer the fix base; its runs are not watched", rec.train)));
+        return Ok((Step::Skipped(format!("{} is no longer the fix base; its runs are not watched", rec.train)), Vec::new()));
     }
     let ci = &env.policy.ci;
     let repo = PathBuf::from(&env.repo.repo.path);
@@ -183,6 +396,7 @@ pub fn poll(store: &Store, env: &CiEnv) -> Result<Step, String> {
     let dir = env.state_dir.join(&rec.sha);
 
     let mut notes: Vec<String> = Vec::new();
+    let mut queued: Vec<Queued> = Vec::new();
     for run in runs.iter().filter(|r| is_failure(r.conclusion.as_deref())) {
         let key = format!("{HANDLED_PREFIX}{}:{}", run.id, run.attempt);
         if store.kv_get(&key).map_err(|e| e.to_string())?.is_some() {
@@ -194,22 +408,37 @@ pub fn poll(store: &Store, env: &CiEnv) -> Result<Step, String> {
         let text = run_read(&crate::ci::render(&ci.failed_log_command, &run_vals)?, Some(&repo), Some(&log_path))?;
         let log = tail(&text, LOG_TAIL);
         match classify(log, &ci.infra_markers) {
-            FailureKind::Infrastructure => {
-                notify(
-                    store,
-                    env.now,
-                    &format!("hosted CI {} at {} failed on infrastructure; no unit queued ({})", run.name, short(&rec.sha), run.url),
-                )?;
-                notes.push(format!("{} failed on infrastructure", run.name));
-            }
+            FailureKind::Infrastructure => match rerun(store, env, &rec.train, &rec.sha, &rec.reference, run.id, &run.name)? {
+                // stream/train: an infrastructure failure reruns the CI, and only needs a person when
+                // no rerun is left.
+                Some(line) => notes.push(format!("{} failed on infrastructure; {line}", run.name)),
+                None => {
+                    notify(
+                        store,
+                        env.now,
+                        &format!("hosted CI {} at {} failed on infrastructure; no unit queued ({})", run.name, short(&rec.sha), run.url),
+                    )?;
+                    notes.push(format!("{} failed on infrastructure", run.name));
+                }
+            },
             FailureKind::NeedsReproduction => {
                 let (id, lines) = signature(&run.name, log);
                 if store.get_unit(&id).map_err(|e| e.to_string())?.is_some() {
                     notes.push(format!("{id} already queued"));
                 } else {
-                    queue_bug(store, env, &rec, run, &id, &lines, &log_path, log)?;
+                    let tier = set.map(|c| c.policy.ci.fix_tier.trim().to_string()).filter(|t| !t.is_empty());
+                    queue_bug(store, env, &rec, run, &id, &lines, &log_path, log, tier)?;
                     notify(store, env.now, &format!("urgent CI bug {id} queued: {} failed at {}", run.name, short(&rec.sha)))?;
                     notes.push(format!("queued {id}"));
+                    queued.push(Queued {
+                        unit: id.clone(),
+                        train: rec.train.clone(),
+                        sha: rec.sha.clone(),
+                        run_name: run.name.clone(),
+                        url: run.url.clone(),
+                        log: log_path.display().to_string(),
+                        excerpt: excerpt(&lines, log),
+                    });
                 }
             }
         }
@@ -251,7 +480,18 @@ pub fn poll(store: &Store, env: &CiEnv) -> Result<Step, String> {
     if new_status == "unverified-green" && previous != "unverified-green" {
         notify(store, env.now, &format!("hosted CI is green without verified ctest evidence at {}: {detail}", short(&rec.sha)))?;
     }
-    Ok(Step::Ran(format!("{new_status}: {detail}")))
+    Ok((Step::Ran(format!("{new_status}: {detail}")), queued))
+}
+
+/// The lines of a failed log a brief shows: the failure's signature lines, then the last 40 lines.
+fn excerpt(lines: &[String], log: &str) -> String {
+    let all: Vec<&str> = log.lines().collect();
+    let tail = all[all.len().saturating_sub(40)..].join("\n");
+    if lines.is_empty() {
+        tail
+    } else {
+        format!("{}\n...\n{tail}", lines.join("\n"))
+    }
 }
 
 /// Reads the logs of the green runs that print ctest output and returns their totals. A green
@@ -295,6 +535,7 @@ fn queue_bug(
     lines: &[String],
     log_path: &Path,
     log: &str,
+    tier: Option<String>,
 ) -> Result<(), String> {
     let mut unit = Unit::new(
         id.to_string(),
@@ -305,6 +546,7 @@ fn queue_bug(
     unit.urgent = true;
     unit.ci = true;
     unit.priority = 0;
+    unit.tier = tier;
     unit.data = json!({
         "ci": true,
         "urgent": true,

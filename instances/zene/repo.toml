@@ -284,6 +284,11 @@ protected_prefix = "tests/"
 gate_name_markers = ["gate", "ratchet"]
 # Repair worktrees. Not the train worktree; created by `kads train repair-checkout`.
 trees_dir = "/home/kruzzzzy/Documents/AI_KOS_PROJECT/projects/zene-studio-program/zene-sol-repairs"
+# ---- stream/train (keys added to [repair]) ----
+# Every Sol repair is reviewed (role repair-review, a different model) before a train applies it; three
+# rejections for one failed train hold the next and tell the owner.
+review_step = "repair-review"
+max_review_rounds = 3
 
 # Environment for each jailed check (PY repair_env): offscreen Qt, and the local dependency prefix.
 # The worktree-rw profile does not expose ~/.local/zene-deps, so the dependency paths are inert until

@@ -148,7 +148,10 @@ train must pass, the train's bar and settings, resource floors, and where report
 | `[train].max_merges` | u32 | `40` | Most branches merged in one train (`train.rs:200`). |
 | `[train].cohort_max_wait_h` | f64 | `24.0` | Hours a cohort waits before it is cut. **parsed only.** |
 | `[train].max_reverts` | u32 | `6` | Reverts allowed in one train before it stops (`train.rs:326`). |
-| `[train].bisect_per_run` | u32 | `2` | Bisect runs per train when the bar fails. **parsed only.** |
+| `[train].bisect_per_run` | u32 | `2` | Bisections per train attempt (stream/train). A broken build, or a new bar failure no file name pins, is bisected over the merge states (the fix base first; with verified repairs, the last merge state too) to the merge that introduces it; that merge is taken off and the train rebuilt without it. A base that already fails, the repairs on top, or a step that cannot be judged (infrastructure) blames no merge. With the budget spent, the train fails without blaming anyone. |
+| `[train].max_bar_runs` | u32 | `3` | Full bar runs per train attempt: the first, and one more after each set of culprits is taken off. A train never promotes on a bar that did not run on its final tree (stream/train). |
+| `[train].max_port_attempts` | u32 | `3` | Train conflicts allowed per issue (kv `train.conflicts.<issue>`). Each train that finds the issue's branch conflicting sends it back for a rebase (its port unit; a port unit is reworked); past this count the unit is held with the files as the reason (stream/train). |
+| `[train].scan_factor` | u32 | `3` | Candidates the train's dry run looks at, as a multiple of `max_merges`, so a train fills its slots with branches that merge cleanly. The rest wait for a later train (stream/train). |
 | `[train].bar_command` | string | `""` | Full bar run. `{jobs}` is replaced by `bar_jobs` (`train.rs:369`). Empty skips the bar. |
 | `[train].bar_jobs` | u32 | `8` | Parallel jobs for the bar. Lowered toward `bar_jobs_floor` after an out-of-memory train (`kads-train/src/autopilot.rs:186`). |
 | `[train].bar_jobs_floor` | u32 | `2` | Lowest value the bar job count may fall to (`autopilot.rs:186`). |
@@ -212,7 +215,9 @@ train must pass, the train's bar and settings, resource floors, and where report
 | `[repair].docs_prefix` | string | `"docs/"` | Files under this prefix are docs: no ctest needed. |
 | `[repair].protected_prefix` | string | `"tests/"` | Files under this prefix whose basename contains a marker are gate enforcement: a repair touching one is refused. |
 | `[repair].gate_name_markers` | [string] | `["gate", "ratchet"]` | Basename markers that make a protected file gate enforcement. |
-| `[repair].trees_dir` | string | `""` | Directory that holds repair worktrees (`kads train repair-checkout`). Empty refuses checkout. |
+| `[repair].trees_dir` | string | `""` | Directory that holds repair worktrees (`kads train repair-checkout`). Empty refuses checkout. A train or CI hand-off makes the supervisor's checkout here (at the failed train, or the failed CI sha) when `enabled` is true; a supervise session works in it (`data.repair_worktree`, refused unless it is under this directory). |
+| `[repair].review_step` | string | `""` | Pipeline step a verified repair is reviewed at before any train applies it (stream/train, `kads-train/src/review.rs`). Set: the repair is stored as `review`, a unit enters this step, and the `train-watch` job reads the verdict back: `accept` makes it `pending`, anything else `rejected` and returns it to the supervisor (`data.job = "repair-rejected"`). Empty: a verified repair is `pending` at once (D-58). Must name a step. |
+| `[repair].max_review_rounds` | u32 | `3` | Rejections per failed train before the next rejected repair is held and a person is notified. |
 
 A repair's checks are structured: `{"kind":"gate","script":"<allowed>"}` or `{"kind":"ctest","regex":"<non-empty>","targets":["<binary>", ...]}`. Any other kind, an unknown field or an empty regex is refused. Repairs are stored in the `repairs` table (migration 3) and never deleted.
 
@@ -798,6 +803,11 @@ Levels (the Python `luna_pace.py` levels): 0 everything as the ceiling says; 1 s
 | `[ci].required_runs` | [string] | `[]` | Workflow names that must exist and succeed for a green verdict. A missing one is `waiting-for-actions`. Empty means every run must succeed. |
 | `[ci].trigger_pattern` | string | `""` | Pattern that starts CI. **parsed only.** |
 | `[ci].push_on` | [string] | `["promoted"]` | Which pushes `command` makes. `"promoted"`: the promoted fix base, once per sha (`submit`). `"candidate"`: each train candidate, pushed by the train after its merges and pending repairs and before its bar, once per candidate sha, and the train does not wait for it (`submit_candidate`, D-82). Any other word fails config check. The candidate's record has `candidate: true`; its runs are watched while it is the last record, fix base or not. |
+| `[ci].triage_step` | string | `""` | Pipeline step a new CI failure unit enters, so a reviewer classifies it (`product`, `infrastructure`, `duplicate`) before a fix lane takes it (stream/train, `ci_watch::poll_cfg`). A triage verdict of `infrastructure` reruns the run (below). Empty: the unit is a classic queued unit, as before. Must name a step. |
+| `[ci].fix_tier` | string | `""` | Tier of a CI failure unit, so a lane can take CI failures alone (zene: `ci-urgent`, lane `ci-deepseek`). Must be a defined tier. |
+| `[ci].rerun_command` | [string] | `[]` | argv that reruns the failed jobs of run `{run_id}` (zene: `gh run rerun {run_id} --failed --repo ...`). Used for a failure the markers or the triage call infrastructure. A GitHub request, not a push (`push` in it is refused). Empty: an infrastructure failure only notifies. |
+| `[ci].max_reruns` | u32 | `2` | Reruns per candidate sha (kv `ci.reruns.<sha>`). Past it, or when the rerun request fails, a person is notified. |
+| `[ci].handoff_sol` | bool | `false` | A product CI failure is also handed to the supervise step (`[train.handoff]`, Sol) once per (sha, run name), with the log excerpt and a repair checkout at the sha. |
 | `[ci].remote` | string | `""` | The git remote a push must go to. Set: a `git push` must name it (any other argv must contain it). Empty: the remote is only checked not to be `origin` and not to be a URL. `origin` is refused in every case. Zene's instance sets `product`. |
 | `[ci]` push guard | rule | (D-82) | A push is refused unless its destination is `ci/...` (short or `refs/heads/ci/...`) or `refs/tags/v...-test...` (no `/` in the tag name), and never `main` or `master`. The argv may not contain `--force*`, `--mirror`, `--delete`, `--prune`, `--receive-pack`, `--exec`, `--repo`, a short-option cluster with `f` or `d`, a `+` or `:` refspec, or `origin`; every refspec destination must be allowed and one must be the reference. A `git push` is recognised by program `git` and first argument `push`. Refusal is status `refused`, with an event and a notice, before the scan or any command runs. `kads config check` applies the same rules to `ref_template` and `command` with sample values (`kads-core config/policy.rs` `ci_push_refusal`, `ci_argv_refusal`). |
 
@@ -1535,7 +1545,7 @@ made through an unusual path, so confirm before relying on one.
   `checklist_section`; `[product]`: `language`, `realtime_rule`; `[paths]`: `legacy_dir`
 - Roles model (R1): every key of `agents.toml`, `roles.toml`, `pipeline.toml` and `sandboxes.toml`, and
   `[[lane]]`.roles, is parsed and validated. Dispatch does not read them yet (R2 onward).
-- `[train]`: `cohort_max_wait_h`, `bisect_per_run`
+- `[train]`: `cohort_max_wait_h`
 - `[[model]]`: `shared_channel`, `paid`
 - `[defaults]` (quotas): `poll_s`, `max_age_s`; `[reserve]`: `enabled`, `cutoff_pct`, `horizon_h`
 - `[profile.<name>]`: `provider_route`, `lean`

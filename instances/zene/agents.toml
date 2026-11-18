@@ -309,8 +309,26 @@ note = "Review agent (Luna max), used by the generic review path. The classic re
 # Sol watches the merge train. It acts only through the train tools below; no train action is allowed
 # until [actions].train names one (policy.toml).
 name = "sol-train"
-runner = { model = "gpt-6.1-sol", effort = "medium" }
+runner = { model = "gpt-6.2-sol", effort = "medium" }
 account = "codex"
 tools = ["kads_train_status", "kads_train_action", "kads_why", "kads_unit_query", "kads_progress", "kads_result_submit", "kads_hold", "kads_ask_human"]
-sandbox = "read-only-scan"
+sandbox = "sol-repair"
 note = "Persistent train supervisor (Sol medium). Supervision session; see role train-supervise."
+
+# ---- stream/train ----
+[[agent]]
+# Triage of hosted CI failures. DeepSeek on the OpenCode Go account; no agent sandbox, so the provider's
+# opencode-session jail applies (nothing writable but its own run directory).
+name = "ci-triage-deepseek"
+runner = { model = "opencode-go/deepseek-v4.1-flash" }
+account = "opencode-go"
+tools = ["kads.*"]
+note = "CI failure triage (stream/train)."
+
+[[agent]]
+# Reviews Sol's repairs. Must not be Sol's model (owner 2026-11-18: Sol's changes are reviewed).
+name = "repair-reviewer"
+runner = { model = "opencode-go/deepseek-v4.1-flash" }
+account = "opencode-go"
+tools = ["kads.*"]
+note = "Reviewer of supervisor repairs (stream/train)."

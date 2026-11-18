@@ -57,3 +57,9 @@ kind = "bug"
 feature = ["haiku-max", "sonnet-high", "opus-medium", "opus-xhigh", "human"]
 # Bug retry order: easy, normal, hard, then park the bug.
 bug = ["bug-easy", "bug", "bug-hard", "defer"]
+
+# ---- stream/train ----
+[[tier]]
+# Hosted CI failures after triage (policy.toml [ci] fix_tier); only the ci-deepseek lane takes it.
+name = "ci-urgent"
+kind = "bug"

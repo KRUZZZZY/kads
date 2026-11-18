@@ -81,6 +81,15 @@ pub fn derive(set: &ConfigSet) -> (FlowsFile, Vec<String>) {
             ..RuleCfg::default()
         });
     }
+    // A generic step (its role names agents) starts only on an enabled lane that serves its role. The
+    // model keeps its start rule (a lane can be switched on at any time), and the words say so
+    // (stream/train: the CI triage and repair review steps are generic).
+    for s in &set.pipeline.step {
+        let generic = set.roles.role.iter().any(|r| r.name == s.role && !r.engine.starts_with("builtin:") && !r.engine.starts_with("internal:"));
+        if generic && !set.lanes.lane.iter().any(|l| l.enabled && set.lane_roles(l).contains(&s.role)) {
+            notes.push(format!("step `{}` waits until an enabled lane serves role `{}`", s.name, s.role));
+        }
+    }
     for s in &set.pipeline.step {
         let limit = s.max_rounds.filter(|n| *n > 0);
         let train_step = set.roles.role.iter().any(|r| r.name == s.role && r.engine == "internal:train");
@@ -237,6 +246,25 @@ mod tests {
         assert!(flow.law.iter().any(|l| l.name == "a train never depends on a person"), "the law is kept");
         let outside = notes.iter().any(|n| n.contains("something outside KADS must"));
         (rule.name.clone(), rule.fair, outside)
+    }
+
+    #[test]
+    fn a_generic_step_no_enabled_lane_serves_is_named() {
+        let mut set = zene(false, &[]);
+        for lane in set.lanes.lane.iter_mut() {
+            if set_lane_serves(&lane.name) {
+                lane.enabled = false;
+            }
+        }
+        let (flow, notes) = derive(&set);
+        assert!(notes.iter().any(|n| n == "step `ci-triage` waits until an enabled lane serves role `ci-triage`"), "{notes:?}");
+        assert!(flow.rule.iter().any(|r| r.name == "start ci-triage"), "the start rule is kept");
+    }
+
+    /// The instance lanes that can serve the CI triage role (its own lane, and review lanes without a
+    /// roles list, which serve every review role).
+    fn set_lane_serves(name: &str) -> bool {
+        matches!(name, "ci-triage" | "deepseek-qa" | "luna-qa")
     }
 
     #[test]

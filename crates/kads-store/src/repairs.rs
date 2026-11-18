@@ -12,6 +12,10 @@ use super::{bad, col_ts, ts, Result, Store, StoreError};
 pub const PENDING: &str = "pending";
 pub const PROMOTED: &str = "promoted";
 pub const SUPERSEDED: &str = "superseded";
+/// Verified, and waiting for its review by a different model before a train may apply it.
+pub const REVIEW: &str = "review";
+/// Verified and then rejected by its review: never applied.
+pub const REJECTED: &str = "rejected";
 
 const REPAIR_COLS: &str = "id, base, base_name, train, source_head, commit_sha, branch, worktree, \
      summary, paths, checks, status, supersedes, superseded_by, promoted_train, created, updated";
@@ -199,6 +203,15 @@ impl Store {
             }
         };
         Ok(rows)
+    }
+
+    /// Moves one repair from status `from` to `to` (a compare-and-set). Returns whether it moved.
+    pub fn set_repair_status(&mut self, id: &str, from: &str, to: &str, now: DateTime<Utc>) -> Result<bool> {
+        let changed = self.conn.execute(
+            "UPDATE repairs SET status = ?3, updated = ?4 WHERE id = ?1 AND status = ?2",
+            params![id, from, to, ts(&now)],
+        )?;
+        Ok(changed == 1)
     }
 
     /// Marks the listed pending repairs on `base` as promoted by `train`. Returns how many changed.

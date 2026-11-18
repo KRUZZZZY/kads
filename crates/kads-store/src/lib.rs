@@ -11,7 +11,10 @@ mod repairs;
 mod runs;
 pub mod token;
 
-pub use repairs::{RepairRecord, PENDING as REPAIR_PENDING, PROMOTED as REPAIR_PROMOTED, SUPERSEDED as REPAIR_SUPERSEDED};
+pub use repairs::{
+    RepairRecord, PENDING as REPAIR_PENDING, PROMOTED as REPAIR_PROMOTED, REJECTED as REPAIR_REJECTED, REVIEW as REPAIR_REVIEW,
+    SUPERSEDED as REPAIR_SUPERSEDED,
+};
 pub use runs::DecisionFilter;
 
 /// The run-record keys the MCP tools own (DESIGN-ROLES §8). A write through MCP may set only these;

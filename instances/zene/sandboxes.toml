@@ -65,3 +65,16 @@ backend = "none"
 worktree = { mode = "none" }
 fs.write = ["{run_dir}"]
 net = "loopback"
+
+# ---- stream/train ----
+[[sandbox]]
+# Sol's train and CI supervision: the session's worktree is the private repair checkout its hand-off
+# made under [repair] trees_dir (never the train worktree); it may write there, in its run directory and
+# in Codex's own state. The model is remote, so the network stays on. UNVERIFIED with the real codex
+# adapter (another stream is proving it).
+name = "sol-repair"
+backend = "bwrap"
+worktree = { mode = "reuse" }
+fs.write = ["{worktree}", "{run_dir}", "{tmp}", "~/.codex"]
+net = "allow"
+env = { allow = ["PATH", "HOME", "LANG", "LC_ALL", "TERM", "USER", "KADS_SESSION"], from_account = true }

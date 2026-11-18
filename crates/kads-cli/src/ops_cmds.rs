@@ -561,7 +561,13 @@ pub fn train(ctx: &Ctx, now_arg: Option<&str>, cmd: TrainCmd) -> Result<i32> {
             match kads_train::repair::queue(&mut store, cfg, runner.as_ref(), at, &value, now) {
                 Ok(row) => {
                     store.append_event(&operator(now, format!("train repair {} queued for {base}", row.id)))?;
-                    println!("queued {} on {} (commit {}, branch {})", row.id, row.base_name, row.commit, row.branch);
+                    println!("queued {} on {} (commit {}, branch {}, {})", row.id, row.base_name, row.commit, row.branch, row.status);
+                    // stream/train: a repair waiting for review gets its review unit now.
+                    match kads_train::review::request(&mut store, &set, &row, now) {
+                        Ok(Some(id)) => println!("review {id} queued"),
+                        Ok(None) => {}
+                        Err(e) => eprintln!("kads: the review could not be queued yet (the train-watch job retries): {e:#}"),
+                    }
                     Ok(0)
                 }
                 Err(e) => {

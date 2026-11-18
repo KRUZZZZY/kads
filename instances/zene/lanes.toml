@@ -412,3 +412,56 @@ account = "opencode-go"
 max_open = 0
 holds_slot_in_review = false
 needs = { ram_gb = 1.5 }
+
+# ---- stream/train ----
+[[lane]]
+name = "ci-triage"
+# Serves the ci-triage role: the agent comes from the role.
+role = "review"
+kind = "ci"
+enabled = true
+roles = ["ci-triage"]
+max_open = 1
+holds_slot_in_review = false
+note = "Hosted CI failure triage (stream/train)."
+
+[[lane]]
+name = "repair-review"
+# Serves the repair-review role: the agent comes from the role.
+role = "review"
+kind = "any"
+enabled = true
+roles = ["repair-review"]
+max_open = 1
+holds_slot_in_review = false
+note = "Review of Sol's repairs (stream/train)."
+
+[[lane]]
+name = "ci-deepseek"
+# Fixes hosted CI failures once triage says they are product failures. Kind ci and tier ci-urgent, so it
+# takes CI units and nothing else (bug work stays held for everything else).
+kind = "ci"
+enabled = true
+runner = { model = "opencode-go/deepseek-v4.1-flash" }
+account = "opencode-go"
+tiers = ["ci-urgent"]
+cost_rank = 1
+max_open = 1
+holds_slot_in_review = false
+needs = { ram_gb = 3.0 }
+note = "CI failure fixes (stream/train)."
+
+[[lane]]
+name = "port-deepseek"
+# Rebases a branch the train found conflicting (its port unit, kads-train port.rs) onto the current fix
+# base. Port units have no tier. One at a time; each issue is bounded by [train] max_port_attempts.
+kind = "integration"
+enabled = true
+runner = { model = "opencode-go/deepseek-v4.1-flash" }
+account = "opencode-go"
+any_tier = true
+cost_rank = 1
+max_open = 1
+holds_slot_in_review = false
+needs = { ram_gb = 3.0 }
+note = "Port (rebase) jobs from train conflicts (stream/train)."
