@@ -955,3 +955,127 @@ fn a_third_implementation_waits_for_a_diagnostic_and_starts_no_session() {
     assert_eq!(ledger::counts(&store, "608").unwrap().new_sessions, 2, "no new session");
     assert!(runner.calls().is_empty(), "no fix session starts");
 }
+
+// ---- stream/harness: fail-safe endings of a harness ------------------------------------------------
+// Each ending must leave the unit queued (never lost) and say why: a rested lane or model, or a blocked
+// account with the reason `kads why` shows.
+
+/// A runner whose one session ends as scripted: an adapter error, or a finished session with `outcome`.
+struct EndingRunner {
+    ending: std::sync::Mutex<Option<Result<Outcome, AdapterError>>>,
+}
+
+impl EndingRunner {
+    fn new(ending: Result<Outcome, AdapterError>) -> Self {
+        EndingRunner { ending: std::sync::Mutex::new(Some(ending)) }
+    }
+}
+
+impl SessionRunner for EndingRunner {
+    fn run(&self, req: &SessionRequest, _cancel: &CancelToken) -> Result<SessionResult, AdapterError> {
+        let ending = self.ending.lock().unwrap().take().expect("one session");
+        let outcome = ending?;
+        Ok(SessionResult {
+            outcome,
+            usage: Usage::default(),
+            session_id: None,
+            text: String::new(),
+            log_path: req.run_dir.join("session.log"),
+            started: t0(),
+            finished: t0(),
+            account_proof: None,
+        })
+    }
+
+    fn name(&self) -> String {
+        "ending".to_string()
+    }
+}
+
+fn fix_with(fx: &Fixture, store: &mut Store, runner: &dyn SessionRunner, unit: &str) -> FixOutcome {
+    run_fix(FixJob {
+        cfg: &fx.cfg,
+        store,
+        runner,
+        runs_root: fx.dir.path().join("runs"),
+        lane: "fix-1".to_string(),
+        unit: unit.to_string(),
+        model: "claude-a".to_string(),
+        account: Some(work_account(fx, "")),
+        caps: Caps::default(),
+        now: t0(),
+        cancel: CancelToken::default(),
+    })
+    .unwrap_or_else(|e| panic!("run_fix failed: {e:#}"))
+}
+
+#[test]
+fn a_harness_that_cannot_start_rests_the_lane_and_returns_the_unit() {
+    // With the lane `fix-1` defined, so the driver error can rest the lane's model.
+    let fx = fixture_with(&[("providers.toml", FAILOVER_PROVIDERS), ("accounts.toml", FAILOVER_ACCOUNTS), ("lanes.toml", FAILOVER_LANES)]);
+    let mut store = store_with(&[unit_of("608", UnitKind::Bug, "bug-easy", 2)]);
+    let runner = EndingRunner::new(Err(AdapterError::Spawn("claude: No such file or directory (os error 2)".into())));
+    let out = fix_with(&fx, &mut store, &runner, "608");
+    assert!(matches!(&out, FixOutcome::DriverError { reason } if reason.contains("No such file")), "{out:?}");
+    let u = store.get_unit("608").unwrap().unwrap();
+    assert_eq!(u.status, UnitStatus::Queued, "the unit goes back to the queue");
+    assert_eq!(u.round, 2, "not an attempt");
+    let rests = store.rests().unwrap();
+    assert!(
+        rests.iter().any(|r| r.target == "claude-a" && r.reason.contains("No such file")),
+        "the lane's model rests with the reason: {rests:?}"
+    );
+    assert!(store.blocks().unwrap().is_empty(), "a broken harness blocks no account");
+}
+
+#[test]
+fn a_refused_login_blocks_the_account_with_its_reason_and_returns_the_unit() {
+    let fx = fixture();
+    let mut store = store_with(&[unit_of("608", UnitKind::Bug, "bug-easy", 1)]);
+    let runner = EndingRunner::new(Err(AdapterError::AccountMismatch(
+        "account work: login refused: OAuth token has expired. Please run /login".into(),
+    )));
+    let out = fix_with(&fx, &mut store, &runner, "608");
+    assert_eq!(out, FixOutcome::NotAnAttempt { outcome: "identity".to_string() });
+    let u = store.get_unit("608").unwrap().unwrap();
+    assert_eq!(u.status, UnitStatus::Queued);
+    assert_eq!(u.round, 1);
+    let blocks = store.blocks().unwrap();
+    assert!(
+        blocks.iter().any(|b| b.account == "work" && b.kind == BlockKind::Identity && b.reason.contains("OAuth token has expired")),
+        "the account is blocked with the CLI's reason: {blocks:?}"
+    );
+}
+
+#[test]
+fn a_session_past_its_wall_limit_is_not_an_attempt_and_rests_the_model() {
+    let fx = fixture();
+    let mut store = store_with(&[unit_of("608", UnitKind::Bug, "bug-easy", 0)]);
+    let runner = EndingRunner::new(Ok(Outcome::Stalled { reason: StopReason::WallTimeout { secs: 10800 } }));
+    let out = fix_with(&fx, &mut store, &runner, "608");
+    assert!(matches!(&out, FixOutcome::NotAnAttempt { .. }), "{out:?}");
+    let u = store.get_unit("608").unwrap().unwrap();
+    assert_eq!(u.status, UnitStatus::Queued);
+    assert_eq!(u.round, 0);
+    assert!(
+        store.rests().unwrap().iter().any(|r| r.target == "claude-a" && r.reason.contains("WallTimeout")),
+        "the model rests: {:?}",
+        store.rests().unwrap()
+    );
+}
+
+#[test]
+fn an_unknown_model_id_refused_by_the_cli_rests_the_model_with_the_cli_words() {
+    let fx = fixture();
+    let mut store = store_with(&[unit_of("608", UnitKind::Bug, "bug-easy", 0)]);
+    let words = "exited rc=1 with no tokens within 1s: There's an issue with the selected model (claude-nope).";
+    let runner = EndingRunner::new(Ok(Outcome::Refused { reason: words.into(), until: None }));
+    let out = fix_with(&fx, &mut store, &runner, "608");
+    assert_eq!(out, FixOutcome::NotAnAttempt { outcome: "refused".to_string() });
+    assert_eq!(store.get_unit("608").unwrap().unwrap().status, UnitStatus::Queued);
+    assert!(
+        store.rests().unwrap().iter().any(|r| r.target == "claude-a" && r.reason.contains("selected model")),
+        "the model rests with the CLI's words: {:?}",
+        store.rests().unwrap()
+    );
+}

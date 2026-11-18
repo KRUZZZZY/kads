@@ -1890,7 +1890,16 @@ impl Checker<'_> {
 
     fn sandbox_warnings(&mut self) {
         let set = self.set;
-        for a in set.agents.agent.iter().filter(|a| a.sandbox.is_none() && !a.unsandboxed) {
+        // An agent with no profile of its own runs in its model's provider jail (`[[provider]].sandbox`,
+        // D-73), so only an agent whose provider has none is unisolated.
+        let provider_jailed = |a: &crate::config::Agent| {
+            let model = a.runner.model.clone().or_else(|| {
+                let pairing = set.pairing(a.runner.pairing.as_deref()?)?;
+                Some(set.profile(&pairing.lead)?.model.clone())
+            });
+            model.and_then(|m| set.model_provider(&m)).is_some_and(|p| p.sandbox.is_some())
+        };
+        for a in set.agents.agent.iter().filter(|a| a.sandbox.is_none() && !a.unsandboxed && !provider_jailed(a)) {
             self.warn(format!("agent {} has no sandbox profile", a.name));
         }
         for s in set.sandboxes.sandbox.iter().filter(|s| s.backend == "none") {

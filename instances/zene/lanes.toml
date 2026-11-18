@@ -543,3 +543,15 @@ account = "codex"
 max_open = 0
 holds_slot_in_review = false
 needs = { ram_gb = 1.5 }
+
+[[lane]]
+name = "haiku-qa"
+# Claude Haiku 5.5 reviews through the Claude Code CLI (read-only claude-session jail).
+role = "review"
+kind = "any"
+enabled = false
+runner = { model = "claude-haiku-5-5", effort = "low" }
+account = "work"
+max_open = 0
+holds_slot_in_review = false
+needs = { ram_gb = 1.5 }
