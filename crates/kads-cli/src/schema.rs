@@ -60,6 +60,7 @@ const LANE: &[Key] = &[
     k("roles", "string[]"),
     k("cost_rank", "int"),
     k("any_tier", "bool"),
+    k("band", "string"),
     k("note", "string"),
 ];
 
@@ -319,6 +320,14 @@ const SWEEP_GATE: &[Key] = &[
     k("note", "string"),
     k("mode", "string"),
 ];
+const BAND: &[Key] = &[
+    k("name", "string"),
+    k("below", "number"),
+    k("tiers", "string[]"),
+    k("kinds", "string[]"),
+    k("share", "int"),
+    k("lend_to", "string[]"),
+];
 const POLICY_KEYS: &[Key] = &[
     k("global", "object"),
     k("budgets", "object"),
@@ -332,6 +341,8 @@ const POLICY_KEYS: &[Key] = &[
     kt("any_tier", "object", &[k("tiers", "string[]")]),
     kt("pace", "object[]", PACE),
     kt("sweep_gate", "object", SWEEP_GATE),
+    kt("bands", "object", &[k("default", "string"), k("lend", "bool"), k("takeover_after", "string")]),
+    kt("band", "object[]", BAND),
 ];
 const STAGES_KEYS: &[Key] = &[k("stage", "object[]")];
 const SCHEDULE_KEYS: &[Key] = &[k("job", "object[]"), k("quiet_hours", "object"), k("pause_window", "object[]")];

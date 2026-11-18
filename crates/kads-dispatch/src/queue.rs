@@ -18,7 +18,8 @@ pub fn single(cfg: &ConfigSet) -> bool {
 
 /// The kind a lane is matched as: its configured kind, or `any` in single-queue mode.
 pub fn effective_kind(cfg: &ConfigSet, lane: &Lane) -> LaneKind {
-    if single(cfg) {
+    // A banded lane (D-95) still filters by its kind, so a CI or port lane keeps to its own units.
+    if single(cfg) && !(cfg.bands_on() && lane.band.is_some()) {
         LaneKind::Any
     } else {
         lane.kind

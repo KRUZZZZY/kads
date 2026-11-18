@@ -253,7 +253,14 @@ pub fn agents_json(cfg: &ConfigSet, store: &Store, now: DateTime<Utc>, recent: u
     }
     let finished = store.recent_finished_sessions(recent)?;
     Ok(json!({
-        "working": working.iter().map(|a| agent_json(a, now)).collect::<Vec<_>>(),
+        "working": working.iter().map(|a| {
+            let mut v = agent_json(a, now);
+            // The lane's difficulty band (D-95); only written when the instance has bands.
+            if let (Some(band), Value::Object(m)) = (cfg.lane(&a.lane).and_then(|l| l.band.clone()), &mut v) {
+                m.insert("band".into(), json!(band));
+            }
+            v
+        }).collect::<Vec<_>>(),
         "recent": finished.iter().map(finished_json).collect::<Vec<_>>(),
         "counts": Value::Object(counts),
     }))
@@ -310,7 +317,10 @@ pub fn render_agents(v: &Value) -> String {
             "  {:<10} {:<24} {:<22} {:<32} {:<22} {:<12} {:>7} {:>8} {:>8} {:>7}",
             s(a, "phase"),
             s(a, "unit"),
-            s(a, "lane"),
+            match a.get("band").and_then(Value::as_str) {
+                Some(b) => format!("{} [{b}]", s(a, "lane")),
+                None => s(a, "lane").to_string(),
+            },
             s(a, "model"),
             dash(s(a, "harness")),
             dash(s(a, "account")),

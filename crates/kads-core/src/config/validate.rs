@@ -1017,6 +1017,63 @@ impl Checker<'_> {
         }
     }
 
+    /// `[bands]` and `[[band]]` (D-95), and the lanes that name a band.
+    fn band_keys(&mut self) {
+        let set = self.set;
+        let p = &set.policy;
+        let bands = lit("[[band]]");
+        if p.band.is_empty() {
+            for l in set.lanes.lane.iter().filter(|l| l.band.is_some()) {
+                self.err(LANES, &kv("name", &l.name),
+                    format!("lane '{}': band is set but policy.toml has no [[band]] table", l.name));
+            }
+            return;
+        }
+        self.unique(POLICY, "band name", "name", p.band.iter().map(|b| b.name.as_str()));
+        let last = p.band.len() - 1;
+        let mut prev = f64::NEG_INFINITY;
+        for (i, b) in p.band.iter().enumerate() {
+            let n = [bands.clone(), kv("name", &b.name)].concat();
+            match b.below {
+                None if i != last => self.err(POLICY, &n, format!("band '{}': below is required on every band but the last", b.name)),
+                Some(c) if !(c > prev && c.is_finite()) => {
+                    self.err(POLICY, &n, format!("band '{}': below {c} must rise from band to band", b.name));
+                }
+                _ => {}
+            }
+            if let Some(c) = b.below {
+                prev = c;
+            }
+            for t in &b.tiers {
+                if !set.tiers.tier.is_empty() && set.tier(t).is_none() {
+                    self.err(POLICY, &n, format!("band '{}': tier '{t}' is not defined in tiers.toml", b.name));
+                }
+            }
+            for l in &b.lend_to {
+                if !p.band.iter().any(|x| &x.name == l) || l == &b.name {
+                    self.err(POLICY, &n, format!("band '{}': lend_to '{l}' is not another band", b.name));
+                }
+            }
+        }
+        let bc = lit("[bands]");
+        if !p.bands.default.is_empty() && !p.band.iter().any(|b| b.name == p.bands.default) {
+            self.err(POLICY, &[bc.clone(), kv("default", &p.bands.default)].concat(),
+                format!("bands: default '{}' is not a band", p.bands.default));
+        }
+        if !p.bands.takeover_after.is_empty() {
+            if let Err(e) = parse_duration(&p.bands.takeover_after) {
+                self.err(POLICY, &[bc, kv("takeover_after", &p.bands.takeover_after)].concat(), format!("bands: takeover_after: {e}"));
+            }
+        }
+        for l in &set.lanes.lane {
+            if let Some(name) = &l.band {
+                if !p.band.iter().any(|b| &b.name == name) {
+                    self.err(LANES, &kv("name", &l.name), format!("lane '{}': band '{name}' is not a [[band]] in policy.toml", l.name));
+                }
+            }
+        }
+    }
+
     /// `[sweep_gate]` keys of D-91, `[queue]` (D-88), `[intake]` (D-89) and `[patrol]` (D-90).
     fn intake_keys(&mut self) {
         let set = self.set;
@@ -1031,6 +1088,7 @@ impl Checker<'_> {
             self.err(POLICY, &[lit("[queue]"), kv("mode", &p.queue.mode)].concat(),
                 format!("queue: mode '{}' must be \"split\" or \"single\"", p.queue.mode));
         }
+        self.band_keys();
         let i = &p.intake;
         let intake = lit("[intake]");
         if !i.clef_provider.trim().is_empty() {
