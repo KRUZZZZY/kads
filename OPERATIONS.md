@@ -175,8 +175,8 @@ Work through these in order. Each step narrows the question. Lane and gate names
    Disabled lanes are summarised in one `disabled:` line at the end. `kads why <LANE>` shows one lane.
    The first gate that fails is the one reported, in this order: `enabled`, `policy_hold`, `slot_group`,
    `max_open`, `global_cap`, `review_backlog`, `account_available`, `account_brake`, `quota_window`,
-   `provider_resting`, `model_slots`, `schedule_block`, `ram_floor`, `disk_floor`,
-   `queue_has_work_for_tiers`, `claim_conflict` (16 gates; `model_slots` added by D-24).
+   `lane_resting`, `provider_resting`, `model_slots`, `schedule_block`, `ram_floor`, `disk_floor`,
+   `queue_has_work_for_tiers`, `claim_conflict` (17 listed here; `model_slots` added by D-24, `lane_resting` by stream/rest; `CONFIG.md` "Gates" has the full order).
 
 4. **Is it a slot?**
    `kads slots`. Each slot group lists its members and whether it is free or held. The per-lane table

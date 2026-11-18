@@ -232,6 +232,11 @@ pub enum Cmd {
         #[arg(long, default_value_t = 20)]
         limit: usize,
     },
+    /// The work queue: Clef's re-rank of the open pool (stream/rest).
+    Queue {
+        #[command(subcommand)]
+        command: QueueCmd,
+    },
     /// Quota samples, probes and the admission view per account.
     Quota {
         #[command(subcommand)]
@@ -408,6 +413,28 @@ pub enum SandboxCmd {
     Show { name: String },
     /// Self-check one profile: writes inside and outside the worktree, into $HOME, and the network.
     Test { name: String },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum QueueCmd {
+    /// Ask the `clef-pass` job to rank every open unit Clef has not ranked on its current scale,
+    /// `[intake].rerank_batch` per run, until the pool is done. Resumable: the request and each
+    /// unit's rank are in the store. Prints the progress.
+    Rerank {
+        /// Also re-rank units already ranked before now (a new Clef model, say).
+        #[arg(long)]
+        all: bool,
+        /// Withdraw the request (the sweep still runs where `[intake].backfill` or the single queue
+        /// turns it on).
+        #[arg(long, conflicts_with = "all")]
+        stop: bool,
+        /// Only print the progress; record nothing.
+        #[arg(long, conflicts_with_all = ["all", "stop"])]
+        status: bool,
+        /// Also run one bounded clef-pass now, in this process, instead of waiting for the job.
+        #[arg(long = "run-now", conflicts_with_all = ["stop", "status"])]
+        run_now: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]

@@ -21,7 +21,7 @@ use crate::heartbeat::TICK_KEY;
 /// Finished sessions in a row that all failed before a lane counts as failing.
 pub const FAILED_STARTS: usize = 3;
 /// Session end states that mean the start failed (not the work: a review verdict is not here).
-pub const FAILED_STATES: &[&str] = &["driver-error", "killed", "transient", "lost", "refused"];
+pub const FAILED_STATES: &[&str] = kads_store::FAILED_SESSION_STATES;
 /// kv key the supervisor sets while the config on disk is rejected (cleared when one is applied).
 pub const CONFIG_REJECTED_KEY: &str = "config.rejected";
 /// kv prefix the supervisor sets while a schedule job's run outlives its wait (`job.late.<name>`).
@@ -327,18 +327,9 @@ pub fn health(cfg: &ConfigSet, store: &Store, world: &World, now: DateTime<Utc>,
 }
 
 /// How many of the lane's newest finished sessions failed in a row.
+/// The same count the lane rest's back-off uses (`Store::lane_failed_in_a_row`).
 pub fn lane_failed_in_a_row(store: &Store, lane: &str) -> usize {
-    let Ok(rows) = store.conn().prepare(
-        "SELECT state FROM sessions WHERE lane = ?1 AND finished IS NOT NULL ORDER BY finished DESC, id DESC LIMIT 10",
-    ) else {
-        return 0;
-    };
-    let mut stmt = rows;
-    let states: Vec<String> = match stmt.query_map([lane], |r| r.get::<_, String>(0)) {
-        Ok(it) => it.flatten().collect(),
-        Err(_) => return 0,
-    };
-    states.iter().take_while(|s| FAILED_STATES.contains(&s.as_str())).count()
+    store.lane_failed_in_a_row(lane).unwrap_or(0)
 }
 
 fn stuck_checks(cfg: &ConfigSet, store: &Store, world: &World, now: DateTime<Utc>, checks: &mut Vec<Check>) {

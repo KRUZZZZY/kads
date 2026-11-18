@@ -63,8 +63,15 @@ pub struct IntakeCfg {
     pub default_rank: f64,
     /// Units the `clef-pass` job re-asks per run.
     pub pass_batch: u32,
-    /// The `clef-pass` job also ranks open queued units that were never ranked (oldest first).
+    /// The `clef-pass` job also ranks every open unit Clef has not ranked on its current scale (the
+    /// re-rank sweep), `rerank_batch` per run. On by itself in `[queue] mode = "single"`, and while a
+    /// `kads queue rerank` request is recorded.
     pub backfill: bool,
+    /// Units the re-rank sweep ranks per `clef-pass` run, after the flagged units.
+    pub rerank_batch: u32,
+    /// Wall-clock bound of one `clef-pass` run, in seconds: the sweep stops when it is spent and goes
+    /// on at the next run. The supervisor does not wait for the run (it is on its own thread).
+    pub pass_max_s: u64,
     /// One sentence about the product, sent to Clef with every item (its `context`).
     pub context: String,
 }
@@ -83,6 +90,8 @@ impl Default for IntakeCfg {
             default_rank: 0.5,
             pass_batch: 20,
             backfill: false,
+            rerank_batch: 200,
+            pass_max_s: 300,
             context: "A software project. One work item follows.".into(),
         }
     }

@@ -22,7 +22,7 @@ use kads_train::{run_autopilot, run_train, TrainCtx, TrainVerdict};
 use serde::Serialize;
 use serde_json::json;
 
-use crate::cli::{AccountCmd, AutopilotCmd, QuotaCmd, StageCmd, TrainCmd, UnitCmd};
+use crate::cli::{AccountCmd, AutopilotCmd, QueueCmd, QuotaCmd, StageCmd, TrainCmd, UnitCmd};
 use crate::ctx::Ctx;
 use crate::dispatch_cmds::{self, parse_now, WhyOpts};
 use crate::log::parse_when;
@@ -768,6 +768,59 @@ pub struct NewUnit<'a> {
     pub pct: Option<f64>,
     pub priority: i64,
     pub urgent: bool,
+}
+
+/// `kads queue rerank [--all|--stop|--status]` (stream/rest): record or withdraw the request the
+/// `clef-pass` job's re-rank sweep reads, then print the progress.
+pub fn queue(ctx: &Ctx, now_arg: Option<&str>, cmd: QueueCmd) -> Result<i32> {
+    let QueueCmd::Rerank { all, stop, status, run_now } = cmd;
+    let (set, store) = open(ctx)?;
+    let now = parse_now(now_arg)?;
+    use kads_job::intake;
+    if stop {
+        let had = store.kv_get(intake::RERANK_KEY)?.is_some();
+        store.kv_delete(intake::RERANK_KEY)?;
+        println!("{}", if had { "re-rank request withdrawn" } else { "no re-rank request was recorded" });
+    } else if !status {
+        intake::request_rerank(&store, all, now)?;
+        store.append_event(
+            &EventRecord::new(
+                EventKind::Operator,
+                "operator",
+                format!("queue rerank requested{}", if all { " (--all: ranked units too)" } else { "" }),
+            )
+            .at(now),
+        )?;
+        println!("re-rank requested{}; the clef-pass job ranks {} unit(s) per run", if all { " (all units, ranked ones too)" } else { "" }, set.policy.intake.rerank_batch);
+        if run_now {
+            let t = std::time::Instant::now();
+            let r = intake::Intake::new(&set).clef_pass_report(&store, now)?;
+            println!(
+                "ran one clef-pass in {:.1} s: {} ranked ({} by the sweep), {} ms per rank, duplicates {:?}{}",
+                t.elapsed().as_secs_f64(),
+                r.ranked,
+                r.swept,
+                r.ms_per_call.map_or_else(|| "-".to_string(), |ms| format!("{ms:.0}")),
+                r.duplicates,
+                r.stopped.as_deref().map(|w| format!("; stopped: {w}")).unwrap_or_default()
+            );
+        }
+    }
+    let request = intake::rerank_request(&store)?;
+    let (done, total) = intake::rank_progress(&store.list_units()?, request.as_ref());
+    let on = intake::sweep_on(&set.policy, request.as_ref());
+    println!(
+        "Clef ranked {done} of {total} open unit(s) on scale {}; sweep {}",
+        intake::CLEF_SCALE,
+        if on { "on" } else { "off ([intake].backfill false, split queue, no request)" }
+    );
+    if let Some(text) = store.kv_get(intake::RERANK_PROGRESS_KEY)? {
+        println!("last clef-pass: {text}");
+    }
+    if set.schedule.job.iter().all(|j| j.task != "clef-pass" || !j.enabled) {
+        println!("note: no enabled schedule job runs task clef-pass; nothing ranks until one does");
+    }
+    Ok(0)
 }
 
 pub fn unit(ctx: &Ctx, now_arg: Option<&str>, cmd: UnitCmd) -> Result<i32> {

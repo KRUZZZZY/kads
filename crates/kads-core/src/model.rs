@@ -257,6 +257,7 @@ string_enum!(
         Stall => "stall",
         Recovered => "recovered",
         ExternalUsage => "external_usage",
+        Rest => "rest",
     }
 );
 

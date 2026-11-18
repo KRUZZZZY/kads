@@ -23,6 +23,10 @@ pub use inflight::{pid_exists, InFlight, InFlightEntry, IN_FLIGHT_KEY, PHASES};
 /// the run's writer keeps them from the stored record when it finishes the run.
 pub const MCP_OWNED_KEYS: &[&str] = &["submitted_result", "submitted_at", "progress", "evidence"];
 
+/// Session end states that mean the start failed (not the work: a review verdict is not here).
+/// Shared by `kads health` (a lane failing) and the lane rest's back-off (`kads-job` `rest_scope`).
+pub const FAILED_SESSION_STATES: &[&str] = &["driver-error", "killed", "transient", "lost", "refused"];
+
 use std::fmt::Display;
 use std::path::Path;
 use std::str::FromStr;
@@ -676,6 +680,19 @@ impl Store {
                 Ok(Rest { target: r.get(0)?, until: col_ts(1, &until)?, reason: r.get(2)? })
             },
         )
+    }
+
+    /// How many of `lane`'s newest finished sessions failed to start in a row (states in
+    /// [`FAILED_SESSION_STATES`]), looking at the newest ten. `kads health` and the lane rest's
+    /// back-off both count with this, so the lane health calls failing is the one resting longest.
+    pub fn lane_failed_in_a_row(&self, lane: &str) -> Result<usize> {
+        let states: Vec<String> = query_rows(
+            &self.conn,
+            "SELECT state FROM sessions WHERE lane = ?1 AND finished IS NOT NULL ORDER BY finished DESC, id DESC LIMIT 10",
+            params![lane],
+            |r| r.get::<_, String>(0),
+        )?;
+        Ok(states.iter().take_while(|s| FAILED_SESSION_STATES.contains(&s.as_str())).count())
     }
 
     // ----- gate results ---------------------------------------------------------------

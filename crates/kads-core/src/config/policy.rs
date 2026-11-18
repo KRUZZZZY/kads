@@ -746,6 +746,33 @@ pub struct Reliability {
     pub session_lost_after: String,
     /// `[reliability.loop_guard]`: the log-content loop detector (PY stuck_detector.py, D-68).
     pub loop_guard: LoopGuardCfg,
+    /// `[reliability.refusal]`: how far a session that could not start rests (lane or model).
+    pub refusal: RefusalCfg,
+}
+
+/// `[reliability.refusal]`: the scope of the rest after a session that could not start. A failure
+/// local to one lane (its jail, prompt, command line, tool config, a KADS driver error) rests that
+/// lane only, with a back-off that doubles per failed start in a row; a failure about the provider
+/// or model rests the model as before. An ambiguous refusal (no tokens, no recognisable words)
+/// rests the lane, and rests the model too once `escalate_lanes` different lanes on that model have
+/// refused that way within `escalate_window`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields, default)]
+pub struct RefusalCfg {
+    /// Seconds a lane rests after its first failed start in a row.
+    pub lane_rest_s: u64,
+    /// The longest lane rest; each further failed start in a row doubles the rest up to this.
+    pub lane_rest_max_s: u64,
+    /// Different lanes on one model whose ambiguous refusals within the window rest the model.
+    pub escalate_lanes: u32,
+    /// The window for `escalate_lanes` (a duration such as `1h`).
+    pub escalate_window: String,
+}
+
+impl Default for RefusalCfg {
+    fn default() -> Self {
+        RefusalCfg { lane_rest_s: 600, lane_rest_max_s: 14_400, escalate_lanes: 2, escalate_window: "1h".into() }
+    }
 }
 
 /// `[reliability.loop_guard]`: a running session whose recent log lines repeat (one line again and
@@ -819,6 +846,7 @@ impl Default for Reliability {
             external_usage_pct: 5.0,
             session_lost_after: "30m".into(),
             loop_guard: LoopGuardCfg::default(),
+            refusal: RefusalCfg::default(),
         }
     }
 }
@@ -848,6 +876,12 @@ impl Reliability {
     }
     pub fn session_lost_after(&self) -> Duration {
         dur_or(&self.session_lost_after, "30m")
+    }
+}
+
+impl RefusalCfg {
+    pub fn escalate_window(&self) -> Duration {
+        dur_or(&self.escalate_window, "1h")
     }
 }
 
