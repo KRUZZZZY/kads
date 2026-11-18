@@ -48,7 +48,10 @@ pub fn accept_repairs(store: &Store, env: &CiEnv) -> Result<Step, String> {
     }
     let mut decided: Vec<String> = Vec::new();
     for unit in store.units_with_status(&[UnitStatus::Accepted]).map_err(|e| e.to_string())? {
-        if !unit.ci {
+        // A unit with no pinned source is not one KADS's CI watch queued (the Python-era CI units the
+        // import carried over): its accepted branch reaches the train like any other, and there is
+        // no CI repair to make. Refusing each of them once (as before) only filled the log.
+        if !unit.ci || text_field(&unit.data, "ci_source_sha").is_none() {
             continue;
         }
         let key = format!("{REPAIR_PREFIX}{}", unit.id);

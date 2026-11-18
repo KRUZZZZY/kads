@@ -456,6 +456,26 @@ pub fn job_summary(
     format!("submit: {submit}; watch: {watch}; repairs: {repairs}")
 }
 
+/// [`job_summary`] with the instance config (stream/train): the watch step routes new CI failures
+/// through `[ci] triage_step`, reruns infrastructure failures and reports CI units no lane can take.
+pub fn job_summary_cfg(
+    store: &mut Store,
+    set: &ConfigSet,
+    active: &dyn Fn(&str) -> bool,
+    state_dir: &Path,
+    now: DateTime<Utc>,
+) -> String {
+    let policy = &set.policy;
+    if !policy.ci.enabled {
+        return format!("skipped: {DISABLED}");
+    }
+    let env = CiEnv { repo: &set.repo, policy, active, state_dir, now };
+    let submit = describe(submit(store, &env));
+    let watch = describe(crate::ci_watch::poll_cfg(store, &env, set));
+    let repairs = describe(crate::ci_repair::accept_repairs(store, &env));
+    format!("submit: {submit}; watch: {watch}; repairs: {repairs}")
+}
+
 /// A step's result as one line: `skipped: <reason>`, its text, or `failed: <error>`.
 pub fn describe(result: Result<Step, String>) -> String {
     match result {

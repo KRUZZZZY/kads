@@ -144,11 +144,8 @@ fn failure_data(store: &Store, repo: &RepoFile, f: &Failure) -> Result<Value> {
             .map(|r| json!({ "id": r.id, "summary": r.summary }))
             .collect()
     };
-    let worktree = if repo.repair.enabled && !repo.repair.trees_dir.trim().is_empty() {
-        repo.repair.trees_dir.clone()
-    } else {
-        "(no repair checkout: [repair] enabled is false; report the diagnosis and do not edit)".to_string()
-    };
+    // The failed train's branch is kept by the train; an abort before it existed falls back to the base.
+    let (worktree, repair_tree, source_head) = repair_tree(repo, &[f.train.as_str(), f.base.as_str()]);
     Ok(json!({
         "job": JOB_FAILURE,
         "train": f.train,
@@ -164,10 +161,140 @@ fn failure_data(store: &Store, repo: &RepoFile, f: &Failure) -> Result<Value> {
         "files": named_files(&excerpt),
         "merges": f.merges.iter().map(|b| json!({ "branch": b })).collect::<Vec<_>>(),
         "worktree": worktree,
+        "repair_worktree": repair_tree,
+        "source_head": source_head,
         "configure": configure_command(&repo.train.handoff, &f.wt),
         "pending_repairs": serde_json::to_string_pretty(&pending)?,
         "history": [],
     }))
+}
+
+/// The supervisor's private repair checkout for one incident (D-58), made at the first of `revs` that
+/// resolves, when `[repair]` is on. Returns the brief's `worktree` text, the checkout path (empty when
+/// none) and the commit it was made at. The session may edit only this checkout; the train worktree is
+/// never handed out (stream/train).
+fn repair_tree(repo: &RepoFile, revs: &[&str]) -> (String, String, String) {
+    const OFF: &str = "(no repair checkout: [repair] enabled is false; report the diagnosis and do not edit)";
+    if !repo.repair.enabled || repo.repair.trees_dir.trim().is_empty() {
+        return (OFF.to_string(), String::new(), String::new());
+    }
+    let root = Path::new(&repo.repo.path);
+    let Some(sha) = revs
+        .iter()
+        .find_map(|r| kads_job::checks::git(root, &["rev-parse", "--verify", "--quiet", &format!("{r}^{{commit}}")]).ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    else {
+        return (format!("(no repair checkout: none of {revs:?} resolves)"), String::new(), String::new());
+    };
+    match repair::checkout(&repo.repair, root, &sha) {
+        Ok(path) => {
+            let p = path.display().to_string();
+            (p.clone(), p, sha)
+        }
+        Err(e) => (format!("(no repair checkout: {e:#})"), String::new(), sha),
+    }
+}
+
+/// One failed hosted CI run of a train candidate, as the supervisor hand-off needs it.
+#[derive(Debug, Clone)]
+pub struct CiIncident {
+    /// The train the candidate was pushed for.
+    pub train: String,
+    /// The candidate sha CI ran on.
+    pub sha: String,
+    /// The workflow run that failed (its name and link).
+    pub run_name: String,
+    pub url: String,
+    /// The CI failure unit queued for it.
+    pub unit: String,
+    /// The failed-job log on disk, and the lines of it the brief shows.
+    pub log: String,
+    pub excerpt: String,
+}
+
+/// Hands a failed hosted CI run to the supervise step (Sol), once per (sha, run name): the Python
+/// `train_ci` passed the same case to `train_sol.note_failure`. The brief is the unblocker brief with
+/// the CI reason as its `why`.
+pub fn ci_failure(store: &mut Store, cfg: &ConfigSet, repo: &RepoFile, inc: &CiIncident, now: DateTime<Utc>) -> Result<Option<String>> {
+    let key = format!("train.handoff.ci.{}.{}", inc.sha, inc.run_name);
+    if store.kv_get(&key)?.is_some() {
+        return Ok(None);
+    }
+    let why = format!(
+        "Hosted CI {} failed at pinned SHA {} ({}); CI failure unit {} is queued for review and a fix; evidence {}. \
+         Supervise its reproduction and fix; repair the train yourself only when the failure is in what the train merged. \
+         Distinguish infrastructure from product failures; preserve tests, independent review and release gates.",
+        inc.run_name, inc.sha, inc.url, inc.unit, inc.log
+    );
+    let (worktree, repair_tree, source_head) = repair_tree(repo, &[inc.sha.as_str()]);
+    let data = json!({
+        "job": JOB_FAILURE,
+        "train": inc.train,
+        "base": inc.train,
+        "reason": why,
+        "why": why,
+        "bar_log": inc.log,
+        "log": inc.log,
+        "attempt": 1,
+        "failure_id": 0,
+        "error_excerpt": inc.excerpt,
+        "running_tests": [],
+        "files": named_files(&inc.excerpt),
+        "merges": [],
+        "worktree": worktree,
+        "repair_worktree": repair_tree,
+        "source_head": source_head,
+        "configure": configure_command(&repo.train.handoff, Path::new(&repo.repo.path)),
+        "pending_repairs": "[]",
+        "history": [],
+        "ci_run_name": inc.run_name,
+        "ci_source_sha": inc.sha,
+        "ci_url": inc.url,
+        "ci_bugs": [inc.unit],
+        "ci_evidence_log": inc.log,
+    });
+    let id = submit(store, cfg, &repo.train.handoff, &inc.train, data, now)?;
+    store.kv_set(&key, &id, now)?;
+    Ok(Some(id))
+}
+
+/// `data.job` of a hand-off that returns a rejected repair to the supervisor.
+pub const JOB_REJECTED: &str = "repair-rejected";
+
+/// Returns a repair its review rejected to the supervise step, with the review as the error to fix,
+/// once per repair. The brief is the correction brief: same repair checkout, same JSON format.
+pub fn repair_rejected(
+    store: &mut Store,
+    cfg: &ConfigSet,
+    repo: &RepoFile,
+    rec: &kads_store::RepairRecord,
+    review: &str,
+    round: u32,
+    now: DateTime<Utc>,
+) -> Result<Option<String>> {
+    let key = format!("train.handoff.rejected.{}", rec.id);
+    if store.kv_get(&key)?.is_some() {
+        return Ok(None);
+    }
+    let error = format!("review round {round} rejected repair {} ({}): {review}", rec.id, rec.summary);
+    let data = json!({
+        "job": JOB_REJECTED,
+        "train": rec.train,
+        "base": rec.base_name,
+        "reason": error,
+        "why": error,
+        "verification_error": error,
+        "worktree": rec.worktree,
+        "repair_worktree": rec.worktree,
+        "source_head": rec.source_head,
+        "repair_id": rec.id,
+        "review_round": round,
+        "history": [],
+    });
+    let id = submit(store, cfg, &repo.train.handoff, &rec.train, data, now)?;
+    store.kv_set(&key, &id, now)?;
+    Ok(Some(id))
 }
 
 /// The configure command of the brief: `cmake -S . -B build -G Ninja <-D lines> -DWANT_WASM=<ON|OFF>`.

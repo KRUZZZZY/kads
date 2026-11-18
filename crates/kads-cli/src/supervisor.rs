@@ -217,6 +217,9 @@ pub struct Supervisor {
     build_pool: TokenPool,
     /// When the machine was last sampled (stream/observe).
     machine_at: Option<Instant>,
+    /// The newest event id when this supervisor started: on a home's first start, the notices up to it
+    /// are history and are not sent; the first cycle's own are (stream/train).
+    history_until: i64,
 }
 
 /// Run the supervisor until `kads stop`, a signal, or (with `once`) one cycle and its sessions.
@@ -245,6 +248,7 @@ pub fn run(ctx: &Ctx, once: bool, now_override: Option<DateTime<Utc>>) -> Result
         running: Vec::new(),
         build_pool: TokenPool::new(),
         machine_at: None,
+        history_until: store.conn().query_row("SELECT COALESCE(MAX(id), 0) FROM events", [], |r| r.get(0)).unwrap_or(0),
     };
     let started = clock(now_override);
     // A supervisor that died mid-work left claims behind; this one owns nothing yet, so its
@@ -614,7 +618,7 @@ impl Supervisor {
             note(store, now, format!("stall check failed: {e:#}"));
         }
         self.health_notices(store, &set, now);
-        notify(store, &set, now)?;
+        notify_from(store, &set, now, Some(self.history_until))?;
         flush_quiet(store, &set, now)?;
         Ok(())
     }
@@ -1699,7 +1703,14 @@ fn long_session_notices(store: &Store, set: &ConfigSet, now: DateTime<Utc>) -> R
 /// including the ones that were not sent, and past a failed send (the failure is recorded as its
 /// own event). With no cursor yet (first start on a home), the cursor is set to the newest notice
 /// and nothing is sent, so an old log is not replayed.
+#[cfg(test)]
 fn notify(store: &Store, set: &ConfigSet, now: DateTime<Utc>) -> Result<()> {
+    notify_from(store, set, now, None)
+}
+
+/// [`notify`], where `history_until` (the newest event id when the supervisor started) bounds what a
+/// first start treats as history. None: every notice already recorded is history.
+fn notify_from(store: &Store, set: &ConfigSet, now: DateTime<Utc>, history_until: Option<i64>) -> Result<()> {
     let events = store.events(&EventFilter {
         kind: Some(EventKind::Notify),
         ..EventFilter::default()
@@ -1707,15 +1718,19 @@ fn notify(store: &Store, set: &ConfigSet, now: DateTime<Utc>) -> Result<()> {
     let cursor = match store.kv_get(NOTIFY_CURSOR)? {
         Some(text) => text.parse::<i64>().unwrap_or(0),
         None => {
-            // First start on this home: notices already in the log are history, not news.
-            let newest = events.last().map_or(0, |e| e.id);
+            // First start on this home: notices already in the log are history, not news. Only those
+            // recorded before this supervisor started are history: the first cycle's jobs ran before
+            // this, and their notices are news (stream/train: the first live cycle's "urgent CI bug
+            // queued" of 2026-11-18 00:41 was never sent).
+            let until = history_until.unwrap_or(i64::MAX);
+            let newest = events.iter().filter(|e| e.id <= until).map(|e| e.id).max().unwrap_or(0);
             store.kv_set(NOTIFY_CURSOR, &newest.to_string(), now)?;
             note(
                 store,
                 now,
                 format!("notify cursor set to {newest}: notices recorded before this start are not sent"),
             );
-            return Ok(());
+            newest
         }
     };
     let mut sent = 0usize;
@@ -2093,6 +2108,20 @@ mod notice_tests {
     }
 
     #[test]
+    fn the_first_cycle_sends_its_own_notices_and_not_the_history() {
+        let (dir, _) = config("", "");
+        let log = dir.path().join("notify.log");
+        let policy = format!("[notify]\ncommand = [\"{}\"]\n", script(dir.path(), "notify.sh", &log));
+        let (_keep, set) = config(&policy, "");
+        let store = Store::open_in_memory().unwrap();
+        notice(&store, "pipeline", "an old notice from an import", t_quiet());
+        let started: i64 = store.conn().query_row("SELECT MAX(id) FROM events", [], |r| r.get(0)).unwrap();
+        notice(&store, "pipeline", "urgent CI bug queued", t_quiet());
+        notify_from(&store, &set, t_quiet(), Some(started)).unwrap();
+        assert_eq!(lines(&log), vec!["urgent CI bug queued"]);
+    }
+
+    #[test]
     fn each_target_receives_only_the_categories_it_lists() {
         let (dir, _) = config("", "");
         let stalls = dir.path().join("stalls.log");
@@ -2223,12 +2252,14 @@ mod oom_flag_tests {
 }
 
 /// The `ci` schedule job (D-62). Its gates and its summary are in `kads_train::ci::job_summary`.
-fn ci_job(ctx: &Ctx, store: &Store, set: &Arc<ConfigSet>, now: DateTime<Utc>) -> Result<String> {
+fn ci_job(ctx: &Ctx, store: &mut Store, set: &Arc<ConfigSet>, now: DateTime<Utc>) -> Result<String> {
     if !set.policy.ci.enabled {
         return Ok(format!("skipped: {}", ci::DISABLED));
     }
     let world = kads_train::sweep::dispatch_world(set, store, now, kads_dispatch::Resources::default())?;
     let active = ci::policy_active(set, &world);
     let state_dir = ctx.home.join(&set.repo.paths.state_dir).join("ci");
-    Ok(ci::job_summary(store, &set.repo, &set.policy, &active, &state_dir, now))
+    // stream/train: the watch routes CI failures through triage, reruns infrastructure failures and
+    // reports a CI unit no lane can take.
+    Ok(ci::job_summary_cfg(store, set, &active, &state_dir, now))
 }

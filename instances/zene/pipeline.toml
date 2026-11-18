@@ -8,7 +8,7 @@ version = 1
 # Steps a new unit may start at. The order is free because each manual trigger names its own entry
 # step with `step` (D-53). Before that key, submit always used entry[0], so patrol had to come first.
 # Every trigger's step must be listed here. An unset `step` means entry[0].
-entry = ["fix", "patrol", "train-watch"]
+entry = ["fix", "patrol", "train-watch", "ci-triage", "repair-review"]
 
 # One manual trigger per `kads submit <kind> <target>`. Bugs and features start at fix; a patrol
 # starts at patrol; train-watch is submitted by hand to supervise a merge train.
@@ -101,3 +101,31 @@ driver-error = "fail:failed"
 no-result = "fail:failed"
 build-failed = "fail:failed"
 dropped = "drop:dropped"
+
+# ---- stream/train ----
+# A hosted CI failure (kads-train ci_watch) enters ci-triage: a reviewer confirms it is a product failure
+# (it then goes to the fix lanes as an urgent CI unit) or infrastructure (the CI run is rerun, bounded by
+# [ci] max_reruns) before any fix session is spent on it. The CI watch places the unit itself; the
+# trigger is for `kads submit ci-failure <target>` by hand.
+[[trigger]]
+on = "manual"
+step = "ci-triage"
+submit = { kind = "ci-failure", unit_kind = "bug", target = "{arg}" }
+
+# A supervisor (Sol) repair is reviewed by a different model before a train may apply it
+# ([repair] review_step). The verdict is read back by the train-watch job (kads-train review.rs).
+[[trigger]]
+on = "manual"
+step = "repair-review"
+submit = { kind = "repair-review", target = "{arg}" }
+
+[[step]]
+name = "ci-triage"
+role = "ci-triage"
+next = { product = "fix", infrastructure = "complete", duplicate = "drop" }
+
+[[step]]
+name = "repair-review"
+role = "repair-review"
+# Both verdicts complete the unit; the train-watch job reads which one from data.prev.outcome.
+next = { accept = "complete", reject = "complete" }

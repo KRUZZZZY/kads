@@ -94,6 +94,8 @@ struct Merged {
     branch: String,
     head: String,
     merge_sha: String,
+    /// Merged with `-X ours` (a conflict only in generated files).
+    generated: bool,
 }
 
 /// A member's final outcome, written to `train_members`.
@@ -120,6 +122,10 @@ struct Work {
     seq: usize,
     /// The status map of the config the train runs under (D-51); None for the classic pipeline.
     map: Option<StatusMap>,
+    /// The log of the last bar run (the hand-off's evidence).
+    bar_log: PathBuf,
+    /// The fix base's commit: state 0 of a bisection, and what a rebuilt train starts from.
+    base_commit: String,
 }
 
 struct Planned {
@@ -148,11 +154,23 @@ pub fn run_train(ctx: TrainCtx<'_>) -> Result<TrainVerdict> {
         return Ok(held);
     }
     // A dry run takes no lock and writes nothing.
-    if !dry_run {
-        store.kv_set(LOCK_KEY, &format!("{} {}", std::process::id(), ts(now)), now)?;
-    }
+    let _in_process = if dry_run {
+        None
+    } else {
+        IN_PROCESS.store(true, std::sync::atomic::Ordering::SeqCst);
+        store.kv_set(LOCK_KEY, &lock_value(now), now)?;
+        Some(InProcess)
+    };
     let opts = Opts { now, force, dry_run, disk_free_gb, sweep, cfg };
     let mut work = Work { map: cfg.map(|c| c.status_map()), ..Work::default() };
+    // A train that died mid-way (its attempt record is left) is cleaned up before anything else.
+    if !dry_run {
+        match recover_crashed(store, now) {
+            Ok(Some(done)) => work.notes.push(format!("previous attempt: {done}")),
+            Ok(None) => {}
+            Err(e) => work.notes.push(format!("previous attempt could not be recovered: {e:#}")),
+        }
+    }
     let verdict = match run_locked(repo, store, opts, &mut work) {
         Ok(v) => v,
         Err(e) => abort(store, now, &mut work, format!("{e:#}")),
@@ -161,6 +179,8 @@ pub fn run_train(ctx: TrainCtx<'_>) -> Result<TrainVerdict> {
     // the verdict is already recorded in `trains`.
     let settled = if dry_run { Ok(()) } else { settle(store, repo, cfg, &verdict, &work, now) };
     if !dry_run {
+        // The attempt ended (whatever the verdict): nothing is left for a recovery to undo.
+        let _ = store.kv_delete(ATTEMPT_KEY);
         store.kv_delete(LOCK_KEY)?;
     }
     settled?;
@@ -183,6 +203,9 @@ fn run_locked(repo: &RepoFile, store: &mut Store, o: Opts<'_>, w: &mut Work) -> 
     let wt = worktree(repo);
     w.base = base.clone();
     w.wt = wt.clone();
+    if !wt.is_dir() {
+        bail!("the train worktree {} does not exist", wt.display());
+    }
     // 1b. Terra sweep gate (D-57): before anything else, force included. No git runs before it refuses.
     let gate = sweep_gate_state(store, repo, o.sweep, &base)?;
     if let Some(snap) = &gate {
@@ -192,6 +215,12 @@ fn run_locked(repo: &RepoFile, store: &mut Store, o: Opts<'_>, w: &mut Work) -> 
             }
             w.notes.push(format!("sweep_gate (advisory): enforce would postpone this train: {reason}"));
         }
+    }
+    if let Some((lock, age)) = index_lock(&wt) {
+        return Ok(TrainVerdict::Postponed {
+            reason: format!("a git index.lock is held in the train worktree ({age} min old)"),
+            clears: format!("the git command holding it ends; if none runs, remove {}", lock.display()),
+        });
     }
     if !git(&wt, &["status", "--porcelain"])?.trim().is_empty() {
         return Ok(TrainVerdict::Postponed {
@@ -246,15 +275,18 @@ fn run_locked(repo: &RepoFile, store: &mut Store, o: Opts<'_>, w: &mut Work) -> 
         }
     }
 
-    // 5. Dry run: each candidate against the fix base, not against the running train.
+    // 5. Dry run: each candidate against the fix base, not against the running train. The scan looks
+    // at up to `scan_factor` x `max_merges` candidates, so a train fills its slots with branches that
+    // merge cleanly instead of stopping at the first `max_merges` (stream/train).
     let max_merges = repo.train.max_merges as usize;
+    let scan = max_merges.saturating_mul(repo.train.scan_factor.max(1) as usize);
     let containment = GitContainment { repo: PathBuf::from(&repo.repo.path) };
     let cands: Vec<AcceptedRow> = match &gate {
         Some(snap) if snap.advisory => {
-            sweep::select_candidates_advisory(snap, &sel.candidates, max_merges, &containment, &mut w.notes)
+            sweep::select_candidates_advisory(snap, &sel.candidates, scan, &containment, &mut w.notes)
         }
-        Some(snap) => sweep::select_candidates(snap, &sel.candidates, max_merges, &containment)?,
-        None => sel.candidates.into_iter().take(max_merges).collect(),
+        Some(snap) => sweep::select_candidates(snap, &sel.candidates, scan, &containment)?,
+        None => sel.candidates.into_iter().take(scan).collect(),
     };
     // 5b. Freshness order (`order`, on with the knob): the most exposed candidates merge first.
     let cands: Vec<AcceptedRow> = if fresh.as_ref().is_some_and(|f| f.order) {
@@ -268,10 +300,16 @@ fn run_locked(repo: &RepoFile, store: &mut Store, o: Opts<'_>, w: &mut Work) -> 
     } else {
         cands
     };
+    let union = union_args(repo)?;
     let mut plan: Vec<Planned> = Vec::new();
     let mut conflicts: Vec<(AcceptedRow, Vec<String>)> = Vec::new();
+    let mut unscanned = 0usize;
     for row in cands {
-        match merge_tree(&wt, &base, &row.head)? {
+        if plan.len() >= max_merges {
+            unscanned += 1;
+            continue;
+        }
+        match merge_tree(&wt, &base, &row.head, &union)? {
             Tree::Clean => plan.push(Planned { row, generated: false }),
             Tree::Conflict(files) => {
                 let generated_only = !files.is_empty()
@@ -285,31 +323,55 @@ fn run_locked(repo: &RepoFile, store: &mut Store, o: Opts<'_>, w: &mut Work) -> 
             Tree::Error(msg) => w.notes.push(format!("dry run skipped {}: {msg}", row.branch)),
         }
     }
+    if unscanned > 0 {
+        w.notes.push(format!("{unscanned} candidate(s) wait for a later train: this one is full ({max_merges})"));
+    }
     if !o.dry_run {
         for (row, files) in &conflicts {
             let reason = format!("train dry-run conflict: {}", summarize(files));
-            port_pending(store, w.map.as_ref(), &row.unit, &reason, &base, o.now, &mut w.notes)?;
+            let outcome = route_conflict(store, repo, w.map.as_ref(), &row.unit, &reason, &base, o.now, &mut w.notes)?;
             store.kv_set(&excluded_key(&row.branch), &base, o.now)?;
             w.settled.push(Settled {
                 unit: row.unit.clone(),
                 branch: row.branch.clone(),
                 sha: row.head.clone(),
-                outcome: "excluded",
+                outcome,
             });
         }
     }
 
-    // 6. Dry run stops here.
+    // 6. Dry run stops here. What it would do, branch by branch, is kept for `kads train run --dry-run`
+    // to print ([`take_dry_run_report`]); the verdict keeps its one line.
     if o.dry_run {
+        let mut lines: Vec<String> = plan
+            .iter()
+            .map(|p| format!("merge     {} ({}){}", p.row.branch, p.row.unit, if p.generated { " [generated files: -X ours]" } else { "" }))
+            .collect();
+        for (row, files) in &conflicts {
+            let n = conflict_count(store, &row.unit).unwrap_or(0);
+            let next = if n >= repo.train.max_port_attempts { "held (port attempts spent)" } else { "sent back for a rebase" };
+            lines.push(format!("conflict  {} ({}): {} -> {next}", row.branch, row.unit, summarize(files)));
+        }
+        lines.extend(pending.iter().map(|r| format!("repair    {} ({}) would be applied after the merges, or set aside if it does not apply", r.id, r.summary.chars().take(80).collect::<String>())));
+        lines.extend(w.notes.iter().map(|n| format!("note      {n}")));
+        if let Ok(mut slot) = DRY_RUN_REPORT.lock() {
+            *slot = lines;
+        }
+        let held: Vec<String> = conflicts
+            .iter()
+            .filter(|(row, _)| conflict_count(store, &row.unit).unwrap_or(0) >= repo.train.max_port_attempts)
+            .map(|(row, _)| row.unit.clone())
+            .collect();
+        let tail = if held.is_empty() { String::new() } else { format!(" ({} would be held: port attempts spent)", held.len()) };
         return Ok(TrainVerdict::Postponed {
-            reason: format!("dry run: would merge {}, conflicts {}", plan.len(), conflicts.len()),
+            reason: format!("dry run: would merge {}, conflicts {}{tail}", plan.len(), conflicts.len()),
             clears: "-".into(),
         });
     }
     if plan.is_empty() && pending.is_empty() {
         return Ok(TrainVerdict::Postponed {
             reason: format!(
-                "no candidate applies cleanly to {base} ({} conflict(s) marked port-pending)",
+                "no candidate applies cleanly to {base} ({} conflict(s) sent back for a rebase)",
                 conflicts.len()
             ),
             clears: "a port fix lands or the fix base moves".into(),
@@ -326,68 +388,40 @@ fn run_locked(repo: &RepoFile, store: &mut Store, o: Opts<'_>, w: &mut Work) -> 
     }
     w.name = Some(name.clone());
     w.started = Some(o.now);
-    w.logs = log_dir(repo, o.now);
+    w.logs = log_dir(repo, o.cfg, o.now);
+    w.bar_log = w.logs.join("bar.log");
+    w.base_commit = base_commit.clone();
     git(&wt, &["checkout", "-b", name.as_str(), base.as_str()])?;
+    // The attempt record: a train that dies from here on (a supervisor restart, a kill) is found and
+    // cleaned up by the next train (see `recover_crashed`).
+    let record = AttemptRec {
+        name: name.clone(),
+        base: base.clone(),
+        wt: wt.display().to_string(),
+        started: ts(o.now),
+        logs: w.logs.display().to_string(),
+    };
+    store.kv_set(ATTEMPT_KEY, &serde_json::to_string(&record)?, o.now)?;
 
-    // 8. Merge loop. A merge that fails is aborted and its unit goes port-pending.
+    // 8. Merge loop. A merge that fails is aborted and its unit is sent back for a rebase.
     for p in plan {
-        let before = rev_parse(&wt, "HEAD")?;
-        let mut args = vec!["merge", "--no-ff", "--no-edit"];
-        if p.generated {
-            args.extend(["-X", "ours"]);
-        }
-        args.push(p.row.head.as_str());
-        let r = git_rc(&wt, &args)?;
-        if r.rc != 0 {
-            let files = git(&wt, &["diff", "--name-only", "--diff-filter=U"]).unwrap_or_default();
-            let _ = git_rc(&wt, &["merge", "--abort"]);
-            ensure_clean(&wt)?;
-            let why = if files.trim().is_empty() {
-                r.stderr.trim().to_string()
-            } else {
-                summarize(&lines(&files))
-            };
-            port_pending(
-                store,
-                w.map.as_ref(),
-                &p.row.unit,
-                &format!("train merge conflict: {why}"),
-                &base,
-                o.now,
-                &mut w.notes,
-            )?;
-            w.settled.push(Settled {
-                unit: p.row.unit.clone(),
-                branch: p.row.branch.clone(),
-                sha: p.row.head.clone(),
-                outcome: "excluded",
-            });
-            continue;
-        }
-        let after = rev_parse(&wt, "HEAD")?;
-        if after == before {
-            w.settled.push(Settled {
-                unit: p.row.unit.clone(),
-                branch: p.row.branch.clone(),
-                sha: p.row.head.clone(),
-                outcome: "noop",
-            });
-            continue;
-        }
-        w.merged.push(Merged {
-            unit: p.row.unit,
-            branch: p.row.branch,
-            head: p.row.head,
-            merge_sha: after,
-        });
+        merge_one(store, repo, o, w, p.row.unit, p.row.branch, p.row.head, p.generated)?;
     }
 
     // 8a. Verified repairs (D-58), applied after the candidate merges as the Python train did. A
-    // conflicting repair errors here: the attempt aborts, the tree goes back to the base, and the
-    // repair stays pending.
-    let applied_repairs = repair::apply(&wt, &name, &pending)?;
+    // repair that does not apply is set aside with a notice (stream/train): a stale pending repair
+    // used to abort every later train.
+    let applied = repair::apply_or_set_aside(store, &wt, &name, &pending, o.now, &mut w.notes)?;
+    let applied_repairs: Vec<String> = applied.iter().map(|r| r.id.clone()).collect();
     if !applied_repairs.is_empty() {
         w.notes.push(format!("applied verified repairs: {}", applied_repairs.join(", ")));
+    }
+    if w.merged.is_empty() && applied.is_empty() {
+        git(&wt, &["checkout", "-q", base.as_str()])?;
+        return Ok(TrainVerdict::Postponed {
+            reason: "nothing left to merge: every candidate conflicted and every pending repair was set aside".into(),
+            clears: "a candidate that applies lands, or the fix base moves".into(),
+        });
     }
 
     // 8b. Terra merged gate (D-57): the merged set must hold every required fix, and the gate must
@@ -396,120 +430,49 @@ fn run_locked(repo: &RepoFile, store: &mut Store, o: Opts<'_>, w: &mut Work) -> 
         return Ok(TrainVerdict::Postponed { reason, clears: SWEEP_CLEARS.into() });
     }
 
-    // 9. Build. A broken build reverts the last merge and retries, up to max_reverts.
-    if !repo.commands.build.trim().is_empty() {
-        let mut reverts: u32 = 0;
-        let mut attempt = 0;
-        loop {
-            attempt += 1;
-            let log = w.logs.join(format!("build-{attempt}.log"));
-            let c = run_fresh(&repo.commands.build, &wt, BUILD_TIMEOUT, &log, rss_limit_mb(repo)).cmd;
-            if c.rc == 0 && !c.timed_out {
-                break;
-            }
-            if reverts >= repo.train.max_reverts {
-                return finish_failed(
-                    store,
-                    o.now,
-                    w,
-                    format!("build still broken after {reverts} revert(s) (max_reverts {})", repo.train.max_reverts),
-                );
-            }
-            let Some(last) = w.merged.pop() else {
-                return finish_failed(
-                    store,
-                    o.now,
-                    w,
-                    format!("build fails (rc {}) with no merge left to revert", c.rc),
-                );
-            };
-            let rv = git_rc(&wt, &["revert", "-m", "1", "--no-edit", last.merge_sha.as_str()])?;
-            if rv.rc != 0 {
-                let _ = git_rc(&wt, &["revert", "--abort"]);
-                return finish_failed(
-                    store,
-                    o.now,
-                    w,
-                    format!("revert of {} failed while fixing the build", last.branch),
-                );
-            }
-            port_pending(store, w.map.as_ref(), &last.unit, "build broke after merge", &base, o.now, &mut w.notes)?;
-            w.settled.push(Settled {
-                unit: last.unit,
-                branch: last.branch,
-                sha: last.head,
-                outcome: "reverted",
-            });
-            reverts += 1;
+    // 9-10. Build and full bar, until the bar passes on the final tree. A culprit (a merge that breaks
+    // the build or a test) is found by bisection and taken off, and the train is built again and runs
+    // the full bar again: nothing promotes on a bar that did not run on the tree that promotes.
+    let mut budget = Budget { bisects: repo.train.bisect_per_run, drops: 0 };
+    let mut bar_runs: u32 = 0;
+    let mut pushed = String::new();
+    loop {
+        if let Some(v) = build_phase(store, repo, o, w, &mut budget, &applied)? {
+            return Ok(v);
         }
-    }
-
-    // 9b. Hosted CI candidate push (D-82): the candidate as built, before the bar, whatever the bar
-    // later says. The train does not wait for CI and never fails on it: the step's line goes to the
-    // notes. A dry run pushes nothing.
-    if let (false, Some(set)) = (o.dry_run, o.cfg) {
-        let name = w.name.clone().unwrap_or_default();
-        if !name.is_empty() {
+        // 9b. Hosted CI candidate push (D-82): the candidate as built, before the bar, whatever the bar
+        // later says. The train does not wait for CI and never fails on it: the step's line goes to the
+        // notes. Once per candidate sha. A dry run pushes nothing.
+        if let Some(set) = o.cfg {
             match rev_parse(&wt, "HEAD") {
-                Ok(sha) => {
+                Ok(sha) if sha != pushed => {
                     let state = w.logs.join("ci");
                     if let Some(line) = ci::push_candidate(&*store, repo, set, &state, o.now, &name, &sha) {
                         w.notes.push(line);
                     }
+                    pushed = sha;
                 }
+                Ok(_) => {}
                 Err(e) => w.notes.push(format!("hosted CI candidate push skipped: {e:#}")),
             }
         }
-    }
-
-    // 10. Test bar. Only failures that are not in the baseline count.
-    if !repo.train.bar_command.trim().is_empty() {
-        let jobs = store
-            .kv_get(BAR_JOBS_KEY)?
-            .and_then(|v| v.trim().parse::<u32>().ok())
-            .unwrap_or(repo.train.bar_jobs);
-        let cmd = repo.train.bar_command.replace("{jobs}", &jobs.to_string());
-        let log = w.logs.join("bar.log");
-        let run = run_fresh(&cmd, &wt, BAR_TIMEOUT, &log, rss_limit_mb(repo));
-        let c = run.cmd;
-        if c.timed_out {
-            return finish_failed(store, o.now, w, format!("bar timed out after {}s", BAR_TIMEOUT.as_secs()));
+        if repo.train.bar_command.trim().is_empty() {
+            break;
         }
-        if let Some(line) = &run.resource_failure {
-            return finish_failed(store, o.now, w, format!("{RESOURCE_REASON}: bar over its memory budget ({line})"));
-        }
-        let text = fs::read_to_string(&log).unwrap_or_default();
-        let failing = failing_tests(&text)?;
-        if let Err(why) = judge_bar(&text, c.rc, &failing) {
-            let reason = if c.rc != 0 && failing.is_empty() {
-                if is_oom_kill(c.rc, &text) {
-                    format!("{OOM_REASON} (rc {})", c.rc)
-                } else {
-                    format!("bar exited rc {} with no failing test parsed from its output", c.rc)
+        bar_runs += 1;
+        match bar_phase(store, repo, o, w, &mut budget, &applied, bar_runs)? {
+            Bar::Passed => break,
+            Bar::Verdict(v) => return Ok(v),
+            Bar::Dropped => {
+                let max = repo.train.max_bar_runs.max(1);
+                if bar_runs >= max {
+                    let reason = format!(
+                        "bar failed {bar_runs} time(s) (max_bar_runs {max}); the culprits found are off the train, and the tree without them has not had its full bar"
+                    );
+                    return finish_failed(store, o.now, w, reason);
                 }
-            } else {
-                format!("bar output rejected: {why}")
-            };
-            return finish_failed(store, o.now, w, reason);
-        }
-        let baseline: BTreeSet<String> = read_list(
-            Path::new(&repo.repo.path),
-            &repo.train.baseline_file,
-        )?
-        .into_iter()
-        .collect();
-        for name in failing.difference(&baseline) {
-            w.seq += 1;
-            // Passing alone means the failure was load, not the change.
-            if focused_passes(repo, &w.wt, &w.logs, name, w.seq) == Some(true) {
-                w.flaky.push(name.clone());
-                continue;
+                w.notes.push(format!("full bar again (run {}) on the train without its culprits", bar_runs + 1));
             }
-            if try_pin(store, repo, o, w, name)? {
-                continue;
-            }
-            ensure_testfix(store, o.now, name)?;
-            return finish_failed(store, o.now, w, format!("unpinned new failure {name}"));
         }
     }
 
@@ -609,6 +572,584 @@ fn run_locked(repo: &RepoFile, store: &mut Store, o: Opts<'_>, w: &mut Work) -> 
         }
     }
     Ok(TrainVerdict::Promoted { train: name, sha, merged })
+}
+
+// ----- build, bar, culprits (stream/train) ------------------------------------------------
+
+/// What one train may still spend on finding culprits: bisections left (`bisect_per_run`) and the
+/// merges already taken off (bounded by `max_reverts`).
+struct Budget {
+    bisects: u32,
+    drops: u32,
+}
+
+/// The outcome of one full bar run.
+enum Bar {
+    /// No failure outside the baseline (flaky ones excepted).
+    Passed,
+    /// Culprits were taken off the train: it must be built and barred again.
+    Dropped,
+    /// The train ends here with this verdict.
+    Verdict(TrainVerdict),
+}
+
+/// What a bisection found.
+enum Bisected {
+    /// The merge at this index of `w.merged` is the first that fails.
+    Culprit(usize),
+    /// The fix base already fails: no merge is to blame.
+    Base,
+    /// The merges pass and the verified repairs on top fail.
+    Repairs,
+    /// The check could not be judged (infrastructure); nothing is blamed.
+    Unjudged(String),
+}
+
+/// Reason prefix of a train failure that is the machine's, not a merge's: nothing is blamed.
+pub const INFRA_REASON: &str = "INFRASTRUCTURE";
+
+/// Why a failed command is the machine's fault rather than the code's: a timeout, the memory budget,
+/// a full disk, the out-of-memory killer, a git lock. None when the code may be to blame.
+fn infra_failure(run: &Contained, log: &str) -> Option<String> {
+    let c = &run.cmd;
+    if c.timed_out || c.rc == TIMEOUT_RC {
+        return Some("timed out".into());
+    }
+    if let Some(line) = &run.resource_failure {
+        return Some(format!("over its memory budget ({line})"));
+    }
+    if c.rc == RESOURCE_RC {
+        return Some("killed for its memory budget".into());
+    }
+    let low = log.to_ascii_lowercase();
+    for (marker, why) in [
+        ("no space left on device", "the disk is full"),
+        ("disk quota exceeded", "the disk quota is spent"),
+        ("cannot allocate memory", "out of memory"),
+        ("out of memory", "out of memory"),
+        ("killed signal terminated program", "a compiler was killed (out of memory)"),
+        ("index.lock': file exists", "a git lock is held"),
+        ("read-only file system", "the file system is read-only"),
+    ] {
+        if low.contains(marker) {
+            return Some(why.into());
+        }
+    }
+    if c.rc == 137 {
+        return Some("killed (exit 137)".into());
+    }
+    None
+}
+
+/// Runs the build until it passes, taking off the merge that breaks it each time. The breaking merge
+/// is found by bisection over the merges, the fix base first, so a broken base or a machine fault never
+/// blames a merge. Returns a verdict when the train ends here.
+fn build_phase(
+    store: &mut Store,
+    repo: &RepoFile,
+    o: Opts<'_>,
+    w: &mut Work,
+    budget: &mut Budget,
+    pending: &[RepairRecord],
+) -> Result<Option<TrainVerdict>> {
+    if repo.commands.build.trim().is_empty() {
+        return Ok(None);
+    }
+    loop {
+        w.seq += 1;
+        let log = w.logs.join(format!("build-{}.log", w.seq));
+        let run = run_fresh(&repo.commands.build, &w.wt, BUILD_TIMEOUT, &log, rss_limit_mb(repo));
+        if run.cmd.rc == 0 && !run.cmd.timed_out {
+            return Ok(None);
+        }
+        let text = fs::read_to_string(&log).unwrap_or_default();
+        if let Some(why) = infra_failure(&run, &text) {
+            let reason = format!("{INFRA_REASON}: the build {why}; no merge is blamed ({})", log.display());
+            return finish_failed(store, o.now, w, reason).map(Some);
+        }
+        if budget.drops >= repo.train.max_reverts {
+            let reason = format!("build still broken after {} revert(s) (max_reverts {})", budget.drops, repo.train.max_reverts);
+            return finish_failed(store, o.now, w, reason).map(Some);
+        }
+        if w.merged.is_empty() {
+            return finish_failed(store, o.now, w, format!("build fails (rc {}) with no merge left to revert", run.cmd.rc)).map(Some);
+        }
+        if budget.bisects == 0 {
+            let reason = format!("build broken (rc {}); bisect budget spent (bisect_per_run {}), no merge is blamed", run.cmd.rc, repo.train.bisect_per_run);
+            return finish_failed(store, o.now, w, reason).map(Some);
+        }
+        budget.bisects -= 1;
+        let cmd = repo.commands.build.clone();
+        let rss = rss_limit_mb(repo);
+        let found = bisect(w, !pending.is_empty(), |wt, logs, tag| {
+            let log = logs.join(format!("bisect-build-{tag}.log"));
+            let r = run_fresh(&cmd, wt, BUILD_TIMEOUT, &log, rss);
+            if r.cmd.rc == 0 && !r.cmd.timed_out {
+                return Ok(true);
+            }
+            let text = fs::read_to_string(&log).unwrap_or_default();
+            match infra_failure(&r, &text) {
+                Some(why) => Err(format!("the build {why} during the bisection ({})", log.display())),
+                None => Ok(false),
+            }
+        })?;
+        match found {
+            Bisected::Culprit(i) => {
+                let branch = w.merged[i].branch.clone();
+                w.notes.push(format!("bisect: the build breaks at {branch}"));
+                drop_merge(store, repo, o, w, i, "build broke after merge", pending)?;
+                budget.drops += 1;
+            }
+            Bisected::Base => {
+                let base = w.base.clone();
+                return finish_failed(store, o.now, w, format!("the fix base {base} does not build; no merge is blamed")).map(Some);
+            }
+            Bisected::Repairs => {
+                return finish_failed(store, o.now, w, "the merges build and the verified repairs on top do not; no merge is blamed".into()).map(Some);
+            }
+            Bisected::Unjudged(why) => {
+                return finish_failed(store, o.now, w, format!("{INFRA_REASON}: {why}; no merge is blamed")).map(Some);
+            }
+        }
+    }
+}
+
+/// One full bar run and what follows from it: each new failure (not in the baseline) is retried alone
+/// (a pass is load, not the change), pinned by reversal to a merge touching a file named after it, or
+/// bisected to the merge that introduces it. A culprit is taken off; a failure no merge introduces ends
+/// the train without blaming anyone.
+#[allow(clippy::too_many_arguments)]
+fn bar_phase(
+    store: &mut Store,
+    repo: &RepoFile,
+    o: Opts<'_>,
+    w: &mut Work,
+    budget: &mut Budget,
+    pending: &[RepairRecord],
+    run_no: u32,
+) -> Result<Bar> {
+    let jobs = store
+        .kv_get(BAR_JOBS_KEY)?
+        .and_then(|v| v.trim().parse::<u32>().ok())
+        .unwrap_or(repo.train.bar_jobs);
+    let cmd = repo.train.bar_command.replace("{jobs}", &jobs.to_string());
+    let log = if run_no <= 1 { w.logs.join("bar.log") } else { w.logs.join(format!("bar-{run_no}.log")) };
+    w.bar_log = log.clone();
+    let run = run_fresh(&cmd, &w.wt, BAR_TIMEOUT, &log, rss_limit_mb(repo));
+    let c = &run.cmd;
+    if c.timed_out {
+        return finish_failed(store, o.now, w, format!("bar timed out after {}s", BAR_TIMEOUT.as_secs())).map(Bar::Verdict);
+    }
+    if let Some(line) = &run.resource_failure {
+        return finish_failed(store, o.now, w, format!("{RESOURCE_REASON}: bar over its memory budget ({line})")).map(Bar::Verdict);
+    }
+    let text = fs::read_to_string(&log).unwrap_or_default();
+    let failing = failing_tests(&text)?;
+    if let Err(why) = judge_bar(&text, c.rc, &failing) {
+        let reason = if c.rc != 0 && failing.is_empty() {
+            if is_oom_kill(c.rc, &text) {
+                format!("{OOM_REASON} (rc {})", c.rc)
+            } else {
+                format!("bar exited rc {} with no failing test parsed from its output", c.rc)
+            }
+        } else {
+            format!("bar output rejected: {why}")
+        };
+        return finish_failed(store, o.now, w, reason).map(Bar::Verdict);
+    }
+    let baseline: BTreeSet<String> = read_list(Path::new(&repo.repo.path), &repo.train.baseline_file)?.into_iter().collect();
+    let mut dropped = false;
+    for name in failing.difference(&baseline) {
+        w.seq += 1;
+        // Passing alone means the failure was load, not the change.
+        if focused_passes(repo, &w.wt, &w.logs, name, w.seq) == Some(true) {
+            w.flaky.push(name.clone());
+            continue;
+        }
+        if try_pin(store, repo, o, w, name, pending)? {
+            dropped = true;
+            continue;
+        }
+        if budget.drops >= repo.train.max_reverts {
+            w.notes.push(format!("cannot bisect {name}: {} merge(s) already taken off (max_reverts {})", budget.drops, repo.train.max_reverts));
+        } else if !repo.commands.test_focused.trim().is_empty() && budget.bisects > 0 && !w.merged.is_empty() {
+            budget.bisects -= 1;
+            let build = repo.commands.build.clone();
+            let focused = repo.commands.test_focused.replace("{tests}", name);
+            let rss = rss_limit_mb(repo);
+            let found = bisect(w, !pending.is_empty(), |wt, logs, tag| {
+                if !build.trim().is_empty() {
+                    let blog = logs.join(format!("bisect-build-{tag}.log"));
+                    let b = run_fresh(&build, wt, BUILD_TIMEOUT, &blog, rss);
+                    if b.cmd.rc != 0 || b.cmd.timed_out {
+                        let text = fs::read_to_string(&blog).unwrap_or_default();
+                        let why = infra_failure(&b, &text).unwrap_or_else(|| format!("does not build (rc {})", b.cmd.rc));
+                        return Err(format!("a bisection step {why} ({})", blog.display()));
+                    }
+                }
+                let flog = logs.join(format!("bisect-focused-{tag}.log"));
+                let f = run_fresh(&focused, wt, FOCUSED_TIMEOUT, &flog, rss);
+                if f.cmd.rc == 0 && !f.cmd.timed_out {
+                    return Ok(true);
+                }
+                let text = fs::read_to_string(&flog).unwrap_or_default();
+                match infra_failure(&f, &text) {
+                    Some(why) => Err(format!("the focused test {why} ({})", flog.display())),
+                    None => Ok(false),
+                }
+            })?;
+            match found {
+                Bisected::Culprit(i) => {
+                    let branch = w.merged[i].branch.clone();
+                    w.notes.push(format!("bisect: {name} first fails at {branch}"));
+                    drop_merge(store, repo, o, w, i, &format!("pinned by test {name}"), pending)?;
+                    budget.drops += 1;
+                    dropped = true;
+                    continue;
+                }
+                Bisected::Base => {
+                    let listed = if repo.train.baseline_file.trim().is_empty() {
+                        "set [train] baseline_file and list it there".to_string()
+                    } else {
+                        format!("list it in {}", repo.train.baseline_file)
+                    };
+                    let reason = format!("new failure {name} also fails on the fix base {}; no merge is blamed (fix it, or {listed})", w.base);
+                    ensure_testfix(store, o.now, name)?;
+                    return finish_failed(store, o.now, w, reason).map(Bar::Verdict);
+                }
+                Bisected::Repairs => {
+                    let reason = format!("new failure {name} comes from the verified repairs on top of the merges; no merge is blamed");
+                    return finish_failed(store, o.now, w, reason).map(Bar::Verdict);
+                }
+                Bisected::Unjudged(why) => {
+                    return finish_failed(store, o.now, w, format!("{INFRA_REASON}: {why}; no merge is blamed")).map(Bar::Verdict);
+                }
+            }
+        }
+        ensure_testfix(store, o.now, name)?;
+        return finish_failed(store, o.now, w, format!("unpinned new failure {name}")).map(Bar::Verdict);
+    }
+    Ok(if dropped { Bar::Dropped } else { Bar::Passed })
+}
+
+/// Finds the first merge whose state fails `good`, by bisection over the states the train branch went
+/// through: the fix base (state 0), then after each merge. The base is checked first, and with
+/// verified repairs on top the last merge state too (the head with repairs is the one known to fail).
+/// The worktree is put back on the train branch whatever happens. `good` gets the worktree, the log
+/// directory and a tag; `Err` from it means the state could not be judged.
+fn bisect(
+    w: &mut Work,
+    with_repairs: bool,
+    mut good: impl FnMut(&Path, &Path, &str) -> std::result::Result<bool, String>,
+) -> Result<Bisected> {
+    let name = w.name.clone().unwrap_or_default();
+    let mut states: Vec<String> = vec![w.base_commit.clone()];
+    states.extend(w.merged.iter().map(|m| m.merge_sha.clone()));
+    let n = w.merged.len();
+    let wt = w.wt.clone();
+    let logs = w.logs.clone();
+    let round = w.seq;
+    let mut judge = |k: usize| -> Result<std::result::Result<bool, String>> {
+        git(&wt, &["checkout", "-q", "--detach", states[k].as_str()])?;
+        Ok(good(&wt, &logs, &format!("{round}-{k}")))
+    };
+    let result = (|| -> Result<Bisected> {
+        match judge(0)? {
+            Err(why) => return Ok(Bisected::Unjudged(why)),
+            Ok(false) => return Ok(Bisected::Base),
+            Ok(true) => {}
+        }
+        if with_repairs {
+            match judge(n)? {
+                Err(why) => return Ok(Bisected::Unjudged(why)),
+                Ok(true) => return Ok(Bisected::Repairs),
+                Ok(false) => {}
+            }
+        }
+        let (mut lo, mut hi) = (0usize, n);
+        while hi - lo > 1 {
+            let mid = (lo + hi) / 2;
+            match judge(mid)? {
+                Err(why) => return Ok(Bisected::Unjudged(why)),
+                Ok(true) => lo = mid,
+                Ok(false) => hi = mid,
+            }
+        }
+        Ok(Bisected::Culprit(hi - 1))
+    })();
+    git(&w.wt, &["checkout", "-q", name.as_str()])?;
+    result
+}
+
+/// Takes merge `idx` off the train: the train branch is rebuilt from the fix base with the other
+/// merges (in order) and the verified repairs, so the history stays a plain series of merges and a
+/// later bisection sees no revert. The culprit goes to its port job with `reason`. A merge that no
+/// longer applies in the new order is sent back for a rebase like any conflict.
+fn drop_merge(
+    store: &mut Store,
+    repo: &RepoFile,
+    o: Opts<'_>,
+    w: &mut Work,
+    idx: usize,
+    reason: &str,
+    pending: &[RepairRecord],
+) -> Result<()> {
+    let victim = w.merged.remove(idx);
+    let name = w.name.clone().unwrap_or_default();
+    git(&w.wt, &["reset", "-q", "--hard", w.base_commit.as_str()])?;
+    let keep = std::mem::take(&mut w.merged);
+    for m in keep {
+        merge_one(store, repo, o, w, m.unit, m.branch, m.head, m.generated)?;
+    }
+    repair::apply(&w.wt, &name, pending)?;
+    let base = w.base.clone();
+    port_pending(store, w.map.as_ref(), &victim.unit, reason, &base, o.now, &mut w.notes)?;
+    w.notes.push(format!("took {} off the train: {reason}", victim.branch));
+    w.settled.push(Settled { unit: victim.unit, branch: victim.branch, sha: victim.head, outcome: "reverted" });
+    Ok(())
+}
+
+/// Merges one branch onto the train branch. A merge that fails is aborted and its unit is sent back
+/// for a rebase; a merge that changes nothing is settled as `noop`.
+#[allow(clippy::too_many_arguments)]
+fn merge_one(
+    store: &mut Store,
+    repo: &RepoFile,
+    o: Opts<'_>,
+    w: &mut Work,
+    unit: String,
+    branch: String,
+    head: String,
+    generated: bool,
+) -> Result<()> {
+    let wt = w.wt.clone();
+    let before = rev_parse(&wt, "HEAD")?;
+    let union = union_args(repo)?;
+    let mut args: Vec<&str> = union.iter().map(String::as_str).collect();
+    args.extend(["merge", "--no-ff", "--no-edit"]);
+    if generated {
+        args.extend(["-X", "ours"]);
+    }
+    args.push(head.as_str());
+    let r = git_rc(&wt, &args)?;
+    if r.rc != 0 {
+        let files = git(&wt, &["diff", "--name-only", "--diff-filter=U"]).unwrap_or_default();
+        let _ = git_rc(&wt, &["merge", "--abort"]);
+        ensure_clean(&wt)?;
+        let why = if files.trim().is_empty() { r.stderr.trim().to_string() } else { summarize(&lines(&files)) };
+        let base = w.base.clone();
+        let outcome = route_conflict(store, repo, w.map.as_ref(), &unit, &format!("train merge conflict: {why}"), &base, o.now, &mut w.notes)?;
+        w.settled.push(Settled { unit, branch, sha: head, outcome });
+        return Ok(());
+    }
+    let after = rev_parse(&wt, "HEAD")?;
+    if after == before {
+        w.settled.push(Settled { unit, branch, sha: head, outcome: "noop" });
+        return Ok(());
+    }
+    w.merged.push(Merged { unit, branch, head, merge_sha: after, generated });
+    Ok(())
+}
+
+/// kv key of an issue's train-conflict count.
+fn conflict_key(unit: &str) -> String {
+    format!("train.conflicts.{}", kads_core::records::issue_id(unit))
+}
+
+/// How many trains have found this unit's issue conflicting so far.
+fn conflict_count(store: &Store, unit: &str) -> Result<u32> {
+    Ok(store.kv_get(&conflict_key(unit))?.and_then(|v| v.trim().parse().ok()).unwrap_or(0))
+}
+
+/// Sends a conflicting unit back for a rebase onto `base` (its port job, or for a port unit a rework of
+/// itself), counting the conflict against its issue. Past `[train] max_port_attempts` conflicts the
+/// unit is held with the files as the reason, so an issue that conflicts with every train stops costing
+/// sessions. Returns the member outcome (`excluded`, or `held`).
+#[allow(clippy::too_many_arguments)]
+fn route_conflict(
+    store: &mut Store,
+    repo: &RepoFile,
+    map: Option<&StatusMap>,
+    unit: &str,
+    reason: &str,
+    base: &str,
+    now: DateTime<Utc>,
+    notes: &mut Vec<String>,
+) -> Result<&'static str> {
+    let Some(u) = store.get_unit(unit)? else {
+        return Ok("excluded");
+    };
+    let n = conflict_count(store, unit)? + 1;
+    store.kv_set(&conflict_key(unit), &n.to_string(), now)?;
+    let max = repo.train.max_port_attempts;
+    if max > 0 && n > max {
+        let why = format!("{reason}; conflicted with {n} trains (max_port_attempts {max}), held: rebase it onto {base} by hand or drop it");
+        set_unit_status(store, map, unit, UnitStatus::Held, &why, now)?;
+        notes.push(format!("{unit} held: {n} train conflicts"));
+        return Ok("held");
+    }
+    if u.kind == UnitKind::Port {
+        let mut port = u.clone();
+        if let Some(obj) = port.data.as_object_mut() {
+            obj.insert("target_base".into(), json!(base));
+            obj.insert("reason".into(), json!(reason));
+        }
+        port.updated_at = now;
+        store.upsert_unit(&port)?;
+        set_unit_status(store, map, unit, UnitStatus::Rework, &format!("{reason}; rebase onto {base}"), now)?;
+        return Ok("excluded");
+    }
+    port_pending(store, map, unit, reason, base, now, notes)?;
+    Ok("excluded")
+}
+
+/// The last dry run's plan in this process, one line per branch and note.
+static DRY_RUN_REPORT: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// Takes the plan of the last dry run in this process (empty when none ran or it stopped early).
+pub fn take_dry_run_report() -> Vec<String> {
+    DRY_RUN_REPORT.lock().map(|mut v| std::mem::take(&mut *v)).unwrap_or_default()
+}
+
+// ----- crash recovery and locks (stream/train) --------------------------------------------
+
+/// kv key of the train attempt in progress: written when the train branch is cut, removed when the
+/// attempt ends. Present at the start of a train means the last one died mid-way.
+pub const ATTEMPT_KEY: &str = "train.attempt";
+
+/// The attempt in progress, as recorded in [`ATTEMPT_KEY`].
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct AttemptRec {
+    name: String,
+    base: String,
+    wt: String,
+    started: String,
+    logs: String,
+}
+
+/// Whether the process that wrote a train lock is still the one running.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LockOwner {
+    /// The writer is alive (same pid, same start time).
+    Alive,
+    /// The writer is gone: the lock is left over from a crash or a restart.
+    Gone,
+    /// An old-style lock without the start time: only its age can be judged.
+    Unknown,
+}
+
+/// Start time of a process in clock ticks since boot (field 22 of `/proc/<pid>/stat`).
+fn proc_start(pid: u32) -> Option<u64> {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let rest = stat.rsplit_once(')')?.1;
+    rest.split_whitespace().nth(19)?.parse().ok()
+}
+
+/// Set while this process runs a train: a lock naming this process is stale when it is not set.
+static IN_PROCESS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Clears [`IN_PROCESS`] when the train ends, panics included.
+struct InProcess;
+
+impl Drop for InProcess {
+    fn drop(&mut self) {
+        IN_PROCESS.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// The lock value this process writes: `<pid> <started> <process start ticks>`.
+fn lock_value(now: DateTime<Utc>) -> String {
+    let pid = std::process::id();
+    format!("{pid} {} {}", ts(now), proc_start(pid).unwrap_or(0))
+}
+
+/// Who holds a train lock, judged from its value.
+pub fn lock_owner(value: &str) -> LockOwner {
+    let parts: Vec<&str> = value.split_whitespace().collect();
+    let (Some(pid), Some(start)) = (
+        parts.first().and_then(|p| p.parse::<u32>().ok()),
+        parts.get(2).and_then(|s| s.parse::<u64>().ok()),
+    ) else {
+        return LockOwner::Unknown;
+    };
+    if pid == std::process::id() && !IN_PROCESS.load(std::sync::atomic::Ordering::SeqCst) {
+        return LockOwner::Gone;
+    }
+    match proc_start(pid) {
+        Some(s) if s == start => LockOwner::Alive,
+        _ => LockOwner::Gone,
+    }
+}
+
+/// The age in minutes of a git `index.lock` in the worktree, when one exists.
+fn index_lock(wt: &Path) -> Option<(PathBuf, i64)> {
+    let dir = git(wt, &["rev-parse", "--absolute-git-dir"]).ok()?;
+    let lock = PathBuf::from(dir.trim()).join("index.lock");
+    let modified = fs::metadata(&lock).ok()?.modified().ok()?;
+    let age = std::time::SystemTime::now().duration_since(modified).map(|d| d.as_secs() / 60).unwrap_or(0);
+    Some((lock, i64::try_from(age).unwrap_or(i64::MAX)))
+}
+
+/// Minutes after which an `index.lock` left by a crashed train is removed.
+const STALE_INDEX_LOCK_MIN: i64 = 10;
+
+/// Cleans up after a train that died mid-way (its attempt record is still there): aborts any merge,
+/// revert or cherry-pick, removes an `index.lock` older than ten minutes, resets the worktree when it
+/// is still on the dead train's own branch and switches it back to the fix base, and records the
+/// attempt as aborted. The dead train's branch stays (the next train renames it). Returns what was
+/// done, or None when no attempt was left over.
+fn recover_crashed(store: &Store, now: DateTime<Utc>) -> Result<Option<String>> {
+    let Some(text) = store.kv_get(ATTEMPT_KEY)? else {
+        return Ok(None);
+    };
+    let Ok(rec) = serde_json::from_str::<AttemptRec>(&text) else {
+        store.kv_delete(ATTEMPT_KEY)?;
+        return Ok(Some("an unreadable attempt record was dropped".into()));
+    };
+    let wt = PathBuf::from(&rec.wt);
+    let mut done: Vec<String> = Vec::new();
+    if wt.is_dir() {
+        if let Some((lock, age)) = index_lock(&wt) {
+            if age >= STALE_INDEX_LOCK_MIN && fs::remove_file(&lock).is_ok() {
+                done.push(format!("removed a {age} min old git index.lock"));
+            }
+        }
+        for op in ["merge", "revert", "cherry-pick"] {
+            if git_rc(&wt, &[op, "--abort"]).is_ok_and(|o| o.rc == 0) {
+                done.push(format!("aborted a {op}"));
+            }
+        }
+        let head = git(&wt, &["rev-parse", "--abbrev-ref", "HEAD"]).unwrap_or_default();
+        let head = head.trim();
+        if head == rec.name || head == "HEAD" {
+            // Only the dead train's own branch (or a bisection's detached head) is reset.
+            if git_rc(&wt, &["reset", "-q", "--hard"]).is_ok_and(|o| o.rc == 0) {
+                done.push("reset the dead train's tree".into());
+            }
+            if git_rc(&wt, &["checkout", "-q", rec.base.as_str()]).is_ok_and(|o| o.rc == 0) {
+                done.push(format!("switched back to {}", rec.base));
+            }
+        }
+    } else {
+        done.push(format!("worktree {} is missing", wt.display()));
+    }
+    let reason = format!(
+        "crashed mid-train (the process that ran it is gone); recovered: {}",
+        if done.is_empty() { "nothing to undo".to_string() } else { done.join(", ") }
+    );
+    let started = DateTime::parse_from_rfc3339(&rec.started).ok().map(|t| t.with_timezone(&Utc));
+    let w = Work {
+        base: rec.base.clone(),
+        wt,
+        name: Some(rec.name.clone()),
+        started,
+        logs: PathBuf::from(&rec.logs),
+        ..Work::default()
+    };
+    record_train(store, &w, now, "aborted", &reason, "")?;
+    record_event(store, now, &format!("train {} {reason}", rec.name), json!({ "train": rec.name, "recovered": done }))?;
+    store.kv_delete(ATTEMPT_KEY)?;
+    Ok(Some(reason))
 }
 
 // ----- Terra sweep gate (D-57) -----------------------------------------------------------
@@ -722,8 +1263,28 @@ fn select(store: &Store, repo: &RepoFile, wt: &Path, base: &str) -> Result<Selec
     })
 }
 
-fn merge_tree(wt: &Path, base: &str, head: &str) -> Result<Tree> {
-    let o = git_rc(wt, &["merge-tree", "--write-tree", base, head])?;
+/// The `-c core.attributesFile=...` pair that gives the train's merges the `union` driver for
+/// `[train] union_files`, or nothing when the list is empty. The file is written once per list, under
+/// the temp directory, named by the list's hash.
+fn union_args(repo: &RepoFile) -> Result<Vec<String>> {
+    let files = &repo.train.union_files;
+    if files.is_empty() {
+        return Ok(Vec::new());
+    }
+    use sha2::{Digest, Sha256};
+    let text: String = files.iter().map(|f| format!("{} merge=union\n", f.trim())).collect();
+    let hash: String = Sha256::digest(text.as_bytes()).iter().take(8).map(|b| format!("{b:02x}")).collect();
+    let path = std::env::temp_dir().join(format!("kads-train-union-{hash}.attributes"));
+    if fs::read_to_string(&path).ok().as_deref() != Some(text.as_str()) {
+        fs::write(&path, &text).with_context(|| format!("writing {}", path.display()))?;
+    }
+    Ok(vec!["-c".into(), format!("core.attributesFile={}", path.display())])
+}
+
+fn merge_tree(wt: &Path, base: &str, head: &str, union: &[String]) -> Result<Tree> {
+    let mut args: Vec<&str> = union.iter().map(String::as_str).collect();
+    args.extend(["merge-tree", "--write-tree", base, head]);
+    let o = git_rc(wt, &args)?;
     match o.rc {
         0 => Ok(Tree::Clean),
         1 => {
@@ -748,6 +1309,20 @@ fn lock_block(store: &Store, now: DateTime<Utc>) -> Result<Option<TrainVerdict>>
     let Some(value) = store.kv_get(LOCK_KEY)? else {
         return Ok(None);
     };
+    // A lock naming its process and that process's start time is judged by whether that process
+    // still runs: a dead train is taken over at once, a live one is never taken over, however long it
+    // runs. Older locks keep the 12 h rule.
+    match lock_owner(&value) {
+        LockOwner::Gone => return Ok(None),
+        LockOwner::Alive => {
+            let since = value.split_whitespace().nth(1).unwrap_or("?").to_string();
+            return Ok(Some(TrainVerdict::Postponed {
+                reason: format!("another train is running since {since}"),
+                clears: "when it finishes (a train whose process is gone is taken over at once)".into(),
+            }));
+        }
+        LockOwner::Unknown => {}
+    }
     let started = value
         .split_whitespace()
         .nth(1)
@@ -820,10 +1395,16 @@ fn branch_exists(wt: &Path, name: &str) -> Result<bool> {
     Ok(git_rc(wt, &["rev-parse", "--verify", "--quiet", full.as_str()])?.rc == 0)
 }
 
-fn log_dir(repo: &RepoFile, now: DateTime<Utc>) -> PathBuf {
-    PathBuf::from(&repo.paths.runs_dir)
-        .join("train")
-        .join(now.format("%Y%m%dT%H%M%S%3fZ").to_string())
+/// The attempt's log directory. A relative `[paths] runs_dir` is under the instance's state directory
+/// (as every other run's), never under the process's working directory: the trial found a train
+/// started from another directory writing its logs there (stream/train).
+fn log_dir(repo: &RepoFile, cfg: Option<&ConfigSet>, now: DateTime<Utc>) -> PathBuf {
+    let runs = PathBuf::from(&repo.paths.runs_dir);
+    let root = match cfg {
+        Some(set) if runs.is_relative() => set.dir.join(&repo.paths.state_dir).join(runs),
+        _ => runs,
+    };
+    root.join("train").join(now.format("%Y%m%dT%H%M%S%3fZ").to_string())
 }
 
 // ----- build, bar, gates helpers ---------------------------------------------------------
@@ -894,7 +1475,7 @@ fn focused_passes(repo: &RepoFile, wt: &Path, logs: &Path, name: &str, tag: usiz
 /// Confirms by reversal that the merge touching a file named after `name` is the cause:
 /// reverts it, reruns the test alone, keeps the revert on a pass and undoes it otherwise.
 /// Returns true when the culprit was reverted and its unit set port-pending.
-fn try_pin(store: &mut Store, repo: &RepoFile, o: Opts, w: &mut Work, name: &str) -> Result<bool> {
+fn try_pin(store: &mut Store, repo: &RepoFile, o: Opts, w: &mut Work, name: &str, pending: &[RepairRecord]) -> Result<bool> {
     if repo.commands.test_focused.trim().is_empty() {
         w.notes.push(format!("cannot confirm {name} by reversal: no test_focused command"));
         return Ok(false);
@@ -923,20 +1504,20 @@ fn try_pin(store: &mut Store, repo: &RepoFile, o: Opts, w: &mut Work, name: &str
         return Ok(false);
     }
     w.seq += 1;
-    if focused_passes(repo, &w.wt, &w.logs, name, w.seq) != Some(true) {
-        git(&w.wt, &["reset", "--hard", pre.as_str()])?;
+    // The test runs on binaries built from the reverted tree, not on the train's.
+    let built = repo.commands.build.trim().is_empty() || {
+        let log = w.logs.join(format!("pin-build-{}.log", w.seq));
+        let r = run_fresh(&repo.commands.build, &w.wt, BUILD_TIMEOUT, &log, rss_limit_mb(repo));
+        r.cmd.rc == 0 && !r.cmd.timed_out
+    };
+    let cleared = built && focused_passes(repo, &w.wt, &w.logs, name, w.seq) == Some(true);
+    git(&w.wt, &["reset", "-q", "--hard", pre.as_str()])?;
+    if !cleared {
         w.notes.push(format!("reverting {} did not clear {name}; undone", victim.branch));
         return Ok(false);
     }
-    w.merged.remove(pos);
-    w.settled.push(Settled {
-        unit: victim.unit.clone(),
-        branch: victim.branch.clone(),
-        sha: victim.head.clone(),
-        outcome: "reverted",
-    });
-    let base = w.base.clone();
-    port_pending(store, w.map.as_ref(), &victim.unit, &format!("pinned by test {name}"), &base, o.now, &mut w.notes)?;
+    // Confirmed: the train is rebuilt without the culprit (no revert commit stays on it).
+    drop_merge(store, repo, o, w, pos, &format!("pinned by test {name}"), pending)?;
     Ok(true)
 }
 
@@ -990,13 +1571,30 @@ fn settle(
                         (name, now.timestamp_millis(), attempt)
                     }
                 };
+                // An abort before the train branch existed has no row, so its failure id is the time.
+                // The same abort (a missing worktree, say) is handed off once per next train, not on
+                // every scheduled run: its reason's signature is remembered (stream/train).
+                let abort_key = format!("train.handoff.abort.{train}.{}", signature_id(reason));
+                if w.name.is_none() && store.kv_get(&abort_key)?.is_some() {
+                    if matches!(verdict, TrainVerdict::Aborted { .. }) {
+                        record_attempt(store, repo, "aborted", reason, None, now)?;
+                    }
+                    return Ok(());
+                }
+                if w.name.is_none() {
+                    store.kv_set(&abort_key, &ts(now), now)?;
+                }
                 let failure = handoff::Failure {
                     train,
                     base,
                     reason: reason.clone(),
                     failure_id,
                     attempt,
-                    bar_log: w.logs.join("bar.log").display().to_string(),
+                    bar_log: if w.bar_log.as_os_str().is_empty() {
+                        w.logs.join("bar.log").display().to_string()
+                    } else {
+                        w.bar_log.display().to_string()
+                    },
                     merges: w.merged.iter().map(|m| m.branch.clone()).collect(),
                     wt: w.wt.clone(),
                 };
@@ -1005,6 +1603,11 @@ fn settle(
                 if let Some(req) = doctor::note_failure(store, repo, reason, now)? {
                     store.kv_set(doctor::PENDING_KEY, &serde_json::to_string(&req)?, now)?;
                 }
+            }
+            // An abort before the train branch existed writes no `trains` row; its event keeps it
+            // visible in `kads why --train` and to the watch.
+            if matches!(verdict, TrainVerdict::Aborted { .. }) && w.name.is_none() {
+                record_attempt(store, repo, "aborted", reason, None, now)?;
             }
             Ok(())
         }
@@ -1024,10 +1627,20 @@ fn record_attempt(
 ) -> Result<()> {
     let summary = match verdict {
         "postponed" => format!("train postponed: {reason}"),
+        "aborted" => format!("train aborted before it started: {reason}"),
         _ => format!("no train due: {reason}"),
     };
     let base = fix_base(store, repo)?;
     record_event(store, now, &summary, json!({ "train_verdict": verdict, "reason": reason, "clears": clears, "base": base }))
+}
+
+/// A stable failure id for an abort with no `trains` row: a hash of the reason's signature.
+fn signature_id(reason: &str) -> i64 {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(doctor::signature(reason).as_bytes());
+    let mut bytes = [0u8; 8];
+    bytes.copy_from_slice(&digest[..8]);
+    i64::from_be_bytes(bytes) & i64::MAX
 }
 
 /// Id of the newest `trains` row, the failure id of the train that just ended.
@@ -1225,7 +1838,17 @@ fn abort(store: &mut Store, now: DateTime<Utc>, w: &mut Work, error: String) -> 
     };
     let _ = git_rc(&w.wt, &["merge", "--abort"]);
     let _ = git_rc(&w.wt, &["revert", "--abort"]);
-    let switched = matches!(git_rc(&w.wt, &["checkout", w.base.as_str()]), Ok(o) if o.rc == 0);
+    let _ = git_rc(&w.wt, &["cherry-pick", "--abort"]);
+    let mut switched = matches!(git_rc(&w.wt, &["checkout", w.base.as_str()]), Ok(o) if o.rc == 0);
+    if !switched {
+        // Still on this attempt's own branch (or a bisection's detached head): its tree is the train's
+        // own work, so it is reset before switching back. Any other branch is left as it is.
+        let head = git(&w.wt, &["rev-parse", "--abbrev-ref", "HEAD"]).unwrap_or_default();
+        if head.trim() == name || head.trim() == "HEAD" {
+            let _ = git_rc(&w.wt, &["reset", "-q", "--hard"]);
+            switched = matches!(git_rc(&w.wt, &["checkout", w.base.as_str()]), Ok(o) if o.rc == 0);
+        }
+    }
     let error = if switched {
         error
     } else {
@@ -1274,7 +1897,10 @@ pub fn why_train(
         Err(e) => out.push(format!("train events: unreadable ({e})")),
     }
     match store.kv_get(LOCK_KEY) {
-        Ok(Some(v)) => out.push(format!("lock: held ({v})")),
+        Ok(Some(v)) => match lock_owner(&v) {
+            LockOwner::Gone => out.push(format!("lock: left by a train whose process is gone ({v}); the next train takes it over and cleans up")),
+            _ => out.push(format!("lock: held ({v})")),
+        },
         Ok(None) => out.push("lock: none".into()),
         Err(e) => out.push(format!("lock: unreadable ({e})")),
     }
@@ -1328,6 +1954,9 @@ pub fn why_train(
             let named: Vec<String> = pending.iter().map(|r| format!("{} ({})", r.id, r.summary)).collect();
             out.push(format!("repairs: {} verified repair(s) pending on {base}: {}", pending.len(), named.join("; ")));
         }
+    }
+    if let Ok(Some(text)) = store.kv_get(ATTEMPT_KEY) {
+        out.push(format!("attempt in progress: {text}"));
     }
     out.extend(doctor::describe(store, repo));
     out.extend(ci_why_lines(store, policy, ci_active));

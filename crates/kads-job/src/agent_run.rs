@@ -396,6 +396,20 @@ fn attempt_in(store: &mut Store, ctx: &Ctx, role: &Role, lease: &mut Option<Leas
             wt = path;
             has_tree = true;
         }
+        _ if !writes && role.kind == RoleKind::Supervise && profile.is_some_and(writes_worktree) => {
+            // stream/train: a supervise session (Sol) whose profile writes a worktree works in the
+            // private repair checkout the hand-off made for its incident, never in the train worktree.
+            // With no checkout (`[repair]` off) its worktree is its own run directory: it can read the
+            // repository and report, and has nothing of the product to write to.
+            match supervisor_tree(cfg, &unit) {
+                Some(path) => {
+                    head0 = head(&path)?;
+                    wt = path;
+                }
+                None => wt = writer.dir.clone(),
+            }
+            has_tree = true;
+        }
         _ => {
             if writes {
                 let path = worktree_path(cfg, &repo, unit_id);
@@ -993,6 +1007,20 @@ impl SessionMcp {
 }
 
 /// The `[[sandbox]]` profile an agent names, if any.
+/// The repair checkout a supervise unit's hand-off made (`data.repair_worktree`), when it is an
+/// existing directory under `[repair] trees_dir`. Anything else is refused, so a unit's data can never
+/// point a session at another tree (stream/train).
+fn supervisor_tree(cfg: &ConfigSet, unit: &Unit) -> Option<PathBuf> {
+    let text = unit.data.get("repair_worktree").and_then(Value::as_str)?.trim();
+    let trees = cfg.repo.repair.trees_dir.trim();
+    if text.is_empty() || trees.is_empty() {
+        return None;
+    }
+    let path = std::fs::canonicalize(text).ok()?;
+    let root = std::fs::canonicalize(trees).ok()?;
+    (path.starts_with(&root) && path != root && path.is_dir()).then_some(path)
+}
+
 fn sandbox_profile<'a>(cfg: &'a ConfigSet, agent: &str) -> Option<&'a Sandbox> {
     let name = cfg.agent(agent)?.sandbox.as_deref()?;
     cfg.sandbox(name)

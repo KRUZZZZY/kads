@@ -344,6 +344,22 @@ pub struct TrainCfg {
     /// worktree (its directory name starts with `kads-`). The branch and its commits stay. Off by
     /// default; a build tree per unit fills the disk otherwise (D-85).
     pub remove_merged_worktrees: bool,
+    /// Train conflicts allowed per issue before its unit is held instead of being sent to its port
+    /// job again (stream/train). Each train that finds the issue's branch conflicting with the fix base
+    /// counts one; the next one past this holds the unit with the conflicting files as the reason.
+    pub max_port_attempts: u32,
+    /// Candidates the dry run looks at per train, as a multiple of `max_merges`, so a train fills its
+    /// `max_merges` slots with branches that merge cleanly instead of stopping at the first
+    /// `max_merges` (most of which may conflict). At least 1.
+    pub scan_factor: u32,
+    /// Full bar runs per train: the first, and one more after each set of culprits is taken off. A
+    /// train never promotes without a full bar on its final tree, so a bar still failing after this many
+    /// runs fails the train.
+    pub max_bar_runs: u32,
+    /// Files the train merges with git's `union` driver (gitattributes patterns): append-only lists
+    /// (registries) where both sides' added lines are kept. Given to git as `core.attributesFile`
+    /// for the train's merges only; the repository's own attributes are not changed (stream/train).
+    pub union_files: Vec<String>,
 }
 
 /// `[train.freshness]`: thresholds of the conflict forecast (kads-train `forecast`).
@@ -487,6 +503,10 @@ impl Default for TrainCfg {
             freshness: None,
             freshen_skip_merged: false,
             remove_merged_worktrees: false,
+            max_port_attempts: 3,
+            scan_factor: 3,
+            max_bar_runs: 3,
+            union_files: Vec::new(),
         }
     }
 }
@@ -589,6 +609,13 @@ pub struct RepairCfg {
     /// Environment values set for each jailed check, after the profile's `env.allow` names. Ignored
     /// when `sandbox` is empty. Values are literal: a path here must be readable inside the profile.
     pub env: BTreeMap<String, String>,
+    /// Pipeline step a verified repair is reviewed at before the train may apply it (stream/train: every
+    /// supervisor repair is reviewed by a different model). Empty: a verified repair is pending at once,
+    /// as before. Set: the repair waits as `review` until that step's unit accepts it.
+    pub review_step: String,
+    /// Review rounds per repair lineage: a rejected repair goes back to the supervisor with the review,
+    /// and after this many rejections the next is held and a person is told.
+    pub max_review_rounds: u32,
 }
 
 /// `[build_pool]` (D-66): the build slots that fix and review-with-build sessions and the merge
@@ -638,6 +665,8 @@ impl Default for RepairCfg {
             trees_dir: String::new(),
             sandbox: String::new(),
             env: BTreeMap::new(),
+            review_step: String::new(),
+            max_review_rounds: 3,
         }
     }
 }

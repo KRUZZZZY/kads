@@ -12,7 +12,10 @@ mod repairs;
 mod runs;
 pub mod token;
 
-pub use repairs::{RepairRecord, PENDING as REPAIR_PENDING, PROMOTED as REPAIR_PROMOTED, SUPERSEDED as REPAIR_SUPERSEDED};
+pub use repairs::{
+    RepairRecord, PENDING as REPAIR_PENDING, PROMOTED as REPAIR_PROMOTED, REJECTED as REPAIR_REJECTED, REVIEW as REPAIR_REVIEW, SET_ASIDE as REPAIR_SET_ASIDE,
+    SUPERSEDED as REPAIR_SUPERSEDED,
+};
 pub use runs::DecisionFilter;
 pub use inflight::{pid_exists, InFlight, InFlightEntry, IN_FLIGHT_KEY, PHASES};
 

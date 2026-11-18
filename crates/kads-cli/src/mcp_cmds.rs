@@ -253,7 +253,14 @@ fn repair_queue_action(
         }
     }
     .map_err(|e| format!("{e:#}"))?;
+    // stream/train: a repair waiting for review gets its review unit at once (the train-watch job
+    // requests any that is missing, so a failure here is retried, not lost).
+    let review = match kads_train::review::request(store, cfg, &row, now) {
+        Ok(id) => id,
+        Err(e) => Some(format!("not queued yet: {e:#}")),
+    };
     Ok(json!({
+        "review": review,
         "id": row.id,
         "train": row.train,
         "base": row.base_name,

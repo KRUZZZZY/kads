@@ -396,7 +396,6 @@ fn unread_settings(set: &ConfigSet) -> Vec<&'static str> {
     mark(repo.paths.legacy_dir != Paths::default().legacy_dir, "[paths].legacy_dir");
     let train = TrainCfg::default();
     mark(repo.train.cohort_max_wait_h != train.cohort_max_wait_h, "[train].cohort_max_wait_h");
-    mark(repo.train.bisect_per_run != train.bisect_per_run, "[train].bisect_per_run");
 
     let model = ModelCfg::default();
     for m in &set.providers.model {

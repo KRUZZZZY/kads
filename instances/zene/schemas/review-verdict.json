@@ -1,0 +1,57 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Repair review verdict",
+  "description": "Verdict on one supervisor repair before a train applies it (stream/train). Blocking entries need evidence.",
+  "type": "object",
+  "required": [
+    "outcome",
+    "summary",
+    "blocking"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "outcome": {
+      "enum": [
+        "accept",
+        "reject"
+      ],
+      "description": "accept: the train may apply it. reject: it goes back to the supervisor with the blocking entries."
+    },
+    "summary": {
+      "type": "string"
+    },
+    "blocking": {
+      "type": "array",
+      "description": "Reasons for a reject. Empty when accepting.",
+      "items": {
+        "type": "object",
+        "required": [
+          "category",
+          "what",
+          "evidence"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "category": {
+            "enum": [
+              "not-fixed",
+              "regression",
+              "weakened-check",
+              "out-of-scope",
+              "realtime",
+              "wrong-approach",
+              "test-proves-nothing"
+            ]
+          },
+          "what": {
+            "type": "string"
+          },
+          "evidence": {
+            "type": "string",
+            "description": "file:line or an exit code."
+          }
+        }
+      }
+    }
+  }
+}
