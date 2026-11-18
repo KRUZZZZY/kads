@@ -1981,6 +1981,22 @@ impl Checker<'_> {
                 return;
             }
         };
+        let model = match crate::prove::drive::Drive::compile(file, model) {
+            Ok(drive) => {
+                let set = self.set;
+                let expect = drive.expectations(&|step| {
+                    let role = set.role(&set.step(step)?.role)?;
+                    Some(role.declared_outcomes())
+                });
+                drive.model.with_expect(expect)
+            }
+            Err(errs) => {
+                for e in errs {
+                    self.err(FLOWS, &[], e);
+                }
+                return;
+            }
+        };
         let report = crate::prove::check(&model);
         for f in &report.findings {
             let mut msg = format!("{} [{}]: {}", f.law, f.check, f.message);

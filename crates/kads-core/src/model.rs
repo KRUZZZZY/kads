@@ -258,6 +258,8 @@ string_enum!(
         Recovered => "recovered",
         ExternalUsage => "external_usage",
         Rest => "rest",
+        FlowDisagreement => "flow_disagreement",
+        FlowFault => "flow_fault",
     }
 );
 

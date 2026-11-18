@@ -3,6 +3,7 @@
 pub mod engine;
 pub mod explain;
 pub mod expr_ctx;
+pub mod flow;
 pub mod position;
 pub mod queue;
 pub mod rank;

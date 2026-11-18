@@ -1091,6 +1091,9 @@ impl Supervisor {
         let in_flight = self.in_flight(store)?;
         let (world, plan) = tick_with(set, store, now, self.trains_building(), in_flight)?;
         store.record_tick(now, &plan.results)?;
+        for check in &plan.flow {
+            kads_dispatch::flow::record(store, now, check);
+        }
         let runs_root = ctx.home.join(&set.repo.paths.state_dir).join(&set.repo.paths.runs_dir);
         let db = ctx.db_path(set);
         for start in plan.starts {

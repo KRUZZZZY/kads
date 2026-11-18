@@ -77,6 +77,9 @@ pub struct Plan {
     pub at: Option<DateTime<Utc>>,
     pub results: Vec<GateResult>,
     pub starts: Vec<Start>,
+    /// D-93: the flow's answer beside the engine's for every start considered (drive shadow or on).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub flow: Vec<crate::flow::FlowCheck>,
 }
 
 type Index<'a> = BTreeMap<&'a str, &'a Unit>;
@@ -219,8 +222,10 @@ pub fn evaluate(cfg: &ConfigSet, w: &World) -> Plan {
 
     let mut tick = Tick::default();
     let mut results = Vec::with_capacity(order.len());
+    let mut flow = Vec::new();
     for lane in order {
-        let (result, start) = evaluate_lane(cfg, w, &index, lane, &tick);
+        let (result, start, check) = evaluate_lane(cfg, w, &index, lane, &tick);
+        flow.extend(check);
         if let Some(start) = start {
             tick.claimed.insert(start.unit.clone(), start.lane.clone());
             tick.planned_ram_gb += lane.needs.ram_gb;
@@ -228,7 +233,7 @@ pub fn evaluate(cfg: &ConfigSet, w: &World) -> Plan {
         }
         results.push(result);
     }
-    Plan { at: Some(w.now), results, starts: tick.starts }
+    Plan { at: Some(w.now), results, starts: tick.starts, flow }
 }
 
 fn last_dispatch(w: &World, lane: &Lane) -> Option<DateTime<Utc>> {
@@ -241,13 +246,13 @@ fn evaluate_lane(
     index: &Index<'_>,
     lane: &Lane,
     tick: &Tick,
-) -> (GateResult, Option<Start>) {
+) -> (GateResult, Option<Start>, Option<crate::flow::FlowCheck>) {
     let sel = select(cfg, w, index, lane, tick);
     let ctx = Ctx { cfg, w, lane, tick, sel };
     let advisory = sweep_advisory_line(&ctx);
     for gate in GATES {
         if let Err(b) = run_gate(gate, &ctx) {
-            return (with_advisory(refusal(lane, gate, *b), advisory), None);
+            return (with_advisory(refusal(lane, gate, *b), advisory), None, None);
         }
     }
     match &ctx.sel.outcome {
@@ -269,6 +274,40 @@ fn evaluate_lane(
                 via_failover,
                 models: cfg.lane_models(lane).into_iter().map(|(_, m, _)| m).collect(),
             };
+            // D-93: the flow's answer for this start. Shadow records a disagreement; on refuses.
+            let mut check = None;
+            if let Some(d) = crate::flow::drive_of(cfg) {
+                let engine = format!("start {unit} on {}", lane.name);
+                let action = crate::flow::action_for(&start);
+                match crate::flow::check_start(cfg, &d, w, &tick.starts, &start) {
+                    Ok((v, _)) => {
+                        check = Some(crate::flow::FlowCheck {
+                            unit: unit.clone(),
+                            action: action.clone(),
+                            engine,
+                            flow: if v.allowed { v.why.clone() } else { format!("refuse: {}", v.why) },
+                            rule: v.rule.clone(),
+                            disagree: !v.allowed,
+                            fault: false,
+                        });
+                        if !v.allowed && d.mode == kads_core::prove::drive::Mode::On {
+                            let b = block(&v.why, json!({"flow_rule": v.rule, "action": action}), "see `kads flow status` and the rule in flows.toml");
+                            return (with_advisory(refusal(lane, "flow", *b), advisory), None, check);
+                        }
+                    }
+                    Err(fault) => {
+                        check = Some(crate::flow::FlowCheck {
+                            unit: unit.clone(),
+                            action,
+                            engine,
+                            flow: format!("cannot be evaluated: {fault}"),
+                            rule: None,
+                            disagree: false,
+                            fault: true,
+                        });
+                    }
+                }
+            }
             let mut evidence = json!({
                 "class": class,
                 "candidates": candidates,
@@ -296,11 +335,12 @@ fn evaluate_lane(
                 unit: Some(unit.clone()),
                 account,
             };
-            (with_advisory(result, advisory), Some(start))
+            (with_advisory(result, advisory), Some(start), check)
         }
         // Unreachable once the queue gates pass; kept so a logic slip refuses instead of panicking.
         _ => (
             refusal(lane, "queue_has_work_for_tiers", *block("no unit selected", json!({}), "")),
+            None,
             None,
         ),
     }
