@@ -337,6 +337,10 @@ impl Checker<'_> {
         let set = self.set;
         let repair = &set.repo.repair;
         let needles = ["[repair]".to_string()];
+        // stream/train: the step a repair is reviewed at must exist.
+        if !repair.review_step.trim().is_empty() && set.step(&repair.review_step).is_none() {
+            self.err(REPO, &kv("review_step", &repair.review_step), format!("[repair] review_step: no step named '{}' in pipeline.toml", repair.review_step));
+        }
         if repair.sandbox.trim().is_empty() {
             if repair.enabled {
                 let msg = "[repair] enabled = true needs sandbox = \"<profile>\": repair checks run model-written source and must be jailed";
@@ -1061,12 +1065,13 @@ impl Checker<'_> {
     fn ci(&mut self) {
         let set = self.set;
         let ci = &set.policy.ci;
-        let argvs: [(&str, &Vec<String>); 5] = [
+        let argvs: [(&str, &Vec<String>); 6] = [
             ("command", &ci.command),
             ("secret_scan", &ci.secret_scan),
             ("runs_command", &ci.runs_command),
             ("failed_log_command", &ci.failed_log_command),
             ("run_log_command", &ci.run_log_command),
+            ("rerun_command", &ci.rerun_command),
         ];
         for (key, argv) in argvs {
             for arg in argv.iter() {
@@ -1086,6 +1091,17 @@ impl Checker<'_> {
             if !name.trim().is_empty() && !set.policy.policy.iter().any(|p| &p.name == name) {
                 self.warn(format!("[ci].{key} names policy {name}, which no [[policy]] defines"));
             }
+        }
+        // stream/train: a CI triage step must exist, and a CI fix tier must be a defined tier.
+        if !ci.triage_step.trim().is_empty() && set.step(&ci.triage_step).is_none() {
+            self.err(POLICY, &kv("triage_step", &ci.triage_step), format!("[ci].triage_step: no step named '{}' in pipeline.toml", ci.triage_step));
+        }
+        if !ci.fix_tier.trim().is_empty() && !set.tiers.tier.is_empty() && set.tier(&ci.fix_tier).is_none() {
+            self.err(POLICY, &kv("fix_tier", &ci.fix_tier), format!("[ci].fix_tier: tier '{}' is not defined in tiers.toml", ci.fix_tier));
+        }
+        // A rerun is a GitHub write: it must never be a push.
+        if ci.rerun_command.iter().any(|a| a == "push") {
+            self.err(POLICY, &kv("rerun_command", &ci.rerun_command.join(" ")), "[ci].rerun_command must not push".to_string());
         }
         for w in &ci.push_on {
             if w != "promoted" && w != "candidate" {

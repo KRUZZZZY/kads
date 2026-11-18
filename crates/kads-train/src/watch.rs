@@ -144,7 +144,11 @@ fn running_alert(store: &Store, watch: &WatchCfg, now: DateTime<Utc>) -> Result<
         store.kv_delete(RUNNING_TOLD)?;
         return Ok(None);
     };
-    // The lock reads `<pid> <started RFC 3339>`.
+    // A lock whose process is gone is not a stuck train: the next train recovers it (stream/train).
+    if crate::train::lock_owner(&lock) == crate::train::LockOwner::Gone {
+        return Ok(Some("lock of a train whose process is gone; the next train recovers it".to_string()));
+    }
+    // The lock reads `<pid> <started RFC 3339>[ <process start>]`.
     let Some(started_text) = lock.split_whitespace().nth(1) else {
         return Ok(None);
     };

@@ -484,6 +484,20 @@ pub struct CiCfg {
     /// The git remote the push goes to (for example `product`). Empty: the remote is only checked not
     /// to be `origin`. Set: a `git push` must name it, and any other argv must contain it.
     pub remote: String,
+    /// Pipeline step a CI failure unit enters to be reviewed before a fix lane takes it (stream/train).
+    /// The step's role decides product failure or infrastructure. Empty: the unit is queued as a classic
+    /// unit, as before.
+    pub triage_step: String,
+    /// Tier given to a CI failure unit, so a lane can take CI failures and nothing else. Empty: none.
+    pub fix_tier: String,
+    /// argv that reruns the failed jobs of one run (`{run_id}`), for a failure that is infrastructure.
+    /// It is not a push. Empty: an infrastructure failure only notifies.
+    pub rerun_command: Vec<String>,
+    /// Reruns allowed per candidate sha before an infrastructure failure needs a person.
+    pub max_reruns: u32,
+    /// A product CI failure is also handed to the supervise step (`[train.handoff]`, Sol), once per
+    /// failing run name and sha.
+    pub handoff_sol: bool,
 }
 
 impl Default for CiCfg {
@@ -506,6 +520,11 @@ impl Default for CiCfg {
             trigger_pattern: String::new(),
             push_on: vec!["promoted".into()],
             remote: String::new(),
+            triage_step: String::new(),
+            fix_tier: String::new(),
+            rerun_command: Vec::new(),
+            max_reruns: 2,
+            handoff_sol: false,
         }
     }
 }
