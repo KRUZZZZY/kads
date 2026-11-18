@@ -8,7 +8,10 @@
 //! * `tui::run_tui` shows it in a terminal with seven tabs; `tui::draw` and `tui::draw_screen` are the
 //!   pure drawing steps.
 
+pub mod agents;
+pub mod health;
 pub mod heartbeat;
+pub mod machine;
 pub mod snapshot;
 pub mod text;
 pub mod tui;

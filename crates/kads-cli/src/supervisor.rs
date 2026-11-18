@@ -37,7 +37,7 @@ use kads_job::run::{run_fix, FixJob, SessionRunner};
 use kads_quota::resources::{available_ram_gb, free_disk_gb};
 use kads_quota::{admit, apply_sample, build_probes, clear_limits, QuotaView};
 use kads_stages::{default_registry, digest, due, job_when, run_stage};
-use kads_store::{EventFilter, Store};
+use kads_store::{EventFilter, InFlightEntry, Store};
 use kads_train::ci;
 use kads_train::{run_autopilot, run_train, TrainCtx};
 use serde_json::{json, Value};
@@ -143,6 +143,8 @@ struct Running {
     /// time. Until the thread writes it (after the claim, the gate and the prepare step), this
     /// stands in for it in the dispatch world, so the caps count the session from dispatch on.
     dispatched: Option<SessionRecord>,
+    /// The harness (adapter) of a session thread's runner, for the agents view.
+    harness: String,
 }
 
 /// The loop's state. The config is read through `watcher`; `live` is the last config that
@@ -603,7 +605,7 @@ impl Supervisor {
             };
             note(&store, Utc::now(), summary);
         });
-        self.running.push(Running { kind: "train", handle, tokens: 0, builds: true, dispatched: None });
+        self.running.push(Running { kind: "train", handle, tokens: 0, builds: true, dispatched: None, harness: String::new() });
         "started".to_string()
     }
 
@@ -640,7 +642,7 @@ impl Supervisor {
             };
             note(&store, Utc::now(), summary);
         });
-        self.running.push(Running { kind: "sweep", handle, tokens: 0, builds: false, dispatched: None });
+        self.running.push(Running { kind: "sweep", handle, tokens: 0, builds: false, dispatched: None, harness: String::new() });
         Ok(started)
     }
 
@@ -649,6 +651,7 @@ impl Supervisor {
     /// `note_dispatch` and no thread. Otherwise each start gets a Dispatch event, a
     /// `note_dispatch`, and a thread.
     fn dispatch(&mut self, ctx: &Ctx, store: &mut Store, set: &Arc<ConfigSet>, now: DateTime<Utc>) -> Result<()> {
+        self.publish_in_flight(store, now);
         let in_flight = self.in_flight(store)?;
         let (world, plan) = tick_with(set, store, now, self.trains_building(), in_flight)?;
         store.record_tick(now, &plan.results)?;
@@ -708,10 +711,28 @@ impl Supervisor {
             store.append_event(&event)?;
             store.note_dispatch(&start.lane, now)?;
             let dispatched = Some(placeholder(&start, &built.1, pick.as_ref(), now));
+            let harness = kads_ui::agents::harness_for(set, &built.1);
             let handle = spawn_session(Arc::clone(set), db.clone(), runs_root.clone(), start, built, pick, now);
-            self.running.push(Running { kind: "session", handle, tokens, builds, dispatched });
+            self.running.push(Running { kind: "session", handle, tokens, builds, dispatched, harness });
         }
+        // Publish again with this tick's starts, so other processes see them before the next cycle.
+        self.publish_in_flight(store, now);
         Ok(())
+    }
+
+    /// Write the in-flight set to the store for other processes (`kads status`, `why`, `agents`,
+    /// the GUI and MCP). A failure is noted, never fatal: dispatch here does not depend on it.
+    fn publish_in_flight(&self, store: &Store, now: DateTime<Utc>) {
+        let entries = match self.in_flight_entries(store) {
+            Ok(entries) => entries,
+            Err(e) => {
+                note(store, now, format!("cannot list in-flight sessions: {e:#}"));
+                return;
+            }
+        };
+        if let Err(e) = store.publish_in_flight(std::process::id(), &entries, now) {
+            note(store, now, format!("cannot publish in-flight sessions: {e:#}"));
+        }
     }
 
     /// Sessions this process dispatched whose thread is alive but has not written its session
@@ -721,6 +742,12 @@ impl Supervisor {
     /// unit and start time: every job stamps it with the dispatch time (millisecond precision in
     /// the store).
     fn in_flight(&self, store: &Store) -> Result<Vec<SessionRecord>> {
+        Ok(self.in_flight_entries(store)?.into_iter().map(|e| e.record).collect())
+    }
+
+    /// [`Self::in_flight`] with each session's phase: `dispatched` until its thread has claimed
+    /// the unit, then `preparing` (the tree is prepared, the session set up) until its row exists.
+    fn in_flight_entries(&self, store: &Store) -> Result<Vec<InFlightEntry>> {
         let mut out = Vec::new();
         for r in &self.running {
             let Some(rec) = &r.dispatched else {
@@ -734,9 +761,15 @@ impl Supervisor {
                 .sessions_for_unit(&rec.unit)?
                 .iter()
                 .any(|s| s.lane == rec.lane && s.started.timestamp_millis() >= at);
-            if !written {
-                out.push(rec.clone());
+            if written {
+                continue;
             }
+            let claimed = store.get_unit(&rec.unit)?.is_some_and(|u| {
+                let busy = u.status.is_running() || u.state == Some(kads_core::model::StepState::Running);
+                busy && u.updated_at.timestamp_millis() >= at
+            });
+            let phase = if claimed { "preparing" } else { "dispatched" };
+            out.push(InFlightEntry { record: rec.clone(), phase: phase.to_string(), harness: r.harness.clone() });
         }
         Ok(out)
     }

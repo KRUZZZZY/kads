@@ -38,13 +38,27 @@ pub struct World {
 impl World {
     pub fn load(store: &Store, now: DateTime<Utc>, resources: Resources) -> Result<World> {
         let units = store.list_units()?;
-        let running = store.running_sessions()?;
+        let mut running = store.running_sessions()?;
+        // Sessions the live supervisor has dispatched that have no session row yet (claim or
+        // prepare). The supervisor publishes them each cycle; any process counts them here, so
+        // every reader's caps and displays agree with the supervisor's own (stream/observe).
+        for e in store.live_in_flight(&kads_store::pid_exists)? {
+            if !running.iter().any(|r| same_session(r, &e.record)) {
+                running.push(e.record);
+            }
+        }
         let quota = QuotaView::load(store).map_err(|e| StoreError::Other(e.to_string()))?;
         let rests = store.rests()?;
         let signals = load_signals(store)?;
         let lane_runtime = load_lane_runtime(store)?;
         Ok(World { now, units, running, quota, rests, signals, resources, lane_runtime, build_trains: 0 })
     }
+}
+
+/// Whether two records stand for the same session: same lane and unit, and the same start (an
+/// in-flight stand-in is stamped with the dispatch time, millisecond precision as stored).
+pub fn same_session(a: &SessionRecord, b: &SessionRecord) -> bool {
+    a.lane == b.lane && a.unit == b.unit && a.started.timestamp_millis() == b.started.timestamp_millis()
 }
 
 fn load_signals(store: &Store) -> Result<BTreeMap<String, bool>> {
