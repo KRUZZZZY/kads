@@ -16,12 +16,20 @@ pub struct Ctx {
 impl Ctx {
     /// Home from the `--home` flag, else `$KADS_HOME`, else `~/.config/kads/<instance>`.
     pub fn resolve(flag: Option<PathBuf>, instance: &str) -> Result<Ctx> {
+        // A relative home is made absolute here, once: run directories, worktrees and the jail's
+        // binds are built from it, and a session's jail changes directory before it reads them.
+        let absolute = |home: PathBuf| -> PathBuf {
+            if home.is_absolute() {
+                return home;
+            }
+            std::env::current_dir().map(|cwd| cwd.join(&home)).unwrap_or(home)
+        };
         if let Some(home) = flag {
-            return Ok(Ctx { home });
+            return Ok(Ctx { home: absolute(home) });
         }
         if let Some(home) = std::env::var_os("KADS_HOME").filter(|h| !h.is_empty()) {
             return Ok(Ctx {
-                home: PathBuf::from(home),
+                home: absolute(PathBuf::from(home)),
             });
         }
         let base =
