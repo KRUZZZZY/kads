@@ -725,13 +725,21 @@ fn attempt_in(store: &mut Store, ctx: &Ctx, role: &Role, lease: &mut Option<Leas
     // the channel: they become the children, and the answer's copy of them is not emitted again.
     // Without MCP submissions the answer's findings are emitted, as before (D-30).
     if let Some(channel) = scan_channel(role) {
-        if pipeline::submitted_records(&*store, unit_id, channel, writer.run_id)?.is_empty() {
+        let children = if pipeline::submitted_records(&*store, unit_id, channel, writer.run_id)?.is_empty() {
             let records = channel_records(role, output.as_ref());
-            if !records.is_empty() {
-                pipeline::emit_children(store, cfg, unit_id, channel, &records, now)?;
+            if records.is_empty() {
+                Vec::new()
+            } else {
+                pipeline::emit_children(store, cfg, unit_id, channel, &records, now)?
             }
         } else {
-            pipeline::adopt_channel_records(store, cfg, unit_id, channel, writer.run_id, now)?;
+            pipeline::adopt_channel_records(store, cfg, unit_id, channel, writer.run_id, now)?
+        };
+        // D-89: every finding passes intake (dedupe, rank) before it moves on. When intake keeps none
+        // of them the scan found nothing new: it takes its `empty` route when the step has one.
+        let queued = crate::intake::admit_children(&*store, cfg, unit_id, &children, now)?;
+        if !children.is_empty() && queued == 0 && cfg.step(step).is_some_and(|s| s.next.contains_key("empty")) {
+            outcome = "empty".to_string();
         }
     }
     // Decide roles applied their decision above (decide.rs); the output is kept in the dossier.

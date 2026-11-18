@@ -41,6 +41,16 @@ pub fn submit(ctx: &Ctx, now_arg: Option<&str>, kind: &str, target: &str, json_s
     match pipeline::submit(&mut store, &set, kind, target, now, extra) {
         Ok(id) => {
             println!("{id}");
+            // D-89: say when intake did not queue it, so a duplicate is never a silent no-op.
+            if let Some(u) = store.get_unit(&id)? {
+                if let Some(rec) = u.data.get("intake").filter(|r| r.get("decision").and_then(Value::as_str) != Some("queued")) {
+                    eprintln!(
+                        "intake: {} ({})",
+                        rec.get("decision").and_then(Value::as_str).unwrap_or("?"),
+                        rec.get("reason").and_then(Value::as_str).unwrap_or("")
+                    );
+                }
+            }
             Ok(0)
         }
         Err(e) => {

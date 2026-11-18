@@ -10,6 +10,7 @@ use std::path::Path;
 
 use anyhow::Result;
 use chrono::{DateTime, Local, NaiveDateTime, SecondsFormat, TimeZone, Utc};
+use kads_core::config::ConfigSet;
 use kads_core::model::{BlockKind, EventKind, PacketVerdict, UnitKind, UnitStatus, Verdict};
 use kads_core::records::{AcceptedRow, AccountBlock, EventRecord, QuotaSample, ResumeRef, Unit};
 use kads_quota::probe::parse_probe_json;
@@ -360,7 +361,17 @@ pub struct ImportNew {
     pub readied: usize,
     /// False when the legacy files are unchanged since the last pass (nothing was read further).
     pub changed: bool,
+    /// New units intake kept as duplicates of a unit the store has (D-89).
+    pub duplicates: usize,
+    /// New units intake refused (D-89).
+    pub rejected: usize,
+    /// Legacy rows the plan could not read (each listed in one `import` event).
+    pub skipped: usize,
 }
+
+/// The policy intake reads when the caller has no configuration (defaults: rules, no Clef).
+static NO_POLICY: std::sync::LazyLock<kads_core::config::policy::PolicyFile> =
+    std::sync::LazyLock::new(kads_core::config::policy::PolicyFile::default);
 
 /// The bridge for newly prepared work (D-84): read the legacy directory and take in only what KADS
 /// does not own yet. A unit the store does not have is added as the import would add it. A feature the
@@ -368,7 +379,7 @@ pub struct ImportNew {
 /// directory now says when that is `queued` (its task packet was prepared, or its dependency landed).
 /// Every other unit is left exactly as it is: once KADS has dispatched a unit, the legacy state of
 /// that unit is history. No ledger, quota sample, flag, block or kv value is written.
-pub fn import_new(store: &mut Store, src: &Path, now: DateTime<Utc>) -> Result<ImportNew> {
+pub fn import_new(store: &mut Store, src: &Path, now: DateTime<Utc>, cfg: Option<&ConfigSet>) -> Result<ImportNew> {
     const KEY: &str = "import_new.fingerprint";
     let mut report = ImportReport { source: src.display().to_string(), ..ImportReport::default() };
     let source = Source::read(src, &mut report);
@@ -378,12 +389,19 @@ pub fn import_new(store: &mut Store, src: &Path, now: DateTime<Utc>) -> Result<I
     }
     let plan = build_plan(store, &source, now, &mut report)?;
     let mut out = ImportNew { changed: true, ..ImportNew::default() };
+    let mut intake = match cfg {
+        Some(cfg) => kads_job::intake::Intake::new(cfg),
+        None => kads_job::intake::Intake::with_judge(&NO_POLICY, Box::new(kads_job::intake::NoJudge)),
+    };
     for unit in plan.units.values() {
         match store.get_unit(&unit.id)? {
-            None => {
-                store.upsert_unit(unit)?;
-                out.added += 1;
-            }
+            // D-89: a new legacy task passes intake: a duplicate of a unit KADS already has is kept
+            // dropped and linked, never queued twice.
+            None => match intake.admit(store, unit.clone(), kads_job::intake::Source::Import, None, now)? {
+                kads_job::intake::Admission::Duplicate { .. } => out.duplicates += 1,
+                kads_job::intake::Admission::Rejected { .. } => out.rejected += 1,
+                _ => out.added += 1,
+            },
             Some(current)
                 if current.kind == UnitKind::Feature
                     && current.status == UnitStatus::Waiting
@@ -395,6 +413,27 @@ pub fn import_new(store: &mut Store, src: &Path, now: DateTime<Utc>) -> Result<I
             }
             Some(_) => {}
         }
+    }
+    // D-89: a legacy row that could not be read is never lost silently: one event per changed source
+    // lists every row the plan skipped, with its reason.
+    // A legacy file that is absent is not a row; only rows (and unreadable files) count.
+    let skipped: Vec<&Skipped> = report.skipped.iter().filter(|s| !s.reason.starts_with("missing or unreadable")).collect();
+    out.skipped = skipped.len();
+    if let Some(first) = skipped.first() {
+        store.append_event(
+            &EventRecord::new(
+                EventKind::Import,
+                "import-new",
+                format!(
+                    "import-new: {} legacy row(s) not taken in (first: {}: {})",
+                    skipped.len(),
+                    first.file,
+                    first.reason
+                ),
+            )
+            .at(now)
+            .data(serde_json::to_value(&skipped)?),
+        )?;
     }
     store.kv_set(KEY, &fingerprint, now)?;
     Ok(out)

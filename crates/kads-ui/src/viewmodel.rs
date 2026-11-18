@@ -102,7 +102,7 @@ pub fn build(cfg: &ConfigSet, store: &Store, world: &World, plan: &Plan, now: Da
     let quotas = quotas_section(cfg, world, now);
     let attention = attention_section(cfg, world, plan, now, &quotas, &errors, beats.as_ref());
     let headline = headline_section(cfg, world, &attention);
-    let counts = unit_counts(&world.units, &accepted, now);
+    let counts = unit_counts(cfg, &world.units, &accepted, now);
 
     let mut top = serde_json::Map::new();
     let entries: Vec<(&str, Value)> = vec![
@@ -123,7 +123,7 @@ pub fn build(cfg: &ConfigSet, store: &Store, world: &World, plan: &Plan, now: Da
         ("v24", v24_section(&verdict_events, counts.accepted_24h)),
         ("delivered", json!([])),
         ("totals", totals_section(&accepted)),
-        ("numbers", numbers_section(&world.units, &accepted, now)),
+        ("numbers", numbers_section(cfg, &world.units, &accepted, now)),
         ("queue_line", json!(queue_line(&counts, world))),
         ("ladder", ladder_section(cfg, &world.units)),
         ("tiers", json!(tiers_note(cfg))),
@@ -524,26 +524,59 @@ struct UnitCounts {
     in_qa: usize,
     rework: usize,
     accepted_24h: usize,
+    /// The one queue (D-88): units a fix lane may start, by class (`kads_dispatch::queue::queue_class`).
+    ready: std::collections::BTreeMap<&'static str, usize>,
+    /// Intake (D-89): items kept as duplicates, items refused, queued units still waiting for Clef.
+    duplicates: usize,
+    refused: usize,
+    clef_pending: usize,
 }
 
-fn unit_counts(units: &[Unit], accepted: &[kads_core::records::AcceptedRow], now: DateTime<Utc>) -> UnitCounts {
+fn unit_counts(cfg: &ConfigSet, units: &[Unit], accepted: &[kads_core::records::AcceptedRow], now: DateTime<Utc>) -> UnitCounts {
     let since = now - day();
+    let decision = |u: &Unit, d: &str| u.data.pointer("/intake/decision").and_then(Value::as_str) == Some(d);
+    let mut ready = std::collections::BTreeMap::new();
+    for u in units.iter().filter(|u| u.status.is_fix_dispatchable()) {
+        *ready.entry(kads_dispatch::queue::queue_class(cfg, u)).or_insert(0) += 1;
+    }
     UnitCounts {
         queued: count(units.iter().filter(|u| u.status == UnitStatus::Queued)),
         in_qa: count(units.iter().filter(|u| u.status.awaiting_review())),
         rework: count(units.iter().filter(|u| u.status == UnitStatus::Rework)),
         accepted_24h: count(accepted.iter().filter(|a| a.at >= since)),
+        ready,
+        duplicates: count(units.iter().filter(|u| decision(u, "duplicate"))),
+        refused: count(units.iter().filter(|u| decision(u, "rejected"))),
+        clef_pending: count(units.iter().filter(|u| u.status.is_open() && kads_job::intake::clef_pending(u))),
+    }
+}
+
+/// `12 ready (ci 1, sweep 2, bug 9)`: the one queue and its breakdown, in queue-class order.
+fn ready_text(c: &UnitCounts) -> String {
+    let total: usize = c.ready.values().sum();
+    let parts: Vec<String> = ["ci", "sweep", "patrol", "bug", "feature", "port"]
+        .iter()
+        .filter_map(|k| c.ready.get(k).filter(|n| **n > 0).map(|n| format!("{k} {n}")))
+        .collect();
+    if parts.is_empty() {
+        format!("{total} ready")
+    } else {
+        format!("{total} ready ({})", parts.join(", "))
     }
 }
 
 fn queue_line(c: &UnitCounts, world: &World) -> String {
     format!(
-        "{} queued; {} running; {} in QA; {} rework; {} accepted in 24 h",
+        "{} queued; {}; {} running; {} in QA; {} rework; {} accepted in 24 h; intake: {} duplicate(s), {} refused, {} awaiting Clef",
         c.queued,
+        ready_text(c),
         world.running.len(),
         c.in_qa,
         c.rework,
-        c.accepted_24h
+        c.accepted_24h,
+        c.duplicates,
+        c.refused,
+        c.clef_pending
     )
 }
 
@@ -604,13 +637,13 @@ fn totals_section(accepted: &[kads_core::records::AcceptedRow]) -> Value {
     })
 }
 
-fn numbers_section(units: &[Unit], accepted: &[kads_core::records::AcceptedRow], now: DateTime<Utc>) -> Value {
-    let c = unit_counts(units, accepted, now);
-    let features_queued = count(units.iter().filter(|u| is_feature_kind(u.kind) && u.status == UnitStatus::Queued));
+fn numbers_section(cfg: &ConfigSet, units: &[Unit], accepted: &[kads_core::records::AcceptedRow], now: DateTime<Utc>) -> Value {
+    let c = unit_counts(cfg, units, accepted, now);
+    let total: usize = c.ready.values().sum();
     json!([
         { "label": "QA pending", "value": c.in_qa, "sub": "in QA or feature verify" },
         { "label": "Reworks", "value": c.rework, "sub": "sent back to a fixer" },
-        { "label": "Features ready", "value": features_queued, "sub": "queued feature units" },
+        { "label": "Ready", "value": total, "sub": ready_text(&c) },
         { "label": "Accepted 24 h", "value": c.accepted_24h, "sub": "accepted ledger rows" },
     ])
 }

@@ -398,7 +398,8 @@ fn gate_build_pool(ctx: &Ctx<'_>) -> GateOutcome {
 
 fn gate_policy_hold(ctx: &Ctx<'_>) -> GateOutcome {
     let lane = ctx.lane;
-    if lane.kind == LaneKind::Feature && !ctx.cfg.policy.global.features_on {
+    // Single-queue mode (D-88): features_on holds feature units in selection, not feature lanes.
+    if lane.kind == LaneKind::Feature && !ctx.cfg.policy.global.features_on && !crate::queue::single(ctx.cfg) {
         return Err(block(
             "features are off",
             json!({ "features_on": false, "lane": lane.name, "kind": "feature" }),
@@ -683,7 +684,9 @@ fn gate_global_cap(ctx: &Ctx<'_>) -> GateOutcome {
         let mut unmet = 0usize;
         let mut first: Option<LaneKind> = None;
         let mut reserved = Map::new();
-        for (key, &reserve) in &g.reserved {
+        // Single-queue mode (D-88) has no lane kinds to reserve slots for.
+        let reserves = if crate::queue::single(ctx.cfg) { None } else { Some(&g.reserved) };
+        for (key, &reserve) in reserves.into_iter().flatten() {
             let Ok(kind) = LaneKind::from_str(key) else {
                 continue;
             };
@@ -1546,19 +1549,22 @@ fn fix_survivors<'a>(
             continue;
         };
         f.ready += 1;
-        if !lane.kind.accepts(u.kind, u.ci) {
+        if !crate::queue::lane_takes_kind(cfg, lane, u) {
             continue;
         }
         f.kind_ok += 1;
-        if class != Class::Own && !tier_admits(lane, u.tier.as_deref()) && !takes_past_tiers(lane, &any_set, u) {
+        let single = crate::queue::single(cfg);
+        // Single-queue mode (D-88): a unit with no tier has no difficulty to refuse it by.
+        let untiered_ok = single && u.tier.is_none();
+        if class != Class::Own && !untiered_ok && !tier_admits(lane, u.tier.as_deref()) && !takes_past_tiers(lane, &any_set, u) {
             continue;
         }
         f.tier_ok += 1;
-        if lane.urgent_only && !u.urgent {
+        if !single && lane.urgent_only && !u.urgent {
             continue;
         }
         f.urgent_ok += 1;
-        if lane.max_pct.is_some_and(|m| pct_of(u) > m) {
+        if !single && lane.max_pct.is_some_and(|m| pct_of(u) > m) {
             continue;
         }
         f.pct_ok += 1;
@@ -1578,6 +1584,11 @@ fn fix_survivors<'a>(
         if let Some(name) = sweep_refusal(cfg, w, lane, u) {
             f.filtered_by_policy += 1;
             f.filtered_policies.insert(name.to_string());
+            continue;
+        }
+        if let Some(name) = crate::queue::unit_hold(cfg, w, lane, u) {
+            f.filtered_by_policy += 1;
+            f.filtered_policies.insert(name);
             continue;
         }
         survivors.push((class, u));
@@ -1661,7 +1672,7 @@ fn select_review(cfg: &ConfigSet, w: &World, lane: &Lane, tick: &Tick) -> Select
             continue;
         }
         f.ready += 1;
-        if !lane.kind.accepts(u.kind, u.ci) {
+        if !crate::queue::lane_takes_kind(cfg, lane, u) {
             continue;
         }
         f.kind_ok += 1;

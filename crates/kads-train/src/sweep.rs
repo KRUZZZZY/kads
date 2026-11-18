@@ -273,7 +273,162 @@ pub enum SweepPick {
 /// One sweep command with `{train}` (the base's last segment) and `{kind}` filled in each argument,
 /// the same fill [`summary_path`] uses.
 pub fn fill_command(argv: &[String], base: &str, kind: &str) -> Vec<String> {
-    argv.iter().map(|a| a.replace("{train}", train_suffix(base)).replace("{kind}", kind)).collect()
+    argv.iter().map(|a| fill(a, base, kind)).collect()
+}
+
+/// One template filled: `{base}` the full fix base name (`050/m0-train-35`, what the Python sweep
+/// scripts take as `--train`), `{train}` its last segment, `{kind}` the sweep kind (D-91).
+pub fn fill(text: &str, base: &str, kind: &str) -> String {
+    text.replace("{base}", base).replace("{train}", train_suffix(base)).replace("{kind}", kind)
+}
+
+/// Records a `running` sweep record older than `[sweep_gate].stale_after` as `error` (D-91): the
+/// process that ran it is gone (the supervisor died mid-sweep), so the kind is due again. The caller
+/// must know no sweep of its own is running. Returns the kinds recovered.
+pub fn recover_stale(store: &Store, cfg: &SweepGateCfg, base: &str, now: DateTime<Utc>) -> Result<Vec<String>> {
+    let stale = kads_core::timeutil::parse_duration(&cfg.stale_after)
+        .map_err(|e| anyhow!("sweep_gate stale_after: {e}"))?;
+    let mut out = Vec::new();
+    for kind in &cfg.kinds {
+        let Some(mut rec) = sweep_record(store, base, kind)? else { continue };
+        if rec.status != "running" {
+            continue;
+        }
+        let started = DateTime::parse_from_rfc3339(&rec.started).map(|t| t.with_timezone(&Utc)).ok();
+        if started.is_some_and(|t| now - t < stale) {
+            continue;
+        }
+        rec.status = "error".into();
+        rec.at = ts(now);
+        write_record(store, &rec, now)?;
+        out.push(kind.clone());
+    }
+    Ok(out)
+}
+
+/// Runs `[sweep_gate].preflight` for one kind. `Ok` when there is none or it exits 0; otherwise the
+/// reason the sweep must not start now (its output, cut), and no record is written so the next run
+/// of the job tries again.
+pub fn preflight(cfg: &SweepGateCfg, base: &str, kind: &str) -> Result<(), String> {
+    let argv = fill_command(&cfg.preflight, base, kind);
+    let Some((program, args)) = argv.split_first() else { return Ok(()) };
+    match Command::new(program).args(args).output() {
+        Ok(out) if out.status.success() => Ok(()),
+        Ok(out) => {
+            let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+            let tail: String = text.trim().chars().rev().take(300).collect::<Vec<_>>().into_iter().rev().collect();
+            Err(format!("preflight exited {}: {tail}", out.status.code().map_or("by signal".into(), |c| c.to_string())))
+        }
+        Err(e) => Err(format!("preflight did not start: {e}")),
+    }
+}
+
+/// What [`ingest_findings`] did with one sweep's findings.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Ingested {
+    pub rows: usize,
+    pub queued: usize,
+    pub duplicates: usize,
+    pub rejected: usize,
+    pub known: usize,
+    /// Lines that are not JSON objects (each is recorded once as an event).
+    pub unreadable: usize,
+}
+
+impl Ingested {
+    pub fn line(&self) -> String {
+        format!(
+            "{} finding(s): {} queued, {} duplicate(s), {} refused, {} already in, {} unreadable line(s)",
+            self.rows, self.queued, self.duplicates, self.rejected, self.known, self.unreadable
+        )
+    }
+}
+
+/// Takes one finished sweep's findings in through intake (D-89, D-91). The rows are those of the
+/// `[sweep_gate].findings` files whose `report_evidence` names a file in the sweep's run folder (the
+/// directory of its SUMMARY). Each becomes a bug unit with its cluster as id, tagged `terra` and
+/// `sweep = {base, train, kind}`, and enters through intake with the source key `sweep:<cluster>`, so
+/// a re-read is `known` and nothing is queued twice. A line that is not JSON is reported once.
+pub fn ingest_findings(store: &Store, set: &ConfigSet, base: &str, kind: &str, now: DateTime<Utc>) -> Result<Ingested> {
+    use kads_job::intake::{Admission, Intake, Source};
+    let cfg = &set.policy.sweep_gate;
+    let mut out = Ingested::default();
+    let Some(run_dir) = summary_path(cfg, base, kind).and_then(|p| p.parent().map(Path::to_path_buf)) else {
+        return Ok(out);
+    };
+    let prefix = format!("{}/", run_dir.display());
+    let mut intake = Intake::new(set);
+    for template in &cfg.findings {
+        let path = PathBuf::from(fill(template, base, kind));
+        let Ok(text) = std::fs::read_to_string(&path) else { continue };
+        for (n, line) in text.lines().enumerate() {
+            if line.trim().is_empty() {
+                continue;
+            }
+            let row: Json = match serde_json::from_str::<Json>(line) {
+                Ok(v @ Json::Object(_)) => v,
+                _ => {
+                    out.unreadable += 1;
+                    let key = format!("sweep.unreadable.{}:{}", path.display(), n + 1);
+                    if store.kv_get(&key)?.is_none() {
+                        store.kv_set(&key, &ts(now), now)?;
+                        store.append_event(
+                            &kads_core::records::EventRecord::new(
+                                kads_core::model::EventKind::Supervisor,
+                                "intake",
+                                format!("sweep findings: line {} of {} is not a JSON object; not taken in", n + 1, path.display()),
+                            )
+                            .at(now),
+                        )?;
+                    }
+                    continue;
+                }
+            };
+            let ours = row.get("report_evidence").and_then(Json::as_array).is_some_and(|ev| {
+                ev.iter().filter_map(Json::as_str).any(|e| e.starts_with(&prefix))
+            });
+            if !ours {
+                continue;
+            }
+            out.rows += 1;
+            let unit = finding_unit(&row, base, kind, &path, n + 1, now);
+            let key = format!("sweep:{}", unit.id);
+            match intake.admit_new(store, unit, Source::Sweep, Some(&key), now)? {
+                Admission::Queued { .. } => out.queued += 1,
+                Admission::Duplicate { .. } => out.duplicates += 1,
+                Admission::Rejected { .. } => out.rejected += 1,
+                Admission::Known { .. } => out.known += 1,
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// The bug unit for one sweep finding row (`sweep.py` `stage_triage` rows).
+fn finding_unit(row: &Json, base: &str, kind: &str, file: &Path, line: usize, now: DateTime<Utc>) -> Unit {
+    let s = |k: &str| row.get(k).and_then(Json::as_str).map(str::trim).filter(|v| !v.is_empty());
+    let raw = s("cluster").or_else(|| s("finding_id")).map(str::to_string).unwrap_or_else(|| {
+        format!("sweep-{}-{kind}-{}-{line}", train_suffix(base), file.file_stem().and_then(|x| x.to_str()).unwrap_or("findings"))
+    });
+    let id: String = raw.chars().map(|c| if c.is_ascii_alphanumeric() || "_.-".contains(c) { c } else { '-' }).collect();
+    let title = s("title").unwrap_or("").to_string();
+    let mut unit = Unit::new(id, kads_core::model::UnitKind::Bug, title, now);
+    unit.urgent = row.get("urgent").and_then(Json::as_bool).unwrap_or(false);
+    unit.file = s("file").map(str::to_string);
+    unit.pct = match s("difficulty") {
+        Some("easy") => Some(0.25),
+        Some("hard") => Some(0.8),
+        Some(_) => Some(0.5),
+        None => None,
+    };
+    let mut data = row.clone();
+    if let Some(map) = data.as_object_mut() {
+        map.insert("terra".into(), Json::Bool(true));
+        map.insert("sweep".into(), serde_json::json!({ "base": base, "train": train_suffix(base), "kind": kind }));
+        map.insert("source".into(), Json::String(format!("{}:{line}", file.display())));
+    }
+    unit.data = data;
+    unit
 }
 
 /// The sweep the `sweep` job should start for `base`, if any. A kind runs when it has a command in

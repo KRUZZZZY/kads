@@ -196,3 +196,101 @@ fn sweep_job_does_not_rerun_a_sweep_whose_summary_is_already_there() {
     assert_eq!(e.runs(), vec!["session m0-train-35".to_string()], "only the kind with no SUMMARY runs");
     assert_eq!(e.status("buttons"), None);
 }
+
+// ---- D-91: {base}, stale records, preflight, findings through intake -----------------------
+
+#[test]
+fn commands_get_the_full_base_as_well_as_the_train() {
+    let argv = vec!["run".to_string(), "--train".to_string(), "{base}".to_string(), "{train}/{kind}".to_string()];
+    assert_eq!(
+        sweep::fill_command(&argv, BASE, "buttons"),
+        vec!["run", "--train", "050/m0-train-35", "m0-train-35/buttons"]
+    );
+}
+
+#[test]
+fn a_stale_running_record_is_recovered_and_run_again() {
+    let e = env();
+    let old = Utc::now() - chrono::Duration::hours(7);
+    let rec = SweepRecord {
+        train: "m0-train-35".into(),
+        kind: "buttons".into(),
+        status: "running".into(),
+        started: old.to_rfc3339(),
+        at: old.to_rfc3339(),
+        summary: String::new(),
+    };
+    sweep::write_record(&e.store, &rec, old).unwrap();
+    // A fresh running record is left alone (another process may be running it).
+    e.put("session", "running");
+    let recovered = sweep::recover_stale(&e.store, &e.cfg, BASE, Utc::now()).unwrap();
+    assert_eq!(recovered, vec!["buttons"]);
+    assert_eq!(e.status("buttons").as_deref(), Some("error"));
+    assert_eq!(e.status("session").as_deref(), Some("running"));
+    assert_eq!(e.job(), "sweep buttons for m0-train-35: complete", "an error record is due again");
+}
+
+#[test]
+fn a_failing_preflight_says_why_and_writes_no_record() {
+    let mut e = env();
+    e.cfg.preflight = vec!["sh".into(), "-c".into(), "echo 'pinned build is not {train}'; exit 3".into()];
+    let why = sweep::preflight(&e.cfg, BASE, "buttons").unwrap_err();
+    assert!(why.contains("exited 3") && why.contains("pinned build is not m0-train-35"), "{why}");
+    e.cfg.preflight = vec!["true".into()];
+    assert!(sweep::preflight(&e.cfg, BASE, "buttons").is_ok());
+    assert_eq!(e.status("buttons"), None);
+}
+
+fn ingest_config(dir: &std::path::Path, findings: &std::path::Path) -> kads_core::config::ConfigSet {
+    let policy = format!(
+        "[sweep_gate]\nenabled = true\nmode = \"advisory\"\nkinds = [\"buttons\", \"session\"]\nitem_filter = 'unit.terra'\nsummary = \"{}/{{kind}}/runs/{{train}}/SUMMARY.md\"\nfindings = [\"{}\"]\n",
+        dir.display(),
+        findings.display()
+    );
+    let mut sources = BTreeMap::new();
+    sources.insert("repo.toml".to_string(), "[repo]\nname = \"x\"\npath = \"x\"\n".to_string());
+    sources.insert("policy.toml".to_string(), policy);
+    kads_core::config::from_sources(dir, &sources).unwrap_or_else(|e| panic!("config rejected: {e:?}"))
+}
+
+#[test]
+fn findings_of_the_sweep_enter_through_intake_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let queue = dir.path().join("easy.jsonl");
+    let run = dir.path().join("buttons/runs/m0-train-35");
+    let other = dir.path().join("buttons/runs/m0-train-34");
+    let row = |cluster: &str, title: &str, run: &std::path::Path, line: u32| {
+        serde_json::json!({
+            "cluster": cluster, "title": title, "file": "src/gui/Mixer.cpp", "line": line,
+            "urgent": cluster.ends_with('u'), "difficulty": "easy", "angle": "gui-sweep",
+            "report_evidence": [format!("{}/results.jsonl", run.display()), ""],
+            "text": format!("GUI SWEEP FAILURE: {title}"),
+        })
+        .to_string()
+    };
+    let lines = [
+        row("gui-1118-mute-u", "Mute button does nothing", &run, 120),
+        row("gui-1118-solo", "Solo button does nothing", &run, 300),
+        // The same defect through another control: one unit, the other kept as its duplicate.
+        row("gui-1118-mute-menu", "Mute button does nothing", &run, 124),
+        // Another train's sweep: not this one's finding.
+        row("gui-1117-old", "Old finding", &other, 1),
+        "not json".to_string(),
+    ];
+    fs::write(&queue, lines.join("\n")).unwrap();
+    let set = ingest_config(dir.path(), &queue);
+    let store = Store::open_in_memory().unwrap();
+    let got = sweep::ingest_findings(&store, &set, BASE, "buttons", Utc::now()).unwrap();
+    assert_eq!((got.rows, got.queued, got.duplicates, got.known, got.unreadable), (3, 2, 1, 0, 1), "{got:?}");
+    let mute = store.get_unit("gui-1118-mute-u").unwrap().unwrap();
+    assert!(mute.urgent);
+    assert_eq!(mute.data["terra"], serde_json::json!(true));
+    assert_eq!(mute.data["sweep"]["train"], serde_json::json!("m0-train-35"));
+    assert_eq!(mute.data["intake"]["source"], serde_json::json!("sweep"));
+    assert_eq!(store.get_unit("gui-1118-mute-menu").unwrap().unwrap().merged_into.as_deref(), Some("gui-1118-mute-u"));
+    assert!(store.get_unit("gui-1117-old").unwrap().is_none());
+
+    // Read again (the next job run, or a restart): nothing new, nothing written twice.
+    let again = sweep::ingest_findings(&store, &set, BASE, "buttons", Utc::now()).unwrap();
+    assert_eq!((again.rows, again.queued, again.duplicates, again.known), (3, 0, 0, 3), "{again:?}");
+}

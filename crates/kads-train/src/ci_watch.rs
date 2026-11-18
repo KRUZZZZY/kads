@@ -323,7 +323,12 @@ fn queue_bug(
             tail(log, BUG_TEXT_TAIL)
         ),
     });
-    store.upsert_unit(&unit).map_err(|e| e.to_string())?;
+    // D-89: through intake (rules only here; the Clef pass ranks it later). The id is the failure
+    // signature, so the same failure seen again is `Known` before this point.
+    let mut intake = kads_job::intake::Intake::with_judge(env.policy, Box::new(kads_job::intake::NoJudge));
+    intake
+        .admit(store, unit, kads_job::intake::Source::Ci, Some(&format!("ci:{id}")), env.now)
+        .map_err(|e| e.to_string())?;
     store
         .append_event(
             &EventRecord::new(EventKind::Train, "ci", format!("CI bug {id} queued urgent: {} at {}", run.name, short(&rec.sha)))

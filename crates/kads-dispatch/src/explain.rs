@@ -372,7 +372,7 @@ fn take_refusal(cfg: &ConfigSet, lane: &Lane, u: &Unit) -> Option<Refusal> {
         };
     }
     if waiting_at_served_review(cfg, lane, u) {
-        if !lane.kind.accepts(u.kind, u.ci) {
+        if !crate::queue::lane_takes_kind(cfg, lane, u) {
             return refuse(true, kind_text(u, lane));
         }
         return None;
@@ -383,20 +383,22 @@ fn take_refusal(cfg: &ConfigSet, lane: &Lane, u: &Unit) -> Option<Refusal> {
             return refuse(false, format!("held by lane {other}"));
         }
     }
-    if !lane.kind.accepts(u.kind, u.ci) {
+    if !crate::queue::lane_takes_kind(cfg, lane, u) {
         return refuse(true, kind_text(u, lane));
     }
-    if !held_here && !tier_admits(lane, u.tier.as_deref()) && !any_tier_takes(cfg, lane, u) {
+    let single = crate::queue::single(cfg);
+    let untiered_ok = single && u.tier.is_none();
+    if !held_here && !untiered_ok && !tier_admits(lane, u.tier.as_deref()) && !any_tier_takes(cfg, lane, u) {
         let text = match u.tier.as_deref() {
             Some(t) => format!("tier {t} not in lane tiers [{}]", lane.tiers.join(", ")),
             None => "untiered unit and lane has no any_tier, max_pct or urgent_only".to_string(),
         };
         return refuse(false, text);
     }
-    if lane.urgent_only && !u.urgent {
+    if !single && lane.urgent_only && !u.urgent {
         return refuse(false, "urgent_only lane, unit not urgent".to_string());
     }
-    if let Some(m) = lane.max_pct {
+    if let Some(m) = lane.max_pct.filter(|_| !single) {
         let p = u.pct.unwrap_or(0.5);
         if p > m {
             return refuse(false, format!("pct {p:.2} > max_pct {m:.2}"));
@@ -440,7 +442,7 @@ fn no_taker_reasons(cfg: &ConfigSet, u: &Unit) -> String {
             .lanes
             .lane
             .iter()
-            .find(|l| !l.enabled && serves_step(cfg, l, &step) && l.kind.accepts(u.kind, u.ci))
+            .find(|l| !l.enabled && serves_step(cfg, l, &step) && crate::queue::lane_takes_kind(cfg, l, u))
             .map(|l| format!(" (e.g. {})", l.name))
             .unwrap_or_default();
         out.push_str(&format!(

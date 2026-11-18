@@ -284,6 +284,19 @@ fn note(store: &Store, now: DateTime<Utc>, summary: impl Into<String>) {
     emit(store, EventRecord::new(EventKind::Supervisor, "supervisor", summary).at(now));
 }
 
+/// kv key a promotion writes so the `sweep` job runs on the next cycle (D-91).
+const SWEEP_KICK_KEY: &str = "sweep.kick";
+
+/// True for a `sweep` job when a promotion happened after its last run.
+fn sweep_kicked(store: &Store, job: &JobCfg, last: Option<DateTime<Utc>>) -> bool {
+    if job.task != "sweep" {
+        return false;
+    }
+    let Ok(Some(text)) = store.kv_get(SWEEP_KICK_KEY) else { return false };
+    let Ok(kick) = DateTime::parse_from_rfc3339(&text) else { return false };
+    last.is_none_or(|l| kick.with_timezone(&Utc) > l)
+}
+
 fn job_last_run(store: &Store, job: &str) -> Result<Option<DateTime<Utc>>> {
     match store.kv_get(&format!("job.{job}.last_run"))? {
         None => Ok(None),
@@ -374,7 +387,7 @@ impl Supervisor {
                     continue;
                 }
             };
-            if !due(&when, last, now) {
+            if !due(&when, last, now) && !sweep_kicked(store, job, last) {
                 continue;
             }
             // A pause window that stops this job uses up its due time and reports it skipped (D-66).
@@ -557,15 +570,24 @@ impl Supervisor {
                 if !dir.is_dir() {
                     return Ok(format!("skipped: [paths] legacy_dir {} is not a directory", dir.display()));
                 }
-                let got = crate::import::import_new(store, &dir, now)?;
+                let got = crate::import::import_new(store, &dir, now, Some(set))?;
                 Ok(if got.changed {
-                    format!("{} new unit(s), {} waiting feature(s) now ready", got.added, got.readied)
+                    format!(
+                        "{} new unit(s), {} waiting feature(s) now ready; intake: {} duplicate(s), {} refused; {} unreadable row(s)",
+                        got.added, got.readied, got.duplicates, got.rejected, got.skipped
+                    )
                 } else {
                     "legacy files unchanged".to_string()
                 })
             }
             "ci" => ci_job(ctx, store, set, now),
-            "sweep" => self.start_sweep(ctx, store, set),
+            "sweep" => self.start_sweep(ctx, store, set, now),
+            "patrol" => crate::patrol::patrol_job(store, set, now),
+            "clef-pass" => {
+                let mut intake = kads_job::intake::Intake::new(set);
+                let (ranked, pending) = intake.clef_pass(store, now)?;
+                Ok(format!("{ranked} unit(s) ranked by Clef; {pending} still waiting for Clef"))
+            }
             task => match task.strip_prefix("stage:") {
                 Some(name) => stage_job(ctx, store, set, name, now),
                 None => bail!("unknown task '{task}'"),
@@ -588,7 +610,7 @@ impl Supervisor {
                     return;
                 }
             };
-            let summary = match run_train(TrainCtx {
+            let verdict = run_train(TrainCtx {
                 repo: &set.repo,
                 store: &mut store,
                 now,
@@ -597,7 +619,12 @@ impl Supervisor {
                 disk_free_gb: disk_free(&set),
                 cfg: Some(&set),
                 sweep: Some(&set.policy.sweep_gate),
-            }) {
+            });
+            // D-91: a promotion makes the sweep job due at once (it sweeps the new fix base).
+            if let Ok(kads_train::verdict::TrainVerdict::Promoted { .. }) = &verdict {
+                let _ = store.kv_set(SWEEP_KICK_KEY, &Utc::now().to_rfc3339(), Utc::now());
+            }
+            let summary = match verdict {
                 Ok(verdict) => format!("train {}", verdict.label()),
                 Err(e) => format!("train failed: {e:#}"),
             };
@@ -611,18 +638,48 @@ impl Supervisor {
     /// `fix_base`, else the configured one) and runs it on its own thread, so a long GUI sweep does not
     /// hold up dispatch. At most one sweep runs at a time. The thread records the outcome through
     /// `sweep_run` (`running`, then `complete`, `failed` or `error`) and notes the summary when done.
-    fn start_sweep(&mut self, ctx: &Ctx, store: &Store, set: &Arc<ConfigSet>) -> Result<String> {
-        use kads_train::sweep::{next_sweep, run_picked, SweepPick};
+    fn start_sweep(&mut self, ctx: &Ctx, store: &Store, set: &Arc<ConfigSet>, now: DateTime<Utc>) -> Result<String> {
+        use kads_train::sweep::{ingest_findings, next_sweep, preflight, recover_stale, run_picked, SweepPick};
         if self.running.iter().any(|r| r.kind == "sweep" && !r.handle.is_finished()) {
             return Ok("previous sweep still running; skipped".to_string());
         }
         let cfg = &set.policy.sweep_gate;
         let base = kads_train::train::current_fix_base(store, &set.repo)?;
+        let mut lines: Vec<String> = Vec::new();
+        // D-91: no sweep of ours runs, so a `running` record past stale_after is a dead one.
+        if kads_train::sweep::active(cfg, &base) {
+            let stale = recover_stale(store, cfg, &base, now)?;
+            if !stale.is_empty() {
+                lines.push(format!("stale running sweep(s) {} recorded as error and due again", stale.join(", ")));
+            }
+            // Findings of a finished sweep not yet taken in (the supervisor may have died after the
+            // script finished). Intake makes this idempotent; the marker only saves the reread.
+            for kind in &cfg.kinds {
+                let Some(rec) = kads_train::sweep::sweep_record(store, &base, kind)? else { continue };
+                if !matches!(rec.status.as_str(), "complete" | "failed") {
+                    continue;
+                }
+                let marker = format!("sweep.{}.{kind}.ingested", kads_train::sweep::train_suffix(&base));
+                if store.kv_get(&marker)?.as_deref() == Some(rec.at.as_str()) {
+                    continue;
+                }
+                let got = ingest_findings(store, set, &base, kind, now)?;
+                store.kv_set(&marker, &rec.at, now)?;
+                lines.push(format!("sweep {kind} findings: {}", got.line()));
+            }
+        }
         let (kind, argv) = match next_sweep(store, cfg, &base)? {
             SweepPick::Off => return Ok("gate off".to_string()),
-            SweepPick::Nothing(why) => return Ok(why),
+            SweepPick::Nothing(why) => {
+                lines.push(why);
+                return Ok(lines.join("; "));
+            }
             SweepPick::Run { kind, argv } => (kind, argv),
         };
+        if let Err(why) = preflight(cfg, &base, &kind) {
+            lines.push(format!("sweep {kind} not started: {why}"));
+            return Ok(lines.join("; "));
+        }
         let set = Arc::clone(set);
         let db = ctx.db_path(&set);
         let started = format!("started sweep {kind} for {}", kads_train::sweep::train_suffix(&base));
@@ -634,14 +691,30 @@ impl Supervisor {
                     return;
                 }
             };
-            let summary = match run_picked(&store, &set.policy.sweep_gate, &base, &kind, &argv, Utc::now()) {
+            let mut summary = match run_picked(&store, &set.policy.sweep_gate, &base, &kind, &argv, Utc::now()) {
                 Ok(line) => line,
                 Err(e) => format!("sweep {kind} failed to record: {e:#}"),
             };
+            // D-91: the sweep's findings enter through intake as sweep findings of this train.
+            let finished = kads_train::sweep::sweep_record(&store, &base, &kind)
+                .ok()
+                .flatten()
+                .filter(|r| matches!(r.status.as_str(), "complete" | "failed"));
+            if let Some(rec) = finished {
+                match ingest_findings(&store, &set, &base, &kind, Utc::now()) {
+                    Ok(got) => {
+                        let marker = format!("sweep.{}.{kind}.ingested", kads_train::sweep::train_suffix(&base));
+                        let _ = store.kv_set(&marker, &rec.at, Utc::now());
+                        summary.push_str(&format!("; findings: {}", got.line()));
+                    }
+                    Err(e) => summary.push_str(&format!("; findings not taken in yet ({e:#}); the next sweep job retries")),
+                }
+            }
             note(&store, Utc::now(), summary);
         });
         self.running.push(Running { kind: "sweep", handle, tokens: 0, builds: false, dispatched: None });
-        Ok(started)
+        lines.push(started);
+        Ok(lines.join("; "))
     }
 
     /// Start a session for each start the tick plans. The runner is built first: a start whose

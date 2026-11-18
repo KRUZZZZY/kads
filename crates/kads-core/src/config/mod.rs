@@ -5,6 +5,7 @@
 pub mod accounts;
 pub mod agents;
 pub mod edit;
+pub mod intake_cfg;
 pub mod lanes;
 pub mod pairings;
 pub mod pipeline;

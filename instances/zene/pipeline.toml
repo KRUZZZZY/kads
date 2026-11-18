@@ -38,16 +38,12 @@ name = "patrol"
 role = "patrol-scan"
 # A scan waits for its findings (fan-out, D-30).
 join = "all-children"
-# done: findings were recorded, go to triage. empty: nothing found, the unit completes.
-next = { done = "triage", empty = "complete" }
+# done: findings were recorded; intake (D-89) has deduped and ranked them, and the admitted ones go to
+# fix (stream/intake: was "triage", which Clef cannot answer, D-80). empty: nothing new, the unit completes.
+next = { done = "fix", empty = "complete" }
 
-[[step]]
-name = "triage"
-role = "triage"
-# Runs only when the scan recorded findings. Otherwise the unit completes.
-when = "channel.findings.count > 0"
-else = "complete"
-next = { done = "fix" }
+# stream/intake: the `triage` step (role triage, Clef deciding the findings) is removed. Intake (D-89)
+# dedupes and ranks every finding before it leaves the patrol step, and Clef answers that by question.
 
 [[step]]
 name = "fix"

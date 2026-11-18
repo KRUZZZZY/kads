@@ -4,8 +4,10 @@
 //! What is translated: the pipeline steps and their outcomes, each step's round limit, whether
 //! anything is switched on to run each step (an enabled lane, an enabled job), and the Terra sweep
 //! gate in enforce mode (whose sweeps KADS runs when an enabled `sweep` job has a command for every
-//! kind, and something outside KADS must record otherwise). What is not: prices, quotas, schedules and tiers, which delay work but do
-//! not change where a unit can go.
+//! kind, and something outside KADS must record otherwise), and intake (D-89), which may drop a work
+//! item at its entry step as a duplicate or a refusal. What is not: prices, quotas, schedules and
+//! tiers, which delay work but do not change where a unit can go; nor the one-queue mode (D-88),
+//! which changes which lane takes a unit, not where it can go.
 
 use super::{FlowHead, FlowsFile, LawCfg, OneOrMany, ProcessCfg, RuleCfg};
 use crate::config::ConfigSet;
@@ -80,6 +82,26 @@ pub fn derive(set: &ConfigSet) -> (FlowsFile, Vec<String>) {
             fair: Some(false),
             ..RuleCfg::default()
         });
+        // D-89: a work item that enters here passes intake, which may keep it out of the queue as a
+        // duplicate or a refusal (dropped). It may happen, never must (fair = false).
+        let work = set
+            .pipeline
+            .step
+            .iter()
+            .find(|s| &s.name == entry)
+            .and_then(|s| set.roles.role.iter().find(|r| r.name == s.role))
+            .is_some_and(|r| r.kind == crate::config::roles::RoleKind::Work);
+        if work && set.policy.intake.enabled {
+            let to = target("drop", &mut states, &mut rest);
+            rules.push(RuleCfg {
+                name: format!("intake keeps a duplicate out at {entry}"),
+                process: Some("unit".into()),
+                from: Some(OneOrMany::One(entry.clone())),
+                to: Some(to),
+                fair: Some(false),
+                ..RuleCfg::default()
+            });
+        }
     }
     for s in &set.pipeline.step {
         let limit = s.max_rounds.filter(|n| *n > 0);
@@ -245,6 +267,24 @@ mod tests {
         assert_eq!(name, "sweep runs");
         assert_eq!(fair, None, "fair is left unset (true)");
         assert!(!outside);
+    }
+
+    #[test]
+    fn intake_may_drop_a_work_item_at_its_entry_and_only_there() {
+        let set = zene(false, &[]);
+        let (flow, _) = derive(&set);
+        let drops: Vec<&str> = flow
+            .rule
+            .iter()
+            .filter(|r| r.name.starts_with("intake keeps a duplicate out"))
+            .map(|r| r.name.as_str())
+            .collect();
+        assert_eq!(drops, vec!["intake keeps a duplicate out at fix"]);
+        let rule = flow.rule.iter().find(|r| r.name == drops[0]).unwrap();
+        assert_eq!(rule.fair, Some(false), "intake may drop, it never must");
+        let mut off = set.clone();
+        off.policy.intake.enabled = false;
+        assert!(!derive(&off).0.rule.iter().any(|r| r.name.starts_with("intake keeps")));
     }
 
     #[test]

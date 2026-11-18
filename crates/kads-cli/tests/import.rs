@@ -458,3 +458,37 @@ fn blank_lines_in_a_legacy_jsonl_queue_are_skipped() {
     assert_eq!(report.created_from_accepted_row, clean_report.created_from_accepted_row);
     assert!(!report.skipped.iter().any(|s| s.file.contains("CLAUDE-QUEUE")), "{:?}", report.skipped);
 }
+
+// ---- D-89: import-new passes intake and reports unreadable rows ---------------------------
+
+#[test]
+fn import_new_dedupes_against_the_store_and_reports_unreadable_rows() {
+    use kads_cli::import::import_new;
+    use kads_core::records::Unit;
+    let db = tempfile::tempdir().unwrap();
+    let mut store = open_store(&db);
+    let mut known = Unit::new("700", UnitKind::Bug, "Crash when a clip is deleted twice", now());
+    known.file = Some("src/core/Clip.cpp".into());
+    known.data = serde_json::json!({ "line": 40 });
+    store.upsert_unit(&known).unwrap();
+    let src = tempfile::tempdir().unwrap();
+    let rows = [
+        r#"{"cluster": "701", "title": "Crash when a clip is deleted twice", "file": "src/core/Clip.cpp", "line": 44, "queue_status": "queued"}"#,
+        r#"{"cluster": "702", "title": "Tempo map loses its last point", "file": "src/core/Tempo.cpp", "line": 9, "queue_status": "queued"}"#,
+        "{not json",
+    ];
+    fs::write(src.path().join("BUG-INVENTORY.jsonl"), rows.join("\n")).unwrap();
+    let got = import_new(&mut store, src.path(), now(), None).unwrap();
+    assert_eq!((got.added, got.duplicates, got.skipped), (1, 1, 1), "{got:?}");
+    let dup = store.get_unit("701").unwrap().expect("kept, not lost");
+    assert_eq!(dup.status, UnitStatus::Dropped);
+    assert_eq!(dup.merged_into.as_deref(), Some("700"));
+    let fresh = store.get_unit("702").unwrap().unwrap();
+    assert_ne!(fresh.status, UnitStatus::Dropped);
+    assert_eq!(fresh.data["intake"]["decision"], serde_json::json!("queued"));
+    let events = store.events(&EventFilter { limit: Some(50), ..Default::default() }).unwrap();
+    assert!(events.iter().any(|e| e.kind == EventKind::Import && e.summary.contains("1 legacy row(s) not taken in")), "{events:?}");
+    // The same source again is a no-op.
+    let again = import_new(&mut store, src.path(), now(), None).unwrap();
+    assert!(!again.changed);
+}

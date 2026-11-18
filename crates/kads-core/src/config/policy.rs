@@ -31,7 +31,17 @@ pub struct PolicyFile {
     /// `[sweep_gate]` (D-57): the Terra priority gate. Off by default; with the table absent nothing
     /// is gated and no unit is refused.
     pub sweep_gate: SweepGateCfg,
+    /// `[queue]` (D-88): one ordered queue (`mode = "single"`) or the lane-kind split (the default).
+    pub queue: QueueCfg,
+    /// `[intake]` (D-89): dedupe and rank of every incoming unit, by Clef with a rule fallback.
+    pub intake: IntakeCfg,
+    /// `[patrol]` (D-90): the scheduled bug-finding scan. Off by default.
+    pub patrol: PatrolCfg,
 }
+
+pub use super::intake_cfg::{
+    IntakeCfg, OffPeakCfg, PatrolCfg, QueueCfg, QUEUE_MODE_SINGLE, QUEUE_MODE_SPLIT,
+};
 
 /// The `signal` the dispatch engine reads while the sweep gate is exclusive (kv `signal.<name>`).
 /// The train store does not hold it: `kads` sets it on each tick from the gate's snapshot.
@@ -71,6 +81,16 @@ pub struct SweepGateCfg {
     /// kind that has a command here and no finished record for the current base. Empty (the
     /// default): KADS runs no sweep itself and only records them (`kads train sweep`).
     pub commands: BTreeMap<String, Vec<String>>,
+    /// A `running` sweep record older than this is stale (the supervisor died mid-sweep): the
+    /// `sweep` job records it as `error` and runs the kind again (D-91).
+    pub stale_after: String,
+    /// Run before a sweep, same placeholders as `commands`; a non-zero exit skips the sweep with
+    /// its output as the reason (e.g. "the pinned build is this train's"). Empty: no check.
+    pub preflight: Vec<String>,
+    /// JSONL files the sweep scripts write their findings to (placeholders as `summary`). After a
+    /// sweep, every row whose `report_evidence` names a file in the sweep's run folder (the
+    /// directory of `summary`) enters through intake as a sweep finding of that train. Empty: none.
+    pub findings: Vec<String>,
 }
 
 impl SweepGateCfg {
@@ -96,6 +116,9 @@ impl Default for SweepGateCfg {
             note: String::new(),
             mode: SWEEP_MODE_ENFORCE.into(),
             commands: BTreeMap::new(),
+            stale_after: "6h".into(),
+            preflight: Vec::new(),
+            findings: Vec::new(),
         }
     }
 }
@@ -160,6 +183,7 @@ pub const PACE_KINDS: &[&str] = &["fix", "review", "scan"];
 /// The term names a `[ranking]` may use (D-48). See `kads_dispatch::rank` for their meaning.
 pub const RANK_TERMS: &[&str] = &[
     "ci", "urgent", "terra", "pinned", "priority", "pct", "tier_rank", "escalation", "rework", "age", "kind", "round",
+    "clef",
 ];
 
 /// The order D-15 applies: urgent first, then priority, pct (easiest first) and age. Used when no

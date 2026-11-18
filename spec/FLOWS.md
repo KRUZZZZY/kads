@@ -202,8 +202,9 @@ grows fast. The Terra example has 49,842 states with two findings, two bugs and 
   models behave, that builds pass, or that the code does what the rules say.
 - The live configuration is also written out as a flow (`crates/kads-core/src/prove/derive.rs`), and
   `kads prove` with no file and `kads doctor` check it. That translation covers the pipeline steps and
-  their outcomes, each step's round limit, whether anything is switched on to run each step, and the
-  sweep gate in enforce mode. Nothing else: everything else you want proved goes in `flows.toml` by hand.
+  their outcomes, each step's round limit, whether anything is switched on to run each step, the
+  sweep gate in enforce mode, and intake (D-89: a work item may be dropped at its entry step as a
+  duplicate or a refusal; a may, never a must). Nothing else: everything else you want proved goes in `flows.toml` by hand.
 - A flow is a hand-written model. When the code changes, the flow does not follow on its own.
 
 ## Workflow

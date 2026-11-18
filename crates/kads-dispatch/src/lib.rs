@@ -4,6 +4,7 @@ pub mod engine;
 pub mod explain;
 pub mod expr_ctx;
 pub mod position;
+pub mod queue;
 pub mod rank;
 pub mod select;
 pub mod world;
