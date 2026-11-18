@@ -26,7 +26,7 @@ use kads_core::config::watch::{ConfigWatcher, WatchOutcome};
 use kads_core::config::{active_pause, from_sources, parse_file, ConfigError, ConfigSet, JobCfg, PauseTarget, RepoFile, RoleKind};
 use kads_core::diff::sources_diff;
 use kads_core::model::{EventKind, LaneRole};
-use kads_core::records::{EventRecord, Rest, SessionRecord};
+use kads_core::records::{EventRecord, SessionRecord};
 use kads_core::timeutil::{fmt_local, parse_duration, TimeWindow};
 use kads_dispatch::position::session_builds;
 use kads_dispatch::world::World;
@@ -73,6 +73,8 @@ const DEFAULT_TICK: Duration = Duration::from_secs(15);
 /// that takes longer keeps running in the background; the loop goes on, and the job is not started
 /// again until it ends. Nothing is killed.
 const JOB_WAIT: Duration = Duration::from_secs(180);
+/// How long the loop waits for a `clef-pass` run before leaving it on its own thread (stream/rest).
+const CLEF_PASS_WAIT: Duration = Duration::from_secs(2);
 /// Environment variable that shortens [`JOB_WAIT`] (seconds; a test aid, like `KADS_RESOURCES`).
 pub const JOB_WAIT_ENV: &str = "KADS_JOB_WAIT_S";
 
@@ -709,7 +711,9 @@ impl Supervisor {
             };
             let _ = tx.send(result);
         });
-        let wait = job_wait();
+        // The Clef pass ranks for minutes at a time (`[intake].pass_max_s`); dispatch never waits on
+        // it (stream/rest).
+        let wait = if job.task == "clef-pass" { job_wait().min(CLEF_PASS_WAIT) } else { job_wait() };
         match rx.recv_timeout(wait) {
             Ok(Ok(summary)) => {
                 let _ = handle.join();
@@ -930,8 +934,21 @@ fn run_inline_job(
             "patrol" => crate::patrol::patrol_job(store, set, now),
             "clef-pass" => {
                 let mut intake = kads_job::intake::Intake::new(set);
-                let (ranked, pending) = intake.clef_pass(store, now)?;
-                Ok(format!("{ranked} unit(s) ranked by Clef; {pending} still waiting for Clef"))
+                let r = intake.clef_pass_report(store, now)?;
+                let mut line = format!("{} unit(s) ranked by Clef; {} still waiting for Clef", r.ranked, r.pending);
+                if r.sweep {
+                    line.push_str(&format!("; re-rank sweep: Clef ranked {} of {} open unit(s)", r.pool_ranked, r.pool_total));
+                    if !r.duplicates.is_empty() {
+                        line.push_str(&format!("; duplicates linked: {}", r.duplicates.join(", ")));
+                    }
+                }
+                if let Some(ms) = r.ms_per_call {
+                    line.push_str(&format!("; {ms:.0} ms per rank"));
+                }
+                if let Some(why) = &r.stopped {
+                    line.push_str(&format!("; stopped: {why}"));
+                }
+                Ok(line)
             }
             task => match task.strip_prefix("stage:") {
                 Some(name) => stage_job(ctx, store, set, name, now),
@@ -1315,8 +1332,10 @@ fn placeholder(start: &Start, label: &str, pick: Option<&GenericPick>, now: Date
 }
 
 /// A start the supervisor cannot run because its runner cannot be built. Records one Supervisor
-/// event, and a rest on each of the lane's models, so the `provider_resting` gate holds the lane
-/// until the rest clears. No claim is made and no Dispatch event is written.
+/// event, and a rest on the lane alone (stream/rest: a runner that cannot be built is the lane's
+/// config, never the model's), so the `lane_resting` gate holds this lane until the rest clears
+/// while other lanes on the same models keep running. No claim is made and no Dispatch event is
+/// written.
 fn cannot_start(
     store: &Store,
     set: &ConfigSet,
@@ -1325,14 +1344,10 @@ fn cannot_start(
     now: DateTime<Utc>,
 ) -> Result<()> {
     note(store, now, format!("lane {lane} cannot start: {error:#}"));
-    if let Some(cfg) = set.lane(lane) {
-        for (_, model, _) in set.lane_models(cfg) {
-            store.set_rest(&Rest {
-                target: model,
-                until: now + chrono::Duration::from_std(UNBUILDABLE_REST)?,
-                reason: format!("runner build failed: {error:#}"),
-            })?;
-        }
+    if set.lane(lane).is_some() {
+        let until = now + chrono::Duration::from_std(UNBUILDABLE_REST)?;
+        let reason = format!("runner build failed: {error:#}");
+        kads_job::rest_scope::rest_lane_for(store, lane, "the lane's runner cannot be built", &reason, until, "supervisor", now)?;
     }
     Ok(())
 }

@@ -228,6 +228,7 @@ pub fn run(cli: cli::Cli) -> anyhow::Result<i32> {
             explain_rank,
         } => dispatch_cmds::plan(&ctx, now.as_deref(), json, record, explain_rank),
         Cmd::Rank { lane, limit } => dispatch_cmds::rank(&ctx, now.as_deref(), lane.as_deref(), limit),
+        Cmd::Queue { command } => ops_cmds::queue(&ctx, now.as_deref(), command),
         Cmd::Quota { command } => ops_cmds::quota(&ctx, now.as_deref(), command),
         Cmd::Account { command } => ops_cmds::account(&ctx, now.as_deref(), command),
         Cmd::Autopilot { command } => ops_cmds::autopilot(&ctx, now.as_deref(), command),

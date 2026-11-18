@@ -596,6 +596,9 @@ struct UnitCounts {
     duplicates: usize,
     refused: usize,
     clef_pending: usize,
+    /// The re-rank sweep (stream/rest): open units ranked on Clef's current scale, of the pool.
+    clef_ranked: usize,
+    clef_pool: usize,
 }
 
 fn unit_counts(cfg: &ConfigSet, units: &[Unit], accepted: &[kads_core::records::AcceptedRow], now: DateTime<Utc>) -> UnitCounts {
@@ -614,6 +617,8 @@ fn unit_counts(cfg: &ConfigSet, units: &[Unit], accepted: &[kads_core::records::
         duplicates: count(units.iter().filter(|u| decision(u, "duplicate"))),
         refused: count(units.iter().filter(|u| decision(u, "rejected"))),
         clef_pending: count(units.iter().filter(|u| u.status.is_open() && kads_job::intake::clef_pending(u))),
+        clef_ranked: count(units.iter().filter(|u| kads_job::intake::in_rerank_pool(u) && kads_job::intake::rank_on_scale(u))),
+        clef_pool: count(units.iter().filter(|u| kads_job::intake::in_rerank_pool(u))),
     }
 }
 
@@ -633,7 +638,7 @@ fn ready_text(c: &UnitCounts) -> String {
 
 fn queue_line(c: &UnitCounts, world: &World) -> String {
     format!(
-        "{} queued; {}; {} running; {} in QA; {} rework; {} accepted in 24 h; intake: {} duplicate(s), {} refused, {} awaiting Clef",
+        "{} queued; {}; {} running; {} in QA; {} rework; {} accepted in 24 h; intake: {} duplicate(s), {} refused, {} awaiting Clef; Clef ranked {} of {}",
         c.queued,
         ready_text(c),
         world.running.len(),
@@ -642,7 +647,9 @@ fn queue_line(c: &UnitCounts, world: &World) -> String {
         c.accepted_24h,
         c.duplicates,
         c.refused,
-        c.clef_pending
+        c.clef_pending,
+        c.clef_ranked,
+        c.clef_pool
     )
 }
 

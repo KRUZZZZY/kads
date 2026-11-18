@@ -26,6 +26,7 @@ use serde_json::{json, Value};
 use crate::brief;
 use crate::checks::{self, failures, git, Negctl, SubmitInput};
 use crate::escalate;
+use crate::rest_scope::{self, LaneRest, Scope};
 use crate::scope_guard;
 use crate::ledger::{self, Gate, LedgerKind};
 use crate::status;
@@ -651,14 +652,14 @@ fn driver_error(
     })
 }
 
-/// Rest every model of `lane` for its provider's `rest_s` (D-76), so the `provider_resting` gate
-/// holds the lane until then.
+/// A driver error rests `lane` only (stream/rest; D-76 rested every model of the lane, which held
+/// every other lane on those models too). The `lane_resting` gate holds the lane until the rest,
+/// which backs off with each failed start in a row, clears.
 pub(crate) fn rest_lane(store: &Store, cfg: &ConfigSet, lane: &str, reason: &str, now: DateTime<Utc>) -> Result<()> {
-    let Some(lane) = cfg.lane(lane) else { return Ok(()) };
-    for (_, model, _) in cfg.lane_models(lane) {
-        let (secs, _) = rest_seconds(cfg, &model);
-        rest_model(store, &model, secs, reason, now)?;
-    }
+    let Some(spec) = cfg.lane(lane) else { return Ok(()) };
+    let model = cfg.lane_models(spec).into_iter().next().map(|(_, m, _)| m).unwrap_or_default();
+    let r = rest_scope::LaneRest { lane, model: &model, cause: rest_scope::DRIVER_CAUSE, reason, ambiguous: false, source: "fix" };
+    rest_scope::rest_lane(store, cfg, &r, now)?;
     Ok(())
 }
 
@@ -769,13 +770,32 @@ pub(crate) fn settle_uncounted(store: &Store, cfg: &ConfigSet, u: &Uncounted, no
         Outcome::Transient { reason } => {
             rest_model(store, u.model, provider_rest, reason, now)?;
         }
+        // stream/rest: a refusal rests at the scope it is about (see `rest_scope`). One with a reset
+        // time, or about the provider or model, rests the model; one local to the lane rests the
+        // lane; an ambiguous one rests the lane and escalates on the rule. With no lane to rest
+        // (a session run outside a lane) the model rests, as before.
         Outcome::Refused { reason, until } => {
-            let target = until.unwrap_or_else(|| now + chrono::Duration::seconds(provider_rest as i64));
-            store.set_rest(&Rest {
-                target: u.model.to_string(),
-                until: target,
-                reason: reason.clone(),
-            })?;
+            let scope = if until.is_some() || u.lane.is_empty() { Scope::Model } else { rest_scope::classify(reason) };
+            match scope {
+                Scope::Model => {
+                    let target = until.unwrap_or_else(|| now + chrono::Duration::seconds(provider_rest as i64));
+                    store.set_rest(&Rest {
+                        target: u.model.to_string(),
+                        until: target,
+                        reason: reason.clone(),
+                    })?;
+                }
+                Scope::Lane { cause } => {
+                    let r = LaneRest { lane: u.lane, model: u.model, cause, reason, ambiguous: false, source: u.source };
+                    rest_scope::rest_lane(store, cfg, &r, now)?;
+                }
+                Scope::Ambiguous => {
+                    let cause = "refused with no recognisable cause";
+                    let r = LaneRest { lane: u.lane, model: u.model, cause, reason, ambiguous: true, source: u.source };
+                    rest_scope::rest_lane(store, cfg, &r, now)?;
+                    rest_scope::escalate(store, cfg, u.model, reason, provider_rest, u.source, now)?;
+                }
+            }
         }
         Outcome::Stalled { reason } => {
             store.set_rest(&Rest {

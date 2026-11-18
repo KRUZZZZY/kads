@@ -329,6 +329,8 @@ const CONFIG_FIELDS: &[&str] = &[
     "default_rank",
     "pass_batch",
     "backfill",
+    "rerank_batch",
+    "pass_max_s",
     "context",
     "areas",
     "area_root",
@@ -438,6 +440,12 @@ const CONFIG_FIELDS: &[&str] = &[
     "events",
     "quiet_hours",
     "urgent",
+    // policy.rs: RefusalCfg (`[reliability.refusal]`, stream/rest)
+    "refusal",
+    "lane_rest_s",
+    "lane_rest_max_s",
+    "escalate_lanes",
+    "escalate_window",
 ];
 
 /// True when `word` occurs in `doc` as a whole identifier (not as part of a longer one).

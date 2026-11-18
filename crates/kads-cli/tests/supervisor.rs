@@ -338,7 +338,8 @@ fn unbuildable_runner_is_one_failure_then_the_lane_rests() {
     // The rest is in the store, and `why` explains the hold.
     let out = kads(&fx.home, Some(T2), &["why", "fixer"]);
     assert_eq!(code(&out), 0, "why: {}{}", text(&out.stdout), text(&out.stderr));
-    assert!(text(&out.stdout).contains("provider_resting"), "why: {}", text(&out.stdout));
+    // stream/rest: a runner that cannot be built is the lane's config, so the lane alone rests.
+    assert!(text(&out.stdout).contains("lane_resting"), "why: {}", text(&out.stdout));
 
     // Doctor names the gate, not a missing unit: B1 is ready but the lane cannot start.
     let out = kads(&fx.home, Some(T2), &["doctor", "--json"]);
@@ -351,7 +352,7 @@ fn unbuildable_runner_is_one_failure_then_the_lane_rests() {
         .filter_map(|f| f["message"].as_str())
         .collect();
     assert!(
-        lane_ready.iter().any(|m| m.starts_with("lane fixer cannot start: provider_resting")
+        lane_ready.iter().any(|m| m.starts_with("lane fixer cannot start: lane_resting")
             && m.contains("1 ready unit(s) waiting: B1")),
         "lane-ready findings: {lane_ready:?}"
     );

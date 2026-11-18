@@ -40,6 +40,9 @@ pub struct QueueReport {
     pub duplicates: usize,
     pub refused: usize,
     pub clef_pending: usize,
+    /// The re-rank sweep (stream/rest): open units Clef ranked on its current scale, of the pool.
+    pub clef_ranked: usize,
+    pub clef_pool: usize,
 }
 
 fn queue_report(set: &kads_core::config::ConfigSet, units: &[kads_core::records::Unit]) -> QueueReport {
@@ -56,6 +59,12 @@ fn queue_report(set: &kads_core::config::ConfigSet, units: &[kads_core::records:
         }
         if u.status.is_open() && kads_job::intake::clef_pending(u) {
             r.clef_pending += 1;
+        }
+        if kads_job::intake::in_rerank_pool(u) {
+            r.clef_pool += 1;
+            if kads_job::intake::rank_on_scale(u) {
+                r.clef_ranked += 1;
+            }
         }
     }
     r

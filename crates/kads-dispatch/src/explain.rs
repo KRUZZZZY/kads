@@ -58,7 +58,7 @@ pub fn clears_text_at(r: &GateResult, now: DateTime<Utc>) -> String {
             "when a newer quota sample shows room, or at the window reset"
         }
         "pace" => "when a newer weekly sample steps the account's pace down",
-        "provider_resting" => "at the end of the rest",
+        "provider_resting" | "lane_resting" => "at the end of the rest",
         "schedule_block" => "at the end of the window",
         "ram_floor" | "disk_floor" => "when memory/disk frees up",
         "sweep_gate" => "when the Terra findings have accepted fixes and the sweeps complete (the Terra gate clears)",

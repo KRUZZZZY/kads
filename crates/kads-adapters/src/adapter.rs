@@ -276,7 +276,12 @@ pub fn run(
                 && elapsed_s < req.caps.refuse_window_s =>
         {
             // The CLI's own last words, when it printed any, say why (an unknown model id, a bad flag).
-            let said: String = st.last_text.trim().chars().take(240).collect();
+            let mut said: String = st.last_text.trim().chars().take(240).collect();
+            if said.is_empty() {
+                // Nothing on stdout: the last stderr line the log kept (a jail's own error, say)
+                // names the cause, so the refusal can be rested at the right scope (stream/rest).
+                said = last_stderr_line(&tail(&log_path, LOG_TAIL_BYTES));
+            }
             let reason = if said.is_empty() {
                 format!("exited rc={rc} with no tokens within {elapsed_s}s")
             } else {
@@ -300,6 +305,18 @@ pub fn run(
         finished,
         account_proof: proof,
     })
+}
+
+/// The last line of a session log tail that is neither a KADS line nor JSON (stdout events are
+/// JSON lines; what is left is the program's stderr), trimmed to 240 characters.
+fn last_stderr_line(tail_text: &str) -> String {
+    tail_text
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|l| !l.is_empty() && !l.starts_with("[kads]") && !l.starts_with('{') && !l.starts_with('['))
+        .map(|l| l.chars().take(240).collect())
+        .unwrap_or_default()
 }
 
 /// The allowlisted parent environment. Nothing else leaks into a child.

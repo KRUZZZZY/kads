@@ -357,3 +357,204 @@ fn a_submitted_duplicate_is_kept_dropped_and_linked() {
     assert_eq!(u.merged_into.as_deref(), Some("B1"));
     assert_eq!(u.state, Some(StepState::Dropped));
 }
+
+// ---- stream/rest: the re-rank sweep over the whole open pool ---------------------------------------
+
+use kads_job::intake::{rank_progress, request_rerank, rerank_request, CLEF_SCALE, IMPORTANCE_QUESTION, RERANK_PROGRESS_KEY};
+
+/// A judge that records the `urgent` instructions of every rank question it is asked.
+#[derive(Clone, Default)]
+struct Recording {
+    inner: Scripted,
+    asked: Rc<RefCell<Vec<String>>>,
+}
+
+impl Judge for Recording {
+    fn ask(&mut self, state: &Value, questions: &Map<String, Value>) -> Result<Map<String, Value>, String> {
+        if let Some(text) = questions.get("urgent").and_then(|q| q.get("instructions")).and_then(Value::as_str) {
+            let item = state.get("item").and_then(Value::as_str).unwrap_or("");
+            self.asked.borrow_mut().push(format!("{item} || {text}"));
+        }
+        self.inner.ask(state, questions)
+    }
+}
+
+fn single_queue(batch: u32) -> PolicyFile {
+    let mut p = PolicyFile::default();
+    p.queue.mode = "single".into();
+    p.intake.rerank_batch = batch;
+    p
+}
+
+fn aged(mut u: Unit, minutes: i64) -> Unit {
+    u.created_at = t0() + chrono::Duration::minutes(minutes);
+    u
+}
+
+fn feature(id: &str, title: &str) -> Unit {
+    let mut u = Unit::new(id, UnitKind::Feature, title, t0());
+    u.data = json!({ "text": format!("{title}: details") });
+    u
+}
+
+#[test]
+fn the_sweep_ranks_the_whole_open_pool_in_bounded_resumable_batches() {
+    let mut running = aged(bug("R", "Running", None, None), 0);
+    running.status = UnitStatus::Fixing;
+    let mut parked = aged(bug("K", "Parked one", None, None), 1);
+    parked.status = UnitStatus::Parked;
+    parked.priority = 3;
+    parked.pct = Some(0.2);
+    let mut accepted = aged(bug("D", "Done", None, None), 2);
+    accepted.status = UnitStatus::Accepted;
+    let store = store_with(&[
+        running,
+        parked,
+        accepted,
+        aged(bug("B1", "Old bug", None, None), 3),
+        aged(feature("F1", "New feature"), 4),
+        aged(bug("B2", "Newer bug", None, None), 5),
+    ]);
+    let policy = single_queue(2);
+    let judge = Scripted { rank: Some((0.9, 0.3, 0.7)), ..Scripted::default() };
+
+    // Pass 1: two units, ready ones first (B1 then F1), the parked one waits.
+    let mut pass = Intake::with_judge(&policy, Box::new(judge.clone()));
+    let r = pass.clef_pass_report(&store, t0()).unwrap();
+    assert!(r.sweep);
+    assert_eq!((r.swept, r.pool_ranked, r.pool_total), (2, 2, 4), "{r:?}");
+    for id in ["B1", "F1"] {
+        let u = store.get_unit(id).unwrap().unwrap();
+        assert_eq!(u.data["clef_rank"], json!(0.9), "{id}");
+        assert_eq!(u.data["clef"]["scale"], json!(CLEF_SCALE));
+        assert_eq!(u.status, UnitStatus::Queued, "the rank never moves a unit");
+    }
+    assert!(store.get_unit("B2").unwrap().unwrap().data.get("clef_rank").is_none());
+    let progress: Value = serde_json::from_str(&store.kv_get(RERANK_PROGRESS_KEY).unwrap().unwrap()).unwrap();
+    assert_eq!((progress["ranked"].clone(), progress["total"].clone()), (json!(2), json!(4)));
+
+    // Pass 2 resumes where pass 1 stopped; pass 3 has nothing left; running and accepted are never touched.
+    let mut pass = Intake::with_judge(&policy, Box::new(judge.clone()));
+    assert_eq!(pass.clef_pass_report(&store, t0()).unwrap().swept, 2);
+    let mut pass = Intake::with_judge(&policy, Box::new(judge.clone()));
+    let r = pass.clef_pass_report(&store, t0()).unwrap();
+    assert_eq!((r.swept, r.pool_ranked, r.pool_total), (0, 4, 4));
+    let k = store.get_unit("K").unwrap().unwrap();
+    assert_eq!((k.status, k.priority, k.pct), (UnitStatus::Parked, 3, Some(0.2)), "position data kept");
+    assert!(store.get_unit("R").unwrap().unwrap().data.get("clef_rank").is_none(), "a running unit is left alone");
+    assert!(store.get_unit("D").unwrap().unwrap().data.get("clef_rank").is_none(), "an accepted unit is not in the pool");
+}
+
+#[test]
+fn the_sweep_is_off_in_a_split_queue_until_a_rerank_is_requested() {
+    let store = store_with(&[bug("B1", "Old bug", None, None)]);
+    let policy = PolicyFile::default();
+    let judge = Scripted { rank: Some((0.6, 0.5, 0.5)), ..Scripted::default() };
+    let mut pass = Intake::with_judge(&policy, Box::new(judge.clone()));
+    let r = pass.clef_pass_report(&store, t0()).unwrap();
+    assert!(!r.sweep && r.ranked == 0, "{r:?}");
+
+    request_rerank(&store, false, t0()).unwrap();
+    assert!(rerank_request(&store).unwrap().is_some());
+    let mut pass = Intake::with_judge(&policy, Box::new(judge));
+    let r = pass.clef_pass_report(&store, t0()).unwrap();
+    assert!(r.sweep && r.swept == 1, "{r:?}");
+}
+
+#[test]
+fn with_clef_down_the_sweep_writes_nothing_and_waits() {
+    let store = store_with(&[bug("B1", "Old bug", None, None), bug("B2", "Other", None, None)]);
+    let policy = single_queue(10);
+    let down = Scripted { fail: true, ..Scripted::default() };
+    let calls = down.calls.clone();
+    let mut pass = Intake::with_judge(&policy, Box::new(down));
+    let r = pass.clef_pass_report(&store, t0()).unwrap();
+    assert_eq!(r.ranked, 0);
+    assert_eq!(*calls.borrow(), 1, "one failure stops the pass");
+    assert!(r.stopped.as_deref().is_some_and(|s| s.contains("Clef unavailable")), "{r:?}");
+    for id in ["B1", "B2"] {
+        let u = store.get_unit(id).unwrap().unwrap();
+        assert!(u.data.get("clef_rank").is_none() && u.status == UnitStatus::Queued);
+    }
+    // Clef back: the next pass ranks both.
+    let mut pass = Intake::with_judge(&policy, Box::new(Scripted { rank: Some((0.5, 0.5, 0.5)), ..Scripted::default() }));
+    assert_eq!(pass.clef_pass_report(&store, t0()).unwrap().swept, 2);
+}
+
+#[test]
+fn bugs_and_features_are_ranked_on_one_importance_scale() {
+    let store = store_with(&[aged(bug("B1", "Crash on save", None, None), 0), aged(feature("F1", "MIDI learn"), 1)]);
+    let policy = single_queue(10);
+    let judge = Recording { inner: Scripted { rank: Some((0.5, 0.5, 0.5)), ..Scripted::default() }, ..Recording::default() };
+    let asked = judge.asked.clone();
+    let mut pass = Intake::with_judge(&policy, Box::new(judge));
+    pass.clef_pass_report(&store, t0()).unwrap();
+    let asked = asked.borrow();
+    assert_eq!(asked.len(), 2);
+    let question = |s: &str| s.split(" || ").nth(1).unwrap().to_string();
+    assert_eq!(question(&asked[0]), question(&asked[1]), "the same question for both kinds");
+    assert_eq!(question(&asked[0]), IMPORTANCE_QUESTION);
+    for words in ["crashes", "loss or corruption", "wrong or broken audio", "normal everyday use", "cosmetic"] {
+        assert!(IMPORTANCE_QUESTION.contains(words), "{words}");
+    }
+    assert!(asked[0].starts_with("Kind: bug.") && asked[1].starts_with("Kind: feature."), "{asked:?}");
+}
+
+#[test]
+fn ranked_twins_in_one_file_are_linked_as_duplicates_and_busy_ones_are_only_marked() {
+    let a = aged(bug("A", "Crash when deleting a track", Some("src/core/Song.cpp"), Some(40)), 0);
+    let b = aged(bug("B", "Crash when deleting a track during playback", Some("src/core/Song.cpp"), Some(44)), 1);
+    let c = aged(bug("C", "Unrelated title words here", Some("src/core/Song.cpp"), Some(400)), 2);
+    let store = store_with(&[a, b, c]);
+    let policy = single_queue(10);
+    let judge = Scripted { rank: Some((0.8, 0.5, 0.5)), same: Rc::new(RefCell::new(vec![0.95])), ..Scripted::default() };
+    let mut pass = Intake::with_judge(&policy, Box::new(judge));
+    let r = pass.clef_pass_report(&store, t0()).unwrap();
+    assert_eq!(r.duplicates, vec!["B -> A".to_string()], "{r:?}");
+    let b = store.get_unit("B").unwrap().unwrap();
+    assert_eq!(b.status, UnitStatus::Dropped);
+    assert_eq!(b.merged_into.as_deref(), Some("A"));
+    assert_eq!(b.data["intake"]["decision"], json!("duplicate"));
+    assert!(b.status_reason.contains("duplicate of A"), "{}", b.status_reason);
+    assert_eq!(store.get_unit("A").unwrap().unwrap().data["duplicates"], json!(["B"]));
+    assert_eq!(store.get_unit("C").unwrap().unwrap().status, UnitStatus::Queued, "a different title is not compared");
+    assert!(store.events(&EventFilter::default()).unwrap().iter().any(|e| e.summary.contains("B: intake duplicate of A")));
+
+    // Both busy (rounds spent, a branch): nothing is dropped, the newer is only marked.
+    let mut x = aged(bug("X", "Glitch in the mixer meter", Some("src/gui/Meter.cpp"), Some(10)), 0);
+    let mut y = aged(bug("Y", "Glitch in the mixer meter view", Some("src/gui/Meter.cpp"), Some(12)), 1);
+    for u in [&mut x, &mut y] {
+        u.round = 1;
+        u.branch = Some(format!("bugs/{}", u.id));
+        u.status = UnitStatus::Rework;
+    }
+    let store = store_with(&[x, y]);
+    let judge = Scripted { rank: Some((0.8, 0.5, 0.5)), same: Rc::new(RefCell::new(vec![0.95])), ..Scripted::default() };
+    let mut pass = Intake::with_judge(&policy, Box::new(judge));
+    let r = pass.clef_pass_report(&store, t0()).unwrap();
+    assert_eq!(r.duplicates, vec!["Y ~ X (both busy)".to_string()]);
+    let y = store.get_unit("Y").unwrap().unwrap();
+    assert_eq!(y.status, UnitStatus::Rework, "nothing dropped");
+    assert_eq!(y.data["possible_duplicate_of"]["of"], json!("X"));
+}
+
+#[test]
+fn rerank_all_re_ranks_ranked_units_and_keeps_the_previous_rank() {
+    let store = store_with(&[bug("B1", "Old bug", None, None)]);
+    let policy = single_queue(10);
+    let mut pass = Intake::with_judge(&policy, Box::new(Scripted { rank: Some((0.2, 0.5, 0.5)), ..Scripted::default() }));
+    pass.clef_pass_report(&store, t0()).unwrap();
+    // Without --all a ranked unit stays as it is.
+    let later = t0() + chrono::Duration::hours(1);
+    let mut pass = Intake::with_judge(&policy, Box::new(Scripted { rank: Some((0.9, 0.5, 0.5)), ..Scripted::default() }));
+    assert_eq!(pass.clef_pass_report(&store, later).unwrap().swept, 0);
+
+    request_rerank(&store, true, later).unwrap();
+    let units = store.list_units().unwrap();
+    assert_eq!(rank_progress(&units, rerank_request(&store).unwrap().as_ref()), (0, 1), "ranked before the request");
+    let mut pass = Intake::with_judge(&policy, Box::new(Scripted { rank: Some((0.9, 0.5, 0.5)), ..Scripted::default() }));
+    assert_eq!(pass.clef_pass_report(&store, later + chrono::Duration::minutes(1)).unwrap().swept, 1);
+    let u = store.get_unit("B1").unwrap().unwrap();
+    assert_eq!(u.data["clef_rank"], json!(0.9));
+    assert_eq!(u.data["clef_prev"]["urgency"], json!(0.2), "the earlier rank is kept");
+}
