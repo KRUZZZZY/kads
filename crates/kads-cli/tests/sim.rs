@@ -388,7 +388,7 @@ fn the_minimal_flow_gives_the_same_result_in_every_drive_mode_and_never_disagree
         let dir = tmp.path().join("inst");
         copy_tree(&minimal, &dir);
         let flows = dir.join("flows.toml");
-        let text = fs::read_to_string(&flows).unwrap().replace("drive = \"shadow\"", &format!("drive = \"{mode}\""));
+        let text = fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/flows/minimal-bound.toml")).unwrap().replace("drive = \"shadow\"", &format!("drive = \"{mode}\""));
         fs::write(&flows, text).unwrap();
         let out = sim(&dir, &dir.join("scenarios/basic.toml"), &["--keep"]);
         let stdout = text_of(&out);

@@ -208,7 +208,7 @@ fn run(cfg: &ConfigSet, store: &mut Store, outcomes: &[&str]) -> Vec<String> {
     let mut seen = Vec::new();
     let show = |store: &Store| {
         let u = store.get_unit("U1").unwrap().unwrap();
-        format!("{}/{}({})", u.step.unwrap_or_default(), u.state.map_or("-", |s| s.as_str()).to_string(), u.status_reason)
+        format!("{}/{}({})", u.step.unwrap_or_default(), u.state.map_or("-", |s| s.as_str()), u.status_reason)
     };
     pipeline::enter(store, cfg, "U1", "fix", t0(), "test").unwrap();
     seen.push(show(store));

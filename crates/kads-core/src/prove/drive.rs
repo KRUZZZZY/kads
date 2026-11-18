@@ -325,7 +325,7 @@ impl Drive {
                     errs.push(format!("{what}: an `action` rule needs a `process`"));
                 }
             }
-            let when = Expr::parse(&r.when).unwrap_or_else(|_| Expr::Lit(Value::Bool(true)));
+            let when = Expr::parse(&r.when).unwrap_or(Expr::Lit(Value::Bool(true)));
             let reads_state = r.action.is_some() || r.on.is_some();
             if strict && reads_state {
                 for n in when.names() {

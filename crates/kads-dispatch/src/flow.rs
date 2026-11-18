@@ -334,7 +334,7 @@ pub fn status(cfg: &ConfigSet, store: &kads_store::Store, w: &World) -> FlowStat
     };
     let mut recent = evs(kads_core::model::EventKind::FlowDisagreement);
     recent.extend(evs(kads_core::model::EventKind::FlowFault));
-    recent.sort_by(|a, b| b.at.cmp(&a.at));
+    recent.sort_by_key(|a| std::cmp::Reverse(a.at));
     st.last = recent.iter().take(5).map(|e| format!("{} {}", e.at.format("%m-%d %H:%M"), e.summary)).collect();
     st
 }

@@ -1629,4 +1629,4 @@ with `action` or `on`) may read only bound things: `count.<process>.<state>`, `s
 variable or a train/sweep `state`/counter; a numbered instance (`unit.1.state`) is refused. A binding that
 does not resolve makes the config refuse to load. `pipeline.toml` keeps which role runs at which step;
 with `drive = "on"` its `next` routes must agree with the flow (a disagreement is a config error naming
-both). Example: `instances/zene/flows.toml`, `examples/pipelines/minimal/flows.toml`.
+both). Example: `instances/zene/flows.toml`, `examples/flows/minimal-bound.toml (the minimal pipeline: copy it to the instance as flows.toml)`.
