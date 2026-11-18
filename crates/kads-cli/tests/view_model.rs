@@ -101,3 +101,26 @@ fn tui_rejects_a_bad_refresh_before_touching_the_terminal() {
     let word = kads(&home, &["tui", "--refresh", "soon"]);
     assert_eq!(code(&word), 1, "{}{}", stdout(&word), stderr(&word));
 }
+
+#[test]
+fn status_panel_prints_one_json_line_and_says_stopped_without_a_supervisor() {
+    let (_tmp, home) = home();
+    let out = kads(&home, &["status", "--panel"]);
+    assert_eq!(code(&out), 0, "{}{}", stdout(&out), stderr(&out));
+    let text = stdout(&out);
+    assert_eq!(text.trim_end().lines().count(), 1, "one line: {text}");
+    let p: Value = serde_json::from_str(&text).expect("--panel must print JSON");
+    assert_eq!(p["headline"]["text"], "KADS · stopped");
+    assert_eq!(p["headline"]["level"], "bad");
+    assert_eq!(p["panel"]["supervisor"], "stopped");
+    assert!(p["epoch"].is_f64());
+    assert!(p["attention"].as_array().unwrap().iter().any(|a| a["level"] == "bad"));
+    assert!(p["panel"]["tooltip"].as_str().unwrap().starts_with("Needs you:"));
+}
+
+#[test]
+fn status_panel_conflicts_with_json() {
+    let (_tmp, home) = home();
+    let out = kads(&home, &["status", "--panel", "--json"]);
+    assert_ne!(code(&out), 0);
+}

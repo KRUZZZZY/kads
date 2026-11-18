@@ -1,0 +1,256 @@
+#!/usr/bin/env python3
+"""Panel read-out for KADS (the Plasma widgets org.pond.kadsstatus and org.pond.zenestatus).
+
+Prints one JSON object in the widget shape: epoch, at, headline {text, level, sub},
+attention [{level, text}] (warn/bad = needs the owner, counted by the badge; info = tooltip only).
+
+  kads-bar --json         KADS: health, agents working, queue, accepted 24 h, train, usage
+  kads-bar --usage-json   Usage and merge train only (the old Zene Status widget, repointed)
+
+Source, in order:
+  1. `kads status --panel` (the compact read-out; needs a kads built from stream/panel or later)
+  2. fallback: `kads status --view-model`, summarised here the same way
+Every command has a short timeout. When the supervisor is not running the line says
+"KADS · stopped"; on any error it says "KADS · no status" with the reason; it never prints nothing.
+Read-only. KADS_HOME overrides the home (default ~/.config/kads/zene); KADS_BIN the binary.
+Installed copy: ~/.local/share/kads/bin/kads-bar.
+"""
+import json
+import os
+import subprocess
+import sys
+import time
+
+HOME = os.environ.get("KADS_HOME") or os.path.expanduser("~/.config/kads/zene")
+KADS = os.environ.get("KADS_BIN") or os.path.expanduser("~/.local/bin/kads")
+PANEL_TIMEOUT_S = 12
+VM_TIMEOUT_S = 15
+MAX_AGENT_LINES = 12
+
+
+def simple(text, level, sub, attention=None):
+    return {"epoch": time.time(), "at": time.strftime("%H:%M:%S"),
+            "headline": {"text": text, "level": level, "sub": sub},
+            "attention": attention if attention is not None else [{"level": level, "text": sub}]}
+
+
+def supervisor_state():
+    """running / stopped (no pid file) / stale (pid file names no running `kads run`)."""
+    try:
+        with open(os.path.join(HOME, "state", "kads.pid")) as f:
+            pid = int(f.read().strip())
+    except (OSError, ValueError):
+        return "stopped"
+    try:
+        with open(f"/proc/{pid}/cmdline", "rb") as f:
+            line = f.read().replace(b"\0", b" ").decode(errors="replace")
+    except OSError:
+        return "stale"
+    return "running" if ("kads" in line and " run" in line) else "stale"
+
+
+def run_json(args, timeout):
+    r = subprocess.run([KADS, "--home", HOME] + args, capture_output=True, text=True,
+                       timeout=timeout, stdin=subprocess.DEVNULL)
+    if r.returncode != 0:
+        lines = (r.stderr or r.stdout).strip().splitlines()
+        raise RuntimeError(lines[0] if lines else f"exit {r.returncode}")
+    return json.loads(r.stdout)
+
+
+# ----- the fallback: the same read-out as `kads status --panel`, from the view model ----------
+
+def g(v, *path, default=None):
+    for p in path:
+        if isinstance(v, dict):
+            v = v.get(p)
+        else:
+            return default
+    return default if v is None else v
+
+
+def number(vm, label):
+    for n in g(vm, "numbers", default=[]):
+        if n.get("label") == label and isinstance(n.get("value"), int):
+            return n["value"]
+    return None
+
+
+def health_row(vm, label):
+    for r in g(vm, "health", default=[]):
+        if r.get("label") == label:
+            return r
+    return None
+
+
+def panel_from_vm(vm, sup):
+    green = bool(g(vm, "kads", "health", "green", default=False))
+    health_line = g(vm, "kads", "health", "line", default="")
+    working = g(vm, "kads", "agents", "working", default=[])
+    ready, accepted = number(vm, "Ready"), number(vm, "Accepted 24 h")
+    train = health_row(vm, "Merge train") or {}
+    train_text = train.get("value", "")
+    train_level = train.get("level") or "off"
+    ci = health_row(vm, "Hosted CI")
+    quotas = g(vm, "quotas", default=[])
+    fresh = [q["pct"] for q in quotas if not q.get("stale") and isinstance(q.get("pct"), (int, float))]
+    peak = max(fresh, default=None)
+
+    needs = []
+    if sup == "stopped":
+        needs.append({"level": "bad", "text": "Supervisor stopped (kads-zene.service)"})
+    elif sup == "stale":
+        needs.append({"level": "bad", "text": "Supervisor pid file is stale: kads run is not running"})
+    for c in g(vm, "kads", "health", "checks", default=[]):
+        if c.get("level") in ("warn", "bad"):
+            needs.append({"level": c["level"], "text": f"Health {c.get('name', '')}: {c.get('text', '')}"})
+    for a in g(vm, "kads", "awaiting_human", default=[]):
+        needs.append({"level": "warn", "text": f"Awaiting you: {a.get('unit', '')} {a.get('title', '')}"})
+    for a in g(vm, "attention", default=[]):
+        if a.get("level") in ("warn", "bad"):
+            needs.append({"level": a["level"], "text": a.get("text", "")})
+    for r in g(vm, "health", default=[]):
+        if r.get("level") in ("warn", "bad"):
+            needs.append({"level": r["level"], "text": f"{r.get('label', '')}: {r.get('value', '')}"})
+
+    if sup != "running" or not green or any(n["level"] == "bad" for n in needs):
+        level = "bad"
+    elif needs:
+        level = "warn"
+    elif working:
+        level = "busy"
+    else:
+        level = "ok"
+
+    if sup != "running":
+        text = f"KADS · {sup}"
+    else:
+        parts = ["KADS" if green else "KADS · RED", f"{len(working)} working"]
+        if ready is not None:
+            parts.append(f"{ready} ready")
+        if accepted is not None:
+            parts.append(f"{accepted} acc/24h")
+        parts.append(f"train {train_level}")
+        if peak is not None:
+            parts.append(f"use {peak:.0f}%")
+        text = " · ".join(parts)
+
+    info = []
+    for w in working[:MAX_AGENT_LINES]:
+        info.append(f"{w.get('lane', '')} {w.get('phase', '')} on {w.get('unit', '')} "
+                    f"({w.get('role', '')}, {w.get('model', '')}, {int(w.get('elapsed_s') or 0) // 60}m)")
+    if len(working) > MAX_AGENT_LINES:
+        info.append(f"… and {len(working) - MAX_AGENT_LINES} more working")
+    if g(vm, "queue_line"):
+        info.append("Queue: " + vm["queue_line"])
+    if train_text:
+        info.append("Merge train: " + train_text)
+    if ci:
+        info.append("Hosted CI: " + ci.get("value", ""))
+    for q in quotas:
+        if isinstance(q.get("pct"), (int, float)):
+            stale = ", stale" if q.get("stale") else ""
+            info.append(f"Usage {q.get('name', '')} {q['pct']:.0f}% ({q.get('note', '')}{stale})")
+    for a in g(vm, "accounts", default=[]):
+        if a.get("level") in ("warn", "bad"):
+            info.append(f"Account {a.get('name', '')}: {a.get('status', '')}")
+    if health_line:
+        info.append(health_line)
+
+    tooltip = (["Needs you:"] + ["• " + n["text"] for n in needs]) if needs else ["Nothing needs you."]
+    tooltip += [""] + info
+    return {
+        "epoch": g(vm, "epoch", default=time.time()),
+        "at": g(vm, "at", default=time.strftime("%H:%M:%S")),
+        "headline": {"text": text, "level": level, "sub": g(vm, "headline", "sub", default="")},
+        "attention": needs + [{"level": "info", "text": t} for t in info],
+        "panel": {"supervisor": sup, "health": {"green": green, "line": health_line},
+                  "working": working, "ready": ready, "accepted_24h": accepted,
+                  "train": {"text": train_text, "level": train_level},
+                  "usage": quotas, "needs_owner": needs, "tooltip": "\n".join(tooltip),
+                  "source": "kads-bar fallback (status --view-model)"},
+    }
+
+
+def kads_panel():
+    errors = []
+    try:
+        p = run_json(["status", "--panel"], PANEL_TIMEOUT_S)
+        if isinstance(p, dict) and "headline" in p and "panel" in p:
+            return p
+        errors.append("status --panel: unexpected output")
+    except subprocess.TimeoutExpired:
+        errors.append(f"status --panel timed out after {PANEL_TIMEOUT_S}s")
+    except Exception as e:  # a kads without --panel, or an error: fall back
+        errors.append(f"status --panel: {str(e)[:120]}")
+    sup = supervisor_state()
+    try:
+        return panel_from_vm(run_json(["status", "--view-model"], VM_TIMEOUT_S), sup)
+    except subprocess.TimeoutExpired:
+        errors.append(f"status --view-model timed out after {VM_TIMEOUT_S}s")
+    except Exception as e:
+        errors.append(f"status --view-model: {str(e)[:160]}")
+    if sup != "running":
+        return simple(f"KADS · {sup}", "bad", f"supervisor {sup}; " + "; ".join(errors))
+    return simple("KADS · no status", "bad", "; ".join(errors))
+
+
+def usage_panel(p):
+    """The usage-and-train read-out, from a full read-out `p`."""
+    pan = p.get("panel") or {}
+    usage = [q for q in pan.get("usage") or [] if isinstance(q.get("pct"), (int, float))]
+    if not usage:
+        h = p.get("headline") or {}
+        return simple("Usage · " + str(h.get("text", "no status")).replace("KADS · ", "KADS "),
+                      h.get("level", "bad"), h.get("sub", ""), p.get("attention") or [])
+    by_acct = {}
+    for q in usage:
+        if not q.get("stale"):
+            a = q.get("account") or str(q.get("name", "?")).split(" ")[0]
+            by_acct[a] = max(by_acct.get(a, 0), q["pct"])
+    train = pan.get("train") or {}
+    parts = [f"{a} {v:.0f}%" for a, v in by_acct.items()] + ["train " + (train.get("level") or "off")]
+    if pan.get("supervisor") not in (None, "running"):
+        parts.append("KADS " + str(pan.get("supervisor")))
+    peak = max(by_acct.values(), default=0)
+    level = "bad" if peak >= 90 else "warn" if peak >= 75 else "ok"
+    if level == "ok" and train.get("level") in ("warn", "bad"):
+        level = "warn"
+    attention = []
+    if train.get("level") in ("warn", "bad"):
+        attention.append({"level": train["level"], "text": "Merge train: " + train.get("text", "")})
+    for q in usage:
+        if q.get("level") in ("warn", "bad") and not q.get("stale"):
+            attention.append({"level": q["level"], "text": f"Usage {q.get('name', '')} {q['pct']:.0f}%"})
+    for q in usage:
+        stale = ", stale" if q.get("stale") else ""
+        attention.append({"level": "info", "text": f"{q.get('name', '')}: {q['pct']:.0f}% ({q.get('note', '')}{stale})"})
+    if train.get("text"):
+        attention.append({"level": "info", "text": "Merge train: " + train["text"]})
+    for a in p.get("attention") or []:
+        if a.get("level") == "info" and a.get("text", "").startswith(("Hosted CI", "Account ")):
+            attention.append(a)
+    return {"epoch": p.get("epoch", time.time()), "at": p.get("at", time.strftime("%H:%M:%S")),
+            "headline": {"text": "Usage · " + " · ".join(parts), "level": level,
+                         "sub": "highest fresh window per account"},
+            "attention": attention}
+
+
+def main():
+    usage = "--usage-json" in sys.argv[1:]
+    try:
+        if not os.path.isdir(HOME):
+            out = simple("KADS · not installed", "none", "no KADS home at " + HOME)
+        elif not os.access(KADS, os.X_OK):
+            out = simple("KADS · no binary", "bad", "not executable: " + KADS)
+        else:
+            out = kads_panel()
+        if usage:
+            out = usage_panel(out)
+    except Exception as e:  # never print nothing
+        out = simple("KADS · no status", "bad", "kads-bar: " + str(e)[:160])
+    print(json.dumps(out))
+
+
+if __name__ == "__main__":
+    main()

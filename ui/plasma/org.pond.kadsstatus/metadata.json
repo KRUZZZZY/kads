@@ -1,0 +1,14 @@
+{
+    "KPackageStructure": "Plasma/Applet",
+    "KPlugin": {
+        "Id": "org.pond.kadsstatus",
+        "Name": "KADS Status",
+        "Description": "KADS status headline on the panel; click opens the KADS terminal view (read-only)",
+        "Icon": "run-build",
+        "Category": "System Information",
+        "Version": "1.0",
+        "License": "GPL-2.0-or-later",
+        "Authors": [ { "Name": "Pond desktop session" } ]
+    },
+    "X-Plasma-API-Minimum-Version": "6.0"
+}
