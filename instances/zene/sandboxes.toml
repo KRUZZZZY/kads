@@ -70,12 +70,26 @@ net = "loopback"
 [[sandbox]]
 # Sol's train and CI supervision: the session's worktree is the private repair checkout its hand-off
 # made under [repair] trees_dir (never the train worktree); it may write there, in its run directory and
-# in Codex's own state. The model is remote, so the network stays on. UNVERIFIED with the real codex
-# adapter (another stream is proving it).
+# in Codex's own state. The model is remote, so the network stays on. The read and write lists are the
+# codex-session jail's (the Codex CLI needs its install and a writable account directory to start:
+# `kads lane test train-sol` failed without them, 2026-11-18).
 name = "sol-repair"
 backend = "bwrap"
 worktree = { mode = "reuse" }
-fs.write = ["{worktree}", "{run_dir}", "{tmp}", "~/.codex"]
+fs.read = [
+  "~/.local/bin/codex", "~/.local/lib/node_modules/@openai/codex", "~/.local/bin/node",
+  "~/.gitconfig", "~/.config/git",
+  "{repo.root}",
+  "~/.local/share/zene-bunny-fix", "~/.local/zene-deps",
+]
+fs.write = [
+  "{worktree}", "{run_dir}", "{tmp}", "{account}",
+  "~/.cache/ccache-bunny", "~/.cache/zene-tmp",
+  "~/.local/share/zene-bunny-fix/dsh/home/ccache-tmp-r6",
+  "~/.local/share/zene-bunny-fix/bunny/locks",
+  "~/.local/share/zene-bunny-fix/bunny/build-pool.lock",
+  "~/.local/share/zene-bunny-fix/bunny/make-jobserver.fifo",
+]
 net = "allow"
 env = { allow = ["PATH", "HOME", "LANG", "LC_ALL", "TERM", "USER", "KADS_SESSION"], from_account = true }
 
