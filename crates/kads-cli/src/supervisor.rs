@@ -157,6 +157,9 @@ pub struct Supervisor {
     running: Vec<Running>,
     /// The build-slot token pool (D-66). Lends nothing while `[build_pool]` is absent.
     build_pool: TokenPool,
+    /// The newest event id when this supervisor started: on a home's first start, the notices up to it
+    /// are history and are not sent; the first cycle's own are (stream/train).
+    history_until: i64,
 }
 
 /// Run the supervisor until `kads stop`, a signal, or (with `once`) one cycle and its sessions.
@@ -175,6 +178,7 @@ pub fn run(ctx: &Ctx, once: bool, now_override: Option<DateTime<Utc>>) -> Result
         stop_requested: false,
         running: Vec::new(),
         build_pool: TokenPool::new(),
+        history_until: store.conn().query_row("SELECT COALESCE(MAX(id), 0) FROM events", [], |r| r.get(0)).unwrap_or(0),
     };
     let started = clock(now_override);
     match rejected {
@@ -406,7 +410,7 @@ impl Supervisor {
         if let Err(e) = reliability::check_stalls(store, &set, now) {
             note(store, now, format!("stall check failed: {e:#}"));
         }
-        notify(store, &set, now)?;
+        notify_from(store, &set, now, Some(self.history_until))?;
         flush_quiet(store, &set, now)?;
         Ok(())
     }
@@ -1199,7 +1203,14 @@ fn long_session_notices(store: &Store, set: &ConfigSet, now: DateTime<Utc>) -> R
 /// including the ones that were not sent, and past a failed send (the failure is recorded as its
 /// own event). With no cursor yet (first start on a home), the cursor is set to the newest notice
 /// and nothing is sent, so an old log is not replayed.
+#[cfg(test)]
 fn notify(store: &Store, set: &ConfigSet, now: DateTime<Utc>) -> Result<()> {
+    notify_from(store, set, now, None)
+}
+
+/// [`notify`], where `history_until` (the newest event id when the supervisor started) bounds what a
+/// first start treats as history. None: every notice already recorded is history.
+fn notify_from(store: &Store, set: &ConfigSet, now: DateTime<Utc>, history_until: Option<i64>) -> Result<()> {
     let events = store.events(&EventFilter {
         kind: Some(EventKind::Notify),
         ..EventFilter::default()
@@ -1208,11 +1219,11 @@ fn notify(store: &Store, set: &ConfigSet, now: DateTime<Utc>) -> Result<()> {
         Some(text) => text.parse::<i64>().unwrap_or(0),
         None => {
             // First start on this home: notices already in the log are history, not news. Only those
-            // recorded before this cycle are history: the cycle's own jobs ran first, and their notices
-            // are news (stream/train: the first live cycle's "urgent CI bug queued" was never sent).
-            // Events are stored to the millisecond; this cycle's are stamped with its `now`.
-            let cycle = now.timestamp_millis();
-            let newest = events.iter().filter(|e| e.at.timestamp_millis() < cycle).map(|e| e.id).max().unwrap_or(0);
+            // recorded before this supervisor started are history: the first cycle's jobs ran before
+            // this, and their notices are news (stream/train: the first live cycle's "urgent CI bug
+            // queued" of 2026-11-18 00:41 was never sent).
+            let until = history_until.unwrap_or(i64::MAX);
+            let newest = events.iter().filter(|e| e.id <= until).map(|e| e.id).max().unwrap_or(0);
             store.kv_set(NOTIFY_CURSOR, &newest.to_string(), now)?;
             note(
                 store,
@@ -1603,9 +1614,10 @@ mod notice_tests {
         let policy = format!("[notify]\ncommand = [\"{}\"]\n", script(dir.path(), "notify.sh", &log));
         let (_keep, set) = config(&policy, "");
         let store = Store::open_in_memory().unwrap();
-        notice(&store, "pipeline", "an old notice from an import", t_quiet() - chrono::Duration::minutes(5));
+        notice(&store, "pipeline", "an old notice from an import", t_quiet());
+        let started: i64 = store.conn().query_row("SELECT MAX(id) FROM events", [], |r| r.get(0)).unwrap();
         notice(&store, "pipeline", "urgent CI bug queued", t_quiet());
-        notify(&store, &set, t_quiet()).unwrap();
+        notify_from(&store, &set, t_quiet(), Some(started)).unwrap();
         assert_eq!(lines(&log), vec!["urgent CI bug queued"]);
     }
 
