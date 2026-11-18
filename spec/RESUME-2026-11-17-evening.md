@@ -157,3 +157,18 @@ machine tracking; fail safe.
   not pin the build after a promotion (the Terra sweep preflight waits for it); `[[budget]]` for OpenCode Go
   needs the real balance and prices; a model rests for every lane after one refused session; Codex web
   search still on; Opus+Haiku never ran as a full duet; no real Zene train yet.
+
+## 2026-11-18 evening
+
+- Merged and installed: stream/rest (D-93, D-94), stream/panel, stream/bands (D-95), stream/prompts
+  (spec/STRUCTURE.md), stream/drive (D-97). 1,639 tests pass, clippy clean. Live config updated; flows.toml
+  installed with `drive = "shadow"`.
+- Owner decisions today: research is pulled by Haiku agents, coding by Opus or Sonnet agents; GLM off; no solo
+  lanes; five band duet lanes (top Opus lead, medium Sonnet lead, bottom DeepSeek lead with Haiku high);
+  Haiku xhigh elsewhere; KADS paused by pause window `owner-pause-2026-11-18` until 23:59 London.
+- Panel: KADS widget at the left end of the top panel; the old Zene Status widget removed from the panel.
+- A `kads stop` was sent at about 14:35 UTC; a watcher in the Claude session starts the service when the old
+  supervisor exits. If that session is gone: `systemctl --user start kads-zene.service`.
+- To watch after midnight: first real sessions on the band lanes (none has run a real unit); shadow
+  disagreements (`kads flow status`; the flow does not describe bands yet); the proof check's ui_globs
+  (`src/gui/**`) bouncing GUI fixes; the prevention job filing units; duet prompts not yet reworded.
