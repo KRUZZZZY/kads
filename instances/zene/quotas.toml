@@ -14,13 +14,9 @@ limit_pct = 100.0
 poll_s = 300
 max_age_s = 600
 
-[[probe]]
-# Personal usage, read from the file the existing poller writes (path unchanged from the Python).
-name = "personal-usage"
-kind = "file"
-path = "/home/kruzzzzy/.local/share/zene-bunny-fix/qwen/CLAUDE-USAGE.personal.json"
-account = "personal"
-every = "10m"
+# (stream/observe) The personal file probe that stood here was removed: the monitor never rewrites
+# CLAUDE-USAGE.personal.json (usage_monitor.py refreshes only the non-personal accounts), so it fed a
+# 2-day-old 100% seven_day sample. Personal now reads USAGE.json; see the end of this file.
 
 [[probe]]
 # Work usage. The work account carries a standing 40% five-hour brake (CLAUDE-ACCOUNT-LIMITS.json).
@@ -38,13 +34,13 @@ every = "10m"
 [[window]]
 account = "personal"
 window = "five_hour"
-probe = "personal-usage"
+probe = "personal-usage-5h"
 on_stale = "assume_ok"
 
 [[window]]
 account = "personal"
 window = "seven_day"
-probe = "personal-usage"
+probe = "personal-usage-7d"
 on_stale = "assume_ok"
 
 [[window]]
@@ -79,3 +75,81 @@ enabled = true
 backlog_slow = 12
 # Units awaiting review at which no new fix starts (AUTOSCALE.json backlog_hold).
 backlog_hold = 24
+
+# ---- stream/observe ----
+# Personal Claude usage from USAGE.json, which zene-usage-monitor.timer rewrites every 10 minutes
+# (claude_accounts.personal is the fresh OAuth reading). CLAUDE-USAGE.personal.json is never
+# rewritten by the monitor (usage_monitor.py:181-189 refreshes only the other accounts), which is
+# why `kads status` showed "personal seven_day at 100% (stale: sample 48 h old)". USAGE.json has
+# no per-account checked_at, so the sample is dated by the file's mtime.
+[[probe]]
+name = "personal-usage-5h"
+kind = "json-file"
+path = "/home/kruzzzzy/.local/share/zene-bunny-fix/qwen/USAGE.json"
+account = "personal"
+window = "five_hour"
+used_pointer = "/claude_accounts/personal/five_hour/percent"
+resets_at_pointer = "/claude_accounts/personal/five_hour/resets_at"
+every = "10m"
+
+[[probe]]
+name = "personal-usage-7d"
+kind = "json-file"
+path = "/home/kruzzzzy/.local/share/zene-bunny-fix/qwen/USAGE.json"
+account = "personal"
+window = "seven_day"
+used_pointer = "/claude_accounts/personal/seven_day/percent"
+resets_at_pointer = "/claude_accounts/personal/seven_day/resets_at"
+every = "10m"
+
+# OpenCode Go (DeepSeek lanes): the monitor's reading of opencode.ai/zen/go/v1/usage, same file.
+# Go stops serving a window at 100%; with these windows KADS stops starting Go sessions at 100%
+# too (a limit block, cleared by the next sample under it) and `kads stats --usage` shows how fast
+# each window is used. A stale reading never blocks (use_last).
+[[probe]]
+name = "go-rolling"
+kind = "json-file"
+path = "/home/kruzzzzy/.local/share/zene-bunny-fix/qwen/USAGE.json"
+account = "opencode-go"
+window = "rolling"
+used_pointer = "/opencode_go/rolling/percent"
+resets_at_pointer = "/opencode_go/rolling/resetsAt"
+every = "10m"
+
+[[probe]]
+name = "go-weekly"
+kind = "json-file"
+path = "/home/kruzzzzy/.local/share/zene-bunny-fix/qwen/USAGE.json"
+account = "opencode-go"
+window = "weekly"
+used_pointer = "/opencode_go/weekly/percent"
+resets_at_pointer = "/opencode_go/weekly/resetsAt"
+every = "10m"
+
+[[probe]]
+name = "go-monthly"
+kind = "json-file"
+path = "/home/kruzzzzy/.local/share/zene-bunny-fix/qwen/USAGE.json"
+account = "opencode-go"
+window = "monthly"
+used_pointer = "/opencode_go/monthly/percent"
+resets_at_pointer = "/opencode_go/monthly/resetsAt"
+every = "10m"
+
+[[window]]
+account = "opencode-go"
+window = "rolling"
+probe = "go-rolling"
+on_stale = "use_last"
+
+[[window]]
+account = "opencode-go"
+window = "weekly"
+probe = "go-weekly"
+on_stale = "use_last"
+
+[[window]]
+account = "opencode-go"
+window = "monthly"
+probe = "go-monthly"
+on_stale = "use_last"

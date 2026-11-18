@@ -1042,4 +1042,22 @@ test_globs = [\"tests/**\"]\ntest_command = \"true\"\ntimeout_s = 60\n";
         // A release is not an attempt: the unit's rounds and attempts are untouched.
         assert_eq!(store.get_unit("FIXING").unwrap().unwrap().round, 0);
     }
+
+    #[test]
+    fn a_unit_the_supervisor_is_still_preparing_is_not_released_as_stuck() {
+        // stream/observe: a prepare build longer than session_lost_after has no session row yet;
+        // the supervisor names the unit as busy, and it stays claimed.
+        let cfg = pipeline_config();
+        let mut store = Store::open_in_memory().unwrap();
+        let now = DateTime::parse_from_rfc3339("2026-11-16T12:00:00Z").unwrap().with_timezone(&Utc);
+        for id in ["PREPARING", "ORPHAN"] {
+            let mut u = kads_core::records::Unit::new(id, kads_core::model::UnitKind::Bug, "t", now);
+            u.status = UnitStatus::Fixing;
+            u.status_since = now - Duration::minutes(50);
+            store.upsert_unit(&u).unwrap();
+        }
+        recover_with(&mut store, &cfg, now, &|_| true, &["PREPARING".to_string()]).unwrap();
+        assert_eq!(store.get_unit("PREPARING").unwrap().unwrap().status, UnitStatus::Fixing);
+        assert_eq!(store.get_unit("ORPHAN").unwrap().unwrap().status, UnitStatus::Queued);
+    }
 }

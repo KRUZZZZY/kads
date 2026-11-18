@@ -163,3 +163,104 @@ pub fn enforce(store: &Store, cfg: &ConfigSet, now: DateTime<Utc>) -> kads_store
     }
     Ok(out)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kads_core::model::LaneRole;
+    use std::collections::BTreeMap;
+
+    fn cfg(budget: &str) -> ConfigSet {
+        let mut sources = BTreeMap::new();
+        sources.insert(
+            "repo.toml".to_string(),
+            "[repo]\nname = \"t\"\npath = \"/nonexistent/repo\"\nfix_base = \"main\"\n\n[report]\ndir = \"reports\"\n".to_string(),
+        );
+        sources.insert(
+            "providers.toml".to_string(),
+            "[[provider]]\nname = \"go\"\nadapter = \"opencode\"\n\n[[model]]\nid = \"go/ds\"\nprovider = \"go\"\n".to_string(),
+        );
+        sources.insert(
+            "accounts.toml".to_string(),
+            format!("[[account]]\nname = \"go\"\nprovider = \"go\"\ncheck_config_dir = false\n\n{budget}"),
+        );
+        kads_core::config::from_sources(std::path::Path::new("."), &sources).unwrap_or_else(|e| panic!("config: {e:?}"))
+    }
+
+    fn session(store: &Store, at: DateTime<Utc>, input: u64, output: u64) {
+        let id = store
+            .start_session(&SessionRecord {
+                id: 0,
+                unit: "U".into(),
+                lane: "l".into(),
+                role: LaneRole::Fix,
+                purpose: "implementation".into(),
+                account: Some("go".into()),
+                model: "go/ds".into(),
+                adapter: "opencode".into(),
+                started: at,
+                finished: None,
+                state: "running".into(),
+                rc: None,
+                run_dir: None,
+                cost_usd: None,
+                input_tokens: None,
+                output_tokens: None,
+                pid: Some(1),
+                detail: String::new(),
+            })
+            .unwrap();
+        store.finish_session(id, "done", Some(0), at + Duration::minutes(5), Some(0.0), Some(input), Some(output), "").unwrap();
+    }
+
+    #[test]
+    fn a_spent_budget_blocks_the_account_with_the_numbers_and_a_raise_lifts_it() {
+        let t = DateTime::parse_from_rfc3339("2026-11-18T10:00:00Z").unwrap().with_timezone(&Utc);
+        let store = Store::open_in_memory().unwrap();
+        // $1 per million input and $4 per million output: 1M in + 0.5M out = $3 per session.
+        let tight = cfg("[[budget]]\naccount = \"go\"\nusd = 5.0\nsince = \"2026-11-18\"\nprice_input = 1.0\nprice_output = 4.0\n");
+        session(&store, t - Duration::days(2), 1_000_000, 500_000); // before `since`: not counted
+        session(&store, t, 1_000_000, 500_000);
+        let sp = spend(&store, &tight, &tight.accounts.budget[0]).unwrap();
+        assert!((sp.usd - 3.0).abs() < 1e-9 && sp.sessions == 1 && sp.estimated == 1, "{sp:?}");
+
+        // 60% spent: under the 80% warning, nothing happens.
+        assert!(enforce(&store, &tight, t).unwrap().is_empty());
+        session(&store, t + Duration::hours(1), 1_000_000, 500_000);
+        let lines = enforce(&store, &tight, t + Duration::hours(2)).unwrap();
+        assert_eq!(lines, vec!["go: budget reached, account blocked".to_string()]);
+        let view = crate::QuotaView::load(&store).unwrap();
+        let verdict = crate::admit(&tight, &view, "go", false, t + Duration::hours(2));
+        let why = verdict.explain("go");
+        assert!(why.contains("prepaid budget reached: $6.00 of $5.00"), "{why}");
+        assert!(enforce(&store, &tight, t + Duration::hours(3)).unwrap().is_empty(), "blocked once, not again");
+
+        // The owner raises the budget: the block is lifted; an operator's own manual block stays.
+        store
+            .set_block(&AccountBlock {
+                account: "go".into(),
+                kind: BlockKind::Manual,
+                window: None,
+                until: None,
+                reason: "operator".into(),
+                source: "operator".into(),
+                set_at: t,
+            })
+            .unwrap();
+        let raised = cfg("[[budget]]\naccount = \"go\"\nusd = 50.0\nsince = \"2026-11-18\"\nprice_input = 1.0\nprice_output = 4.0\n");
+        assert_eq!(enforce(&store, &raised, t + Duration::hours(4)).unwrap(), vec!["go: budget block lifted".to_string()]);
+        let left: Vec<_> = store.blocks().unwrap().into_iter().filter(|b| b.account == "go").collect();
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].reason, "operator");
+    }
+
+    #[test]
+    fn a_session_with_no_price_is_counted_as_unpriced_not_as_free() {
+        let t = DateTime::parse_from_rfc3339("2026-11-18T10:00:00Z").unwrap().with_timezone(&Utc);
+        let store = Store::open_in_memory().unwrap();
+        let c = cfg("[[budget]]\naccount = \"go\"\nusd = 5.0\nsince = \"2026-11-18\"\n");
+        session(&store, t, 1000, 1000);
+        let sp = spend(&store, &c, &c.accounts.budget[0]).unwrap();
+        assert_eq!((sp.unpriced, sp.usd), (1, 0.0));
+    }
+}

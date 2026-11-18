@@ -49,3 +49,20 @@ check_config_dir = false
 from = "personal"
 to = "work"
 note = "one-way; never rotates back"
+
+# ---- stream/observe ----
+# Prepaid budget for the OpenCode Go account (DeepSeek lanes). Spend counts from `since`; OpenCode
+# reports $0 per session, so each session is priced from its tokens at price_input/price_output
+# (USD per million tokens). At `usd` the supervisor blocks the account: every Go lane stops starting
+# work with "prepaid budget reached: $X of $Y ..." in `kads why`; running sessions finish. A notice
+# goes out at warn_pct and at 100%. Raise `usd` (or move `since`) after a top-up and the block lifts
+# at the next cycle. `kads stats --usage` shows spend, burn per day and days left.
+# OFF until the owner fills in the real balance and the DeepSeek V4.1 Flash prices on Go: a guessed
+# price would stop the lanes early or late. Uncomment and set the three numbers.
+# [[budget]]
+# account = "opencode-go"
+# usd = 20.0
+# since = "2026-11-18"
+# price_input = 0.0
+# price_output = 0.0
+# warn_pct = 80.0

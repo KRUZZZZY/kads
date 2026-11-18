@@ -73,6 +73,16 @@ const DEFAULT_TICK: Duration = Duration::from_secs(15);
 /// that takes longer keeps running in the background; the loop goes on, and the job is not started
 /// again until it ends. Nothing is killed.
 const JOB_WAIT: Duration = Duration::from_secs(180);
+/// Environment variable that shortens [`JOB_WAIT`] (seconds; a test aid, like `KADS_RESOURCES`).
+pub const JOB_WAIT_ENV: &str = "KADS_JOB_WAIT_S";
+
+fn job_wait() -> Duration {
+    std::env::var(JOB_WAIT_ENV)
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|s| *s > 0)
+        .map_or(JOB_WAIT, Duration::from_secs)
+}
 /// The machine is sampled this often (stream/observe).
 const MACHINE_EVERY: Duration = Duration::from_secs(60);
 /// kv key of the health notices already sent (sorted lines, newline-joined).
@@ -576,6 +586,9 @@ impl Supervisor {
         self.update_build_pool(store, &set)?;
         if dispatch_due && !self.stop_requested {
             self.dispatch(ctx, store, &set, now)?;
+        } else {
+            // Every cycle, dispatching or not: phases move (dispatched -> preparing) between ticks.
+            self.publish_in_flight(store, now);
         }
         long_session_notices(store, &set, now)?;
         // Stall detection runs after dispatch, so a start made this cycle counts as progress.
@@ -668,7 +681,8 @@ impl Supervisor {
             };
             let _ = tx.send(result);
         });
-        match rx.recv_timeout(JOB_WAIT) {
+        let wait = job_wait();
+        match rx.recv_timeout(wait) {
             Ok(Ok(summary)) => {
                 let _ = handle.join();
                 Ok(summary)
@@ -689,7 +703,7 @@ impl Supervisor {
                 });
                 Ok(format!(
                     "still running after {} s; left to finish in the background (not started again until it ends)",
-                    JOB_WAIT.as_secs()
+                    wait.as_secs()
                 ))
             }
             Err(RecvTimeoutError::Disconnected) => {
@@ -1153,8 +1167,22 @@ impl Supervisor {
 
     /// Wait for every thread still running, then record the stop.
     fn finish(&mut self, store: &Store, now: DateTime<Utc>) {
+        sd_notify("STOPPING=1");
+        // Waiting for sessions can take hours: keep the systemd watchdog fed while it does.
+        while self.running.iter().any(|r| !r.handle.is_finished()) {
+            sd_notify("WATCHDOG=1");
+            thread::sleep(Duration::from_millis(500));
+        }
         for running in self.running.drain(..) {
-            if running.handle.join().is_err() {
+            let panicked = running.handle.join().is_err();
+            if let Some((name, rx)) = &running.late {
+                match rx.try_recv() {
+                    Ok(Ok(summary)) => note(store, now, format!("job '{name}': (finished late) {summary}")),
+                    Ok(Err(e)) => note(store, now, format!("job '{name}' failed: (finished late) {e}")),
+                    Err(_) => note(store, now, format!("job '{name}' failed: its thread ended without a result")),
+                }
+            }
+            if panicked {
                 note(store, now, format!("a {} thread panicked", running.kind));
             }
         }
