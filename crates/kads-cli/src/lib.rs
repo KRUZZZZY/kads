@@ -29,6 +29,8 @@ pub mod supervisor;
 pub mod task_cmds;
 pub mod templates;
 pub mod ui_cmds;
+pub mod usage;
+pub mod observe;
 
 use cli::{AgentCmd, Cmd, ConfigCmd, LaneCmd, PipelineCmd, PolicyCmd, PromptCmd, RoleCmd, StepCmd};
 use ctx::Ctx;
@@ -190,6 +192,8 @@ pub fn run(cli: cli::Cli) -> anyhow::Result<i32> {
         },
         Cmd::Status { json, view_model } => status::run(&ctx, json, view_model, now.as_deref()),
         Cmd::Tui { refresh } => ui_cmds::tui(&ctx, &refresh),
+        Cmd::Agents { json, recent } => observe::agents(&ctx, now.as_deref(), json, recent),
+        Cmd::Health { json } => observe::run_health(&ctx, now.as_deref(), json),
         Cmd::ImportLegacy {
             path,
             dry_run,
@@ -240,7 +244,8 @@ pub fn run(cli: cli::Cli) -> anyhow::Result<i32> {
             list,
         } => pipeline_cmds::resolve(&ctx, now.as_deref(), unit.as_deref(), outcome.as_deref(), note.as_deref(), list),
         Cmd::Bench { since, markdown } => ops_cmds::bench(&ctx, now.as_deref(), since.as_deref(), markdown),
-        Cmd::Stats { since, by, json } => stats::run(&ctx, now.as_deref(), &stats::StatsOpts { since, by, json }),
+        Cmd::Stats { since, by, json, usage: true } => usage::run(&ctx, now.as_deref(), since.as_deref(), &by, json),
+        Cmd::Stats { since, by, json, usage: false } => stats::run(&ctx, now.as_deref(), &stats::StatsOpts { since, by, json }),
         Cmd::Digest { since, weekly } => ops_cmds::digest(&ctx, now.as_deref(), since.as_deref(), weekly),
         Cmd::Backup { out_dir } => ops_cmds::backup(&ctx, now.as_deref(), &out_dir),
         Cmd::Doctor { json } => doctor::run(&ctx, now.as_deref(), json),

@@ -147,6 +147,21 @@ pub enum Cmd {
         #[arg(long, conflicts_with = "json")]
         view_model: bool,
     },
+    /// Every agent working right now (phase dispatched, preparing, running or reviewing; unit,
+    /// lane, model, harness, account, elapsed, tokens and cost so far) and the last finished.
+    Agents {
+        #[arg(long)]
+        json: bool,
+        /// Finished sessions to list.
+        #[arg(long, default_value_t = 8)]
+        recent: usize,
+    },
+    /// One verdict: green only when dispatch ticked recently, every enabled job ran within its
+    /// interval, no lane failed its last starts in a row and nothing is stuck. Exit 1 unless green.
+    Health {
+        #[arg(long)]
+        json: bool,
+    },
     /// Terminal status view: tabs Overview, Work, Resources, Activity and Why. Keys: Tab/Left/Right
     /// or 1-5 switch tabs, r refreshes, q quits.
     Tui {
@@ -302,6 +317,11 @@ pub enum Cmd {
         /// One JSON object instead of the tables.
         #[arg(long)]
         json: bool,
+        /// Usage rates instead: per account and per model, tokens and cost per hour and day,
+        /// sessions, accept rate, cost per accepted unit, quota burn rate and run-out projection,
+        /// and prepaid budgets.
+        #[arg(long)]
+        usage: bool,
     },
     /// Digest of what was accepted, sent back, escalated and trained. Print only.
     Digest {

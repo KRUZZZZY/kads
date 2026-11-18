@@ -273,15 +273,192 @@ pub fn recover(
     now: DateTime<Utc>,
     live: &dyn Fn(u32) -> bool,
 ) -> anyhow::Result<()> {
+    recover_with(store, cfg, now, live, &[])
+}
+
+/// [`recover`], told which units the caller's own threads are still claiming or preparing
+/// (`busy`). Those have no session row yet by design (a prepare build can take an hour), so they
+/// are never released as stuck (stream/observe: before this, a prepare longer than
+/// `session_lost_after` had its unit released under it and started a second time).
+pub fn recover_with(
+    store: &mut Store,
+    cfg: &ConfigSet,
+    now: DateTime<Utc>,
+    live: &dyn Fn(u32) -> bool,
+    busy: &[String],
+) -> anyhow::Result<()> {
     expire_blocks(store, now)?;
     expire_rests(store, now)?;
     clear_limits(store, cfg, now)?;
     verify_identities(store, cfg, now)?;
     reconcile_sessions(store, cfg, now, live)?;
-    release_stuck_running(store, cfg, now)?;
-    release_stale_classic(store, cfg, now)?;
+    release_stuck_running(store, cfg, now, busy)?;
+    release_stale_classic(store, cfg, now, busy)?;
     release_expired_holds(store, cfg, now)?;
     Ok(())
+}
+
+// ----- after a supervisor died (stream/observe) -------------------------------------------------
+
+/// What a starting supervisor finds left over by one that died, released at once (it owns nothing
+/// yet, so nothing running can be its own): the predecessor's in-flight sessions (claimed or being
+/// prepared, no session row) go back to where they waited; running session rows owned by a dead
+/// process or by this very pid (a reused pid) are lost; a train lock and running sweeps whose
+/// owner is gone are released. Each change writes an event. Returns how many records it released.
+pub fn recover_after_restart(
+    store: &mut Store,
+    cfg: &ConfigSet,
+    now: DateTime<Utc>,
+    live: &dyn Fn(u32) -> bool,
+) -> anyhow::Result<usize> {
+    let me = std::process::id();
+    let mut released = 0;
+    if let Some(prev) = store.published_in_flight()? {
+        for e in &prev.entries {
+            let Some(unit) = store.get_unit(&e.record.unit)? else { continue };
+            let claimed = if unit.pipeline.is_some() {
+                unit.state == Some(StepState::Running)
+            } else {
+                unit.status.is_running()
+            };
+            let has_row = store
+                .sessions_for_unit(&unit.id)?
+                .iter()
+                .any(|s| s.lane == e.record.lane && s.started >= e.record.started);
+            if !claimed || has_row {
+                continue;
+            }
+            let outcome = restore_lost(store, cfg, &e.record, unit, now)?;
+            store.append_event(
+                &EventRecord::new(
+                    EventKind::Supervisor,
+                    ACTOR,
+                    format!(
+                        "{} on {} was {} when supervisor pid {} stopped: {outcome}",
+                        e.record.unit, e.record.lane, e.phase, prev.pid
+                    ),
+                )
+                .at(now)
+                .lane(e.record.lane.as_str())
+                .unit(e.record.unit.as_str())
+                .data(json!({ "phase": e.phase, "pid": prev.pid, "dispatched": e.record.started.to_rfc3339() })),
+            )?;
+            released += 1;
+        }
+        store.publish_in_flight(me, &[], now)?;
+    }
+    // Session rows: a dead owner, or this pid (reused: this process has started nothing yet).
+    for s in store.running_sessions()? {
+        if s.pid.is_some_and(|p| p == me || !live(p)) {
+            lose_session(store, cfg, &s, now)?;
+            released += 1;
+        }
+    }
+    released += release_owners(store, now, &|pid| pid != me && live(pid), true)?;
+    Ok(released)
+}
+
+/// The autopilot's sweep (stream/observe): a train lock or a running sweep whose recorded owner
+/// process is gone is released, with an event. A record with no owner is left alone here (it may
+/// belong to an older build); a supervisor start releases those. Returns how many it released.
+pub fn release_dead_owners(store: &Store, now: DateTime<Utc>, live: &dyn Fn(u32) -> bool) -> anyhow::Result<usize> {
+    release_owners(store, now, live, false)
+}
+
+fn release_owners(store: &Store, now: DateTime<Utc>, live: &dyn Fn(u32) -> bool, ownerless_too: bool) -> anyhow::Result<usize> {
+    let mut released = 0;
+    if let Some(lock) = store.kv_get(kads_train::train::LOCK_KEY)? {
+        let pid = lock.split_whitespace().next().and_then(|p| p.parse::<u32>().ok());
+        let dead = match pid {
+            Some(p) => !live(p),
+            None => ownerless_too,
+        };
+        if dead {
+            store.kv_delete(kads_train::train::LOCK_KEY)?;
+            store.append_event(
+                &EventRecord::new(
+                    EventKind::Supervisor,
+                    ACTOR,
+                    format!("train lock '{lock}' released: its owner process is gone; the train is due again"),
+                )
+                .at(now),
+            )?;
+            released += 1;
+        }
+    }
+    for (rec, owner) in kads_train::sweep::running_records(store)? {
+        let dead = match owner {
+            Some(p) => !live(p),
+            None => ownerless_too,
+        };
+        if !dead {
+            continue;
+        }
+        kads_train::sweep::release_record(store, &rec, now)?;
+        let who = owner.map_or_else(|| "no owner recorded".to_string(), |p| format!("owner pid {p} is gone"));
+        store.append_event(
+            &EventRecord::new(
+                EventKind::Supervisor,
+                ACTOR,
+                format!("sweep {} for {} was running ({who}); marked error, the sweep job runs it again", rec.kind, rec.train),
+            )
+            .at(now),
+        )?;
+        released += 1;
+    }
+    Ok(released)
+}
+
+/// After a session thread panicked: its running session rows (this lane and unit, started at or
+/// after the dispatch) are finished as lost, and a unit it had claimed goes back to where it waited
+/// (or is held after a second loss), as for any lost session. Returns what was done, for the event.
+pub fn release_after_panic(
+    store: &mut Store,
+    cfg: &ConfigSet,
+    lane: &str,
+    unit: &str,
+    dispatched: DateTime<Utc>,
+    now: DateTime<Utc>,
+) -> anyhow::Result<String> {
+    let rows: Vec<SessionRecord> = store
+        .running_sessions()?
+        .into_iter()
+        .filter(|s| s.lane == lane && s.unit == unit && s.started >= dispatched)
+        .collect();
+    if !rows.is_empty() {
+        for s in &rows {
+            lose_session(store, cfg, s, now)?;
+        }
+        return Ok(format!("{} session row(s) finished as lost and the unit released", rows.len()));
+    }
+    let Some(u) = store.get_unit(unit)? else {
+        return Ok("unit is not in the store".to_string());
+    };
+    let claimed = if u.pipeline.is_some() { u.state == Some(StepState::Running) } else { u.status.is_running() };
+    if !claimed || u.updated_at < dispatched {
+        return Ok("nothing was claimed".to_string());
+    }
+    let stand_in = SessionRecord {
+        id: 0,
+        unit: unit.to_string(),
+        lane: lane.to_string(),
+        role: cfg.lane(lane).map_or(LaneRole::Fix, |l| l.role),
+        purpose: "dispatched".into(),
+        account: None,
+        model: String::new(),
+        adapter: String::new(),
+        started: dispatched,
+        finished: None,
+        state: "running".into(),
+        rc: None,
+        run_dir: None,
+        cost_usd: None,
+        input_tokens: None,
+        output_tokens: None,
+        pid: Some(std::process::id()),
+        detail: String::new(),
+    };
+    restore_lost(store, cfg, &stand_in, u, now)
 }
 
 /// Remove each account block whose `until` has passed. Identity blocks have no expiry and are
@@ -586,11 +763,11 @@ fn warn_if_hung(store: &Store, cfg: &ConfigSet, s: &SessionRecord, now: DateTime
 /// A pipeline unit that is Running with no running session row, for longer than
 /// `session_lost_after` since it was last written, goes back to Waiting at its step. This is the
 /// state a failed restore leaves behind.
-fn release_stuck_running(store: &mut Store, cfg: &ConfigSet, now: DateTime<Utc>) -> anyhow::Result<()> {
+fn release_stuck_running(store: &mut Store, cfg: &ConfigSet, now: DateTime<Utc>, busy: &[String]) -> anyhow::Result<()> {
     let lost_after = cfg.policy.reliability.session_lost_after();
     let running = store.running_sessions()?;
     for u in store.list_units()? {
-        if u.pipeline.is_none() || u.state != Some(StepState::Running) {
+        if u.pipeline.is_none() || u.state != Some(StepState::Running) || busy.contains(&u.id) {
             continue;
         }
         if running.iter().any(|s| s.unit == u.id) || now - u.updated_at <= lost_after {
@@ -629,11 +806,11 @@ fn release_stuck_running(store: &mut Store, cfg: &ConfigSet, now: DateTime<Utc>)
 /// A classic unit in Fixing or Reviewing with no running session row, whose status is older than
 /// `session_lost_after`, goes back to Queued (Fixing) or InQa (Reviewing). That is the release of a
 /// lost session, not an attempt, so no counter moves. The event says how long it was stuck.
-fn release_stale_classic(store: &mut Store, cfg: &ConfigSet, now: DateTime<Utc>) -> anyhow::Result<()> {
+fn release_stale_classic(store: &mut Store, cfg: &ConfigSet, now: DateTime<Utc>, busy: &[String]) -> anyhow::Result<()> {
     let lost_after = cfg.policy.reliability.session_lost_after();
     let running = store.running_sessions()?;
     for u in store.list_units()? {
-        if u.pipeline.is_some() {
+        if u.pipeline.is_some() || busy.contains(&u.id) {
             continue;
         }
         let back = match u.status {

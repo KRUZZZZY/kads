@@ -184,6 +184,38 @@ pub fn sweep_record(store: &Store, base: &str, kind: &str) -> Result<Option<Swee
 }
 
 /// Writes one sweep record. `status` must be one of [`SWEEP_STATUSES`].
+/// kv key that names the process running a sweep while its record says `running`
+/// (`sweepowner.<train>.<kind>`, the pid as text). Kept apart from the record so its shape is
+/// unchanged; recovery reads it to release a sweep whose owner died (stream/observe).
+pub fn owner_key(train: &str, kind: &str) -> String {
+    format!("sweepowner.{train}.{kind}")
+}
+
+/// Every sweep record that says `running`, with the pid that owns it when one was written.
+pub fn running_records(store: &Store) -> Result<Vec<(SweepRecord, Option<u32>)>> {
+    let mut out = Vec::new();
+    for (_, text) in store.kv_prefix("sweep.")? {
+        let Ok(rec) = serde_json::from_str::<SweepRecord>(&text) else { continue };
+        if rec.status != "running" {
+            continue;
+        }
+        let owner = store.kv_get(&owner_key(&rec.train, &rec.kind))?.and_then(|t| t.trim().parse::<u32>().ok());
+        out.push((rec, owner));
+    }
+    Ok(out)
+}
+
+/// Mark a `running` sweep record `error` (a crash is not a finished sweep, so the job runs it
+/// again) and drop its owner key.
+pub fn release_record(store: &Store, rec: &SweepRecord, now: DateTime<Utc>) -> Result<()> {
+    let mut rec = rec.clone();
+    rec.status = "error".into();
+    rec.at = ts(now);
+    write_record(store, &rec, now)?;
+    store.kv_delete(&owner_key(&rec.train, &rec.kind))?;
+    Ok(())
+}
+
 pub fn write_record(store: &Store, rec: &SweepRecord, now: DateTime<Utc>) -> Result<()> {
     if !SWEEP_STATUSES.contains(&rec.status.as_str()) {
         bail!("sweep status '{}' is not one of {}", rec.status, SWEEP_STATUSES.join(", "));
@@ -232,10 +264,13 @@ pub fn sweep_run(
         summary: summary_path(cfg, base, kind).map(|p| p.display().to_string()).unwrap_or_default(),
     };
     write_record(store, &rec, now)?;
+    store.kv_set(&owner_key(&rec.train, &rec.kind), &std::process::id().to_string(), now)?;
     let finish = |store: &Store, rec: &mut SweepRecord, status: &str| -> Result<()> {
         rec.status = status.to_string();
         rec.at = ts(Utc::now());
-        write_record(store, rec, Utc::now())
+        write_record(store, rec, Utc::now())?;
+        store.kv_delete(&owner_key(&rec.train, &rec.kind))?;
+        Ok(())
     };
     match Command::new(program).args(args).status() {
         Ok(st) => match st.code() {

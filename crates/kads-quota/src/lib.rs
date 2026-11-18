@@ -2,6 +2,7 @@
 
 pub mod admit;
 pub mod autoscale;
+pub mod budget;
 pub mod limits;
 pub mod pace;
 pub mod probe;

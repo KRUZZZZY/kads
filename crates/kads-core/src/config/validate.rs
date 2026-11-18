@@ -516,6 +516,21 @@ impl Checker<'_> {
                 }
             }
         }
+        for b in &f.budget {
+            let n = kv("account", &b.account);
+            if set.account(&b.account).is_none() {
+                self.err(ACCOUNTS, &n, format!("budget: account '{}' is not defined", b.account));
+            }
+            if !(b.usd.is_finite() && b.usd > 0.0) {
+                self.err(ACCOUNTS, &n, format!("budget {}: usd must be a positive number", b.account));
+            }
+            if b.since_utc().is_none() {
+                self.err(ACCOUNTS, &n, format!("budget {}: since '{}' is not RFC 3339 or YYYY-MM-DD", b.account, b.since));
+            }
+            if b.price_input < 0.0 || b.price_output < 0.0 || !(0.0..=100.0).contains(&b.warn_pct) {
+                self.err(ACCOUNTS, &n, format!("budget {}: prices must be >= 0 and warn_pct in 0..=100", b.account));
+            }
+        }
         for e in &f.failover {
             if e.from != e.to && reaches(&f.failover, &e.to, &e.from) {
                 let n = [kv("from", &e.from), kv("to", &e.to)].concat();
