@@ -52,8 +52,8 @@ TimeoutStopSec=6h
 Environment=PATH=%h/.local/bin:%h/.cargo/bin:%h/.hermes/node/bin:/usr/local/bin:/usr/bin:/bin
 Environment=LANG=en_GB.UTF-8
 Environment=TMPDIR=%h/.cache/zene-tmp
-MemoryHigh=24G
-MemoryMax=32G
+MemoryHigh=18G
+MemoryMax=24G
 
 [Install]
 WantedBy=default.target
