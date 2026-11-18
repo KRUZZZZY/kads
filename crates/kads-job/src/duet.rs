@@ -210,6 +210,14 @@ impl SessionRunner for DuetRunner {
         req: &SessionRequest,
         cancel: &CancelToken,
     ) -> Result<SessionResult, AdapterError> {
+        // A read-only request (a diagnostic) is one session that plans and writes nothing, so there is
+        // no lead-and-worker exchange to run: the lead answers it alone, with the caller's own prompt.
+        if !req.write {
+            let mut solo = req.clone();
+            solo.model.clone_from(&self.lead_model);
+            solo.duet = None;
+            return self.lead.run(&solo, cancel);
+        }
         self.execute(req, cancel)
     }
 
