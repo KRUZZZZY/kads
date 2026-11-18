@@ -597,6 +597,17 @@ fn run_locked(repo: &RepoFile, store: &mut Store, o: Opts<'_>, w: &mut Work) -> 
             "notes": w.notes,
         }),
     )?;
+    if repo.train.remove_merged_worktrees {
+        let removed = remove_merged_worktrees(store, &wt, &merged);
+        if !removed.is_empty() {
+            record_event(
+                store,
+                o.now,
+                &format!("train {name}: removed {} merged worktree(s)", removed.len()),
+                json!({ "train": name, "removed": removed }),
+            )?;
+        }
+    }
     Ok(TrainVerdict::Promoted { train: name, sha, merged })
 }
 
@@ -1146,6 +1157,27 @@ fn insert_member(
         (train_id, unit, branch, sha, outcome),
     )?;
     Ok(())
+}
+
+/// Remove the worktrees of merged units that KADS made (D-85): the unit's recorded `data.worktree`,
+/// when it is a directory whose name starts with `kads-`. `--force` because a build tree is untracked
+/// content; the branch and its commits are not touched. A failure is skipped: disk hygiene never fails
+/// a promoted train. Returns the paths removed.
+fn remove_merged_worktrees(store: &Store, train_wt: &Path, merged: &[String]) -> Vec<String> {
+    let mut removed = Vec::new();
+    for id in merged {
+        let Ok(Some(unit)) = store.get_unit(id) else { continue };
+        let Some(path) = unit.data.get("worktree").and_then(serde_json::Value::as_str) else { continue };
+        let dir = Path::new(path);
+        let ours = dir.file_name().is_some_and(|n| n.to_string_lossy().starts_with("kads-"));
+        if !ours || !dir.is_dir() {
+            continue;
+        }
+        if git_rc(train_wt, &["worktree", "remove", "--force", path]).is_ok_and(|out| out.rc == 0) {
+            removed.push(path.to_string());
+        }
+    }
+    removed
 }
 
 fn record_event(store: &Store, now: DateTime<Utc>, summary: &str, data: serde_json::Value) -> Result<()> {

@@ -185,6 +185,7 @@ train must pass, the train's bar and settings, resource floors, and where report
 | `[train.freshness].min_overlap_files` | u32 | `1` | Files a branch shares with the base's movement needed for it to count as stale. |
 | `[train.freshness].min_wait_h` | f64 | `3.0` | Hours the oldest stale branch must have waited (its commit age) before an early train. |
 | `[train].freshen_skip_merged` | bool | `false` | A fix branch a train already merged (one of its accepted heads is in the fix base) is not freshened again, so the base is not merged into it (`kads-job/src/run.rs`, `merged_by_train`). Independent of `[train.freshness]`: that table does not turn it on. Absent or false: the base is merged in as before. Python `freshen()` (`qwen/qwenfix.py:1162`) skips always; the zene instance sets it `true` (D-70). |
+| `[train].remove_merged_worktrees` | bool | `false` | After a train promotes, remove the worktree of each merged unit when KADS made it (directory name starts with `kads-`). `git worktree remove --force`; the branch and commits stay; a failure is skipped (D-85). The zene instance sets it `true`. |
 | `[resources].ram_floor_gb` | f64 | `6.0` | Free RAM, in GB, that must remain after a new session starts. Used by the `ram_floor` gate. |
 | `[resources].ram_floor_gaming_gb` | f64 | `12.0` | RAM floor used while a game is running. |
 | `[resources].gaming_command` | [string] | `[]` | Command whose result says whether a game is running (`kads-ui/src/snapshot.rs:42`). Empty disables the gaming floor. |

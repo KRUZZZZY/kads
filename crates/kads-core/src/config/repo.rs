@@ -340,6 +340,10 @@ pub struct TrainCfg {
     /// always; false keeps the absent-config behaviour (kads-job `attempt()`).
     #[serde(default)]
     pub freshen_skip_merged: bool,
+    /// After a train promotes, remove the worktree of each unit it merged, when KADS made that
+    /// worktree (its directory name starts with `kads-`). The branch and its commits stay. Off by
+    /// default; a build tree per unit fills the disk otherwise (D-85).
+    pub remove_merged_worktrees: bool,
 }
 
 /// `[train.freshness]`: thresholds of the conflict forecast (kads-train `forecast`).
@@ -482,6 +486,7 @@ impl Default for TrainCfg {
             watch: None,
             freshness: None,
             freshen_skip_merged: false,
+            remove_merged_worktrees: false,
         }
     }
 }

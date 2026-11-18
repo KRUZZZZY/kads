@@ -123,6 +123,9 @@ max_reverts = 6
 # A fix branch a train already merged is not freshened again (D-70). PY qwen/qwenfix.py:1162 freshen()
 # skips such branches always (the merge-subject check at :1178); this key is independent of [train.freshness].
 freshen_skip_merged = true
+# After a promotion the worktrees KADS made for the merged units are removed (D-85); each holds a
+# build tree of about 2 GB. Branches and commits stay. The Python-era trees (zene-feat-*) are not touched.
+remove_merged_worktrees = true
 # Test names that already fail on the base line (known failures, not regressions).
 baseline_file = "merge/baseline-failures.txt"
 # Lanes held out of the next train (one name per line).
