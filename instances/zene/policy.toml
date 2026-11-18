@@ -308,3 +308,24 @@ max_findings_per_run = 10
 max_open_findings = 20
 angles = ["realtime-rule violations on the audio thread", "undo and project-journal correctness", "lifetime and ownership errors (use after free, dangling pointers)", "file load and save error paths"]
 off_peak = { days = "mon-sun", from = "22:00", to = "06:00", tz = "Europe/London" }
+
+# ---- structure (spec/STRUCTURE.md) ----------------------------------------------
+# A unit that keeps failing a deterministic check (submit rows, negative control, proof manifest) is
+# moved up the ladder with the failures as notes; it never reaches a reviewer.
+[checks]
+on_repeat_failure = "escalate"
+max_bounces = 1
+
+# Recurring rework, reject and bisect reasons become ONE unit asking for an executable check.
+[prevention]
+enabled = true
+window_days = 14
+threshold = 3
+max_open = 3
+max_examples = 5
+
+# The autopilot resolves a stale-base hold and a budget-exhausted unit without the owner.
+[self_heal]
+enabled = true
+stale_base_requeues = 1
+extra_sessions = 2

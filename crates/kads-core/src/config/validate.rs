@@ -50,7 +50,7 @@ const STAGE_KINDS: &[&str] = &["finder", "triage", "classifier", "check", "metri
 const ON_FAIL: &[&str] = &["log", "hold", "notify"];
 const EFFECTS: &[&str] = &["block", "prefer"];
 const JOB_TASKS: &[&str] =
-    &["dispatch", "review", "quota-probe", "train", "train-watch", "autopilot", "digest", "ci", "backup", "doctor", "import-new", "sweep", "patrol", "clef-pass"];
+    &["dispatch", "review", "quota-probe", "train", "train-watch", "autopilot", "digest", "ci", "backup", "doctor", "import-new", "sweep", "patrol", "clef-pass", "prevention"];
 /// Terminal rungs that a ladder may name besides a tier.
 const LADDER_TERMINALS: &[&str] = &["human", "defer"];
 

@@ -932,6 +932,7 @@ fn run_inline_job(
             }
             "ci" => ci_job(ctx, store, set, now),
             "patrol" => crate::patrol::patrol_job(store, set, now),
+            "prevention" => kads_job::prevention::run(store, set, now),
             "clef-pass" => {
                 let mut intake = kads_job::intake::Intake::new(set);
                 let r = intake.clef_pass_report(store, now)?;

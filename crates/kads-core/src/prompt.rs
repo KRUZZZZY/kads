@@ -103,6 +103,12 @@ pub const REVIEW_BRIEF_KEYS: &[&str] = &[
 pub fn prompt_vars(cfg: &ConfigSet) -> Value {
     let mut map = serde_json::Map::new();
     map.insert("report_dir".to_string(), json!(cfg.repo.report.dir));
+    // `[proof]`: the manifest file name and schema, so a prompt names what the submit check reads.
+    // Absent when the proof manifest is off, so a prompt can guard on `vars.proof_file is defined`.
+    if cfg.repo.proof.enabled {
+        map.insert("proof_file".to_string(), json!(cfg.repo.proof.file));
+        map.insert("proof_schema".to_string(), json!(cfg.repo.proof.schema));
+    }
     for (key, value) in &cfg.repo.prompt_vars {
         map.insert(key.clone(), json!(value));
     }

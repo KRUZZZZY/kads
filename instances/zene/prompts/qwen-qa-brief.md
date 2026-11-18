@@ -32,11 +32,11 @@ This is a {% if kind == "fix" %}code fix{% else %}claim with no code change (the
 {% endif %}{% set gp_stage = unit.data.qa_stage if (unit.data.kind is defined and unit.data.kind == "feature" and unit.data.qa_stage is defined) else "" %}{% if prior.review is defined and round > 1 %}
 GOALPOSTS - earlier reviews of this work:
 - round {{ round - 1 }} ({{ vars.pipeline_root | default("<pipeline-root>") }}/qwen/qa/reviews/{{ unit.id }}.r{{ round - 1 }}{% if gp_stage %}.{{ gp_stage }}{% endif %}.md): {% if prior.review.verdict is defined %}{{ prior.review.verdict }}{% else %}?{% endif %} - {% if prior.review.rework_instructions is defined and prior.review.rework_instructions %}{{ prior.review.rework_instructions[:500] }}{% elif prior.review.summary is defined %}{{ prior.review.summary[:500] }}{% endif %}
-{% if round <= 2 %}First check that every point of the earlier review is resolved. You may still raise NEW blocking issues this round - it is the last round that may; anything non-blocking goes under ACCEPT-NOTE.{% else %}VERIFY ONLY: check that the earlier reviews' points are resolved. A NEW issue may block only if the latest changes introduced it, or it is a crash, data loss, a realtime violation or a CI compile error; every other new finding goes under ACCEPT-NOTE, never REWORK.{% endif %}
+{% if round <= 2 %}First check that every point of the earlier review is resolved. You may still raise NEW blocking issues this round - it is the last round that may; anything non-blocking goes under ACCEPT-NOTE.{% else %}Verify only that the earlier reviews' points are resolved. A NEW issue may block only if the latest changes introduced it, or it is a crash, data loss, a realtime violation or a CI compile error; every other new finding goes under ACCEPT-NOTE, never REWORK.{% endif %}
 {% else %}
 GOALPOSTS: this is the first review of this work. List EVERY blocking issue now, against the unit's acceptance criteria and the merge rule; later reviews will only check that these are resolved.
 {% endif %}{% set nc_target = unit.data.integration.target_commit if (unit.data.integration is defined and unit.data.integration.target_commit is defined) else "" %}{% set nc_base = unit.data.negctl.proof_base if (unit.data.negctl is defined and unit.data.negctl.proof_base is defined) else "" %}{% if nc_target and nc_base != nc_target %}
-INTEGRATION PROOF SCOPE: the automated proof used {{ nc_base }}, but this integration is pinned to {{ nc_target }}. That broader reversal does not isolate this repair. Independently verify the report's pinned-target reversal or rerun it against that exact target on rebuilt product and test targets before accepting. Do not waive this check.
+INTEGRATION PROOF SCOPE: the automated proof used {{ nc_base }}, but this integration is pinned to {{ nc_target }}. That broader reversal does not isolate this repair. Independently verify the report's pinned-target reversal or rerun it against that exact target on rebuilt product and test targets before accepting. This check stays, because the broader reversal does not isolate the repair.
 {% elif nc_base and unit.data.negctl.valid is defined and unit.data.negctl.valid %}
 MECHANICAL PROOF VALID FOR THIS SOURCE/TEST/BUILD CONTENT: {% if unit.data.negctl.detail is defined %}{{ unit.data.negctl.detail }}{% endif %}. Artifact: {% if unit.data.negctl.proof_dir is defined %}{{ unit.data.negctl.proof_dir }}{% endif %}. Inspect the tests and evidence independently; the same reversal need not be repeated unless code/build inputs changed or you find a specific flaw in that proof. Check semantics, failure paths and compatibility together.
 {% endif %}{% if unit.data.integration_outside_patch is defined and unit.data.integration_outside_patch %}
@@ -47,6 +47,7 @@ RE-REVIEW (loop note): {{ unit.data.rereview }}
 Read {{ vars.product_root | default("<product-root>") }}/AGENTS.md, then section 5 "Reviewing lane commits" of {{ vars.product_root | default("<product-root>") }}/plans/HANDOVER-2026-10-05.md - apply every check there.
 The finding the fixer was given is in {% if unit.data.fix_run_dir is defined and unit.data.fix_run_dir %}{{ unit.data.fix_run_dir }}{% else %}{{ vars.pipeline_root | default("<pipeline-root>") }}/qwen/runs/{{ unit.id }}.r{{ round }}{% endif %}/brief.md.
 
+{% include "prompts/review-proof-section.md" %}
 Verify, do not trust: read the diff (`git -C {{ wt }} diff {{ base }}..{{ head_after }}`) against the
 code and the finding's real semantics. For a fix: rebuild the touched targets
 (`cmake --build build --target zene <Tests>`), run the regression from build/tests (`ctest -R <Test>`), and show
@@ -54,15 +55,15 @@ it is RED without the product change: reverse only the non-test hunks in the wor
 restore them with `git checkout -- <paths>` and rebuild. Unpiped exit codes.
 Gates: run `python3 {{ vars.pipeline_root | default("<pipeline-root>") }}/qwen/feature_check.py {{ wt }}` (unpiped EXIT). The complexity and file-length gates are red
 on the train on purpose: they block ONLY when that table lists an item NEW in a file this change touches. A red
-direct `--check` run is never by itself a reason for REWORK or DISPUTE, and never ask for a "parent disposition".
-NEVER BLOCKING: (a) problems only in the report - a stale log path, an abbreviated or placeholder command, format
-or wording - never block a fix whose code and tests you verified: correct the report yourself if small fixes are allowed
-below, otherwise list them under ACCEPT-NOTE. (b) This machine is Linux only: never require a run on macOS, Windows or a
+direct `--check` run is never by itself a reason for REWORK or DISPUTE, and a "parent disposition" is not something to ask for.
+Does not block: (a) problems only in the report - a stale log path, an abbreviated or placeholder command, format
+or wording - do not block a fix whose code and tests you verified: correct the report yourself if small fixes are allowed
+below, otherwise list them under ACCEPT-NOTE. (b) This machine is Linux only, so do not require a run on macOS, Windows or a
 Qt 5 build. Check portability by reading the code - a compile error you can point to (file:line, API) still blocks;
 hosted CI runs the other platforms.
 For a claim: check the code yourself and decide whether the bug really is absent.
 
-{% if not qa_fix %}You must NOT commit, amend, or leave any change: `git status` must be clean when you finish.{% else %}SMALL FIXES (owner rule): you may fix a SMALL blocking problem yourself instead of sending the work back: {% if kind == "fix" %}whenever what stands between this attempt and ACCEPT is small - even if the focused tests fail as
+{% if not qa_fix %}Do not commit, amend or leave any change: `git status` must be clean when you finish, because the loop reads your answer, not your tree.{% else %}SMALL FIXES (owner rule): you may fix a SMALL blocking problem yourself instead of sending the work back: {% if kind == "fix" %}whenever what stands between this attempt and ACCEPT is small - even if the focused tests fail as
 submitted - fix it yourself instead of REWORK/REJECT. After your fix the focused tests must PASS and the
 regression must FAIL with the product change reversed (and PASS restored).{% elif kind == "claim" %}the fixer says the bug is not real. If you find it IS real (you would DISPUTE) and the fix is small, fix it
 yourself instead: write a deterministic regression test first and see it FAIL, make the fix at the cause,

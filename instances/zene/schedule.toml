@@ -112,3 +112,11 @@ name = "patrol"
 task = "patrol"
 every = "1h"
 enabled = false
+
+[[job]]
+name = "prevention"
+# The prevention loop (spec/STRUCTURE.md item b): a recurring correction class files one unit asking
+# for an executable check. Bounded by [prevention] (off when enabled = false there).
+task = "prevention"
+every = "6h"
+enabled = true

@@ -371,3 +371,16 @@ scope_max_product_lines = "200"
 # min_free_gb = 4.0
 # reserve_gb_per_token = 1.0
 # nice = 10
+
+# The proof manifest (spec/STRUCTURE.md item a). A fix or feature session writes
+# <run dir>/logs/proof.json; the submit check sends back a result whose proof does not fit its claim.
+# The GUI harness for screenshots is the control socket's window.screenshot (tests/control_socket_harness.py).
+[proof]
+enabled = true
+file = "logs/proof.json"
+schema = "schemas/proof.json"
+ui_globs = ["src/gui/**"]
+state_globs = [
+  "src/core/Song*", "src/core/*Record*", "src/core/*Undo*", "src/core/*Transport*",
+  "src/core/Take*", "src/core/AudioEngine*",
+]

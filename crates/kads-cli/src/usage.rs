@@ -72,6 +72,82 @@ fn add(g: &mut Group, cfg: &ConfigSet, s: &SessionRecord, now: DateTime<Utc>) {
     }
 }
 
+/// What a session was for, for the verification share (STRUCTURE.md item d): `verification` is a
+/// review lane or a purpose naming a review, a feature verification, a CI triage, a repair review, a
+/// sweep or a check; `implementation` is a fix, integration or duet session; everything else (scans,
+/// triage, diagnostics, train supervision) is `other` and is in neither side of the share. Deterministic
+/// checks (submit rows, negative control, the proof manifest) run no model, so they have no tokens.
+pub fn session_class(s: &SessionRecord) -> &'static str {
+    let p = s.purpose.as_str();
+    let verifying = ["review", "verify", "ci-triage", "sweep", "check", "qa"].iter().any(|w| p.contains(w));
+    if s.role == LaneRole::Review || verifying {
+        "verification"
+    } else if matches!(p, "implementation" | "integration" | "mechanical") || p.starts_with("duet-") || p == "fix" {
+        "implementation"
+    } else {
+        "other"
+    }
+}
+
+#[derive(Default)]
+struct Share {
+    ver_tokens: u64,
+    impl_tokens: u64,
+    other_tokens: u64,
+    ver_cost: f64,
+    impl_cost: f64,
+    other_cost: f64,
+    sessions: usize,
+}
+
+fn pct(part: f64, whole: f64) -> Value {
+    if whole > 0.0 { json!(round(part / whole * 100.0, 1)) } else { Value::Null }
+}
+
+fn share_json(key: &str, g: &Share) -> Value {
+    let (vt, it) = (g.ver_tokens as f64, g.impl_tokens as f64);
+    json!({
+        "key": key, "sessions": g.sessions,
+        "verification_tokens": g.ver_tokens, "implementation_tokens": g.impl_tokens, "other_tokens": g.other_tokens,
+        "verification_cost_usd": round(g.ver_cost, 4), "implementation_cost_usd": round(g.impl_cost, 4), "other_cost_usd": round(g.other_cost, 4),
+        "verification_token_share_pct": pct(vt, vt + it),
+        "verification_cost_share_pct": pct(g.ver_cost, g.ver_cost + g.impl_cost),
+    })
+}
+
+/// The share of tokens and cost spent on verification against implementation, per UTC day of the
+/// session's finish, and in total. No quota: it only reports.
+pub fn verification_share(cfg: &ConfigSet, sessions: &[SessionRecord]) -> Value {
+    let mut days: BTreeMap<String, Share> = BTreeMap::new();
+    let mut total = Share::default();
+    for s in sessions.iter().filter(|s| s.finished.is_some()) {
+        let tokens = s.input_tokens.unwrap_or(0) + s.output_tokens.unwrap_or(0);
+        let cost = session_cost(cfg, None, s).0.unwrap_or(0.0);
+        let day = s.finished.map_or_else(String::new, |f| f.format("%Y-%m-%d").to_string());
+        for g in [days.entry(day).or_default(), &mut total] {
+            g.sessions += 1;
+            match session_class(s) {
+                "verification" => {
+                    g.ver_tokens += tokens;
+                    g.ver_cost += cost;
+                }
+                "implementation" => {
+                    g.impl_tokens += tokens;
+                    g.impl_cost += cost;
+                }
+                _ => {
+                    g.other_tokens += tokens;
+                    g.other_cost += cost;
+                }
+            }
+        }
+    }
+    json!({
+        "total": share_json("total", &total),
+        "per_day": days.iter().map(|(d, g)| share_json(d, g)).collect::<Vec<_>>(),
+    })
+}
+
 /// Compute the whole report as JSON.
 pub fn report(cfg: &ConfigSet, store: &Store, since: DateTime<Utc>, now: DateTime<Utc>) -> Result<Value> {
     let sessions = store.sessions_since(since)?;
@@ -136,6 +212,7 @@ pub fn report(cfg: &ConfigSet, store: &Store, since: DateTime<Utc>, now: DateTim
         "hours": round(hours, 2),
         "by_account": by_account.iter().map(|(k, g)| group_json(k, g)).collect::<Vec<_>>(),
         "by_model": by_model.iter().map(|(k, g)| group_json(k, g)).collect::<Vec<_>>(),
+        "verification": verification_share(cfg, &sessions),
         "windows": windows,
         "budgets": budgets,
     }))
@@ -243,6 +320,22 @@ fn text(v: &Value) -> String {
             ));
         }
     }
+    out.push_str("\nVERIFICATION SHARE (checks run no model; reviews, feature verification, sweeps and CI triage against implementation)\n");
+    let share_row = |g: &Value| {
+        vec![
+            g["key"].as_str().unwrap_or("").to_string(),
+            g["sessions"].to_string(),
+            kads_ui::agents::short_tokens(g["verification_tokens"].as_u64().unwrap_or(0)),
+            kads_ui::agents::short_tokens(g["implementation_tokens"].as_u64().unwrap_or(0)),
+            g["verification_token_share_pct"].as_f64().map_or("-".into(), |p| format!("{p:.1}%")),
+            f(g, "verification_cost_usd", 2),
+            f(g, "implementation_cost_usd", 2),
+            g["verification_cost_share_pct"].as_f64().map_or("-".into(), |p| format!("{p:.1}%")),
+        ]
+    };
+    let mut rows: Vec<Vec<String>> = v["verification"]["per_day"].as_array().into_iter().flatten().map(share_row).collect();
+    rows.push(share_row(&v["verification"]["total"]));
+    out.push_str(&table(&["DAY", "SESSIONS", "VERIF TOK", "IMPL TOK", "TOK SHARE", "VERIF $", "IMPL $", "$ SHARE"], &rows));
     out.push_str("\nQUOTA WINDOWS (burn over the last 6 h)\n");
     let rows: Vec<Vec<String>> = v["windows"]
         .as_array()
@@ -280,4 +373,61 @@ fn text(v: &Value) -> String {
         table(&["ACCOUNT", "SPENT", "USED", "RATE", "DAYS LEFT", "SESSIONS"], &rows)
     });
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    fn session(role: LaneRole, purpose: &str, tokens: u64, cost: f64, day: u32) -> SessionRecord {
+        let at = DateTime::parse_from_rfc3339(&format!("2026-11-{day:02}T10:00:00Z")).unwrap().with_timezone(&Utc);
+        SessionRecord {
+            id: 0,
+            unit: "U".into(),
+            lane: "l".into(),
+            role,
+            purpose: purpose.into(),
+            account: None,
+            model: "m".into(),
+            adapter: "fake".into(),
+            started: at,
+            finished: Some(at),
+            state: "done".into(),
+            rc: Some(0),
+            run_dir: None,
+            cost_usd: Some(cost),
+            input_tokens: Some(tokens),
+            output_tokens: Some(0),
+            pid: None,
+            detail: String::new(),
+        }
+    }
+
+    #[test]
+    fn sessions_are_classed_and_the_share_is_per_day_and_total() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/zene");
+        let cfg = ConfigSet::load(&dir).unwrap();
+        let ss = vec![
+            session(LaneRole::Fix, "implementation", 3000, 3.0, 10),
+            session(LaneRole::Review, "review", 1000, 1.0, 10),
+            session(LaneRole::Fix, "feature-verify", 1000, 1.0, 11),
+            session(LaneRole::Fix, "implementation", 1000, 1.0, 11),
+            session(LaneRole::Fix, "patrol", 500, 0.5, 11),
+        ];
+        assert_eq!(session_class(&ss[1]), "verification");
+        assert_eq!(session_class(&ss[2]), "verification");
+        assert_eq!(session_class(&ss[4]), "other");
+        let v = verification_share(&cfg, &ss);
+        assert_eq!(v["total"]["verification_tokens"], 2000);
+        assert_eq!(v["total"]["implementation_tokens"], 4000);
+        assert_eq!(v["total"]["other_tokens"], 500);
+        assert_eq!(v["total"]["verification_token_share_pct"], 33.3);
+        let days = v["per_day"].as_array().unwrap();
+        assert_eq!(days.len(), 2);
+        assert_eq!(days[0]["key"], "2026-11-10");
+        assert_eq!(days[0]["verification_token_share_pct"], 25.0);
+        assert_eq!(days[1]["verification_token_share_pct"], 50.0);
+        assert!(verification_share(&cfg, &[])["total"]["verification_token_share_pct"].is_null());
+    }
 }
