@@ -41,6 +41,86 @@ pub struct PolicyFile {
     /// No `[[band]]` table: no bands, and dispatch is unchanged.
     pub bands: super::bands::BandsCfg,
     pub band: Vec<super::bands::Band>,
+    /// `[checks]` (STRUCTURE.md item c): what a deterministic check failure does after its bounces.
+    pub checks: ChecksCfg,
+    /// `[prevention]` (STRUCTURE.md item b): recurring corrections become one request for an executable
+    /// check. Off by default.
+    pub prevention: PreventionCfg,
+    /// `[self_heal]` (STRUCTURE.md item e): stops that a bounded retry resolves instead of the owner.
+    /// Off by default.
+    pub self_heal: SelfHealCfg,
+}
+
+/// `[checks]`: a unit whose submit check or negative control fails is bounced back to its fixer. The
+/// old rule bounced once and then sent the unit to review whatever the checks said; with
+/// `on_repeat_failure = "escalate"` a failing check never reaches a reviewer: the unit is bounced up to
+/// `max_bounces` times, then moved up the tier ladder with the failures as its notes.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields, default)]
+pub struct ChecksCfg {
+    /// `"review"` (the default, the old rule) or `"escalate"`.
+    pub on_repeat_failure: String,
+    /// Bounces per unit before the repeat rule applies. 0 is read as 1.
+    pub max_bounces: u32,
+}
+
+impl Default for ChecksCfg {
+    fn default() -> Self {
+        ChecksCfg { on_repeat_failure: "review".to_string(), max_bounces: 1 }
+    }
+}
+
+/// `[prevention]`: the prevention job groups review rejections, check bounces and train drops by a
+/// normalised fingerprint over `window_days`; a class seen `threshold` times files ONE unit asking for
+/// an executable check (lint, test, gate) or a safer API in the product, with the examples attached. A
+/// class with a unit already filed is not filed again, and at most `max_open` such units are open.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields, default)]
+pub struct PreventionCfg {
+    pub enabled: bool,
+    pub window_days: u32,
+    pub threshold: u32,
+    pub max_open: u32,
+    /// Examples attached to the filed unit.
+    pub max_examples: u32,
+    /// Tier the filed unit starts on (a feature-ladder rung). Empty: the first rung.
+    pub tier: String,
+    /// Unit id prefix of filed units (`<prefix>-<n>`).
+    pub id_prefix: String,
+}
+
+impl Default for PreventionCfg {
+    fn default() -> Self {
+        PreventionCfg {
+            enabled: false,
+            window_days: 14,
+            threshold: 3,
+            max_open: 3,
+            max_examples: 5,
+            tier: String::new(),
+            id_prefix: "PREVENT".to_string(),
+        }
+    }
+}
+
+/// `[self_heal]`: the autopilot resolves two kinds of stop without the owner. A unit held because its
+/// branch kept conflicting with trains (a stale base) is sent back to its fix lane once to merge the
+/// current fix base; a budget-exhausted unit is moved one rung up its ladder once with
+/// `extra_sessions` more work sessions, and when that is spent too it is parked with its evidence.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields, default)]
+pub struct SelfHealCfg {
+    pub enabled: bool,
+    /// Automatic requeues of a stale-base hold per unit.
+    pub stale_base_requeues: u32,
+    /// Work sessions a budget-exhausted unit gets with its one escalation.
+    pub extra_sessions: u32,
+}
+
+impl Default for SelfHealCfg {
+    fn default() -> Self {
+        SelfHealCfg { enabled: false, stale_base_requeues: 1, extra_sessions: 2 }
+    }
 }
 
 pub use super::intake_cfg::{

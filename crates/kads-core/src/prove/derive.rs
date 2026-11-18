@@ -173,6 +173,29 @@ pub fn derive(set: &ConfigSet) -> (FlowsFile, Vec<String>) {
         }
     }
 
+    // `[self_heal]` (STRUCTURE.md item e): the autopilot may send a held unit (`hold:held`, where the
+    // status map puts held and budget-exhausted units) back to the work step, a bounded number of
+    // times: a stale-base hold to its fix lane, a budget-exhausted unit one rung up. It may happen,
+    // never must (fair = false), so no law may rely on it.
+    if set.policy.self_heal.enabled {
+        let work_step = set.pipeline.step.iter().find(|s| {
+            set.roles.role.iter().any(|r| r.name == s.role && r.engine == "builtin:fix")
+        });
+        if let Some(work) = work_step {
+            let holds: Vec<String> = states.iter().filter(|s| s.as_str() == "hold:held").cloned().collect();
+            for hold in holds {
+                rules.push(RuleCfg {
+                    name: format!("self-heal sends {hold} back to {}", work.name),
+                    process: Some("unit".into()),
+                    from: Some(OneOrMany::One(hold.clone())),
+                    to: Some(work.name.clone()),
+                    fair: Some(false),
+                    ..RuleCfg::default()
+                });
+            }
+        }
+    }
+
     let mut process = vec![ProcessCfg {
         name: "unit".into(),
         count: Some(2),

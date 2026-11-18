@@ -94,6 +94,8 @@ Their scoping briefs name the same source files, so build them together on this 
 ## Before you finish: run the completion check
 `python3 {{ tools }}/submit_check.py {{ wt }} {{ s }}` - fix every FAIL, then answer every "?" item in a `## Self-check` section of your report with the evidence (commands and exit codes). The loop runs the same check when your session ends and sends unfinished work straight back to you. Gates on their own: `python3 {{ tools }}/feature_check.py {{ wt }}` (all gates, one PASS/FAIL table; complexity and file-length only fail on items new in your files).
 
+{% include "prompts/fix-proof-section.md" %}
+
 ## Report
 Commit `{{ report_dir }}/cluster-{{ s }}.md`. Its first line is exactly `IMPLEMENTED` (every criterion met and proven) or `BLOCKED` (then exactly what is missing and why). Then the acceptance table with the commands and exit codes you saw, then `## Self-check`. Never claim a result you did not see: check each claim against a tool result from this session. Leave `git status` clean. A precise BLOCKED is fine; a faked success is not.
 

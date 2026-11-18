@@ -52,6 +52,42 @@ pub struct RepoFile {
     /// (so `PATH = "~/shims:${PATH}"` prepends). A provider's own `env` wins over this table.
     #[serde(default)]
     pub session_env: BTreeMap<String, String>,
+    /// `[proof]`: the proof manifest a fix or feature session leaves with its result (STRUCTURE.md
+    /// item a). Absent or `enabled = false` adds no check row and changes nothing.
+    #[serde(default)]
+    pub proof: ProofCfg,
+}
+
+/// `[proof]`: every fix or feature session writes a machine-readable proof record (the claim and the
+/// artifacts that show it). The submit check reads it: a result whose proof does not fit its claim is
+/// sent back by the check, not by a reviewer. What a claim needs is decided from the fixer's verdict and
+/// from the files the branch changed (`ui_globs`, `state_globs`), never from the manifest's own words.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields, default)]
+pub struct ProofCfg {
+    pub enabled: bool,
+    /// Path of the manifest, relative to the session's run directory (the brief names the log folder,
+    /// `<run_dir>/logs`).
+    pub file: String,
+    /// JSON Schema the manifest must satisfy, relative to the config directory.
+    pub schema: String,
+    /// Changed files that make a change a UI change: the proof then needs a screenshot or recording.
+    pub ui_globs: Vec<String>,
+    /// Changed files that make a change a state-machine change (transport, recording, undo, ...): the
+    /// proof then needs the state sequence a test exercised.
+    pub state_globs: Vec<String>,
+}
+
+impl Default for ProofCfg {
+    fn default() -> Self {
+        ProofCfg {
+            enabled: false,
+            file: "logs/proof.json".to_string(),
+            schema: "schemas/proof.json".to_string(),
+            ui_globs: Vec::new(),
+            state_globs: Vec::new(),
+        }
+    }
 }
 
 impl RepoFile {

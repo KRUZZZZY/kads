@@ -430,3 +430,77 @@ fn a_unit_with_no_tree_keeps_the_base_move_revive() {
     let r = run(&mut store, &cfg, t0() + Duration::hours(1), "base2", false);
     assert_eq!(r.revived, vec!["Q-N".to_string()]);
 }
+
+// ---- [self_heal] (STRUCTURE.md item e) ----
+
+const STALE: &str = "merge conflict; conflicted with 3 trains (max_port_attempts 2), held: rebase it onto base by hand or drop it";
+
+fn healing() -> ConfigSet {
+    let mut set = cfg();
+    set.policy.self_heal.enabled = true;
+    set.policy.self_heal.stale_base_requeues = 1;
+    set.policy.self_heal.extra_sessions = 2;
+    set
+}
+
+#[test]
+fn self_heal_is_off_by_default() {
+    let mut store = Store::open_in_memory().unwrap();
+    put(&store, "S1", UnitStatus::Held, STALE, t0() - Duration::hours(1));
+    put(&store, "E1", UnitStatus::Exhausted, "8 of 8 work sessions used", t0() - Duration::hours(1));
+    let r = run(&mut store, &cfg(), t0(), "abc", false);
+    assert!(r.requeued_stale.is_empty() && r.escalated_exhausted.is_empty() && r.parked.is_empty());
+    assert_eq!(status_of(&store, "S1"), UnitStatus::Held);
+    assert_eq!(status_of(&store, "E1"), UnitStatus::Exhausted);
+}
+
+#[test]
+fn a_stale_base_hold_goes_back_to_its_fix_lane_once() {
+    let mut store = Store::open_in_memory().unwrap();
+    let set = healing();
+    put(&store, "S1", UnitStatus::Held, STALE, t0() - Duration::hours(1));
+    put(&store, "H1", UnitStatus::Held, "needs a person: credentials", t0() - Duration::hours(1));
+    store.kv_set("train.conflicts.S1", "3", t0()).unwrap();
+    let r = run(&mut store, &set, t0(), "abc", false);
+    assert_eq!(r.requeued_stale, vec!["S1".to_string()]);
+    assert_eq!(status_of(&store, "S1"), UnitStatus::Rework);
+    assert_eq!(status_of(&store, "H1"), UnitStatus::Held, "a hold that is not a stale base stays for a person");
+    let u = store.get_unit("S1").unwrap().unwrap();
+    assert!(u.data["notes"].as_str().unwrap().contains("Merge the current fix base"));
+    assert_eq!(store.kv_get("train.conflicts.S1").unwrap().as_deref(), Some("0"), "the train counts afresh");
+    // Held for the same reason again: the one requeue is spent.
+    put(&store, "S1", UnitStatus::Held, STALE, t0());
+    let r = run(&mut store, &set, t0() + Duration::hours(1), "abc", false);
+    assert!(r.requeued_stale.is_empty());
+    assert!(r.skipped.iter().any(|s| s.contains("S1") && s.contains("spent")), "{:?}", r.skipped);
+    assert_eq!(status_of(&store, "S1"), UnitStatus::Held);
+}
+
+#[test]
+fn a_budget_exhausted_unit_is_escalated_once_then_parked_with_its_evidence() {
+    let mut store = Store::open_in_memory().unwrap();
+    let set = healing();
+    put(&store, "E1", UnitStatus::Exhausted, "8 of 8 work sessions used", t0() - Duration::hours(1));
+    let mut u = store.get_unit("E1").unwrap().unwrap();
+    u.tier = Some("bug-easy".into());
+    u.data = json!({"fix_run_dir": "/runs/E1.r3"});
+    store.upsert_unit(&u).unwrap();
+
+    let r = run(&mut store, &set, t0(), "abc", false);
+    assert_eq!(r.escalated_exhausted, vec!["E1".to_string()]);
+    let u = store.get_unit("E1").unwrap().unwrap();
+    assert_eq!(u.tier.as_deref(), Some("bug"), "one rung up");
+    assert_eq!(u.data[kads_job::ledger::EXTRA_SESSIONS_KEY], 2);
+    assert_eq!(u.status, UnitStatus::Queued);
+
+    // Exhausted again after the extra sessions: parked, with the run directory as evidence.
+    let mut u = u;
+    u.status = UnitStatus::Exhausted;
+    u.status_reason = "10 of 10 work sessions used".into();
+    store.upsert_unit(&u).unwrap();
+    let r = run(&mut store, &set, t0() + Duration::hours(1), "abc", false);
+    assert_eq!(r.parked, vec!["E1".to_string()]);
+    let u = store.get_unit("E1").unwrap().unwrap();
+    assert_eq!(u.status, UnitStatus::Parked);
+    assert!(u.status_reason.contains("/runs/E1.r3"), "{}", u.status_reason);
+}

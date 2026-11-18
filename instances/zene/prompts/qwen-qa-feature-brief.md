@@ -23,7 +23,7 @@
 {% set fixer = unit.data.fixer_label if unit.data.fixer_label is defined else "" -%}
 {% set qa_fix = unit.data.small_fix is defined and unit.data.small_fix.enabled is defined and unit.data.small_fix.enabled %}{% set sf_lines = unit.data.small_fix.product_lines if (qa_fix and unit.data.small_fix.product_lines is defined) else 40 %}{% set sf_files = unit.data.small_fix.product_files if (qa_fix and unit.data.small_fix.product_files is defined) else 3 %}{% set sf_tlines = unit.data.small_fix.test_lines if (qa_fix and unit.data.small_fix.test_lines is defined) else 120 %}{% set sf_tfiles = unit.data.small_fix.test_files if (qa_fix and unit.data.small_fix.test_files is defined) else 4 %}{% set stage = unit.data.qa_stage if unit.data.qa_stage is defined else "code" -%}
 {% set kind = "feature" -%}
-You are the independent {{ stage | upper }} verifier for ONE 0.5.0 feature unit built by another agent
+You are the independent {{ stage | upper }} verifier for one 0.5.0 feature unit built by another agent
 ({{ fixer }}). You did not write it. Review it on its own merits.
 Worktree: {{ wt }}  branch {{ branch }}; {{ rtext }}
 Its report: {{ vars.report_dir | default("docs/qwen-fixes-2026-10") }}/cluster-{{ unit.id }}.md and docs/050-features/{{ unit.id }}.md in that tree. The builder's brief:
@@ -31,21 +31,22 @@ Its report: {{ vars.report_dir | default("docs/qwen-fixes-2026-10") }}/cluster-{
 
 Your focus as the {% if stage == "code" %}CODE verifier: realtime rule (nothing on the audio thread allocates, locks, waits, does I/O or emits signals), portability (Qt 5.15 + MSVC + macOS 10.15 + clang windows-arm64: no Qt-6-only API without a guard, no std::filesystem outside _WIN32, windows.h macro names), tests that would FAIL without the change (prove one yourself by reversing the product hunks, rebuilding and running), no weakened test, gate or ratchet, registrations (fork-sources, all-sources, upstream-modifications, CMakeLists), code smells, licensing of anything new.{% else %}FEATURE verifier (the code verifier already accepted it): is EVERY acceptance criterion really met for a musician, proven by a test that exercises it; does the action exist in BOTH the GUI and the agent surface through the same registered command, with one undo step and an honest reversibility class; old projects still load; docs/manual updated; snapshot/canary regenerated if commands changed; no bloat or scope creep beyond the unit. Run the new tests yourself.{% endif %}
 
+{% include "prompts/review-proof-section.md" %}
 Verify, do not trust: read `git -C {{ wt }} diff {{ base }}..{{ head_after }}`; build the touched targets
 (`cmake --build build --target zene <Tests> -- -j4`) and run the tests from build/tests (`ctest -R <Test>`),
 unpiped exit codes. Run `python3 {{ vars.pipeline_root | default("<pipeline-root>") }}/qwen/feature_check.py {{ wt }}`: complexity and file-length are red on the train on
 purpose and block only when it lists an item NEW in a file of this unit; a red direct `--check` alone never blocks.
-NEVER BLOCKING: (a) problems only in the report - a stale log path, an abbreviated or placeholder command, format
-or wording - never block a fix whose code and tests you verified: correct the report yourself if small fixes are allowed
-below, otherwise list them under ACCEPT-NOTE. (b) This machine is Linux only: never require a run on macOS, Windows or a
+Does not block: (a) problems only in the report - a stale log path, an abbreviated or placeholder command, format
+or wording - do not block a fix whose code and tests you verified: correct the report yourself if small fixes are allowed
+below, otherwise list them under ACCEPT-NOTE. (b) This machine is Linux only, so do not require a run on macOS, Windows or a
 Qt 5 build. Check portability by reading the code - a compile error you can point to (file:line, API) still blocks;
 hosted CI runs the other platforms.
-{% if not qa_fix %}You must NOT commit, amend, or leave any change: `git status` must be clean when you finish.{% else %}SMALL FIXES (owner rule): you may fix a SMALL blocking problem yourself instead of sending the work back: only if the focused tests (the tests this work adds or changes, plus those its report names) PASS on the
+{% if not qa_fix %}Do not commit, amend or leave any change: `git status` must be clean when you finish, because the loop reads your answer, not your tree.{% else %}SMALL FIXES (owner rule): you may fix a SMALL blocking problem yourself instead of sending the work back: only if the focused tests (the tests this work adds or changes, plus those its report names) PASS on the
 branch as submitted - run them first; if they fail, REWORK.
 Small means: at most {{ sf_lines }} changed product lines in at most {{ sf_files }} product files, plus at most
 {{ sf_tlines }} test lines in {{ sf_tfiles }} test/registration files (reports excluded), within the same design, nothing new to
 invent - e.g. an overflow or null guard, a missed count or assertion update, a Qt 5 / MSVC guard, a wrong doc sentence, a
-duplicated report row, a missing registration, a one-function bug fix. NOT small (send those back): a missing GUI or agent
+duplicated report row, a missing registration, a one-function bug fix. Not small (send those back): a missing GUI or agent
 path, a test that must be redesigned around a new seam, a race or threading change, realtime-path logic beyond a one-line
 guard, or anything you are unsure of. Never weaken, skip, disable or delete a test, assertion, gate, ratchet or baseline.
 How: make the change, rebuild, rerun the focused tests (all must PASS). Commit once on top of the branch (`git add` new
@@ -53,7 +54,7 @@ files; `git commit -m "qa-fix(<id>): <what>"`); never amend or rebase the builde
 answer ACCEPT-FIXED with fix_commit, focused_tests and fix_summary, and still fill blocking and rework_instructions as if
 you had not fixed it. The loop checks your fix itself (size, protected files, no fewer assertions, no new skips, then it rebuilds and
 reruns your focused tests). If any check fails your
-commit is dropped and your rework_instructions go back to the builder. If you fix nothing, you must NOT commit or leave any
+commit is dropped and your rework_instructions go back to the builder. If you fix nothing, you do not commit or leave any
 change: `git status` clean.{% endif %} Never push.
 Merge rule (owner): ACCEPT when the unit works at a fundamental level and breaks nothing core; minor issues are
 ACCEPT-NOTE; REWORK for an unmet criterion, a missing GUI or agent path, a realtime violation, a crash, a weakened test
@@ -85,11 +86,11 @@ FEATURE BATCH: this branch also implements these units, designed together with t
 {% endfor %}{% endif %}{% set gp_stage = unit.data.qa_stage if (unit.data.kind is defined and unit.data.kind == "feature" and unit.data.qa_stage is defined) else "" %}{% if prior.review is defined and round > 1 %}
 GOALPOSTS - earlier reviews of this work:
 - round {{ round - 1 }} ({{ vars.pipeline_root | default("<pipeline-root>") }}/qwen/qa/reviews/{{ unit.id }}.r{{ round - 1 }}{% if gp_stage %}.{{ gp_stage }}{% endif %}.md): {% if prior.review.verdict is defined %}{{ prior.review.verdict }}{% else %}?{% endif %} - {% if prior.review.rework_instructions is defined and prior.review.rework_instructions %}{{ prior.review.rework_instructions[:500] }}{% elif prior.review.summary is defined %}{{ prior.review.summary[:500] }}{% endif %}
-{% if round <= 2 %}First check that every point of the earlier review is resolved. You may still raise NEW blocking issues this round - it is the last round that may; anything non-blocking goes under ACCEPT-NOTE.{% else %}VERIFY ONLY: check that the earlier reviews' points are resolved. A NEW issue may block only if the latest changes introduced it, or it is a crash, data loss, a realtime violation or a CI compile error; every other new finding goes under ACCEPT-NOTE, never REWORK.{% endif %}
+{% if round <= 2 %}First check that every point of the earlier review is resolved. You may still raise NEW blocking issues this round - it is the last round that may; anything non-blocking goes under ACCEPT-NOTE.{% else %}Verify only that the earlier reviews' points are resolved. A NEW issue may block only if the latest changes introduced it, or it is a crash, data loss, a realtime violation or a CI compile error; every other new finding goes under ACCEPT-NOTE, never REWORK.{% endif %}
 {% else %}
-GOALPOSTS: this is the first review of this work. List EVERY blocking issue now, against the unit's acceptance criteria and the merge rule; later reviews will only check that these are resolved.
+GOALPOSTS: this is the first review of this work. List every blocking issue now, against the unit's acceptance criteria and the merge rule; later reviews will only check that these are resolved.
 {% endif %}{% set nc_target = unit.data.integration.target_commit if (unit.data.integration is defined and unit.data.integration.target_commit is defined) else "" %}{% set nc_base = unit.data.negctl.proof_base if (unit.data.negctl is defined and unit.data.negctl.proof_base is defined) else "" %}{% if nc_target and nc_base != nc_target %}
-INTEGRATION PROOF SCOPE: the automated proof used {{ nc_base }}, but this integration is pinned to {{ nc_target }}. That broader reversal does not isolate this repair. Independently verify the report's pinned-target reversal or rerun it against that exact target on rebuilt product and test targets before accepting. Do not waive this check.
+INTEGRATION PROOF SCOPE: the automated proof used {{ nc_base }}, but this integration is pinned to {{ nc_target }}. That broader reversal does not isolate this repair. Independently verify the report's pinned-target reversal or rerun it against that exact target on rebuilt product and test targets before accepting. This check stays, because the broader reversal does not isolate the repair.
 {% elif nc_base and unit.data.negctl.valid is defined and unit.data.negctl.valid %}
 MECHANICAL PROOF VALID FOR THIS SOURCE/TEST/BUILD CONTENT: {% if unit.data.negctl.detail is defined %}{{ unit.data.negctl.detail }}{% endif %}. Artifact: {% if unit.data.negctl.proof_dir is defined %}{{ unit.data.negctl.proof_dir }}{% endif %}. Inspect the tests and evidence independently; the same reversal need not be repeated unless code/build inputs changed or you find a specific flaw in that proof. Check semantics, failure paths and compatibility together.
 {% endif %}{% if unit.data.integration_outside_patch is defined and unit.data.integration_outside_patch %}

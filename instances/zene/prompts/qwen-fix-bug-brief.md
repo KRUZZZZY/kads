@@ -151,6 +151,8 @@ Facts
 
 By design (intended behaviour, not defects; do not change them): the append-only <z:provenance> save journal; undo coalescing with undone_commands; mastering.run's async ack; boolean params refusing fractions; the first save reporting reversible:false; empty tempo maps persisting; fx-id renumbering after removal; id:-1 replies to malformed wire lines. If a finding describes one of these, cite its AGENTS.md "Verified facts" entry as evidence.
 
+{% include "prompts/fix-proof-section.md" %}
+
 ## Output
 - The report file's first line is the verdict word alone, for example `FIXED`. Then the evidence and the commands with their EXIT codes.
 - A batch report has one line per bug, for example `<cluster>: FIXED`.

@@ -25,14 +25,14 @@
 {% set commits = unit.data.commits if unit.data.commits is defined else [] -%}
 {% set files = unit.data.files if unit.data.files is defined else [] -%}
 {% set tests = unit.data.covering_tests if unit.data.covering_tests is defined else [] -%}
-You are the QA reviewer for ONE bug-fix attempt made by another session. Review it independently;
+You are the QA reviewer for one bug-fix attempt made by another session. Review it independently;
 you did not write it. Verify, do not trust.
 Worktree: {{ wt }}  branch {{ branch }}  attempt {{ base[:12] }}..{{ head_after[:12] }}: {{ commits | join("; ") }}
 This is a {% if kind == "fix" %}code fix{% else %}claim with no code change{% endif %}. The fixer's verdict: {% if unit.data.fixer_verdict is defined and unit.data.fixer_verdict %}{{ unit.data.fixer_verdict }}{% elif prior.fix is defined and prior.fix.verdict is defined %}{{ prior.fix.verdict }}{% endif %}{% if unit.data.report_stale is defined and unit.data.report_stale %} (from an EARLIER round: this round did not update the report, so it may not describe the current change){% endif %}.
 LOG FOLDER: {{ logs }}   (every build/test log goes here as a new file; search it with fff grep)
 
 ## Rules
-- Do NOT commit, amend, stash, switch branches, push or fetch. Leave `git status` clean when you finish
+- Do not commit, amend, stash, switch branches, push or fetch. Leave `git status` clean when you finish
   (re-apply the patch if you reversed it). Don't run the full suite or run-all-gates.sh.
 - Builds are targeted and already configured; rebuild before believing any failure. Env is set; never set
   LMMS_PLUGIN_DIR. Guard shims cap parallelism - never work around them.

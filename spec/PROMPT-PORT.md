@@ -584,3 +584,11 @@ Optimisation notes (per prompt; "rules" are PROMPT-GUIDE rule numbers where a Cl
 ### Optimisation notes: train-test-fix-job
 - Treatment: cleaned only (GPT-family).
 - No edits (no paths). Active copy; qwen-fix-notes.md carries the duplicate (qwen.test_fix_job_notes). Contract: never weaken, skip, delete or loosen; never raise a tolerance or timeout; no skip lists; BLOCKED for environment-only failures; ctest -R with anchors.
+
+## Round 3 (2026-11-18, stream/prompts): proof sections, plain wording, adapter variants
+
+- New includes: `prompts/fix-proof-section.md` (fix briefs, guarded by `vars.proof_file`) and `prompts/review-proof-section.md` (review briefs, guarded by `unit.data.proof`); both appear only when `[proof]` is on. Guide rules 1, 4, 6, 22.
+- Plain wording (guide rules 3, 5, 11): `NEVER BLOCKING`, `VERIFY ONLY`, `You must NOT commit`, `ONE`/`EVERY`/`NOT` capitals removed in the QA, CI-triage, repair-review, scoping, task-prep and submit-check prompts. Contract words (ACCEPT, REWORK, FIXED, YES/NO, categories) are unchanged.
+- `qwen-fix-claude-run-note.md` now gives the reason for each line. New `qwen-fix-plain-run-note.md` is the OpenCode and Codex variant (`roles.toml prompt_by_adapter`); it is explicit and stepwise, and it is not backed by vendor guidance (the guide is verified for Claude only).
+- Not touched: duet and agent prompts (duet and GLM lanes are off), patrol prompts (contract strings), `faithful/` and `legacy/`.
+- New sources: a web search on 2026-11-18 found no new Anthropic page; third-party summaries of Opus guidance were not used (unverified).

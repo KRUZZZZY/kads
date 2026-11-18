@@ -204,7 +204,7 @@ grows fast. The Terra example has 49,842 states with two findings, two bugs and 
   `kads prove` with no file and `kads doctor` check it. That translation covers the pipeline steps and
   their outcomes, each step's round limit, whether anything is switched on to run each step, the
   sweep gate in enforce mode, and intake (D-89: a work item may be dropped at its entry step as a
-  duplicate or a refusal; a may, never a must). Nothing else: everything else you want proved goes in `flows.toml` by hand.
+  duplicate or a refusal; a may, never a must), and `[self_heal]` (the autopilot may send a held unit back to the work step; a may, never a must, so no law may rely on it). Nothing else: everything else you want proved goes in `flows.toml` by hand.
 - A flow is a hand-written model. When the code changes, the flow does not follow on its own.
 
 ## Workflow

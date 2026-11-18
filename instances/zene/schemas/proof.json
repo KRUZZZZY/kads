@@ -1,0 +1,41 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Proof manifest",
+  "description": "What a fix or feature session leaves beside its result: the claim, and the artifacts that show it. The submit check reads it; a reviewer inspects the artifacts it names.",
+  "type": "object",
+  "required": ["unit", "worktree", "commit", "claim", "artifacts"],
+  "additionalProperties": false,
+  "properties": {
+    "unit": {"type": "string", "description": "The unit id this session worked on."},
+    "worktree": {"type": "string", "description": "Absolute path of the worktree the artifacts were made in."},
+    "commit": {"type": "string", "description": "A commit on this branch (after the fix base, in HEAD) with the product code the artifacts were made at."},
+    "claim": {"type": "string", "description": "One sentence: what the change does for the user."},
+    "artifacts": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "required": ["kind"],
+        "additionalProperties": false,
+        "properties": {
+          "kind": {
+            "enum": ["regression-test", "test", "code-reference", "screenshot", "recording", "state-sequence", "log"],
+            "description": "regression-test: a test that failed without the fix and passes with it. test: a test added for a feature. code-reference: for ALREADY-FIXED and FALSE-POSITIVE, the file and line that show it. screenshot or recording: made by the GUI harness. state-sequence: the states a test drove, in order. log: a build or test log."
+          },
+          "path": {"type": "string", "description": "File inside the run directory or the worktree. Relative paths resolve against the run directory first."},
+          "sha256": {"type": "string", "description": "Hex sha256 of the file. Required for a screenshot or recording."},
+          "test_file": {"type": "string", "description": "Repository path of the test file this branch added or changed."},
+          "test": {"type": "string", "description": "Name of the test or test command."},
+          "red_command": {"type": "string", "description": "The command that ran the test on the original code."},
+          "red_exit": {"type": "integer", "description": "Its exit code; non-zero for a regression test."},
+          "green_command": {"type": "string", "description": "The command that ran the test with the change."},
+          "green_exit": {"type": "integer", "description": "Its exit code; 0."},
+          "file": {"type": "string", "description": "For a code-reference: repository path that exists at HEAD."},
+          "line": {"type": "integer", "description": "For a code-reference: the line."},
+          "states": {"type": "array", "items": {"type": "string"}, "description": "For a state-sequence: the states exercised, in order."},
+          "note": {"type": "string", "description": "What this artifact shows."}
+        }
+      }
+    }
+  }
+}

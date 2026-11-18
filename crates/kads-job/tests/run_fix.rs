@@ -1243,3 +1243,49 @@ fn the_lane_back_off_matches_health_and_is_capped() {
     assert!(matches!(classify("exited rc=1 with no tokens within 0s: prompt file roles/patrol.md not found"), Scope::Lane { .. }));
     assert_eq!(classify("exited rc=1 with no tokens within 0s"), Scope::Ambiguous);
 }
+
+// ---- STRUCTURE.md items a and c: proof manifest, and no review for a unit that fails a check ----
+
+#[test]
+fn a_result_without_its_proof_manifest_is_bounced_by_the_check_not_sent_to_review() {
+    let mut fx = fixture();
+    fx.cfg.repo.proof.enabled = true;
+    let mut store = store_with(&[unit_of("608", UnitKind::Bug, "bug-easy", 0)]);
+    let runner = FakeAdapter::new(vec![good_step("608")]);
+    let out = fix(&fx, &mut store, &runner, "608", Some(work_account(&fx, "")));
+    assert_eq!(out, FixOutcome::Bounced { check: "submit".to_string() });
+    let u = store.get_unit("608").unwrap().unwrap();
+    assert_eq!(u.status, UnitStatus::Precheck);
+    assert!(u.data["notes"].as_str().unwrap().contains("proof fits the claim"), "{}", u.data["notes"]);
+    assert_eq!(u.data["proof"]["ok"], false);
+    assert_eq!(u.data["proof"]["needed"][0], "regression-test");
+}
+
+#[test]
+fn with_escalate_a_unit_that_keeps_failing_a_check_moves_up_and_never_reaches_review() {
+    let mut fx = fixture();
+    fx.cfg.policy.checks.on_repeat_failure = "escalate".to_string();
+    fx.cfg.policy.checks.max_bounces = 1;
+    let mut store = store_with(&[unit_of("608", UnitKind::Bug, "bug-easy", 0)]);
+    // Neither attempt writes the report the submit check asks for.
+    let no_report = |n: u32| FakeStep {
+        files: vec![
+            ("src/lib.txt".to_string(), format!("fixed {n}\n")),
+            ("tests/t.sh".to_string(), "grep -q fixed src/lib.txt\n".to_string()),
+        ],
+        commit_message: Some("fix without report".to_string()),
+        ..Default::default()
+    };
+    let runner = FakeAdapter::new(vec![no_report(1), no_report(2)]);
+    let out = fix(&fx, &mut store, &runner, "608", Some(work_account(&fx, "")));
+    assert_eq!(out, FixOutcome::Bounced { check: "submit".to_string() });
+    let out = fix(&fx, &mut store, &runner, "608", Some(work_account(&fx, "")));
+    assert_eq!(out, FixOutcome::Escalated { to: "bug".to_string() });
+    let u = store.get_unit("608").unwrap().unwrap();
+    assert_ne!(u.status, UnitStatus::InQa);
+    assert!(u.data["notes"].as_str().unwrap().contains("not sent to review"));
+    let gates = store
+        .events(&EventFilter { kind: Some(EventKind::Gate), unit: Some("608".to_string()), ..Default::default() })
+        .unwrap();
+    assert_eq!(gates.iter().filter(|e| e.actor == "check").count(), 2, "one event per failed check, for the prevention job");
+}

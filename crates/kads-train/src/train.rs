@@ -905,6 +905,13 @@ fn drop_merge(
     let base = w.base.clone();
     port_pending(store, w.map.as_ref(), &victim.unit, reason, &base, o.now, &mut w.notes)?;
     w.notes.push(format!("took {} off the train: {reason}", victim.branch));
+    // The prevention job groups recurring culprit reasons (STRUCTURE.md item b).
+    record_event(
+        store,
+        o.now,
+        &format!("culprit {} taken off {name}: {reason}", victim.unit),
+        json!({"culprit": victim.unit, "branch": victim.branch, "reason": reason, "train": name}),
+    )?;
     w.settled.push(Settled { unit: victim.unit, branch: victim.branch, sha: victim.head, outcome: "reverted" });
     Ok(())
 }
