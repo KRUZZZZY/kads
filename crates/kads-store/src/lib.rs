@@ -6,6 +6,7 @@
 //! comparison in SQL is time comparison. A unit is stored as its whole JSON; the routing
 //! columns are copied from it on every write.
 
+mod inflight;
 mod migrations;
 mod repairs;
 mod runs;
@@ -13,6 +14,7 @@ pub mod token;
 
 pub use repairs::{RepairRecord, PENDING as REPAIR_PENDING, PROMOTED as REPAIR_PROMOTED, SUPERSEDED as REPAIR_SUPERSEDED};
 pub use runs::DecisionFilter;
+pub use inflight::{pid_exists, InFlight, InFlightEntry, IN_FLIGHT_KEY, PHASES};
 
 /// The run-record keys the MCP tools own (DESIGN-ROLES §8). A write through MCP may set only these;
 /// the run's writer keeps them from the stored record when it finishes the run.

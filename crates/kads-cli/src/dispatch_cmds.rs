@@ -74,7 +74,12 @@ pub(crate) fn tick_with(
     // The Terra sweep gate (D-57) reaches dispatch as a signal set by the shared world loader (D-60).
     let mut w = kads_train::sweep::dispatch_world(set, store, now, kads_ui::live_resources(set))?;
     w.build_trains = build_trains;
-    w.running.extend(in_flight);
+    // The world already holds what the supervisor published; add only what it has not seen.
+    for rec in in_flight {
+        if !w.running.iter().any(|r| kads_dispatch::world::same_session(r, &rec)) {
+            w.running.push(rec);
+        }
+    }
     let plan = evaluate(set, &w);
     Ok((w, plan))
 }

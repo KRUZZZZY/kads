@@ -13,13 +13,27 @@ pub fn render_text(vm: &Value) -> String {
     let mut out = String::new();
     let head = vm.get("headline").unwrap_or(&Value::Null);
     let _ = writeln!(out, "kads status  {} {}", s(vm, "day"), s(vm, "at"));
+    // The health verdict first (stream/observe): green only when dispatch ticks, jobs are on time
+    // and nothing is stuck. Each red or amber check follows with its fix.
+    if let Some(h) = vm.get("kads").and_then(|k| k.get("health")).filter(|h| h.is_object()) {
+        let _ = writeln!(out, "health: {}", s(h, "line"));
+        for c in h.get("checks").and_then(Value::as_array).into_iter().flatten() {
+            if s(c, "level") == "ok" {
+                continue;
+            }
+            let _ = writeln!(out, "  [{}] {}", s(c, "level"), s(c, "text"));
+            if !s(c, "fix").is_empty() {
+                let _ = writeln!(out, "        fix: {}", s(c, "fix"));
+            }
+        }
+    }
     let _ = writeln!(out, "{}: {}  [{}]", s(head, "text"), s(head, "sub"), s(head, "level"));
     let health: Vec<String> = arr(vm, "health")
         .iter()
         .map(|c| format!("{} {} [{}]", s(c, "label"), dash(s(c, "value")), s(c, "level")))
         .collect();
     if !health.is_empty() {
-        let _ = writeln!(out, "health: {}", health.join("; "));
+        let _ = writeln!(out, "pipeline: {}", health.join("; "));
     }
 
     overview(&mut out, vm);
@@ -107,19 +121,25 @@ fn work(out: &mut String, vm: &Value) {
     }
     let sessions = arr(vm, "sessions");
     let _ = writeln!(out, "running sessions ({}):", sessions.len());
-    if sessions.is_empty() {
-        let _ = writeln!(out, "  (none)");
-    }
-    for se in sessions {
-        let _ = writeln!(
-            out,
-            "  {} {} {} {} {} min",
-            s(se, "lane"),
-            s(se, "item"),
-            s(se, "detail"),
-            dash(s(se, "account")),
-            n(se, "min")
-        );
+    // The agents view (stream/observe): phase, model, harness, account, elapsed, tokens and cost
+    // per agent, then the last finished. It replaces the bare session list when present.
+    if let Some(agents) = vm.get("kads").and_then(|k| k.get("agents")).filter(|a| a.is_object()) {
+        out.push_str(&crate::agents::render_agents(agents));
+    } else {
+        if sessions.is_empty() {
+            let _ = writeln!(out, "  (none)");
+        }
+        for se in sessions {
+            let _ = writeln!(
+                out,
+                "  {} {} {} {} {} min",
+                s(se, "lane"),
+                s(se, "item"),
+                s(se, "detail"),
+                dash(s(se, "account")),
+                n(se, "min")
+            );
+        }
     }
     let accounts = arr(vm, "accounts");
     if !accounts.is_empty() {
@@ -178,6 +198,9 @@ fn resources(out: &mut String, vm: &Value) {
         for m in machine {
             let _ = writeln!(out, "  {}: {} [{}]", s(m, "name"), s(m, "note"), s(m, "level"));
         }
+    }
+    if let Some(m) = vm.get("kads").and_then(|k| k.get("machine")).filter(|m| m.is_object()) {
+        out.push_str(&crate::machine::render_machine(m));
     }
     let top = s(vm, "top");
     if !top.is_empty() {

@@ -77,6 +77,8 @@ into `repo.train.worktree` (default: the repo path).
 | `kads plan [--json] [--record]` | The starts one dispatch tick would make. Without `--record` it writes nothing. With `--record` it stores the tick's gate results and appends one `dispatch` event. It starts no session. |
 | `kads log [--since D\|T] [--until D\|T] [--lane L] [--unit U] [--kind K] [--limit 100] [--json]` | Audit events, newest last. `--limit 0` means all. |
 | `kads status [--json] [--view-model]` | Queue counts, running sessions, lane and account state, recent events. `--view-model` prints the view model pretty. The field-by-field match with the old Zene Status JSON is not finished (milestone M8). |
+| `kads agents [--json] [--recent 8]` | Every agent working now: phase (`dispatched`, `preparing`, `running`, `reviewing`), unit, lane, model, harness, account, elapsed, tokens and cost so far; then the last finished with their outcome. Sees the supervisor's dispatched sessions that have no session row yet (claim, prepare build). |
+| `kads health [--json]` | One verdict. GREEN only when dispatch ticked recently, every enabled schedule job ran within its interval, no lane failed its last 3 sessions in a row, nothing is stuck (a prepare past its timeout, a claim with no session, a train lock over 6 h, an open stall, a job run over 1 h), the config on disk is the live one, the store passes its integrity check and the quota windows that block on staleness are fresh. Exit 1 unless green. Each red line carries its fix. The same line heads `kads status`. |
 | `kads tui [--refresh 15s]` | Terminal view with tabs Overview, Work, Resources, Activity and Why. Keys: Tab, Left, Right or 1-5 switch tabs; `r` refreshes; `q` quits. |
 
 `KADS_RESOURCES=ram=<GB>,disk=<GB>,gaming=<0|1>` pins the host readings that the floor gates use
@@ -135,6 +137,7 @@ pushers do not race. Do not stop them here; stop them in the cutover step only.
 | `kads stage run <NAME>` | Run one stage now, through the same gates a schedule uses. |
 | `kads bench [--since D\|T] [--markdown]` | Model benchmark over the classic fix attempts. Read-only. For every pipeline's runs (roles, agents, prompt variants, tiers) use `kads stats`. |
 | `kads stats [--since D\|T] [--by role\|agent\|variant\|lane] [--json]` | Outcome analytics over the runs, decisions and units: attempts, outcomes, review acceptance, rounds to accept, cost per accepted unit, decision accuracy, and `tiers.toml` suggestions. Read-only; suggestions are printed, never written. |
+| `kads stats --usage [--since 7d] [--json]` | Usage rates per account and per model: sessions, failed, tokens per hour and in 24 h, cost per hour and in 24 h, accepts and accept rate, cost per accept; each quota window's burn in %/h over 6 h with when it runs out (or that it resets first); prepaid budgets with spend, $/day and days left. |
 | `kads digest [--since D\|T] [--weekly]` | Print the digest (default window 1 day; `--weekly` 7 days). Sends nothing. |
 | `kads notify [--check] [TEXT]` | With `--check`, send one test line through the configured notify command. Default text: `kads notify test`. |
 
@@ -470,3 +473,56 @@ Findings are sorted bad first. Exit 1 means at least one bad finding. Rules and 
   see each other. `spec/CUTOVER.md` sets the order that prevents overlap.
 - **Do not edit `$H/state/kads.db` by hand.** Use the commands. Migrations are versioned, and the append-only
   triggers are part of the audit story.
+
+---
+
+## 11. Watching it, and what keeps it safe (stream/observe, 2026-11-18)
+
+**What is working.** `kads agents` (or the `running sessions` block of `kads status`, the TUI Work tab and
+the GUI Work view). A session the supervisor has dispatched but whose thread is still claiming the unit
+or building its tree has no session row; the supervisor publishes those each cycle to the kv key
+`supervisor.in_flight` (with its pid), and every other process counts them while that pid lives, so
+`status`, `why`, `slots`, `plan`, the GUI and MCP's `kads_why` agree with the supervisor's caps.
+Tokens and cost so far come from the run folder (the OpenCode event stream, a duet's `calls.jsonl`).
+
+**Health.** `kads health`; the supervisor sends one notice, with the fix, when the set of red checks a
+person must act on changes (config rejected, store corrupt, a lane failing in a row, something stuck, a
+job late or hung, a blocking quota window stale). The health chips `Merge train`, `Hosted CI` and
+`Task prep` read the schedule jobs (`train`, `ci` plus `[ci] enabled`, `import-new`).
+
+**Machine.** Sampled once a minute: load, RAM, swap, free disk on each filesystem that matters (disk
+path, worktree root, the store, the train worktree), running builds and the supervisor's process tree.
+`kads status` shows the current values and the last hour; kv `machine.history` keeps 24 h at one point
+per 5 minutes. The `disk_floor` gate now uses the lowest of the disk path and the worktree root. Floors
+stop NEW starts only (`kads why` names the numbers); nothing ever stops running work.
+
+**Prepaid budgets.** `accounts.toml [[budget]]` (account, usd, since, price_input, price_output,
+warn_pct). Spend is the sessions' reported cost, else tokens at the budget's prices (OpenCode Go
+reports $0). At the budget the account gets a manual block keyed to the `monthly` window (an
+operator's own manual block is never touched): its lanes stop with "prepaid budget reached: ..." in
+`kads why`; one notice at `warn_pct` and one at 100%. Raising `usd` lifts the block next cycle.
+
+**Fail-safes.**
+- Two supervisors on one home: the pid file is backed by an exclusive `flock` on `kads.pid.lock`; the
+  second refuses with the holder's pid; the kernel drops the lock when the first dies.
+- The store: `PRAGMA quick_check` at start; a corrupt or unopenable store stops the start with the fix
+  (restore `state/backups/kads-db-<stamp>.db`) and one notice. A `VACUUM INTO` snapshot is taken at the
+  first start of each day; the 3 newest are kept.
+- Config that fails on reload: the last good config stays live (as before); kv `config.rejected` makes
+  the health red until a good config is applied.
+- Panics: a panic in a cycle, a schedule job or a session thread is caught and recorded; the loop goes
+  on, the thread's slot is freed, and a session thread's claim and running rows are released as lost.
+- Hung jobs: every schedule job except train and sweep (which have their own threads) runs on a thread;
+  the loop waits 3 minutes (`KADS_JOB_WAIT_S` overrides, for tests), then leaves it running, does not
+  start it again until it ends, and reports it when it does. Over an hour it is a red health check.
+- Clock jumps: a job's last run stamped more than 2 minutes in the future is ignored, so setting the
+  clock back does not hold a job until the clock catches up.
+- A supervisor that died: the next start releases at once what the dead one held: in-flight claims
+  (dispatched or preparing, no session row) go back to where they waited, its running session rows are
+  lost (a pid reused by the new supervisor counts as dead), the train lock and running sweeps whose
+  owner is gone are released. Each writes an event. The `autopilot` job releases a dead owner's train
+  lock or sweep too. A unit the live supervisor is still preparing is never released as stuck, however
+  long its prepare build takes (before this, a prepare over `session_lost_after` lost its claim).
+- systemd (`spec/cutover.sh`): `Type=notify`, `WatchdogSec=20min` (the loop pings every cycle and while
+  it waits for sessions at stop), `StartLimitBurst=5` in 15 min so a refusing start is not retried for
+  ever. Install the binary from this branch before this unit: an older binary never sends READY=1.

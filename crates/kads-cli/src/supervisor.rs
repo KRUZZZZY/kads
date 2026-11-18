@@ -10,7 +10,9 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -37,13 +39,13 @@ use kads_job::run::{run_fix, FixJob, SessionRunner};
 use kads_quota::resources::{available_ram_gb, free_disk_gb};
 use kads_quota::{admit, apply_sample, build_probes, clear_limits, QuotaView};
 use kads_stages::{default_registry, digest, due, job_when, run_stage};
-use kads_store::{EventFilter, Store};
+use kads_store::{EventFilter, InFlightEntry, Store};
 use kads_train::ci;
 use kads_train::{run_autopilot, run_train, TrainCtx};
 use serde_json::{json, Value};
 
 use crate::ctx::{format_errors, Ctx};
-use crate::dispatch_cmds::{parse_now, tick_with};
+use crate::dispatch_cmds::{parse_now, tick, tick_with};
 use crate::doctor::{self, Severity};
 use crate::reliability;
 use crate::runners::{account_spec, build_agent_runner, build_runner, BuildEnvRunner};
@@ -67,6 +69,31 @@ const NOTIFY_TIMEOUT: Duration = Duration::from_secs(30);
 const DOCTOR_LAST_BAD: &str = "doctor.last_bad";
 /// Cycle interval when `policy.global.tick` does not parse.
 const DEFAULT_TICK: Duration = Duration::from_secs(15);
+/// How long the loop waits for a schedule job that runs on its own thread (stream/observe). A job
+/// that takes longer keeps running in the background; the loop goes on, and the job is not started
+/// again until it ends. Nothing is killed.
+const JOB_WAIT: Duration = Duration::from_secs(180);
+/// Environment variable that shortens [`JOB_WAIT`] (seconds; a test aid, like `KADS_RESOURCES`).
+pub const JOB_WAIT_ENV: &str = "KADS_JOB_WAIT_S";
+
+/// kv key: when a schedule job's run outlived the loop's wait (cleared when it ends).
+pub fn late_key(job: &str) -> String {
+    format!("{}{job}", kads_ui::health::JOB_LATE_PREFIX)
+}
+
+fn job_wait() -> Duration {
+    std::env::var(JOB_WAIT_ENV)
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|s| *s > 0)
+        .map_or(JOB_WAIT, Duration::from_secs)
+}
+/// The machine is sampled this often (stream/observe).
+const MACHINE_EVERY: Duration = Duration::from_secs(60);
+/// kv key of the health notices already sent (sorted lines, newline-joined).
+const HEALTH_NOTIFIED: &str = "health.notified";
+/// Store snapshots kept in `state/backups/` (`kads-db-<stamp>.db`), one taken per day at most.
+const DB_SNAPSHOTS_KEPT: usize = 3;
 
 /// Set by the SIGINT and SIGTERM handler. The loop reads it; the handler only stores to it.
 static SIGNALLED: AtomicBool = AtomicBool::new(false);
@@ -98,12 +125,39 @@ pub fn is_kads_run(pid: u32) -> bool {
 pub struct PidFile {
     path: PathBuf,
     pid: u32,
+    /// The lock file (`<pid file>.lock`), held with an exclusive `flock` for the life of the
+    /// supervisor. The kernel drops it when the process dies, however it dies, so a second
+    /// supervisor on the same home can never start, and a dead one never blocks (stream/observe).
+    _lock: Option<fs::File>,
 }
 
 impl PidFile {
     /// Write this process's pid. Refuses when the file names a live `kads run`. A stale file (a
     /// dead pid, or a live pid that is not a kads run) is replaced.
     pub fn claim(path: &Path) -> Result<PidFile> {
+        if let Some(dir) = path.parent() {
+            fs::create_dir_all(dir).with_context(|| format!("cannot create {}", dir.display()))?;
+        }
+        let lock_path = path.with_extension("pid.lock");
+        let lock = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&lock_path)
+            .with_context(|| format!("cannot open {}", lock_path.display()))?;
+        {
+            use std::os::unix::io::AsRawFd;
+            // SAFETY: flock on a descriptor this function owns; no memory is shared.
+            let rc = unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+            if rc != 0 {
+                let holder = fs::read_to_string(path).unwrap_or_default();
+                bail!(
+                    "another supervisor holds {} (pid file says {}); refusing to run two on one home",
+                    lock_path.display(),
+                    holder.trim()
+                );
+            }
+        }
         if let Ok(text) = fs::read_to_string(path) {
             if let Ok(pid) = text.trim().parse::<u32>() {
                 if is_kads_run(pid) {
@@ -116,7 +170,7 @@ impl PidFile {
         }
         let pid = std::process::id();
         fs::write(path, format!("{pid}\n")).with_context(|| format!("cannot write {}", path.display()))?;
-        Ok(PidFile { path: path.to_path_buf(), pid })
+        Ok(PidFile { path: path.to_path_buf(), pid, _lock: Some(lock) })
     }
 }
 
@@ -143,6 +197,10 @@ struct Running {
     /// time. Until the thread writes it (after the claim, the gate and the prepare step), this
     /// stands in for it in the dispatch world, so the caps count the session from dispatch on.
     dispatched: Option<SessionRecord>,
+    /// The harness (adapter) of a session thread's runner, for the agents view.
+    harness: String,
+    /// For a schedule job that outlived [`JOB_WAIT`]: its name and the channel its result comes on.
+    late: Option<(String, Receiver<std::result::Result<String, String>>)>,
 }
 
 /// The loop's state. The config is read through `watcher`; `live` is the last config that
@@ -157,6 +215,8 @@ pub struct Supervisor {
     running: Vec<Running>,
     /// The build-slot token pool (D-66). Lends nothing while `[build_pool]` is absent.
     build_pool: TokenPool,
+    /// When the machine was last sampled (stream/observe).
+    machine_at: Option<Instant>,
 }
 
 /// Run the supervisor until `kads stop`, a signal, or (with `once`) one cycle and its sessions.
@@ -166,7 +226,16 @@ pub fn run(ctx: &Ctx, once: bool, now_override: Option<DateTime<Utc>>) -> Result
     let state = ctx.home.join(&live.repo.paths.state_dir);
     let _pid = PidFile::claim(&state.join(PID_FILE))?;
     install_signal_handlers();
-    let mut store = ctx.open_store(&live)?;
+    let mut store = match open_checked(ctx, &live) {
+        Ok(store) => store,
+        Err(e) => {
+            // Refuse to limp on a store that cannot be trusted; tell the owner once, then exit
+            // non-zero (systemd's start limit stops the restart loop).
+            let text = format!("KADS refused to start: {e:#}");
+            let _ = send_direct(&live, &text);
+            return Err(e);
+        }
+    };
     let mut sup = Supervisor {
         home: ctx.home.clone(),
         watcher,
@@ -175,14 +244,25 @@ pub fn run(ctx: &Ctx, once: bool, now_override: Option<DateTime<Utc>>) -> Result
         stop_requested: false,
         running: Vec::new(),
         build_pool: TokenPool::new(),
+        machine_at: None,
     };
     let started = clock(now_override);
+    // A supervisor that died mid-work left claims behind; this one owns nothing yet, so its
+    // predecessor's in-flight sessions, train lock and running sweeps are released now, each with
+    // an event (stream/observe).
+    if let Err(e) = reliability::recover_after_restart(&mut store, &live, started, &reliability::process_alive) {
+        note(&store, started, format!("restart recovery failed: {e:#}"));
+    }
+    if let Err(e) = snapshot_store(&store, &state, started) {
+        note(&store, started, format!("store snapshot failed: {e:#}"));
+    }
     match rejected {
         Some(errors) => sup.reject(&store, started, &errors),
         None => save_last_good(&state, &live)?,
     }
     let mode = if once { "once" } else { "loop" };
     note(&store, started, format!("supervisor started ({mode}) as pid {}", std::process::id()));
+    sd_notify("READY=1");
 
     loop {
         let now = clock(now_override);
@@ -190,16 +270,115 @@ pub fn run(ctx: &Ctx, once: bool, now_override: Option<DateTime<Utc>>) -> Result
             sup.stop_requested = true;
             note(&store, now, "signal received: stopping after running sessions finish");
         }
-        if let Err(e) = sup.cycle(ctx, &mut store, now) {
-            note(&store, now, format!("cycle failed: {e:#}"));
+        // A panic anywhere in a cycle is caught: it is recorded and the next cycle runs. A loop that
+        // dies would hold every slot and lane until someone noticed (stream/observe).
+        match catch_unwind(AssertUnwindSafe(|| sup.cycle(ctx, &mut store, now))) {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => note(&store, now, format!("cycle failed: {e:#}")),
+            Err(panic) => note(&store, now, format!("cycle panicked: {}; the supervisor goes on", panic_text(&*panic))),
         }
-        sup.reap();
+        sup.reap_into(&store, now);
+        sd_notify("WATCHDOG=1");
         if once || sup.stop_requested {
             break;
         }
         pause(tick_of(&sup.live));
     }
     sup.finish(&store, clock(now_override));
+    Ok(())
+}
+
+/// The text of a caught panic.
+fn panic_text(panic: &(dyn std::any::Any + Send)) -> String {
+    if let Some(s) = panic.downcast_ref::<&str>() {
+        (*s).to_string()
+    } else if let Some(s) = panic.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "(no message)".to_string()
+    }
+}
+
+/// Tell systemd (Type=notify) the supervisor is ready, or alive (WATCHDOG=1). Nothing happens when
+/// `NOTIFY_SOCKET` is not set (not under systemd, or not a notify unit). Errors are ignored.
+fn sd_notify(state: &str) {
+    let Some(path) = std::env::var_os("NOTIFY_SOCKET") else { return };
+    let Ok(sock) = std::os::unix::net::UnixDatagram::unbound() else { return };
+    let bytes = path.as_encoded_bytes();
+    if let Some(name) = bytes.strip_prefix(b"@") {
+        // An abstract socket (Linux): a leading NUL instead of '@'.
+        use std::os::linux::net::SocketAddrExt;
+        if let Ok(addr) = std::os::unix::net::SocketAddr::from_abstract_name(name) {
+            let _ = sock.send_to_addr(state.as_bytes(), &addr);
+        }
+    } else {
+        let _ = sock.send_to(state.as_bytes(), Path::new(&path));
+    }
+}
+
+/// Open the store and check it before the supervisor trusts it: `PRAGMA quick_check` must pass.
+/// A store that is locked past the busy timeout, unreadable or corrupt is an error with the fix.
+fn open_checked(ctx: &Ctx, set: &ConfigSet) -> Result<Store> {
+    let path = ctx.db_path(set);
+    let store = Store::open(&path).with_context(|| {
+        format!(
+            "cannot open the store {} (locked by another process, unreadable, or not a database); \
+             check `fuser {}` and the file, then start again",
+            path.display(),
+            path.display()
+        )
+    })?;
+    match store.quick_check() {
+        Ok(None) => Ok(store),
+        Ok(Some(problems)) => bail!(
+            "the store {} failed its integrity check ({problems}); not running on it. Restore the newest \
+             snapshot: stop the service, copy {}/backups/kads-db-<stamp>.db over kads.db (remove kads.db-wal \
+             and kads.db-shm), then start again",
+            path.display(),
+            path.parent().map(|p| p.display().to_string()).unwrap_or_default()
+        ),
+        Err(e) => bail!("the store {} could not be checked: {e}", path.display()),
+    }
+}
+
+/// Send one line through the configured notify routes, outside the event log (used when the store
+/// itself cannot be trusted). Best effort.
+fn send_direct(set: &ConfigSet, text: &str) -> Result<()> {
+    for route in routes(set) {
+        if route.events.iter().any(|e| e == "pipeline") {
+            send_notice(&route.command, text)?;
+        }
+    }
+    Ok(())
+}
+
+/// A consistent copy of the store (`VACUUM INTO`) at most once a day, at start: `state/backups/
+/// kads-db-<stamp>.db`. Only the newest [`DB_SNAPSHOTS_KEPT`] of these files are kept; nothing
+/// else in the folder is touched.
+fn snapshot_store(store: &Store, state: &Path, now: DateTime<Utc>) -> Result<()> {
+    let dir = state.join("backups");
+    fs::create_dir_all(&dir).with_context(|| format!("cannot create {}", dir.display()))?;
+    let mut ours: Vec<PathBuf> = fs::read_dir(&dir)?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            let name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+            name.starts_with("kads-db-") && name.ends_with(".db")
+        })
+        .collect();
+    ours.sort();
+    let today = format!("kads-db-{}", now.format("%Y%m%d"));
+    if ours.iter().any(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with(&today))) {
+        return Ok(());
+    }
+    let dest = dir.join(format!("kads-db-{}.db", now.format("%Y%m%dT%H%M%SZ")));
+    store.snapshot_to(&dest).with_context(|| format!("cannot write {}", dest.display()))?;
+    ours.push(dest);
+    ours.sort();
+    while ours.len() > DB_SNAPSHOTS_KEPT {
+        let old = ours.remove(0);
+        let _ = fs::remove_file(&old);
+    }
     Ok(())
 }
 
@@ -266,7 +445,7 @@ fn save_last_good(state: &Path, set: &ConfigSet) -> Result<()> {
     Ok(())
 }
 
-fn load_last_good(home: &Path) -> Result<ConfigSet> {
+pub(crate) fn load_last_good(home: &Path) -> Result<ConfigSet> {
     let path = fallback_state_dir(home).join(LAST_GOOD_FILE);
     let text = fs::read_to_string(&path).with_context(|| format!("cannot read {}", path.display()))?;
     let sources: std::collections::BTreeMap<String, String> = serde_json::from_str(&text)?;
@@ -355,9 +534,21 @@ impl Supervisor {
         let set = Arc::clone(&self.live);
         // Self-recovery (REL-b, D-46) runs before any dispatch, so a fault that cleared since the
         // last cycle does not hold this cycle's starts.
-        if let Err(e) = reliability::recover(store, &set, now, &reliability::process_alive) {
+        // Units this process is still claiming or preparing are not stuck, whatever their age.
+        let busy: Vec<String> = self.in_flight(store).unwrap_or_default().into_iter().map(|r| r.unit).collect();
+        if let Err(e) = reliability::recover_with(store, &set, now, &reliability::process_alive, &busy) {
             note(store, now, format!("recovery sweep failed: {e:#}"));
         }
+        // Prepaid budgets (stream/observe): a spent account is blocked before dispatch sees it.
+        match kads_quota::budget::enforce(store, &set, now) {
+            Ok(lines) => {
+                for line in lines {
+                    note(store, now, format!("budget: {line}"));
+                }
+            }
+            Err(e) => note(store, now, format!("budget check failed: {e:#}")),
+        }
+        self.sample_machine(store, &set, now);
         // Check steps run inline, before dispatch: no session and no lane (DESIGN-ROLES §3).
         if !self.stop_requested {
             let runs_root = ctx.home.join(&set.repo.paths.state_dir).join(&set.repo.paths.runs_dir);
@@ -405,7 +596,7 @@ impl Supervisor {
                 dispatch_due = true;
                 continue;
             }
-            match self.run_job(ctx, store, &set, job, last, now) {
+            match self.run_job_guarded(ctx, store, &set, job, last, now) {
                 Ok(summary) => note(store, now, format!("job '{}': {summary}", job.name)),
                 Err(e) => note(store, now, format!("job '{}' failed: {e:#}", job.name)),
             }
@@ -413,15 +604,134 @@ impl Supervisor {
         self.update_build_pool(store, &set)?;
         if dispatch_due && !self.stop_requested {
             self.dispatch(ctx, store, &set, now)?;
+        } else {
+            // Every cycle, dispatching or not: phases move (dispatched -> preparing) between ticks.
+            self.publish_in_flight(store, now);
         }
         long_session_notices(store, &set, now)?;
         // Stall detection runs after dispatch, so a start made this cycle counts as progress.
         if let Err(e) = reliability::check_stalls(store, &set, now) {
             note(store, now, format!("stall check failed: {e:#}"));
         }
+        self.health_notices(store, &set, now);
         notify(store, &set, now)?;
         flush_quiet(store, &set, now)?;
         Ok(())
+    }
+
+    /// Sample the machine once a minute into the bounded history (stream/observe).
+    fn sample_machine(&mut self, store: &Store, set: &ConfigSet, now: DateTime<Utc>) {
+        if self.machine_at.is_some_and(|t| t.elapsed() < MACHINE_EVERY) {
+            return;
+        }
+        self.machine_at = Some(Instant::now());
+        let sessions = store.running_sessions().map(|r| r.len()).unwrap_or(0) + self.in_flight(store).map(|r| r.len()).unwrap_or(0);
+        let builds = store
+            .running_sessions()
+            .map(|r| r.iter().filter(|s| session_builds(set, &s.lane, s.role)).count())
+            .unwrap_or(0)
+            + self.trains_building();
+        let state = self.home.join(&set.repo.paths.state_dir);
+        let sample = kads_ui::machine::sample(set, Some(&state), builds, sessions, now);
+        if let Err(e) = kads_ui::machine::record(store, &sample, now) {
+            note(store, now, format!("machine sample not stored: {e}"));
+        }
+    }
+
+    /// One pipeline notice for the health checks a person must act on, when that set changes;
+    /// nothing while it stays the same; the record clears when they clear, so a return is told
+    /// again (stream/observe).
+    fn health_notices(&self, store: &Store, set: &ConfigSet, now: DateTime<Utc>) {
+        let Ok((world, _)) = tick(set, store, now) else { return };
+        let h = kads_ui::health::health(set, store, &world, now, None);
+        let mut lines = h.actionable();
+        lines.sort();
+        let text = lines.join("\n");
+        let last = store.kv_get(HEALTH_NOTIFIED).ok().flatten().unwrap_or_default();
+        if text == last {
+            return;
+        }
+        let new: Vec<&String> = lines.iter().filter(|l| !last.lines().any(|o| o == l.as_str())).collect();
+        if !new.is_empty() {
+            let summary = format!("KADS needs you: {}", new.iter().map(|l| l.as_str()).collect::<Vec<_>>().join(" | "));
+            emit(
+                store,
+                EventRecord::new(EventKind::Notify, "health", summary)
+                    .at(now)
+                    .data(json!({ "severity": "pipeline", "category": "pipeline", "checks": new })),
+            );
+        }
+        let _ = store.kv_set(HEALTH_NOTIFIED, &text, now);
+    }
+
+    /// Run one schedule job. Train and sweep start their own threads (quick). Every other job runs
+    /// on a thread with its own store connection: a panic in it is caught and reported as a failure,
+    /// and a job still running after [`JOB_WAIT`] is left to finish in the background, reported when
+    /// it does, and not started again until then (stream/observe).
+    fn run_job_guarded(
+        &mut self,
+        ctx: &Ctx,
+        store: &mut Store,
+        set: &Arc<ConfigSet>,
+        job: &JobCfg,
+        last: Option<DateTime<Utc>>,
+        now: DateTime<Utc>,
+    ) -> Result<String> {
+        if matches!(job.task.as_str(), "train" | "sweep") {
+            return self.run_job(ctx, store, set, job, last, now);
+        }
+        if self.running.iter().any(|r| r.late.as_ref().is_some_and(|(name, _)| name == &job.name) && !r.handle.is_finished()) {
+            let since = store.kv_get(&late_key(&job.name))?.unwrap_or_default();
+            bail!("not started: the previous run is still going (since {since})");
+        }
+        let (tx, rx) = mpsc::channel();
+        let ctx2 = ctx.clone();
+        let set2 = Arc::clone(set);
+        let job2 = job.clone();
+        let db = ctx.db_path(set);
+        let handle = thread::spawn(move || {
+            let result = match Store::open(&db) {
+                Err(e) => Err(format!("cannot open store: {e}")),
+                Ok(mut store) => match catch_unwind(AssertUnwindSafe(|| run_inline_job(&ctx2, &mut store, &set2, &job2, last, now))) {
+                    Ok(Ok(summary)) => Ok(summary),
+                    Ok(Err(e)) => Err(format!("{e:#}")),
+                    Err(panic) => Err(format!("panicked: {}", panic_text(&*panic))),
+                },
+            };
+            let _ = tx.send(result);
+        });
+        let wait = job_wait();
+        match rx.recv_timeout(wait) {
+            Ok(Ok(summary)) => {
+                let _ = handle.join();
+                Ok(summary)
+            }
+            Ok(Err(e)) => {
+                let _ = handle.join();
+                Err(anyhow!(e))
+            }
+            Err(RecvTimeoutError::Timeout) => {
+                // The health reads this: a job still running an hour later is stuck.
+                store.kv_set(&late_key(&job.name), &now.to_rfc3339(), now)?;
+                self.running.push(Running {
+                    kind: "job",
+                    handle,
+                    tokens: 0,
+                    builds: false,
+                    dispatched: None,
+                    harness: String::new(),
+                    late: Some((job.name.clone(), rx)),
+                });
+                Ok(format!(
+                    "still running after {} s; left to finish in the background (not started again until it ends)",
+                    wait.as_secs()
+                ))
+            }
+            Err(RecvTimeoutError::Disconnected) => {
+                let _ = handle.join();
+                Err(anyhow!("the job thread ended without a result"))
+            }
+        }
     }
 
     /// Check the config directory and apply a change that validates. A rejection keeps the
@@ -452,6 +762,7 @@ impl Supervisor {
                     self.adopt(store, now, current, diff, Vec::new());
                 } else {
                     self.last_rejected = None;
+                    let _ = store.kv_delete(kads_ui::health::CONFIG_REJECTED_KEY);
                 }
             }
             Err(errors) => self.reject(store, now, &errors),
@@ -472,6 +783,7 @@ impl Supervisor {
         }
         self.live = current;
         self.last_rejected = None;
+        let _ = store.kv_delete(kads_ui::health::CONFIG_REJECTED_KEY);
         emit(
             store,
             EventRecord::new(EventKind::ConfigChange, "supervisor", "config applied")
@@ -485,6 +797,8 @@ impl Supervisor {
         if self.last_rejected.as_deref() == Some(text.as_str()) {
             return;
         }
+        // The health line reads this: the supervisor runs on the last good config until it clears.
+        let _ = store.kv_set(kads_ui::health::CONFIG_REJECTED_KEY, &text, now);
         self.last_rejected = Some(text);
         let lines: Vec<String> = errors.iter().map(ToString::to_string).collect();
         let first = lines.first().cloned().unwrap_or_default();
@@ -531,12 +845,6 @@ impl Supervisor {
         now: DateTime<Utc>,
     ) -> Result<String> {
         match job.task.as_str() {
-            "quota-probe" => {
-                let probed = quota_probe(store, set, now)?;
-                // D-54: step each [[pace]] table once per tick. No tables: nothing is added.
-                let paced = kads_quota::pace::step_paces(store, set, now)?;
-                Ok(if paced.is_empty() { probed } else { format!("{probed}; {}", paced.join("; ")) })
-            }
             "train" => {
                 // The merge train is a build: it waits for a free build slot (D-66).
                 if let Some(pool) = &set.repo.build_pool {
@@ -555,8 +863,37 @@ impl Supervisor {
                 }
                 Ok(self.start_train(ctx, set, now))
             }
+            "sweep" => self.start_sweep(ctx, store, set, now),
+            _ => run_inline_job(ctx, store, set, job, last, now),
+        }
+    }
+}
+
+/// A schedule job that runs to completion on the calling thread (every task but train and sweep).
+fn run_inline_job(
+    ctx: &Ctx,
+    store: &mut Store,
+    set: &Arc<ConfigSet>,
+    job: &JobCfg,
+    last: Option<DateTime<Utc>>,
+    now: DateTime<Utc>,
+) -> Result<String> {
+    {
+        match job.task.as_str() {
+            "quota-probe" => {
+                let probed = quota_probe(store, set, now)?;
+                // D-54: step each [[pace]] table once per tick. No tables: nothing is added.
+                let paced = kads_quota::pace::step_paces(store, set, now)?;
+                Ok(if paced.is_empty() { probed } else { format!("{probed}; {}", paced.join("; ")) })
+            }
             "train-watch" => Ok(kads_train::watch::tick(store, set, now)?),
-            "autopilot" => autopilot(store, set, now),
+            "autopilot" => {
+                // The autopilot also releases stale running records a dead supervisor left behind
+                // (stream/observe): a train lock or a sweep whose owner is gone.
+                let stale = reliability::release_dead_owners(store, now, &reliability::process_alive)?;
+                let summary = autopilot(store, set, now)?;
+                Ok(if stale == 0 { summary } else { format!("{summary}; {stale} stale record(s) released") })
+            }
             "digest" => digest_job(store, set, last, now),
             "doctor" => doctor_job(store, set, now),
             "backup" => {
@@ -581,7 +918,6 @@ impl Supervisor {
                 })
             }
             "ci" => ci_job(ctx, store, set, now),
-            "sweep" => self.start_sweep(ctx, store, set, now),
             "patrol" => crate::patrol::patrol_job(store, set, now),
             "clef-pass" => {
                 let mut intake = kads_job::intake::Intake::new(set);
@@ -594,6 +930,9 @@ impl Supervisor {
             },
         }
     }
+}
+
+impl Supervisor {
 
     /// The merge train runs on its own thread; at most one runs at a time.
     fn start_train(&mut self, ctx: &Ctx, set: &Arc<ConfigSet>, now: DateTime<Utc>) -> String {
@@ -630,7 +969,7 @@ impl Supervisor {
             };
             note(&store, Utc::now(), summary);
         });
-        self.running.push(Running { kind: "train", handle, tokens: 0, builds: true, dispatched: None });
+        self.running.push(Running { kind: "train", handle, tokens: 0, builds: true, dispatched: None, harness: String::new(), late: None });
         "started".to_string()
     }
 
@@ -712,7 +1051,7 @@ impl Supervisor {
             }
             note(&store, Utc::now(), summary);
         });
-        self.running.push(Running { kind: "sweep", handle, tokens: 0, builds: false, dispatched: None });
+        self.running.push(Running { kind: "sweep", handle, tokens: 0, builds: false, dispatched: None, harness: String::new(), late: None });
         lines.push(started);
         Ok(lines.join("; "))
     }
@@ -722,6 +1061,7 @@ impl Supervisor {
     /// `note_dispatch` and no thread. Otherwise each start gets a Dispatch event, a
     /// `note_dispatch`, and a thread.
     fn dispatch(&mut self, ctx: &Ctx, store: &mut Store, set: &Arc<ConfigSet>, now: DateTime<Utc>) -> Result<()> {
+        self.publish_in_flight(store, now);
         let in_flight = self.in_flight(store)?;
         let (world, plan) = tick_with(set, store, now, self.trains_building(), in_flight)?;
         store.record_tick(now, &plan.results)?;
@@ -781,10 +1121,28 @@ impl Supervisor {
             store.append_event(&event)?;
             store.note_dispatch(&start.lane, now)?;
             let dispatched = Some(placeholder(&start, &built.1, pick.as_ref(), now));
+            let harness = kads_ui::agents::harness_for(set, &built.1);
             let handle = spawn_session(Arc::clone(set), db.clone(), runs_root.clone(), start, built, pick, now);
-            self.running.push(Running { kind: "session", handle, tokens, builds, dispatched });
+            self.running.push(Running { kind: "session", handle, tokens, builds, dispatched, harness, late: None });
         }
+        // Publish again with this tick's starts, so other processes see them before the next cycle.
+        self.publish_in_flight(store, now);
         Ok(())
+    }
+
+    /// Write the in-flight set to the store for other processes (`kads status`, `why`, `agents`,
+    /// the GUI and MCP). A failure is noted, never fatal: dispatch here does not depend on it.
+    fn publish_in_flight(&self, store: &Store, now: DateTime<Utc>) {
+        let entries = match self.in_flight_entries(store) {
+            Ok(entries) => entries,
+            Err(e) => {
+                note(store, now, format!("cannot list in-flight sessions: {e:#}"));
+                return;
+            }
+        };
+        if let Err(e) = store.publish_in_flight(std::process::id(), &entries, now) {
+            note(store, now, format!("cannot publish in-flight sessions: {e:#}"));
+        }
     }
 
     /// Sessions this process dispatched whose thread is alive but has not written its session
@@ -794,6 +1152,12 @@ impl Supervisor {
     /// unit and start time: every job stamps it with the dispatch time (millisecond precision in
     /// the store).
     fn in_flight(&self, store: &Store) -> Result<Vec<SessionRecord>> {
+        Ok(self.in_flight_entries(store)?.into_iter().map(|e| e.record).collect())
+    }
+
+    /// [`Self::in_flight`] with each session's phase: `dispatched` until its thread has claimed
+    /// the unit, then `preparing` (the tree is prepared, the session set up) until its row exists.
+    fn in_flight_entries(&self, store: &Store) -> Result<Vec<InFlightEntry>> {
         let mut out = Vec::new();
         for r in &self.running {
             let Some(rec) = &r.dispatched else {
@@ -807,9 +1171,15 @@ impl Supervisor {
                 .sessions_for_unit(&rec.unit)?
                 .iter()
                 .any(|s| s.lane == rec.lane && s.started.timestamp_millis() >= at);
-            if !written {
-                out.push(rec.clone());
+            if written {
+                continue;
             }
+            let claimed = store.get_unit(&rec.unit)?.is_some_and(|u| {
+                let busy = u.status.is_running() || u.state == Some(kads_core::model::StepState::Running);
+                busy && u.updated_at.timestamp_millis() >= at
+            });
+            let phase = if claimed { "preparing" } else { "dispatched" };
+            out.push(InFlightEntry { record: rec.clone(), phase: phase.to_string(), harness: r.harness.clone() });
         }
         Ok(out)
     }
@@ -834,6 +1204,33 @@ impl Supervisor {
         Ok(())
     }
 
+    /// [`Self::reap`], and record what the reaped threads left to say: the summary of a schedule
+    /// job that finished after the loop stopped waiting for it (as the job's own event, so the
+    /// health reads it), and a thread that panicked (stream/observe).
+    fn reap_into(&mut self, store: &Store, now: DateTime<Utc>) {
+        let mut keep = Vec::with_capacity(self.running.len());
+        for running in self.running.drain(..) {
+            if !running.handle.is_finished() {
+                keep.push(running);
+                continue;
+            }
+            self.build_pool.give_back(running.tokens);
+            let kind = running.kind;
+            if let Some((name, rx)) = &running.late {
+                match rx.try_recv() {
+                    Ok(Ok(summary)) => note(store, now, format!("job '{name}': (finished late) {summary}")),
+                    Ok(Err(e)) => note(store, now, format!("job '{name}' failed: (finished late) {e}")),
+                    Err(_) => note(store, now, format!("job '{name}' failed: its thread ended without a result")),
+                }
+                let _ = store.kv_delete(&late_key(name));
+            }
+            if running.handle.join().is_err() {
+                note(store, now, format!("a {kind} thread panicked; its slot is free again"));
+            }
+        }
+        self.running = keep;
+    }
+
     /// Drop the handles of finished threads, and give their tokens back to the pool (D-66).
     fn reap(&mut self) {
         let mut keep = Vec::with_capacity(self.running.len());
@@ -852,11 +1249,27 @@ impl Supervisor {
 
     /// Wait for every thread still running, then record the stop.
     fn finish(&mut self, store: &Store, now: DateTime<Utc>) {
+        sd_notify("STOPPING=1");
+        // Waiting for sessions can take hours: keep the systemd watchdog fed while it does.
+        while self.running.iter().any(|r| !r.handle.is_finished()) {
+            sd_notify("WATCHDOG=1");
+            thread::sleep(Duration::from_millis(500));
+        }
         for running in self.running.drain(..) {
-            if running.handle.join().is_err() {
+            let panicked = running.handle.join().is_err();
+            if let Some((name, rx)) = &running.late {
+                match rx.try_recv() {
+                    Ok(Ok(summary)) => note(store, now, format!("job '{name}': (finished late) {summary}")),
+                    Ok(Err(e)) => note(store, now, format!("job '{name}' failed: (finished late) {e}")),
+                    Err(_) => note(store, now, format!("job '{name}' failed: its thread ended without a result")),
+                }
+                let _ = store.kv_delete(&late_key(name));
+            }
+            if panicked {
                 note(store, now, format!("a {} thread panicked", running.kind));
             }
         }
+        let _ = store.publish_in_flight(std::process::id(), &[], now);
         note(store, now, "supervisor stopped");
     }
 }
@@ -1010,12 +1423,26 @@ fn spawn_session(
             }
         };
         let summary_prefix = format!("{} on {}", start.lane, start.unit);
-        let rec = match run_session(&set, &mut store, &runs_root, &start, built, pick, now) {
-            Ok((label, data)) => {
+        // A panic inside the session is caught here, so the thread ends normally, its slot is
+        // freed at the next reap, and whatever it had claimed is released (stream/observe).
+        let outcome = catch_unwind(AssertUnwindSafe(|| run_session(&set, &mut store, &runs_root, &start, built, pick, now)));
+        let rec = match outcome {
+            Ok(Ok((label, data))) => {
                 EventRecord::new(EventKind::Supervisor, "supervisor", format!("{summary_prefix}: {label}")).data(data)
             }
-            Err(e) => EventRecord::new(EventKind::Supervisor, "supervisor", format!("{summary_prefix} failed: {e:#}"))
+            Ok(Err(e)) => EventRecord::new(EventKind::Supervisor, "supervisor", format!("{summary_prefix} failed: {e:#}"))
                 .data(json!({ "error": format!("{e:#}") })),
+            Err(panic) => {
+                let text = panic_text(&*panic);
+                let released = reliability::release_after_panic(&mut store, &set, &start.lane, &start.unit, now, Utc::now())
+                    .unwrap_or_else(|e| format!("release failed: {e:#}"));
+                EventRecord::new(
+                    EventKind::Supervisor,
+                    "supervisor",
+                    format!("{summary_prefix} failed: the session thread panicked ({text}); {released}"),
+                )
+                .data(json!({ "error": text, "panicked": true }))
+            }
         };
         let rec = rec
             .at(Utc::now())

@@ -23,6 +23,13 @@ pub struct StatusReport {
     pub lanes: Vec<LaneState>,
     pub accounts: Vec<AccountState>,
     pub recent_events: Vec<EventRecord>,
+    /// Every agent working now (with the supervisor's in-flight sessions and their phase) and the
+    /// last finished (stream/observe).
+    pub agents: serde_json::Value,
+    /// The health verdict and its checks (`kads health`).
+    pub health: serde_json::Value,
+    /// The machine: current reading and recent history.
+    pub machine: serde_json::Value,
 }
 
 #[derive(Debug, Serialize, Default)]
@@ -80,10 +87,13 @@ pub fn run(ctx: &Ctx, json: bool, view_model: bool, now_arg: Option<&str>) -> Re
         }
         return ui_cmds::print_status_text(ctx, now_arg);
     }
-    let set = ctx.load_config()?;
+    let (set, _) = crate::observe::config_for_reading(ctx)?;
     let store = ctx.open_store(&set)?;
     let now = Utc::now();
     let view = QuotaView::load(&store)?;
+    let health = crate::observe::full_health(ctx, None).map(|h| h.to_json()).unwrap_or_else(|e| {
+        serde_json::json!({ "green": false, "line": format!("RED: {e:#}"), "checks": [] })
+    });
     let report = StatusReport {
         at: now,
         units_by_status: store
@@ -121,6 +131,9 @@ pub fn run(ctx: &Ctx, json: bool, view_model: bool, now_arg: Option<&str>) -> Re
             limit: Some(10),
             ..Default::default()
         })?,
+        agents: kads_ui::agents::agents_json(&set, &store, now, kads_ui::agents::RECENT_FINISHED)?,
+        health,
+        machine: kads_ui::machine::history_json(&store, now),
     };
     println!("{}", serde_json::to_string_pretty(&report)?);
     Ok(0)

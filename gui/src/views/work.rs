@@ -26,6 +26,7 @@ pub fn body(v: &View, t: &Theme) -> Vec<El> {
     }
     for s in &v.sessions {
         let line = format!("{} · {} · {} · {} · {} min", s.lane, s.who, s.item, s.detail, s.min);
+        let line = if s.phase.is_empty() { line } else { format!("{} · {line}", s.phase) };
         let line = if s.account.is_empty() { line } else { format!("{line} · {}", s.account) };
         sessions = sessions.child(label(line, T_BODY, t.text).wrap());
     }

@@ -12,6 +12,7 @@ kads-quota.workspace = true
 kads-dispatch.workspace = true
 kads-job.workspace = true
 kads-train.workspace = true
+kads-stages.workspace = true
 anyhow.workspace = true
 chrono.workspace = true
 crossterm.workspace = true

@@ -108,9 +108,22 @@ pub fn live_resources(cfg: &ConfigSet) -> Resources {
     let res = &cfg.repo.resources;
     let disk_root =
         if res.disk_path.is_empty() { cfg.repo.repo.path.as_str() } else { res.disk_path.as_str() };
+    // The lowest free space of the disk path and the worktree root (where trees and their builds
+    // go), so a nearly full worktree filesystem stops new starts too (stream/observe). A path that
+    // cannot be read is left out; when none can be read the gate fails closed.
+    let disk = || {
+        let mut free = free_disk_gb(Path::new(disk_root));
+        let wt = Path::new(&cfg.repo.repo.worktree_root);
+        if !cfg.repo.repo.worktree_root.is_empty() && wt.exists() {
+            if let Some(w) = free_disk_gb(wt) {
+                free = Some(free.map_or(w, |f| f.min(w)));
+            }
+        }
+        free
+    };
     Resources {
         ram_avail_gb: pinned.ram_avail_gb.or_else(available_ram_gb),
-        disk_free_gb: pinned.disk_free_gb.or_else(|| free_disk_gb(Path::new(disk_root))),
+        disk_free_gb: pinned.disk_free_gb.or_else(disk),
         gaming: pinned.gaming.unwrap_or_else(|| gaming_active(&res.gaming_command)),
     }
 }

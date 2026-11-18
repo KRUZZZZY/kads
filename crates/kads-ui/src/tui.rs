@@ -126,7 +126,7 @@ pub fn draw_screen(frame: &mut Frame, vm: &Value, screen: &Screen) {
     let area = frame.area();
     frame.render_widget(Block::default().style(Style::default().bg(BG).fg(TEXT)), area);
     let [head, tabs_area, body, footer] = Layout::vertical([
-        Constraint::Length(2),
+        Constraint::Length(3),
         Constraint::Length(1),
         Constraint::Min(0),
         Constraint::Length(1),
@@ -199,7 +199,16 @@ fn header(vm: &Value) -> Paragraph<'static> {
             ]
         })
         .collect();
-    Paragraph::new(vec![title, Line::from(chips)])
+    let mut rows = vec![title, Line::from(chips)];
+    // The health verdict (stream/observe): GREEN or RED with the first bad check.
+    if let Some(h) = vm.get("kads").and_then(|k| k.get("health")).filter(|h| h.is_object()) {
+        let level = if h.get("green").and_then(Value::as_bool) == Some(true) { "ok" } else { "bad" };
+        rows.push(Line::from(vec![Span::styled(
+            format!("health: {}", text_of(h, "line")),
+            Style::default().fg(level_color(level)),
+        )]));
+    }
+    Paragraph::new(rows)
 }
 
 fn overview(vm: &Value) -> Paragraph<'static> {
@@ -262,9 +271,21 @@ fn work(vm: &Value) -> Paragraph<'static> {
         lines.push(dim_line("(none)"));
     }
     for se in sessions {
+        // `phase` (stream/observe): dispatched, preparing, running or reviewing.
+        let phase = text_of(se, "phase");
+        let tokens = match (se.get("input_tokens").and_then(Value::as_u64), se.get("output_tokens").and_then(Value::as_u64)) {
+            (Some(i), Some(o)) => format!("  {}/{} tok", crate::agents::short_tokens(i), crate::agents::short_tokens(o)),
+            _ => String::new(),
+        };
         lines.push(Line::from(vec![
-            text(format!("{:<14} {:<22} ", text_of(se, "lane"), text_of(se, "item"))),
-            dim(format!("{:<20} {:<12} {} min", text_of(se, "detail"), dash(text_of(se, "account")), number(se, "min"))),
+            text(format!("{:<10} {:<14} {:<22} ", dash(phase), text_of(se, "lane"), text_of(se, "item"))),
+            dim(format!(
+                "{:<20} {:<10} {:<12} {} min{tokens}",
+                text_of(se, "detail"),
+                dash(text_of(se, "harness")),
+                dash(text_of(se, "account")),
+                number(se, "min")
+            )),
         ]));
     }
     lines.push(Line::raw(""));
@@ -338,6 +359,11 @@ fn resources(frame: &mut Frame, vm: &Value, area: Rect) {
             text(format!("{}: ", text_of(m, "name"))),
             dim(text_of(m, "note").to_string()),
         ]));
+    }
+    if let Some(m) = vm.get("kads").and_then(|k| k.get("machine")).filter(|m| m.is_object()) {
+        for l in crate::machine::render_machine(m).lines() {
+            lines.push(dim_line(l.trim_start().to_string()));
+        }
     }
     let top = text_of(vm, "top");
     if !top.is_empty() {

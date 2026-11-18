@@ -7,8 +7,8 @@
 //! * **Fully populated from KADS data (K):** `at`, `day`, `epoch`, `lanes`, `sessions`,
 //!   `accounts`, `quotas`, `progress`, `v24`, `totals`, `numbers`, `queue_line`, `ladder`,
 //!   `tiers`, `events`, `attention`, `headline`.
-//! * **Partially populated (K with A/Z parts):** `health` (two chips from lane counts, three
-//!   empty chips for the merge train, hosted CI and task prep); `machine` (RAM and disk only, with
+//! * **Partially populated (K with A/Z parts):** `health` (two chips from lane counts; the merge
+//!   train, hosted CI and task prep chips read their schedule jobs, stream/observe); `machine` (RAM and disk only, with
 //!   `pct` null because the store holds no totals); `schedule` (active rests only, not the
 //!   MODEL-SCHEDULE or OpenCode hold files).
 //! * **Empty, neutral values (Z, no KADS equivalent yet):** `train` (state `""`, level `off`,
@@ -48,6 +48,7 @@ const RECENT_RUNS: usize = 30;
 
 /// Version of the `kads` object in the view model. Version 1 gained `pipeline`, `roles`,
 /// `recent_runs` and `awaiting_human` as additive keys; the shape of the others is unchanged.
+/// `agents`, `health` and `machine` (stream/observe) are additive too, so the version stays.
 const KADS_VERSION: u64 = 1;
 
 /// Quota level from a usage percentage: `bad` from 90, `warn` from 75, else `ok`.
@@ -97,6 +98,12 @@ pub fn build(cfg: &ConfigSet, store: &Store, world: &World, plan: &Plan, now: Da
             errors.push(format!("awaiting human: {e}"));
             json!([])
         });
+    let agents = crate::agents::agents_json(cfg, store, now, crate::agents::RECENT_FINISHED).unwrap_or_else(|e| {
+        errors.push(format!("agents: {e}"));
+        json!({ "working": [], "recent": [], "counts": {} })
+    });
+    let health = crate::health::health(cfg, store, world, now, None);
+    let machine_history = crate::machine::history_json(store, now);
     let lanes = lanes_section(cfg, world, plan);
     let accounts = accounts_section(cfg, world, now);
     let quotas = quotas_section(cfg, world, now);
@@ -110,10 +117,10 @@ pub fn build(cfg: &ConfigSet, store: &Store, world: &World, plan: &Plan, now: Da
         ("day", json!(now.with_timezone(&Local).format("%a %d %b").to_string())),
         ("epoch", json!(now.timestamp_millis() as f64 / 1000.0)),
         ("lanes", json!(lanes.rows)),
-        ("sessions", sessions_section(cfg, world, now)),
+        ("sessions", sessions_section(cfg, world, now, &agents)),
         ("accounts", accounts),
         ("train", empty_train()),
-        ("health", health_section(cfg, world)),
+        ("health", health_section(cfg, store, world, now)),
         ("quotas", quotas.rows),
         ("machine", machine_section(cfg, world)),
         ("builds", json!([])),
@@ -149,6 +156,9 @@ pub fn build(cfg: &ConfigSet, store: &Store, world: &World, plan: &Plan, now: Da
             "roles": roles_section(cfg),
             "recent_runs": recent_runs,
             "awaiting_human": awaiting_human,
+            "agents": agents,
+            "health": health.to_json(),
+            "machine": machine_history,
             "version": KADS_VERSION,
         }),
     );
@@ -323,7 +333,10 @@ fn lanes_section(cfg: &ConfigSet, world: &World, plan: &Plan) -> LanesSection {
 
 // ----- sessions ---------------------------------------------------------------------------
 
-fn sessions_section(cfg: &ConfigSet, world: &World, now: DateTime<Utc>) -> Value {
+/// `sessions`: every session the world counts as running, the supervisor's in-flight ones too.
+/// Extra fields (stream/observe): `phase`, `harness`, tokens and cost so far, from the agents view.
+fn sessions_section(cfg: &ConfigSet, world: &World, now: DateTime<Utc>, agents: &Value) -> Value {
+    let working = agents.get("working").and_then(Value::as_array).cloned().unwrap_or_default();
     let rows: Vec<Value> = world
         .running
         .iter()
@@ -332,6 +345,16 @@ fn sessions_section(cfg: &ConfigSet, world: &World, now: DateTime<Utc>) -> Value
                 .model_provider(&s.model)
                 .map(|p| p.name.clone())
                 .unwrap_or_else(|| s.adapter.clone());
+            let started = s.started.to_rfc3339_opts(SecondsFormat::Secs, true);
+            let agent = working.iter().find(|a| {
+                a.get("lane").and_then(Value::as_str) == Some(s.lane.as_str())
+                    && a.get("unit").and_then(Value::as_str) == Some(s.unit.as_str())
+                    && a.get("started").and_then(Value::as_str) == Some(started.as_str())
+            });
+            let field = |k: &str| agent.and_then(|a| a.get(k)).cloned().unwrap_or(Value::Null);
+            let phase = agent
+                .and_then(|a| a.get("phase").and_then(Value::as_str))
+                .map_or_else(|| crate::agents::row_phase(s).to_string(), str::to_string);
             json!({
                 "lane": s.lane,
                 "who": who,
@@ -340,6 +363,11 @@ fn sessions_section(cfg: &ConfigSet, world: &World, now: DateTime<Utc>) -> Value
                 "detail": s.model,
                 "account": s.account.clone().unwrap_or_default(),
                 "min": minutes_since(s.started, now),
+                "phase": phase,
+                "harness": field("harness"),
+                "input_tokens": field("input_tokens"),
+                "output_tokens": field("output_tokens"),
+                "cost_usd": field("cost_usd"),
             })
         })
         .collect();
@@ -484,7 +512,7 @@ fn machine_section(cfg: &ConfigSet, world: &World) -> Value {
     ])
 }
 
-fn health_section(cfg: &ConfigSet, world: &World) -> Value {
+fn health_section(cfg: &ConfigSet, store: &Store, world: &World, now: DateTime<Utc>) -> Value {
     let chip = |label: &str, role: LaneRole| {
         let enabled: Vec<&Lane> = cfg.lanes.lane.iter().filter(|l| l.enabled && l.role == role).collect();
         let running: usize = enabled
@@ -497,10 +525,48 @@ fn health_section(cfg: &ConfigSet, world: &World) -> Value {
     json!([
         chip("Fix lanes", LaneRole::Fix),
         chip("Review lanes", LaneRole::Review),
-        { "label": "Merge train", "value": "", "level": "off" },
-        { "label": "Hosted CI", "value": "", "level": "off" },
-        { "label": "Task prep", "value": "", "level": "off" },
+        job_chip(cfg, store, now, "Merge train", "train", None),
+        job_chip(cfg, store, now, "Hosted CI", "ci", Some((cfg.policy.ci.enabled, "policy.toml [ci] enabled = false"))),
+        job_chip(cfg, store, now, "Task prep", "import-new", None),
     ])
+}
+
+/// A health chip for the schedule job running `task` (stream/observe; these three chips were fixed
+/// at `off` before, whatever the schedule said). `gate` is an extra switch the job obeys (CI's
+/// `[ci] enabled`) with the words that name it. Off: no enabled job (or the switch is off), and the
+/// value says which key. Otherwise the last run's age and summary: `ok`, `warn` when its last run
+/// failed or it is late, `busy` for a merge train that holds the lock now.
+fn job_chip(cfg: &ConfigSet, store: &Store, now: DateTime<Utc>, label: &str, task: &str, gate: Option<(bool, &str)>) -> Value {
+    let jobs = crate::health::job_states(cfg, store, now);
+    let mine: Vec<&crate::health::JobState> = jobs.iter().filter(|j| j.task == task).collect();
+    let Some(job) = mine.iter().find(|j| j.enabled).or(mine.first()) else {
+        return json!({ "label": label, "value": format!("no schedule job runs task '{task}'"), "level": "off" });
+    };
+    if !job.enabled {
+        return json!({ "label": label, "value": format!("schedule job '{}' enabled = false", job.name), "level": "off" });
+    }
+    if let Some((false, words)) = gate {
+        return json!({ "label": label, "value": format!("job '{}' on, but {words}", job.name), "level": "off" });
+    }
+    let last = match job.last_run {
+        Some(t) => format!("{}, last {} ago", job.when, fmt_duration(now - t)),
+        None => format!("{}, not run yet", job.when),
+    };
+    let (summary, failed) = job.last_summary.clone().unwrap_or_default();
+    let summary: String = summary.chars().take(80).collect();
+    let train_busy = task == "train" && store.kv_get("train.lock").ok().flatten().is_some();
+    // CI's own runs can fail while the job itself is fine: its summary says so ("watch: failed").
+    let run_failed = task == "ci" && summary.contains("failed");
+    let level = if job.overdue.is_some() || failed || run_failed {
+        "warn"
+    } else if train_busy {
+        "busy"
+    } else {
+        "ok"
+    };
+    let late = job.overdue.map(|d| format!(" (LATE by {})", fmt_duration(d))).unwrap_or_default();
+    let value = if summary.is_empty() { format!("{last}{late}") } else { format!("{last}{late}: {summary}") };
+    json!({ "label": label, "value": value, "level": level })
 }
 
 fn empty_train() -> Value {

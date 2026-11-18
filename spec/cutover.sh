@@ -44,9 +44,22 @@ cat > "$HOME/.config/systemd/user/kads-zene.service" <<U
 [Unit]
 Description=KADS supervisor (Zene instance)
 After=network-online.target
+# stream/observe: a supervisor that refuses to start (corrupt store, second supervisor) is not
+# restarted for ever: five failed starts in 15 minutes leave the unit failed (it sends the owner one
+# notice with the fix before it exits).
+StartLimitIntervalSec=15min
+StartLimitBurst=5
 
 [Service]
-Type=simple
+# stream/observe: Type=notify. kads sends READY=1 once its store passed the integrity check and
+# WATCHDOG=1 at the end of every cycle. A loop that stops cycling for 20 minutes (schedule jobs
+# run on their own threads with a 3-minute wait, so only a real hang gets here) is restarted, and
+# the new supervisor releases what the old one held (in-flight claims, train lock, sweeps).
+# Needs a kads binary from stream/observe or later: an older one never sends READY=1.
+Type=notify
+NotifyAccess=main
+WatchdogSec=20min
+TimeoutStartSec=10min
 ExecStart=%h/.local/bin/kads --home %h/.config/kads/zene run
 Restart=on-failure
 RestartSec=30

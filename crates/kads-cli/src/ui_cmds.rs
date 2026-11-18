@@ -14,7 +14,9 @@ use crate::dispatch_cmds::{parse_now, tick};
 
 /// The view model judged at `now_arg` (RFC 3339), or now.
 pub fn view_model(ctx: &Ctx, now_arg: Option<&str>) -> Result<Value> {
-    let set = ctx.load_config()?;
+    // A rejected config on disk still shows status, read with the supervisor's last good copy (the
+    // health line says the config is rejected).
+    let (set, _) = crate::observe::config_for_reading(ctx)?;
     let store = ctx.open_store(&set)?;
     let now = parse_now(now_arg)?;
     let (w, plan) = tick(&set, &store, now)?;
