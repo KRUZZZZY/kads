@@ -33,6 +33,7 @@ pub enum Term {
     Age,
     Kind,
     Round,
+    Clef,
 }
 
 impl Term {
@@ -51,6 +52,7 @@ impl Term {
             Term::Age => "age",
             Term::Kind => "kind",
             Term::Round => "round",
+            Term::Clef => "clef",
         }
     }
 
@@ -68,6 +70,7 @@ impl Term {
             "age" => Term::Age,
             "kind" => Term::Kind,
             "round" => Term::Round,
+            "clef" => Term::Clef,
             _ => return None,
         })
     }
@@ -174,7 +177,21 @@ pub fn term_key(cfg: &ConfigSet, term: Term, u: &Unit) -> (Key, String) {
             }
         }
         Term::Round => (Key::Num(f64::from(u.round)), u.round.to_string()),
+        // Clef's urgency rank from intake (D-89): `data.clef_rank`, 0 least and 1 most urgent. A unit
+        // Clef has not ranked reads `[intake].default_rank`, so the existing queue keeps its order.
+        Term::Clef => match clef_rank(u) {
+            Some(r) => (Key::Num(r), format!("{r:.2}")),
+            None => {
+                let d = cfg.policy.intake.default_rank;
+                (Key::Num(d), format!("{d:.2} (unranked)"))
+            }
+        },
     }
+}
+
+/// Clef's rank of a unit (`data.clef_rank`) when it is a number in [0, 1].
+pub fn clef_rank(u: &Unit) -> Option<f64> {
+    u.data.get("clef_rank").and_then(serde_json::Value::as_f64).filter(|r| (0.0..=1.0).contains(r))
 }
 
 /// True when the sweep gate is configured (enabled, in either mode) and its `item_filter` selects this

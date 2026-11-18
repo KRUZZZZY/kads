@@ -813,7 +813,12 @@ fn unit_add(ctx: &Ctx, now_arg: Option<&str>, new: &NewUnit<'_>) -> Result<i32> 
     unit.priority = new.priority;
     unit.urgent = new.urgent;
     unit.data = json!({ "source": "operator" });
-    store.upsert_unit(&unit)?;
+    // D-89: an operator's unit passes intake too; a duplicate is kept dropped and reported.
+    let admitted = kads_job::intake::Intake::new(&set).admit(&store, unit.clone(), kads_job::intake::Source::Operator, None, now)?;
+    if let kads_job::intake::Admission::Duplicate { of, why, .. } = &admitted {
+        println!("unit {} is a duplicate of {of} ({why}); kept as dropped, not queued", unit.id);
+        return Ok(0);
+    }
     println!("added unit {} ({kind}, {}): {}", unit.id, unit.status, unit.title);
     store.append_event(&operator(now, format!("unit added: {} ({kind}) {}", unit.id, unit.title)).unit(&unit.id))?;
     Ok(0)

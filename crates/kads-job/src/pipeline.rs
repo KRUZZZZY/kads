@@ -276,6 +276,17 @@ pub fn submit_at(
     unit.data = Value::Object(data);
     store.upsert_unit(&unit)?;
     enter(store, cfg, &id, &entry, now, "submitted")?;
+    // D-89: a submitted work item passes intake (dedupe, rank) where it entered. A scan, a train
+    // watch or any other non-work entry is not a defect to dedupe.
+    let entered_work = cfg
+        .step(&entry)
+        .and_then(|s| cfg.role(&s.role))
+        .is_some_and(|r| r.kind == kads_core::config::roles::RoleKind::Work);
+    if entered_work {
+        if let Some(placed) = store.get_unit(&id)? {
+            crate::intake::Intake::new(cfg).admit(&*store, placed, crate::intake::Source::Submit, None, now)?;
+        }
+    }
     Ok(id)
 }
 

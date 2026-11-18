@@ -178,6 +178,31 @@ impl ClefAdapter {
         ))
     }
 
+    /// One question set outside a session (intake, D-89): the model check when configured, then up
+    /// to `retries` POSTs with no pause between them. Returns the checked answers, or the reason no
+    /// usable answer came (server down, model missing, garbage), so the caller can fall back.
+    pub fn ask(&self, model: &str, state: &Value, questions: &Map<String, Value>) -> Result<Map<String, Value>, String> {
+        for (name, question) in questions {
+            check_question(question).map_err(|e| format!("question '{name}': {e}"))?;
+        }
+        if self.settings.check_model {
+            self.check_model(model)?;
+        }
+        let mut body = Map::new();
+        body.insert("model".into(), Value::String(model.to_string()));
+        body.insert("state".into(), state.clone());
+        body.insert("questions".into(), Value::Object(questions.clone()));
+        let body = Value::Object(body).to_string();
+        let mut last = String::from("no attempt made");
+        for _ in 0..self.settings.retries.max(1) {
+            match self.exchange(&body).and_then(|answers| check_answers(questions, &answers).map(|()| answers)) {
+                Ok(answers) => return Ok(answers),
+                Err(e) => last = e,
+            }
+        }
+        Err(last)
+    }
+
     /// One POST. Returns the `answers` object of a 200 response, or the reason it is not usable.
     fn exchange(&self, body: &str) -> Result<Map<String, Value>, String> {
         let (status, raw) = http_request(&self.settings.endpoint, "POST", Some(body), self.settings.timeout)?;

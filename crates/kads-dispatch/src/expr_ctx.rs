@@ -227,7 +227,9 @@ pub fn lane_view<'a>(cfg: &ConfigSet, lane: &'a Lane) -> LaneView<'a> {
         .collect();
     LaneView {
         name: lane.name.as_str(),
-        kind: lane.kind,
+        // Single-queue mode (D-88) matches every lane as `any`: a `kinds` scope then holds units
+        // (`queue::unit_hold`), not lanes.
+        kind: crate::queue::effective_kind(cfg, lane),
         role: lane_role(cfg, lane),
         tiers: &lane.tiers,
         providers,

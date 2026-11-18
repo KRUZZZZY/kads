@@ -13,6 +13,7 @@ pub mod lane;
 pub mod log;
 pub mod mcp_cmds;
 pub mod ops_cmds;
+pub mod patrol;
 pub mod pipeline_cmds;
 pub mod policy;
 pub mod prove_cmd;

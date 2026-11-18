@@ -12,7 +12,7 @@ use super::pipeline::{Step, StatusMap, PSEUDO_STEPS};
 use super::providers::{is_loopback_host, parse_clef_url, CLEF_URL_DEFAULT};
 use super::policy::{
     ci_argv_refusal, ci_destination_allowed, ci_fill, placeholders_in, CI_PLACEHOLDERS, NOTIFY_CATEGORIES, PACE_KINDS, RANK_TERMS,
-    SWEEP_MODE_ADVISORY, SWEEP_MODE_ENFORCE,
+    SWEEP_MODE_ADVISORY, SWEEP_MODE_ENFORCE, QUEUE_MODE_SINGLE, QUEUE_MODE_SPLIT,
 };
 use super::roles::{RoleKind, Select};
 use super::quotas::Probe;
@@ -50,7 +50,7 @@ const STAGE_KINDS: &[&str] = &["finder", "triage", "classifier", "check", "metri
 const ON_FAIL: &[&str] = &["log", "hold", "notify"];
 const EFFECTS: &[&str] = &["block", "prefer"];
 const JOB_TASKS: &[&str] =
-    &["dispatch", "review", "quota-probe", "train", "train-watch", "autopilot", "digest", "ci", "backup", "doctor", "import-new", "sweep"];
+    &["dispatch", "review", "quota-probe", "train", "train-watch", "autopilot", "digest", "ci", "backup", "doctor", "import-new", "sweep", "patrol", "clef-pass"];
 /// Terminal rungs that a ladder may name besides a tier.
 const LADDER_TERMINALS: &[&str] = &["human", "defer"];
 
@@ -210,6 +210,7 @@ pub fn validate(set: &ConfigSet) -> Result<Vec<String>, Vec<ConfigError>> {
     c.policy();
     c.pace();
     c.sweep_gate();
+    c.intake_keys();
     c.ranking();
     c.notices();
     c.ci();
@@ -982,6 +983,73 @@ impl Checker<'_> {
         if !g.exclusive_exempt.trim().is_empty() {
             self.check_expr(POLICY, &[lit("[sweep_gate]"), kv("exclusive_exempt", &g.exclusive_exempt)].concat(),
                 "sweep_gate exclusive_exempt", &g.exclusive_exempt);
+        }
+    }
+
+    /// `[sweep_gate]` keys of D-91, `[queue]` (D-88), `[intake]` (D-89) and `[patrol]` (D-90).
+    fn intake_keys(&mut self) {
+        let set = self.set;
+        let p = &set.policy;
+        if let Err(e) = parse_duration(&p.sweep_gate.stale_after) {
+            self.err(POLICY, &kv("stale_after", &p.sweep_gate.stale_after), format!("sweep_gate: stale_after: {e}"));
+        }
+        if !p.sweep_gate.preflight.is_empty() && p.sweep_gate.preflight[0].trim().is_empty() {
+            self.err(POLICY, &kv("preflight", ""), "sweep_gate: preflight must name a program to run".to_string());
+        }
+        if p.queue.mode != QUEUE_MODE_SPLIT && p.queue.mode != QUEUE_MODE_SINGLE {
+            self.err(POLICY, &[lit("[queue]"), kv("mode", &p.queue.mode)].concat(),
+                format!("queue: mode '{}' must be \"split\" or \"single\"", p.queue.mode));
+        }
+        let i = &p.intake;
+        let intake = lit("[intake]");
+        if !i.clef_provider.trim().is_empty() {
+            match set.provider(&i.clef_provider) {
+                None => self.err(POLICY, &[intake.clone(), kv("clef_provider", &i.clef_provider)].concat(),
+                    format!("intake: clef_provider '{}' is not a provider in providers.toml", i.clef_provider)),
+                Some(pr) if pr.adapter != "clef" => self.err(POLICY, &[intake.clone(), kv("clef_provider", &i.clef_provider)].concat(),
+                    format!("intake: clef_provider '{}' has adapter '{}', not \"clef\"", i.clef_provider, pr.adapter)),
+                Some(_) => {}
+            }
+            if i.clef_model.trim().is_empty() {
+                self.err(POLICY, &[intake.clone(), kv("clef_model", "")].concat(), "intake: clef_model is empty".to_string());
+            }
+        }
+        if i.clef_timeout_s == 0 {
+            self.err(POLICY, &[intake.clone(), kv("clef_timeout_s", "0")].concat(), "intake: clef_timeout_s must be at least 1".to_string());
+        }
+        for (key, v) in [("same_threshold", i.same_threshold), ("default_rank", i.default_rank)] {
+            if !(0.0..=1.0).contains(&v) {
+                self.err(POLICY, &[intake.clone(), kv(key, "")].concat(), format!("intake: {key} {v} must be in [0, 1]"));
+            }
+        }
+        if !i.entry_step.trim().is_empty() && set.step(&i.entry_step).is_none() {
+            self.err(POLICY, &[intake.clone(), kv("entry_step", &i.entry_step)].concat(),
+                format!("intake: entry_step '{}' is not a step in pipeline.toml", i.entry_step));
+        }
+        let pt = &p.patrol;
+        let patrol = lit("[patrol]");
+        if let Some(op) = &pt.off_peak {
+            if let Err(e) = TimeWindow::parse(&op.days, &op.from, &op.to, &op.tz) {
+                self.err(POLICY, &[patrol.clone(), kv("off_peak", "")].concat(), format!("patrol: off_peak: {e}"));
+            }
+        }
+        for area in &pt.areas {
+            if area.trim().is_empty() || area.starts_with('/') || area.split('/').any(|s| s == "..") {
+                self.err(POLICY, &[patrol.clone(), kv("areas", "")].concat(),
+                    format!("patrol: area '{area}' must be a relative directory inside the repository"));
+            }
+        }
+        if pt.enabled {
+            let has_trigger = set.pipeline.trigger.iter().any(|t| {
+                t.on == "manual" && t.submit.get("kind").and_then(|v| v.as_str()) == Some(pt.kind.as_str())
+            });
+            if !has_trigger {
+                self.err(POLICY, &[patrol.clone(), kv("kind", &pt.kind)].concat(),
+                    format!("patrol: no manual trigger in pipeline.toml submits kind '{}'", pt.kind));
+            }
+            if pt.max_findings_per_run == 0 || pt.runs_per_day == 0 {
+                self.err(POLICY, &patrol, "patrol: runs_per_day and max_findings_per_run must be at least 1".to_string());
+            }
         }
     }
 

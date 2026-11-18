@@ -753,7 +753,7 @@ fn lane_ready_rule(set: &ConfigSet, store: &Store, now: DateTime<Utc>) -> Result
             .units
             .iter()
             .filter(|u| u.status.is_fix_dispatchable())
-            .filter(|u| lane.kind.accepts(u.kind, u.ci))
+            .filter(|u| kads_dispatch::queue::lane_takes_kind(set, lane, u))
             .filter(|u| {
                 lane.tiers.is_empty() || u.tier.as_deref().is_some_and(|t| lane.tiers.iter().any(|x| x == t))
             })
