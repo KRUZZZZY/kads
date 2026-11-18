@@ -370,17 +370,26 @@ impl<'a> Intake<'a> {
     /// Clef's urgency and difficulty for one unit. Sets `data.clef_rank`, `data.clef`, and `pct` when
     /// the unit has none.
     fn rank(&mut self, unit: &mut Unit, now: DateTime<Utc>) -> Result<f64, String> {
-        let feature = unit.kind == UnitKind::Feature;
         let state = json!({ "context": self.cfg.intake.context, "item": item_text(unit) });
-        let answers = self.ask(&state, &rank_questions(feature))?;
+        let answers = self.ask(&state, &rank_questions())?;
         let p = |name: &str| answers.get(name).and_then(|a| a.get("noul")).and_then(Value::as_f64).unwrap_or(0.5);
         let rank = p("urgent");
         let difficulty = (p("hard") + (1.0 - p("simple"))) / 2.0;
+        // A rank on an older scale is kept beside the new one, never lost (stream/rest).
+        if let Some(prev) = unit.data.get("clef").cloned().filter(Value::is_object) {
+            set_data(unit, "clef_prev", prev);
+        }
         set_data(unit, "clef_rank", json!(rank));
         set_data(
             unit,
             "clef",
-            json!({ "urgency": rank, "difficulty": difficulty, "at": now.to_rfc3339(), "model": self.cfg.intake.clef_model }),
+            json!({
+                "urgency": rank,
+                "difficulty": difficulty,
+                "at": now.to_rfc3339(),
+                "model": self.cfg.intake.clef_model,
+                "scale": CLEF_SCALE,
+            }),
         );
         if unit.pct.is_none() {
             unit.pct = Some(difficulty);
@@ -388,38 +397,302 @@ impl<'a> Intake<'a> {
         Ok(rank)
     }
 
-    /// The `clef-pass` job: re-ask Clef for units intake queued unranked, then (with `backfill`) for
-    /// open queued units never ranked. Only ranks; a unit already dispatched is never re-deduped.
-    /// Returns (ranked, still pending).
+    /// The `clef-pass` job: re-ask Clef for units intake queued unranked (`pass_batch`), then run the
+    /// re-rank sweep when it is on ([`sweep_on`]): every open unit not ranked on the current scale,
+    /// `rerank_batch` per run within `pass_max_s`, each compared with its ranked near twins. Only
+    /// ranks and links duplicates; each write is made on a fresh read of the unit, so a unit that
+    /// moved on meanwhile keeps its new state. Returns (ranked, flagged units still pending).
     pub fn clef_pass(&mut self, store: &Store, now: DateTime<Utc>) -> Result<(usize, usize)> {
+        let report = self.clef_pass_report(store, now)?;
+        Ok((report.ranked, report.pending))
+    }
+
+    /// [`Intake::clef_pass`] with the whole report, which is also recorded as kv
+    /// [`RERANK_PROGRESS_KEY`] for `kads status`.
+    pub fn clef_pass_report(&mut self, store: &Store, now: DateTime<Utc>) -> Result<PassReport> {
+        let started = std::time::Instant::now();
+        let budget = Duration::from_secs(self.cfg.intake.pass_max_s.max(1));
         let batch = self.cfg.intake.pass_batch as usize;
-        let backfill = self.cfg.intake.backfill;
-        let mut todo: Vec<Unit> = store
-            .list_units()?
-            .into_iter()
-            .filter(|u| u.status.is_open())
-            .filter(|u| {
-                clef_pending(u) || (backfill && u.status.is_fix_dispatchable() && u.data.get("clef_rank").is_none())
-            })
-            .collect();
-        todo.sort_by_key(|u| (!clef_pending(u), u.created_at));
-        let pending_total = todo.iter().filter(|u| clef_pending(u)).count();
-        let mut ranked = 0usize;
-        for mut unit in todo.into_iter().take(batch) {
-            match self.rank(&mut unit, now) {
-                Ok(r) => {
-                    if let Some(rec) = unit.data.get_mut("intake").and_then(Value::as_object_mut) {
-                        rec.remove("clef_pending");
-                        rec.insert("ranked_at".into(), json!(now.to_rfc3339()));
-                    }
-                    self.write(store, &unit, now, &format!("ranked by the Clef pass: {r:.2}"))?;
-                    ranked += 1;
-                }
-                Err(_) => break,
+        let units = store.list_units()?;
+        let mut flagged: Vec<&Unit> = units.iter().filter(|u| u.status.is_open() && clef_pending(u)).collect();
+        flagged.sort_by_key(|u| u.created_at);
+        let pending_total = flagged.len();
+        let mut report = PassReport::default();
+        let mut calls_ms: Vec<u128> = Vec::new();
+
+        // 1. Units intake flagged while Clef was down or busy.
+        for unit in flagged.into_iter().take(batch) {
+            if started.elapsed() >= budget {
+                break;
+            }
+            match self.rank_and_write(store, &unit.id, now, "ranked by the Clef pass", &mut calls_ms)? {
+                Some(true) => report.ranked += 1,
+                Some(false) => {}
+                None => break,
             }
         }
-        Ok((ranked, pending_total.saturating_sub(ranked)))
+        report.pending = pending_total.saturating_sub(report.ranked);
+
+        // 2. The re-rank sweep.
+        let request = rerank_request(store)?;
+        if self.clef_down.is_none() && sweep_on(self.cfg, request.as_ref()) {
+            report.sweep = true;
+            let units = store.list_units()?;
+            let mut todo: Vec<&Unit> = units.iter().filter(|u| needs_rank(u, request.as_ref())).collect();
+            todo.sort_by_key(|u| (!u.status.is_fix_dispatchable(), !u.urgent, u.priority, u.created_at));
+            let room = self.cfg.intake.rerank_batch as usize;
+            // The sweep has its own request budget: one rank and a few `same` questions per unit.
+            self.calls_left = u32::try_from(room.saturating_mul(1 + self.cfg.intake.max_candidates as usize)).unwrap_or(u32::MAX);
+            for unit in todo.into_iter().take(room) {
+                if started.elapsed() >= budget {
+                    report.stopped = Some(format!("pass_max_s {} spent", budget.as_secs()));
+                    break;
+                }
+                match self.rank_and_write(store, &unit.id, now, "ranked by the re-rank sweep", &mut calls_ms)? {
+                    Some(true) => {
+                        report.ranked += 1;
+                        report.swept += 1;
+                        if let Some(dup) = self.link_twin(store, &unit.id, now)? {
+                            report.duplicates.push(dup);
+                        }
+                    }
+                    Some(false) => {}
+                    None => break,
+                }
+            }
+        }
+        if let Some(why) = &self.clef_down {
+            report.stopped = Some(format!("Clef unavailable: {why}"));
+        }
+        let fresh = store.list_units()?;
+        let (done, total) = rank_progress(&fresh, request.as_ref());
+        report.pool_ranked = done;
+        report.pool_total = total;
+        report.ms_per_call = if calls_ms.is_empty() { None } else { Some(calls_ms.iter().sum::<u128>() as f64 / calls_ms.len() as f64) };
+        store.kv_set(
+            RERANK_PROGRESS_KEY,
+            &json!({
+                "at": now.to_rfc3339(),
+                "sweep": report.sweep,
+                "ranked_this_pass": report.ranked,
+                "swept_this_pass": report.swept,
+                "duplicates_this_pass": report.duplicates,
+                "ranked": done,
+                "total": total,
+                "ms_per_call": report.ms_per_call,
+                "stopped": report.stopped,
+                "scale": CLEF_SCALE,
+            })
+            .to_string(),
+            now,
+        )?;
+        Ok(report)
     }
+
+    /// Rank one unit and write only the rank fields onto a fresh read of it. `Some(true)` ranked,
+    /// `Some(false)` skipped (gone, or no longer open), `None` Clef failed (the pass stops).
+    fn rank_and_write(&mut self, store: &Store, id: &str, now: DateTime<Utc>, what: &str, calls_ms: &mut Vec<u128>) -> Result<Option<bool>> {
+        let Some(snapshot) = store.get_unit(id)? else { return Ok(Some(false)) };
+        if !snapshot.status.is_open() {
+            return Ok(Some(false));
+        }
+        let mut ranked = snapshot.clone();
+        let t = std::time::Instant::now();
+        let rank = match self.rank(&mut ranked, now) {
+            Ok(r) => r,
+            Err(_) => return Ok(None),
+        };
+        calls_ms.push(t.elapsed().as_millis());
+        // The session or job that owns the unit may have written it while Clef answered.
+        let mut unit = store.get_unit(id)?.unwrap_or(snapshot);
+        for key in ["clef_rank", "clef", "clef_prev"] {
+            if let Some(v) = ranked.data.get(key) {
+                set_data(&mut unit, key, v.clone());
+            }
+        }
+        if unit.pct.is_none() {
+            unit.pct = ranked.pct;
+        }
+        if let Some(rec) = unit.data.get_mut("intake").and_then(Value::as_object_mut) {
+            rec.remove("clef_pending");
+            rec.insert("ranked_at".into(), json!(now.to_rfc3339()));
+        }
+        self.write(store, &unit, now, &format!("{what}: {rank:.2}"))?;
+        Ok(Some(true))
+    }
+
+    /// Compare a just-ranked unit with the other ranked open units in the same file with a similar
+    /// title, asking Clef `same`. A duplicate is linked as intake links one: the newer of the two is
+    /// dropped with `merged_into` and the reason, and listed in the other's `duplicates`; only an idle
+    /// unit is dropped (no session, no branch). When neither is idle, both stay and the newer gets
+    /// `data.possible_duplicate_of`. Returns a line naming what was linked.
+    fn link_twin(&mut self, store: &Store, id: &str, now: DateTime<Utc>) -> Result<Option<String>> {
+        let Some(unit) = store.get_unit(id)? else { return Ok(None) };
+        if file_of(&unit).is_none() {
+            return Ok(None);
+        }
+        let window = self.cfg.intake.line_window;
+        let units = store.list_units()?;
+        let mut cands: Vec<(&Unit, Closeness)> = units
+            .iter()
+            .filter(|o| o.status.is_open() && rank_on_scale(o) && comparable(&unit, o))
+            .filter_map(|o| closeness(&unit, o, window).map(|c| (o, c)))
+            .filter(|(_, c)| c.same_file && (c.same_title || c.overlap >= 0.5))
+            .collect();
+        cands.sort_by(|a, b| a.1.order_key().partial_cmp(&b.1.order_key()).unwrap_or(std::cmp::Ordering::Equal));
+        cands.truncate(self.cfg.intake.max_candidates as usize);
+        for (other, _) in cands {
+            let state = json!({ "finding_a": pair_text(&unit), "finding_b": pair_text(other) });
+            let Ok(answers) = self.ask(&state, &same_question()) else { return Ok(None) };
+            let p = answers.get("same").and_then(|a| a.get("noul")).and_then(Value::as_f64).unwrap_or(0.0);
+            if p < self.cfg.intake.same_threshold {
+                continue;
+            }
+            // Keep the older unit; drop the newer when it is idle, else the older when that one is.
+            let (keep, drop) = if (other.created_at, other.id.as_str()) <= (unit.created_at, unit.id.as_str()) {
+                (other.clone(), unit.clone())
+            } else {
+                (unit.clone(), other.clone())
+            };
+            let (keep, drop) = if idle(&drop) {
+                (keep, drop)
+            } else if idle(&keep) {
+                (drop, keep)
+            } else {
+                let mut newer = drop;
+                set_data(&mut newer, "possible_duplicate_of", json!({ "of": keep.id, "same": p, "at": now.to_rfc3339() }));
+                self.write(store, &newer, now, &format!("possible duplicate of {} (Clef same {p:.2}); both busy, nothing dropped", keep.id))?;
+                return Ok(Some(format!("{} ~ {} (both busy)", newer.id, keep.id)));
+            };
+            let core = format!("same defect (p={p:.2}), re-rank sweep");
+            let why = format!("Clef: {core}");
+            let mut dropped = drop;
+            let mut record = dropped.data.get("intake").cloned().filter(Value::is_object).unwrap_or_else(|| json!({}));
+            record["decision"] = json!("duplicate");
+            record["by"] = json!("clef");
+            record["of"] = json!(keep.id);
+            record["reason"] = json!(why);
+            record["same"] = json!(p);
+            set_data(&mut dropped, "intake", record);
+            drop_unit(&mut dropped, &format!("duplicate of {}: {why}", keep.id), now);
+            dropped.merged_into = Some(keep.id.clone());
+            self.write(store, &dropped, now, &format!("duplicate of {} (clef: {core})", keep.id))?;
+            if let Some(mut original) = store.get_unit(&keep.id)? {
+                let mut list = original.data.get("duplicates").and_then(Value::as_array).cloned().unwrap_or_default();
+                if !list.iter().any(|v| v.as_str() == Some(dropped.id.as_str())) {
+                    list.push(json!(dropped.id));
+                    set_data(&mut original, "duplicates", Value::Array(list));
+                    original.updated_at = now;
+                    store.upsert_unit(&original)?;
+                    self.remember(&original);
+                }
+            }
+            return Ok(Some(format!("{} -> {}", dropped.id, keep.id)));
+        }
+        Ok(None)
+    }
+}
+
+/// The scale Clef ranks on: one importance question for bugs and features alike (stream/rest). A
+/// unit ranked on another scale (or none) is re-ranked by the sweep.
+pub const CLEF_SCALE: &str = "importance-v1";
+/// kv key of a `kads queue rerank` request: `{"since": RFC 3339, "all": bool}`.
+pub const RERANK_KEY: &str = "clef.rerank";
+/// kv key of the last `clef-pass` run's progress (what `kads status` shows).
+pub const RERANK_PROGRESS_KEY: &str = "clef.rerank.progress";
+
+/// What one `clef-pass` run did.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct PassReport {
+    /// Units ranked in this run (flagged and swept).
+    pub ranked: usize,
+    /// Flagged units still waiting for Clef.
+    pub pending: usize,
+    /// Whether the re-rank sweep ran.
+    pub sweep: bool,
+    /// Units the sweep ranked in this run.
+    pub swept: usize,
+    /// Duplicates linked in this run (`dropped -> kept`, or `a ~ b (both busy)`).
+    pub duplicates: Vec<String>,
+    /// Open units ranked on the current scale, and the open pool the sweep covers.
+    pub pool_ranked: usize,
+    pub pool_total: usize,
+    /// Mean Clef rank request time in this run.
+    pub ms_per_call: Option<f64>,
+    /// Why the run stopped early, when it did.
+    pub stopped: Option<String>,
+}
+
+/// A recorded `kads queue rerank` request.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RerankRequest {
+    pub since: DateTime<Utc>,
+    /// Re-rank units ranked before `since` too.
+    pub all: bool,
+}
+
+/// The recorded `kads queue rerank` request, if any.
+pub fn rerank_request(store: &Store) -> Result<Option<RerankRequest>> {
+    let Some(text) = store.kv_get(RERANK_KEY)? else { return Ok(None) };
+    let v: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+    let since = v.get("since").and_then(Value::as_str).and_then(|t| DateTime::parse_from_rfc3339(t).ok()).map(|t| t.with_timezone(&Utc));
+    Ok(since.map(|since| RerankRequest { since, all: v.get("all").and_then(Value::as_bool).unwrap_or(false) }))
+}
+
+/// Record a re-rank request (`kads queue rerank [--all]`).
+pub fn request_rerank(store: &Store, all: bool, now: DateTime<Utc>) -> Result<()> {
+    store.kv_set(RERANK_KEY, &json!({ "since": now.to_rfc3339(), "all": all }).to_string(), now)?;
+    Ok(())
+}
+
+/// Whether the re-rank sweep runs: `[intake].backfill`, the single queue, or a recorded request.
+pub fn sweep_on(cfg: &PolicyFile, request: Option<&RerankRequest>) -> bool {
+    cfg.intake.backfill || cfg.queue.single() || request.is_some()
+}
+
+/// A unit the sweep covers: open, not a port, not running now.
+pub fn in_rerank_pool(u: &Unit) -> bool {
+    u.status.is_open() && !u.status.is_running() && u.kind != UnitKind::Port && u.merged_into.is_none()
+}
+
+/// Whether the unit holds a rank on the current scale.
+pub fn rank_on_scale(u: &Unit) -> bool {
+    kads_dispatch::rank::clef_rank(u).is_some() && u.data.pointer("/clef/scale").and_then(Value::as_str) == Some(CLEF_SCALE)
+}
+
+/// Whether the sweep should rank this unit now.
+fn needs_rank(u: &Unit, request: Option<&RerankRequest>) -> bool {
+    if !in_rerank_pool(u) {
+        return false;
+    }
+    if !rank_on_scale(u) {
+        return true;
+    }
+    match request {
+        Some(r) if r.all => ranked_at(u).is_none_or(|at| at < r.since),
+        _ => false,
+    }
+}
+
+fn ranked_at(u: &Unit) -> Option<DateTime<Utc>> {
+    u.data
+        .pointer("/clef/at")
+        .and_then(Value::as_str)
+        .and_then(|t| DateTime::parse_from_rfc3339(t).ok())
+        .map(|t| t.with_timezone(&Utc))
+}
+
+/// `(ranked, total)` over the sweep's pool: units ranked on the current scale (and, for an `--all`
+/// request, since it was made) out of the pool.
+pub fn rank_progress(units: &[Unit], request: Option<&RerankRequest>) -> (usize, usize) {
+    let pool: Vec<&Unit> = units.iter().filter(|u| in_rerank_pool(u)).collect();
+    let done = pool.iter().filter(|u| !needs_rank(u, request)).count();
+    (done, pool.len())
+}
+
+/// An idle unit may be dropped as a duplicate: it is waiting, with no session and no branch.
+fn idle(u: &Unit) -> bool {
+    !u.status.is_running() && u.branch.is_none() && u.round == 0 && u.status.is_open()
 }
 
 /// Admit the findings a scan just emitted (its children at the channel step). The first
@@ -583,6 +856,7 @@ fn root(id: &str) -> &str {
 /// How close two items are; `None` when they are not candidates at all.
 #[derive(Debug, Clone)]
 struct Closeness {
+    same_file: bool,
     same_place: bool,
     same_title: bool,
     line_gap: u64,
@@ -618,7 +892,7 @@ fn closeness(unit: &Unit, other: &Unit, window: u32) -> Option<Closeness> {
     let same_place = files == Some(true) && lines_close;
     // A candidate shares the file, or (with no file on either side, or different files) most of the title.
     let candidate = files == Some(true) || same_title || overlap >= 0.5;
-    candidate.then_some(Closeness { same_place, same_title, line_gap, overlap })
+    candidate.then_some(Closeness { same_file: files == Some(true), same_place, same_title, line_gap, overlap })
 }
 
 fn pair_text(u: &Unit) -> String {
@@ -634,7 +908,8 @@ fn pair_text(u: &Unit) -> String {
 fn item_text(u: &Unit) -> String {
     let file = file_of(u).map(|f| format!(" File: {f}.")).unwrap_or_default();
     let text: String = text_of(u).split_whitespace().collect::<Vec<_>>().join(" ").chars().take(900).collect();
-    format!("{}.{file} {text}", u.title)
+    let kind = if u.kind == UnitKind::Feature { "feature" } else { "bug" };
+    format!("Kind: {kind}. {}.{file} {text}", u.title)
 }
 
 /// PY `patrol/dedup.py` QUESTION, the question Clef's `same` answers were checked against.
@@ -647,16 +922,16 @@ fn same_question() -> Map<String, Value> {
     q
 }
 
-/// Urgency (PY `patrol/bug_urgency_sort.py` noul_top) and difficulty (PY `patrol/bug_difficulty_direct.py`
-/// n_hard, n_simple), one request.
-fn rank_questions(feature: bool) -> Map<String, Value> {
-    let urgent = if feature {
-        "Is this work item among the MOST valuable to deliver soon: a core everyday workflow, something users are blocked without, or work other items depend on, as opposed to polish, a niche option or an internal cleanup?"
-    } else {
-        "How urgent is it to fix this bug, judged as user impact x likelihood x reach? MOST urgent: crashes, loss or corruption of the user's work or files, and realtime or concurrency violations that normal use can hit. Then a broken, commonly used feature. Then edge cases needing unusual input or state, and hardening against malformed files. LEAST urgent: cosmetic issues, tests, vendored third-party code, internal cleanups. Is this among the MOST urgent bugs?"
-    };
+/// The importance question (stream/rest): ONE scale for bugs and features, so the single queue
+/// (`[queue] mode = "single"`) compares them fairly. Asked for every kind; the item text names the
+/// kind. Earlier ranks (PY `patrol/bug_urgency_sort.py` noul_top for bugs, a separate value question
+/// for features) were on two scales; the sweep re-ranks them (`CLEF_SCALE`).
+pub const IMPORTANCE_QUESTION: &str = "How important is this work item to a musician using this music production app, which is heading to its beta release? Judge user impact x likelihood x reach, the same way whether the item is a bug or a feature. MOST important: crashes, hangs, loss or corruption of the user's project, recordings or files, and wrong or broken audio output (glitches, dropouts, wrong sound, realtime-thread violations normal use can hit). Then things a user hits in normal everyday use: a broken or missing core workflow (recording, editing, mixing, saving, exporting, plug-ins). Then edge cases needing unusual input or state, and hardening against malformed files. LEAST important: cosmetic issues, wording, internal cleanups, tests and tooling, vendored third-party code. Is this item among the MOST important?";
+
+/// Importance and difficulty (PY `patrol/bug_difficulty_direct.py` n_hard, n_simple), one request.
+fn rank_questions() -> Map<String, Value> {
     let mut q = Map::new();
-    q.insert("urgent".into(), json!({ "type": "noul", "instructions": urgent }));
+    q.insert("urgent".into(), json!({ "type": "noul", "instructions": IMPORTANCE_QUESTION }));
     q.insert(
         "hard".into(),
         json!({ "type": "noul", "instructions": "Is this HARD to do correctly: it needs deep reasoning, realtime/concurrency or audio-DSP correctness, changes across several subsystems, or subtle edge cases, so a weaker coding agent would likely fail? Judge the difficulty of a correct change with a regression test, not importance." }),

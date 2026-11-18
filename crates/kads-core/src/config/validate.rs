@@ -844,11 +844,23 @@ impl Checker<'_> {
             ("heartbeat.accept", rel.heartbeat.accept.as_str()),
             ("heartbeat.train", rel.heartbeat.train.as_str()),
             ("heartbeat.quota", rel.heartbeat.quota.as_str()),
+            ("refusal.escalate_window", rel.refusal.escalate_window.as_str()),
         ];
         for (key, text) in durations {
             if let Err(e) = parse_duration(text) {
                 self.err(POLICY, &kv(key, text), format!("reliability.{key}: {e}"));
             }
+        }
+        let rf = &rel.refusal;
+        if rf.escalate_lanes == 0 {
+            self.err(POLICY, &kv("escalate_lanes", "0"), "reliability.refusal.escalate_lanes must be at least 1".to_string());
+        }
+        if rf.lane_rest_s == 0 || rf.lane_rest_max_s < rf.lane_rest_s {
+            self.err(
+                POLICY,
+                &kv("lane_rest_max_s", &rf.lane_rest_max_s.to_string()),
+                "reliability.refusal.lane_rest_s must be at least 1 and lane_rest_max_s at least lane_rest_s".to_string(),
+            );
         }
         let lg = &rel.loop_guard;
         if lg.action != "log" && lg.action != "stop" {

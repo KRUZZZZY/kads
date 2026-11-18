@@ -1011,7 +1011,7 @@ fn fix_with(fx: &Fixture, store: &mut Store, runner: &dyn SessionRunner, unit: &
 
 #[test]
 fn a_harness_that_cannot_start_rests_the_lane_and_returns_the_unit() {
-    // With the lane `fix-1` defined, so the driver error can rest the lane's model.
+    // With the lane `fix-1` defined, so the driver error can rest the lane.
     let fx = fixture_with(&[("providers.toml", FAILOVER_PROVIDERS), ("accounts.toml", FAILOVER_ACCOUNTS), ("lanes.toml", FAILOVER_LANES)]);
     let mut store = store_with(&[unit_of("608", UnitKind::Bug, "bug-easy", 2)]);
     let runner = EndingRunner::new(Err(AdapterError::Spawn("claude: No such file or directory (os error 2)".into())));
@@ -1020,11 +1020,14 @@ fn a_harness_that_cannot_start_rests_the_lane_and_returns_the_unit() {
     let u = store.get_unit("608").unwrap().unwrap();
     assert_eq!(u.status, UnitStatus::Queued, "the unit goes back to the queue");
     assert_eq!(u.round, 2, "not an attempt");
+    // stream/rest: a driver error is the lane's own failure, so the lane rests (with the reason)
+    // and the model stays free for every other lane.
     let rests = store.rests().unwrap();
     assert!(
-        rests.iter().any(|r| r.target == "claude-a" && r.reason.contains("No such file")),
-        "the lane's model rests with the reason: {rests:?}"
+        rests.iter().any(|r| r.target == "lane:fix-1" && r.reason.contains("No such file")),
+        "the lane rests with the reason: {rests:?}"
     );
+    assert!(!rests.iter().any(|r| r.target == "claude-a"), "the model does not rest: {rests:?}");
     assert!(store.blocks().unwrap().is_empty(), "a broken harness blocks no account");
 }
 
@@ -1078,4 +1081,165 @@ fn an_unknown_model_id_refused_by_the_cli_rests_the_model_with_the_cli_words() {
         "the model rests with the CLI's words: {:?}",
         store.rests().unwrap()
     );
+}
+
+// ---- stream/rest: a refused session rests at the scope it is about ----------------------------------
+
+/// Two fix lanes on the same model and account.
+const TWO_LANES: &str = r#"
+[[lane]]
+name = "fix-1"
+kind = "bug"
+runner = { model = "claude-a", effort = "medium" }
+account = "personal"
+tiers = ["bug-easy", "bug", "bug-hard"]
+holds_slot_in_review = false
+
+[[lane]]
+name = "fix-2"
+kind = "bug"
+runner = { model = "claude-a", effort = "medium" }
+account = "personal"
+tiers = ["bug-easy", "bug", "bug-hard"]
+holds_slot_in_review = false
+"#;
+
+fn two_lane_fixture() -> Fixture {
+    fixture_with(&[("providers.toml", FAILOVER_PROVIDERS), ("accounts.toml", FAILOVER_ACCOUNTS), ("lanes.toml", TWO_LANES)])
+}
+
+/// One session on `lane` at `now`, ending as `ending`.
+fn fix_on(fx: &Fixture, store: &mut Store, ending: Result<Outcome, AdapterError>, unit: &str, lane: &str, now: DateTime<Utc>) -> FixOutcome {
+    let runner = EndingRunner::new(ending);
+    run_fix(FixJob {
+        cfg: &fx.cfg,
+        store,
+        runner: &runner,
+        runs_root: fx.dir.path().join("runs"),
+        lane: lane.to_string(),
+        unit: unit.to_string(),
+        model: "claude-a".to_string(),
+        account: Some(work_account(fx, "")),
+        caps: Caps::default(),
+        now,
+        cancel: CancelToken::default(),
+    })
+    .unwrap_or_else(|e| panic!("run_fix failed: {e:#}"))
+}
+
+fn refused(words: &str) -> Result<Outcome, AdapterError> {
+    Ok(Outcome::Refused { reason: words.to_string(), until: None })
+}
+
+/// The dispatcher's plan over the store at `now`, with room on the machine.
+fn plan_at(fx: &Fixture, store: &Store, now: DateTime<Utc>) -> kads_dispatch::Plan {
+    let res = kads_dispatch::Resources { ram_avail_gb: Some(256.0), disk_free_gb: Some(4096.0), gaming: false };
+    let w = kads_dispatch::World::load(store, now, res).unwrap();
+    kads_dispatch::evaluate(&fx.cfg, &w)
+}
+
+fn gate_of(plan: &kads_dispatch::Plan, lane: &str) -> (String, String) {
+    let r = plan.results.iter().find(|r| r.lane == lane).unwrap_or_else(|| panic!("no result for {lane}: {plan:?}"));
+    (r.gate.clone(), r.reason.clone())
+}
+
+#[test]
+fn one_lanes_jail_failure_rests_that_lane_only_and_the_other_lane_on_the_model_still_starts() {
+    let fx = two_lane_fixture();
+    let mut store = store_with(&[unit_of("608", UnitKind::Bug, "bug-easy", 0), unit_of("700", UnitKind::Bug, "bug-easy", 0)]);
+    let jail = "exited rc=1 with no tokens within 0s: bwrap: Can't find source path /home/x/.patrol: No such file or directory";
+    let out = fix_on(&fx, &mut store, refused(jail), "608", "fix-1", t0());
+    assert_eq!(out, FixOutcome::NotAnAttempt { outcome: "refused".to_string() });
+
+    let rests = store.rests().unwrap();
+    assert!(!rests.iter().any(|r| r.target == "claude-a"), "the model does not rest: {rests:?}");
+    let lane = rests.iter().find(|r| r.target == "lane:fix-1").unwrap_or_else(|| panic!("the lane rests: {rests:?}"));
+    assert!(lane.reason.contains("jail") && lane.reason.contains("bwrap"), "the rest names the cause: {}", lane.reason);
+
+    // `kads why`: fix-1 holds at lane_resting naming the jail; fix-2 on the same model starts.
+    let plan = plan_at(&fx, &store, t0() + Duration::minutes(1));
+    let (gate, reason) = gate_of(&plan, "fix-1");
+    assert_eq!(gate, "lane_resting", "{plan:?}");
+    assert!(reason.contains("jail"), "why names the cause: {reason}");
+    assert!(plan.starts.iter().any(|s| s.lane == "fix-2"), "fix-2 is dispatchable: {plan:?}");
+    assert!(!plan.starts.iter().any(|s| s.lane == "fix-1"), "{plan:?}");
+}
+
+#[test]
+fn a_plan_limit_still_blocks_the_account_and_a_provider_refusal_still_rests_the_model() {
+    let fx = two_lane_fixture();
+    let mut store = store_with(&[unit_of("608", UnitKind::Bug, "bug-easy", 0), unit_of("700", UnitKind::Bug, "bug-easy", 0)]);
+    let limit = Ok(Outcome::Limit {
+        reason: "You've hit your usage limit".to_string(),
+        until: Some(t0() + Duration::hours(3)),
+        window: Some(WindowKind::FiveHour),
+    });
+    fix_on(&fx, &mut store, limit, "608", "fix-1", t0());
+    let blocks = store.blocks().unwrap();
+    assert!(blocks.iter().any(|b| b.account == "work" && b.kind == BlockKind::Limit), "the account is blocked: {blocks:?}");
+    assert!(!store.rests().unwrap().iter().any(|r| r.target.starts_with("lane:")), "a limit is not the lane's fault");
+
+    // A refusal whose words name the provider (a rate limit) rests the model for every lane.
+    fix_on(&fx, &mut store, refused("exited rc=1 with no tokens within 0s: API Error: 429 rate limit exceeded"), "700", "fix-2", t0());
+    let rests = store.rests().unwrap();
+    assert!(rests.iter().any(|r| r.target == "claude-a" && r.reason.contains("429")), "the model rests: {rests:?}");
+    assert!(!rests.iter().any(|r| r.target.starts_with("lane:")), "{rests:?}");
+}
+
+#[test]
+fn an_ambiguous_refusal_rests_the_lane_and_escalates_to_the_model_only_when_enough_lanes_refuse() {
+    let fx = two_lane_fixture();
+    assert_eq!(fx.cfg.policy.reliability.refusal.escalate_lanes, 2, "default N");
+    let mut store = store_with(&[unit_of("608", UnitKind::Bug, "bug-easy", 0), unit_of("700", UnitKind::Bug, "bug-easy", 0)]);
+    let silent = "exited rc=1 with no tokens within 0s";
+
+    // One lane: the lane rests, the model does not.
+    fix_on(&fx, &mut store, refused(silent), "608", "fix-1", t0());
+    let rests = store.rests().unwrap();
+    assert!(rests.iter().any(|r| r.target == "lane:fix-1"), "{rests:?}");
+    assert!(!rests.iter().any(|r| r.target == "claude-a"), "one lane is not enough: {rests:?}");
+
+    // The same lane again: still one lane, so no model rest; its rest grows (back-off).
+    let first = rests.iter().find(|r| r.target == "lane:fix-1").unwrap().until;
+    fix_on(&fx, &mut store, refused(silent), "608", "fix-1", t0() + Duration::minutes(11));
+    let rests = store.rests().unwrap();
+    let second = rests.iter().find(|r| r.target == "lane:fix-1").unwrap().until;
+    assert_eq!(first - t0(), Duration::minutes(10), "first rest is lane_rest_s");
+    assert_eq!(second - (t0() + Duration::minutes(11)), Duration::minutes(20), "second failure in a row doubles it");
+    assert!(!rests.iter().any(|r| r.target == "claude-a"), "the same lane twice is one lane: {rests:?}");
+
+    // A second, different lane within the window: the model rests for every lane, naming both.
+    fix_on(&fx, &mut store, refused(silent), "700", "fix-2", t0() + Duration::minutes(30));
+    let rests = store.rests().unwrap();
+    let model = rests.iter().find(|r| r.target == "claude-a").unwrap_or_else(|| panic!("escalated: {rests:?}"));
+    assert!(model.reason.contains("fix-1") && model.reason.contains("fix-2"), "{}", model.reason);
+}
+
+#[test]
+fn ambiguous_refusals_outside_the_window_do_not_escalate() {
+    let fx = two_lane_fixture();
+    let mut store = store_with(&[unit_of("608", UnitKind::Bug, "bug-easy", 0), unit_of("700", UnitKind::Bug, "bug-easy", 0)]);
+    let silent = "exited rc=1 with no tokens within 0s";
+    fix_on(&fx, &mut store, refused(silent), "608", "fix-1", t0());
+    fix_on(&fx, &mut store, refused(silent), "700", "fix-2", t0() + Duration::minutes(61));
+    let rests = store.rests().unwrap();
+    assert!(!rests.iter().any(|r| r.target == "claude-a"), "an hour apart is not the same failure: {rests:?}");
+    assert!(rests.iter().any(|r| r.target == "lane:fix-2"), "{rests:?}");
+}
+
+#[test]
+fn the_lane_back_off_matches_health_and_is_capped() {
+    use kads_job::rest_scope::{classify, lane_rest_secs, Scope};
+    let cfg = &two_lane_fixture().cfg;
+    // 1, 2, 3 failed starts in a row: 10m, 20m, 40m; health goes red at 3 (FAILED_STARTS).
+    assert_eq!(lane_rest_secs(cfg, 1), 600);
+    assert_eq!(lane_rest_secs(cfg, 2), 1200);
+    assert_eq!(lane_rest_secs(cfg, 3), 2400);
+    assert_eq!(lane_rest_secs(cfg, 10), 14_400, "capped at lane_rest_max_s");
+    // The words decide the scope.
+    assert_eq!(classify("exited rc=1 with no tokens within 1s: There's an issue with the selected model (x)."), Scope::Model);
+    assert_eq!(classify("exited rc=1 with no tokens within 1s: OAuth token has expired. Please run /login"), Scope::Model);
+    assert!(matches!(classify("exited rc=2 with no tokens within 0s: error: unexpected argument '--foo' found"), Scope::Lane { .. }));
+    assert!(matches!(classify("exited rc=1 with no tokens within 0s: prompt file roles/patrol.md not found"), Scope::Lane { .. }));
+    assert_eq!(classify("exited rc=1 with no tokens within 0s"), Scope::Ambiguous);
 }

@@ -99,7 +99,9 @@ note = "Owner-requested autobuilder pause, 2026-11-12 19:00-21:00 London. Expire
 # ---- stream/intake ----
 [[job]]
 name = "clef-pass"
-# Ranks units intake queued while Clef was down or busy (D-89), 20 per run. Off until enabled.
+# Ranks units intake queued while Clef was down or busy (D-89), 20 per run; then (stream/rest) the
+# re-rank sweep over the whole open pool, [intake].rerank_batch per run within pass_max_s, on by itself
+# in the single queue. Runs on its own thread; dispatch never waits on it. Off until enabled.
 task = "clef-pass"
 every = "30m"
 enabled = false

@@ -146,6 +146,11 @@ pub enum Cmd {
         /// Print the status view model (the Zene Status JSON shape plus a `kads` object), pretty.
         #[arg(long, conflicts_with = "json")]
         view_model: bool,
+        /// Print the compact panel read-out on one line: headline, level, what needs the owner,
+        /// working agents, queue, accepted in 24 h, train and usage, and a tooltip. For desktop
+        /// panel widgets; prints JSON (level bad) even when the store cannot be read.
+        #[arg(long, conflicts_with_all = ["json", "view_model"])]
+        panel: bool,
     },
     /// Every agent working right now (phase dispatched, preparing, running or reviewing; unit,
     /// lane, model, harness, account, elapsed, tokens and cost so far) and the last finished.
@@ -231,6 +236,11 @@ pub enum Cmd {
         /// Show at most this many candidates per lane.
         #[arg(long, default_value_t = 20)]
         limit: usize,
+    },
+    /// The work queue: Clef's re-rank of the open pool (stream/rest).
+    Queue {
+        #[command(subcommand)]
+        command: QueueCmd,
     },
     /// Quota samples, probes and the admission view per account.
     Quota {
@@ -408,6 +418,28 @@ pub enum SandboxCmd {
     Show { name: String },
     /// Self-check one profile: writes inside and outside the worktree, into $HOME, and the network.
     Test { name: String },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum QueueCmd {
+    /// Ask the `clef-pass` job to rank every open unit Clef has not ranked on its current scale,
+    /// `[intake].rerank_batch` per run, until the pool is done. Resumable: the request and each
+    /// unit's rank are in the store. Prints the progress.
+    Rerank {
+        /// Also re-rank units already ranked before now (a new Clef model, say).
+        #[arg(long)]
+        all: bool,
+        /// Withdraw the request (the sweep still runs where `[intake].backfill` or the single queue
+        /// turns it on).
+        #[arg(long, conflicts_with = "all")]
+        stop: bool,
+        /// Only print the progress; record nothing.
+        #[arg(long, conflicts_with_all = ["all", "stop"])]
+        status: bool,
+        /// Also run one bounded clef-pass now, in this process, instead of waiting for the job.
+        #[arg(long = "run-now", conflicts_with_all = ["stop", "status"])]
+        run_now: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]

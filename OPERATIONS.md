@@ -78,6 +78,7 @@ into `repo.train.worktree` (default: the repo path).
 | `kads plan [--json] [--record]` | The starts one dispatch tick would make. Without `--record` it writes nothing. With `--record` it stores the tick's gate results and appends one `dispatch` event. It starts no session. |
 | `kads log [--since D\|T] [--until D\|T] [--lane L] [--unit U] [--kind K] [--limit 100] [--json]` | Audit events, newest last. `--limit 0` means all. |
 | `kads status [--json] [--view-model]` | Queue counts, running sessions, lane and account state, recent events. `--view-model` prints the view model pretty. The field-by-field match with the old Zene Status JSON is not finished (milestone M8). |
+| `kads status --panel` | One JSON line for a desktop panel widget: `headline {text, level, sub}` (`KADS · 6 working · 2435 ready · 6 acc/24h · train ok · use 66%`; `KADS · stopped` / `stale` without a running supervisor; `KADS · RED · …` unless health is green), `attention` (warn/bad = needs the owner; info = working agents, queue, train, usage), and `panel` (the numbers as data plus a `tooltip`). Prints JSON with level bad and exits 0 even when the store cannot be read. The KDE widgets and their reader `kads-bar` (with a `status --view-model` fallback and per-command timeouts) are in `ui/plasma/`; the reader is installed at `~/.local/share/kads/bin/kads-bar`. |
 | `kads agents [--json] [--recent 8]` | Every agent working now: phase (`dispatched`, `preparing`, `running`, `reviewing`), unit, lane, model, harness, account, elapsed, tokens and cost so far; then the last finished with their outcome. Sees the supervisor's dispatched sessions that have no session row yet (claim, prepare build). |
 | `kads health [--json]` | One verdict. GREEN only when dispatch ticked recently, every enabled schedule job ran within its interval, no lane failed its last 3 sessions in a row, nothing is stuck (a prepare past its timeout, a claim with no session, a train lock over 6 h, an open stall, a job run over 1 h), the config on disk is the live one, the store passes its integrity check and the quota windows that block on staleness are fresh. Exit 1 unless green. Each red line carries its fix. The same line heads `kads status`. |
 | `kads tui [--refresh 15s]` | Terminal view with tabs Overview, Work, Resources, Activity and Why. Keys: Tab, Left, Right or 1-5 switch tabs; `r` refreshes; `q` quits. |
@@ -175,8 +176,8 @@ Work through these in order. Each step narrows the question. Lane and gate names
    Disabled lanes are summarised in one `disabled:` line at the end. `kads why <LANE>` shows one lane.
    The first gate that fails is the one reported, in this order: `enabled`, `policy_hold`, `slot_group`,
    `max_open`, `global_cap`, `review_backlog`, `account_available`, `account_brake`, `quota_window`,
-   `provider_resting`, `model_slots`, `schedule_block`, `ram_floor`, `disk_floor`,
-   `queue_has_work_for_tiers`, `claim_conflict` (16 gates; `model_slots` added by D-24).
+   `lane_resting`, `provider_resting`, `model_slots`, `schedule_block`, `ram_floor`, `disk_floor`,
+   `queue_has_work_for_tiers`, `claim_conflict` (17 listed here; `model_slots` added by D-24, `lane_resting` by stream/rest; `CONFIG.md` "Gates" has the full order).
 
 4. **Is it a slot?**
    `kads slots`. Each slot group lists its members and whether it is free or held. The per-lane table

@@ -391,7 +391,7 @@ needs = { ram_gb = 3.0 }
 name = "duet-deepseek-deepseek"
 # DeepSeek lead and DeepSeek worker (pairing deepseek-deepseek). Features only, as deepseek-1.
 kind = "feature"
-enabled = true
+enabled = false
 runner = { pairing = "deepseek-deepseek" }
 account = "opencode-go"
 tiers = ["haiku-max", "sonnet-high", "opus-medium"]

@@ -17,6 +17,7 @@ pub mod pipeline;
 pub mod prevention;
 pub mod proof;
 pub mod review;
+pub mod rest_scope;
 pub mod review_job;
 pub mod run;
 pub mod scope_guard;

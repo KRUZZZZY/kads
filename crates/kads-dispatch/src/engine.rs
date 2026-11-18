@@ -46,6 +46,7 @@ pub const GATES: &[&str] = &[
     "account_brake",
     "quota_window",
     "pace",
+    "lane_resting",
     "provider_resting",
     "model_slots",
     "schedule_block",
@@ -334,6 +335,7 @@ fn run_gate(gate: &str, ctx: &Ctx<'_>) -> GateOutcome {
         "account_brake" => gate_account_brake(ctx),
         "quota_window" => gate_quota_window(ctx),
         "pace" => gate_pace(ctx),
+        "lane_resting" => gate_lane_resting(ctx),
         "provider_resting" => gate_provider_resting(ctx),
         "model_slots" => gate_model_slots(ctx),
         "schedule_block" => gate_schedule_block(ctx),
@@ -1060,6 +1062,23 @@ fn quota_hint(account: &str, verdict: &Admit) -> String {
             None => format!("accounts.toml: account '{account}'"),
         },
     }
+}
+
+/// A rest on this lane alone (target `lane:<name>`, stream/rest): a failure local to the lane (its
+/// jail, prompt, command line, tool config, a driver error) or an ambiguous refusal. Other lanes on
+/// the same models are not held. The reason names the cause.
+fn gate_lane_resting(ctx: &Ctx<'_>) -> GateOutcome {
+    let now = ctx.w.now;
+    let target = format!("lane:{}", ctx.lane.name);
+    if let Some(rest) = ctx.w.rests.iter().find(|r| r.target == target && r.until > now) {
+        return Err(block_until(
+            format!("lane {} resting until {}: {}", ctx.lane.name, fmt_local(rest.until), rest.reason),
+            rest.until,
+            json!({ "target": rest.target, "until": rest.until, "rest_reason": rest.reason }),
+            format!("rest clears at {}; fix the cause, then check it with kads lane test {}", fmt_local(rest.until), ctx.lane.name),
+        ));
+    }
+    Ok(())
 }
 
 fn gate_provider_resting(ctx: &Ctx<'_>) -> GateOutcome {
