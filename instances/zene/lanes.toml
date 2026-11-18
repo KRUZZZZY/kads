@@ -377,7 +377,7 @@ note = "Sol train supervisor. Not reachable by submit yet: pipeline.toml declare
 name = "deepseek-1"
 # One DeepSeek session per unit. Features only: bug work is held (owner 2026-10-30, every bug lane is off).
 kind = "feature"
-enabled = false
+enabled = true
 runner = { model = "opencode-go/deepseek-v4.1-flash" }
 account = "opencode-go"
 tiers = ["haiku-max", "sonnet-high"]
@@ -391,7 +391,7 @@ needs = { ram_gb = 3.0 }
 name = "duet-deepseek-deepseek"
 # DeepSeek lead and DeepSeek worker (pairing deepseek-deepseek). Features only, as deepseek-1.
 kind = "feature"
-enabled = true
+enabled = false
 runner = { pairing = "deepseek-deepseek" }
 account = "opencode-go"
 tiers = ["haiku-max", "sonnet-high", "opus-medium"]
@@ -442,7 +442,7 @@ name = "ci-deepseek"
 # takes CI units and nothing else (bug work stays held for everything else).
 kind = "ci"
 enabled = true
-runner = { pairing = "deepseek-deepseek" }
+runner = { model = "opencode-go/deepseek-v4.1-flash" }
 account = "opencode-go"
 tiers = ["ci-urgent"]
 cost_rank = 1
@@ -457,7 +457,7 @@ name = "port-deepseek"
 # base. Port units have no tier. One at a time; each issue is bounded by [train] max_port_attempts.
 kind = "integration"
 enabled = true
-runner = { pairing = "deepseek-deepseek" }
+runner = { model = "opencode-go/deepseek-v4.1-flash" }
 account = "opencode-go"
 any_tier = true
 cost_rank = 1
