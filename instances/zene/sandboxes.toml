@@ -46,6 +46,8 @@ fs.write = [
   "{worktree}", "{run_dir}", "{tmp}",
   "~/.local/share/opencode", "~/.local/state/opencode", "~/.cache/opencode",
   "~/.cache/ccache-bunny", "~/.cache/zene-tmp",
+  # ccache.conf of that cache names this temporary_dir (seen denied on the first real Zene session).
+  "~/.local/share/zene-bunny-fix/dsh/home/ccache-tmp-r6",
   "~/.local/share/zene-bunny-fix/bunny/locks",
   "~/.local/share/zene-bunny-fix/bunny/build-pool.lock",
   "~/.local/share/zene-bunny-fix/bunny/make-jobserver.fifo",

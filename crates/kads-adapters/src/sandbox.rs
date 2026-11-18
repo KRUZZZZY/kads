@@ -158,15 +158,22 @@ pub fn git_write_paths(wt: &Path) -> Vec<PathBuf> {
     if admin == common {
         return Vec::new();
     }
-    let mut paths = vec![admin];
-    for sub in ["objects", "refs", "logs"] {
-        paths.push(common.join(sub));
+    // The common dir as a whole (it holds the admin dir): git takes `packed-refs.lock` and other lock
+    // files directly in it, which cannot be bound one by one because they do not exist yet (seen on
+    // the first real Zene session, 2026-11-18). `config` and `hooks` are bound read-only again on
+    // top of it (see [`git_read_only_paths`] and `bwrap`).
+    let _ = admin;
+    vec![common]
+}
+
+/// What stays read-only inside the writable git common dir of `wt`: the repository `config` and its
+/// `hooks`, so a session cannot change how git behaves for the next one. Empty for the main checkout.
+pub fn git_read_only_paths(wt: &Path) -> Vec<PathBuf> {
+    let Some((admin, common)) = git_dirs(wt) else { return Vec::new() };
+    if admin == common {
+        return Vec::new();
     }
-    let packed = common.join("packed-refs");
-    if packed.is_file() {
-        paths.push(packed);
-    }
-    paths
+    ["config", "hooks"].iter().map(|name| common.join(name)).filter(|p| p.exists()).collect()
 }
 
 /// The repo-level config a linked worktree `wt` reads (`<common-dir>/config`), when it exists (R6b).
@@ -324,6 +331,13 @@ fn bwrap(profile: &Sandbox, ctx: &SandboxCtx, w: &mut Wrapper, read_only_worktre
         for path in &ctx.git_write {
             let d = path.display().to_string();
             p.extend([flag.to_string(), d.clone(), d]);
+        }
+        // Read-only again inside the git paths: the repository config and hooks.
+        if let Some(wt) = &ctx.worktree {
+            for path in git_read_only_paths(wt) {
+                let d = path.display().to_string();
+                p.extend(["--ro-bind".to_string(), d.clone(), d]);
+            }
         }
     }
     for dir in &ctx.account_dirs {
@@ -529,7 +543,7 @@ mod tests {
     }
 
     #[test]
-    fn git_write_paths_names_the_admin_dir_and_the_shared_objects_refs_logs() {
+    fn git_write_paths_is_the_common_dir_with_config_and_hooks_read_only() {
         let dir = tmp_dir("git-paths");
         let repo = dir.join("repo");
         fs::create_dir_all(&repo).unwrap();
@@ -543,13 +557,13 @@ mod tests {
         git(&repo, &["worktree", "add", "-q", "-b", "bugs/paths", wt.to_str().unwrap(), "main"]);
         let paths = git_write_paths(&wt);
         let common = fs::canonicalize(repo.join(".git")).unwrap();
-        let admin = fs::canonicalize(repo.join(".git/worktrees/wt")).unwrap();
-        assert_eq!(paths[0], admin, "{paths:?}");
-        for sub in ["objects", "refs", "logs"] {
-            assert!(paths.contains(&common.join(sub)), "{paths:?}");
-        }
-        assert!(!paths.contains(&common), "the common dir is not bound whole: {paths:?}");
-        assert!(!paths.iter().any(|p| p.ends_with("config") || p.ends_with("hooks")), "{paths:?}");
+        // The common dir is bound whole, so git can take its lock files there; config and hooks are
+        // the read-only companions.
+        assert_eq!(paths, vec![common.clone()], "{paths:?}");
+        let ro = git_read_only_paths(&wt);
+        assert!(ro.contains(&common.join("config")), "{ro:?}");
+        assert!(ro.iter().all(|p| p.ends_with("config") || p.ends_with("hooks")), "{ro:?}");
+        assert!(git_read_only_paths(&repo).is_empty());
         assert!(git_write_paths(&repo).is_empty(), "the main checkout gets no git binds");
         assert!(git_write_paths(&dir.join("not-a-repo")).is_empty());
         // R6b: the repo's config is the read-only companion of the git paths (not one of them).
