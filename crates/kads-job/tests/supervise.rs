@@ -183,6 +183,93 @@ fn ceiling_notices(store: &Store) -> usize {
         .count()
 }
 
+/// Texts of the pipeline-severity, pipeline-category notices.
+fn pipeline_notices(store: &Store) -> Vec<String> {
+    store
+        .events(&EventFilter { kind: Some(EventKind::Notify), ..Default::default() })
+        .unwrap()
+        .iter()
+        .filter(|e| e.data.get("category").and_then(|c| c.as_str()) == Some("pipeline"))
+        .filter(|e| e.data.get("severity").and_then(|c| c.as_str()) == Some("pipeline"))
+        .map(|e| e.summary.clone())
+        .collect()
+}
+
+/// A train hand-off unit, as `kads-train/src/handoff.rs` submits one (`data.job`, `train`, `reason`).
+fn place_handoff(store: &mut Store, cfg: &ConfigSet, id: &str, job: &str) {
+    let mut unit = Unit::new(id, UnitKind::Bug, format!("unit {id}"), t0());
+    unit.pipeline = Some("boss-flow".to_string());
+    unit.data = serde_json::json!({
+        "job": job,
+        "train": "050/m0-train-36",
+        "reason": "bar failed: ctest ran at the source root",
+    });
+    store.upsert_unit(&unit).unwrap();
+    pipeline::enter(store, cfg, id, "boss", t0(), "test").unwrap();
+}
+
+#[test]
+fn a_failed_train_answer_without_owner_decision_is_relayed_once() {
+    let (env, cfg) = Env::new(Policy::default());
+    let mut store = Store::open_in_memory().unwrap();
+    place_handoff(&mut store, &cfg, "tw", "failure");
+    let fake = FakeAdapter::new(vec![answer(
+        Some(r#"{"outcome":"done","summary":"The bar ran ctest at the source root. Set the test dir.","exclude":[],"urgent":[],"repair":{"summary":"point the bar at build/tests"}}"#),
+        Usage::default(),
+    )]);
+
+    let out = run(&env, &mut store, &cfg, &fake, "tw", "boss");
+    assert!(matches!(&out, StepOutcome::Routed { outcome, .. } if outcome == "done"), "{out:?}");
+    let notices = pipeline_notices(&store);
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    let text = &notices[0];
+    assert!(text.contains("train 050/m0-train-36 failed (bar failed: ctest ran at the source root)"), "{text}");
+    assert!(text.contains("Sol: The bar ran ctest at the source root. Set the test dir."), "{text}");
+    assert!(text.contains("Repair queued: point the bar at build/tests"), "{text}");
+}
+
+#[test]
+fn a_failed_train_answer_with_no_summary_says_so() {
+    let (env, cfg) = Env::new(Policy::default());
+    let mut store = Store::open_in_memory().unwrap();
+    place_handoff(&mut store, &cfg, "tw", "failure");
+    let fake = FakeAdapter::new(vec![answer(Some(r#"{"outcome":"done"}"#), Usage::default())]);
+
+    run(&env, &mut store, &cfg, &fake, "tw", "boss");
+    let notices = pipeline_notices(&store);
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    assert!(notices[0].contains("Sol gave no summary"), "{}", notices[0]);
+    assert!(!notices[0].contains("Repair queued"), "{}", notices[0]);
+}
+
+#[test]
+fn a_postponed_answer_with_an_empty_owner_decision_sends_nothing() {
+    let (env, cfg) = Env::new(Policy::default());
+    let mut store = Store::open_in_memory().unwrap();
+    place_handoff(&mut store, &cfg, "tw", "postponed");
+    let fake = FakeAdapter::new(vec![answer(Some(r#"{"outcome":"done","summary":"Still waiting.","owner_decision":"  "}"#), Usage::default())]);
+
+    run(&env, &mut store, &cfg, &fake, "tw", "boss");
+    assert!(pipeline_notices(&store).is_empty());
+}
+
+#[test]
+fn an_answer_with_owner_decision_sends_one_notice_not_two() {
+    let (env, cfg) = Env::new(Policy::default());
+    let mut store = Store::open_in_memory().unwrap();
+    // Even on a failure hand-off, the owner_decision notice takes precedence over the relay.
+    place_handoff(&mut store, &cfg, "tw", "failure");
+    let fake = FakeAdapter::new(vec![answer(
+        Some(r#"{"outcome":"done","summary":"Two lanes conflict.","owner_decision":"Pick which lane ships first."}"#),
+        Usage::default(),
+    )]);
+
+    run(&env, &mut store, &cfg, &fake, "tw", "boss");
+    let notices = pipeline_notices(&store);
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    assert_eq!(notices[0], "tw: Two lanes conflict. Needs you: Pick which lane ships first.");
+}
+
 #[test]
 fn continue_twice_then_done_is_three_child_sessions_and_routes_done() {
     let (env, cfg) = Env::new(Policy::default());

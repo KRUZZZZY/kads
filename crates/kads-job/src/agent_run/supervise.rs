@@ -3,7 +3,9 @@
 //! compaction (a context cap, or more tokens than `max_session_tokens` with no answer), or that goes
 //! silent past the heartbeat, is followed by a new session that starts from a digest of the last one.
 //! Restarts per day and spend per day are capped: reaching a cap holds the unit and notifies
-//! (category `ceiling`). Any other declared outcome routes the unit as an ordinary step does.
+//! (category `ceiling`). Any other declared outcome routes the unit as an ordinary step does. An
+//! answer with an `owner_decision` is sent as one pipeline notice; the answer to a failed train's
+//! hand-off (`data.job` "failure") is relayed as one pipeline notice even without one.
 
 use std::fs;
 use std::path::Path;
@@ -29,6 +31,13 @@ use crate::run::{reload, set_data, settle_uncounted, Uncounted};
 const DIGEST_NOTES: usize = 5;
 /// Characters of the last answer carried into the digest.
 const DIGEST_ANSWER_CHARS: usize = 2000;
+/// `data.job` of a failed train's hand-off unit; the same value as `JOB_FAILURE` in
+/// `kads-train/src/handoff.rs` (kads-job does not depend on kads-train).
+const JOB_FAILURE: &str = "failure";
+/// Characters of the train's failure reason carried into the relayed notice.
+const NOTICE_REASON_CHARS: usize = 200;
+/// Characters of the queued repair's summary carried into the relayed notice.
+const NOTICE_REPAIR_CHARS: usize = 200;
 
 /// What one session led to, once its answer is known.
 enum Verdict {
@@ -110,6 +119,33 @@ fn hold_session(store: &mut Store, ctx: &Ctx, run: &mut RunWriter, reason: Strin
     pipeline::route_to(store, cfg, unit, Target::Hold(reason.clone()), &reason, now)?;
     run.finish(&*store, "held", Some("held"), now)?;
     Ok(StepOutcome::Held { reason })
+}
+
+/// The first `n` characters of `text`, with an ellipsis when it was longer.
+fn head_chars(text: &str, n: usize) -> String {
+    let text = text.trim();
+    if text.chars().count() <= n {
+        return text.to_string();
+    }
+    let mut head: String = text.chars().take(n).collect();
+    head.push('…');
+    head
+}
+
+/// The notice relaying the answer to a failed train's hand-off: the train, why it failed, Sol's
+/// summary and the repair it queued, if any. Keys are those of `kads-train/src/handoff.rs`
+/// (`failure_data`) and of train-sol-unblocker.md's answer.
+fn failure_notice(unit_id: &str, data: &Value, output: Option<&Value>, summary: &str) -> String {
+    let train = data.get("train").and_then(Value::as_str).unwrap_or("?");
+    let reason = head_chars(data.get("reason").and_then(Value::as_str).unwrap_or_default(), NOTICE_REASON_CHARS);
+    let summary = summary.trim();
+    let summary = if summary.is_empty() { "Sol gave no summary".to_string() } else { format!("Sol: {summary}") };
+    let mut text = format!("{unit_id}: train {train} failed ({reason}). {summary}");
+    if let Some(repair) = output.and_then(|o| o.get("repair")).filter(|r| r.is_object()) {
+        let what = head_chars(repair.get("summary").and_then(Value::as_str).unwrap_or_default(), NOTICE_REPAIR_CHARS);
+        text.push_str(&format!(" Repair queued: {what}"));
+    }
+    text
 }
 
 fn tail_chars(text: &str, n: usize) -> String {
@@ -364,17 +400,31 @@ pub(super) fn run_supervised(
         run.finish(&*store, "done", Some(&outcome), now)?;
         // A postponed train's answer names what the owner must decide (train-sol-postponed.md). It is
         // sent as one pipeline notice, "Needs you", as the Python handle_postponed sent it. An answer
-        // with no owner_decision sends nothing.
-        if let Some(decision) = output.as_ref().and_then(|o| o.get("owner_decision")).and_then(Value::as_str) {
-            let decision = decision.trim();
-            if !decision.is_empty() {
-                let summary = output.as_ref().and_then(|o| o.get("summary")).and_then(Value::as_str).unwrap_or_default();
-                store.append_event(
-                    &EventRecord::new(EventKind::Notify, "supervisor", format!("{unit_id}: {summary} Needs you: {decision}"))
-                        .at(now)
-                        .data(json!({ "severity": Severity::Pipeline.as_str(), "category": "pipeline" })),
-                )?;
-            }
+        // with no owner_decision sends nothing, except the answer to a failed train's hand-off
+        // (`data.job` "failure"): that is relayed as one pipeline notice naming the train, its
+        // reason, Sol's summary and any repair queued (train-sol-unblocker.md asks for no
+        // owner_decision, and the answer used to be filed silently). The owner_decision notice takes
+        // precedence; one answer sends at most one notice.
+        let decision = output
+            .as_ref()
+            .and_then(|o| o.get("owner_decision"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|d| !d.is_empty());
+        let summary = output.as_ref().and_then(|o| o.get("summary")).and_then(Value::as_str).unwrap_or_default();
+        if let Some(decision) = decision {
+            store.append_event(
+                &EventRecord::new(EventKind::Notify, "supervisor", format!("{unit_id}: {summary} Needs you: {decision}"))
+                    .at(now)
+                    .data(json!({ "severity": Severity::Pipeline.as_str(), "category": "pipeline" })),
+            )?;
+        } else if unit.data.get("job").and_then(Value::as_str) == Some(JOB_FAILURE) {
+            store.append_event(
+                &EventRecord::new(EventKind::Notify, "supervisor", failure_notice(unit_id, &unit.data, output.as_ref(), summary))
+                    .at(now)
+                    .unit(unit_id)
+                    .data(json!({ "severity": Severity::Pipeline.as_str(), "category": "pipeline" })),
+            )?;
         }
         let placed = pipeline::advance(store, cfg, unit_id, &outcome, now)?;
         if let Some(parent) = unit.parent.clone() {
