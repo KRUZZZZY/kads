@@ -10,17 +10,28 @@ use kads_core::records::{EventRecord, Unit};
 use kads_store::Store;
 use serde_json::{json, Value};
 
-/// Id of the single Port unit for an issue: `<issue_id>-port`.
+/// Id of the single Port unit for an issue: `<issue>-port`, where `<issue>` is the unit id with
+/// every trailing `-port` / `-portN` alias stripped (`canonical_unit`, D-71). A unit that is
+/// already a port of an issue (`X-port`, `X-port-port`, `X-port3`) therefore maps to the issue's
+/// one port id `X-port` instead of growing another `-port` suffix. Only when that id is the unit's
+/// own (a non-port unit whose id ends in `-port`) does a counter follow: `X-port2`, `X-port3`, ...
 pub fn port_id(unit_id: &str) -> String {
-    let base = kads_core::records::issue_id(unit_id);
-    format!("{base}-port")
+    let base = kads_dispatch::engine::canonical_unit(unit_id);
+    let mut pid = format!("{base}-port");
+    let mut n = 2u32;
+    while pid == unit_id {
+        pid = format!("{base}-port{n}");
+        n += 1;
+    }
+    pid
 }
 
 /// Queues the port job for `unit_id` and marks the original port-pending.
 ///
 /// Idempotent per issue. If the port unit exists and is open, only its `target_base` and
 /// `reason` change, so the issue keeps one integration request. If it is final, the same
-/// unit is reopened to Queued. A Port unit cannot itself be ported, so that is an error.
+/// unit is reopened to Queued. A Port unit is not ported again: it is sent back as a rework onto
+/// the new base under its own id.
 pub fn queue_port(
     store: &mut Store,
     unit_id: &str,
@@ -45,7 +56,20 @@ pub fn queue_port_with_map(
         bail!("no unit {unit_id}");
     };
     if original.kind == UnitKind::Port {
-        bail!("unit {unit_id} is a port unit; it cannot be ported again");
+        // A port that conflicts again is rebased in place: it keeps its id and its round count,
+        // and goes back to its lane as a rework onto the new base (as `route_conflict` does for a
+        // train). A second port of a port (`X-port-port`) is never created.
+        set_field(&mut original.data, "target_base", json!(target_base));
+        set_field(&mut original.data, "reason", json!(reason));
+        original.updated_at = now;
+        store.upsert_unit(&original)?;
+        let why = format!("{reason}; rebase onto {target_base}");
+        match map {
+            Some(map) => store.set_status_synced(unit_id, UnitStatus::Rework, &why, "train", now, map)?,
+            None => store.set_status(unit_id, UnitStatus::Rework, &why, "train", now)?,
+        }
+        record_port_event(store, now, unit_id, &format!("port {unit_id} rebased in place: {reason}"))?;
+        return Ok(unit_id.to_string());
     }
     let pid = port_id(unit_id);
     if pid == original.id {
@@ -75,6 +99,11 @@ pub fn queue_port_with_map(
                 now,
             );
             port.priority = original.priority;
+            // Rounds are shared per issue across ports (DESIGN §1): the port starts from the
+            // original's round count, so the round cap of the review counts the issue's sessions,
+            // and `round_base` marks where the port's own rounds begin.
+            port.round = original.round;
+            port.round_base = original.round;
             port.data = json!({
                 "original": unit_id,
                 "target_base": target_base,

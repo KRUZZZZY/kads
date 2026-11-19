@@ -14,7 +14,7 @@ use kads_train::doctor::{
     apply_diagnosis, doctor_brief, ladder_next, note_failure, note_promoted, signature,
     verify_diagnosis, DoctorRequest,
 };
-use kads_train::port::queue_port;
+use kads_train::port::{port_id, queue_port};
 use std::fs;
 use std::path::Path;
 use tempfile::TempDir;
@@ -236,6 +236,66 @@ fn queue_port_reopens_a_final_port_unit_instead_of_adding_one() {
     queue_port(&mut store, "u-d", "again", "fix", now).unwrap();
     assert_eq!(status(&store, "u-d-port"), UnitStatus::Queued);
     assert_eq!(store.list_units().unwrap().iter().filter(|u| u.kind == UnitKind::Port).count(), 1);
+}
+
+/// Regression (live ids `5039-port-port-port-port-port`, `new-p9-348-port-port`): a port id is
+/// built from the issue with every port alias stripped, so it never stacks another `-port`.
+#[test]
+fn port_ids_never_stack_port_suffixes() {
+    assert_eq!(port_id("608"), "608-port");
+    assert_eq!(port_id("5039-port-port"), "5039-port");
+    assert_eq!(port_id("5039-port-port-port-port-port"), "5039-port");
+    assert_eq!(port_id("new-p9-348-port-port"), "new-p9-348-port");
+    assert_eq!(port_id("608-port3"), "608-port");
+    // A non-port unit whose own id is the issue's port id takes a counter instead.
+    assert_eq!(port_id("new-p9-348-port"), "new-p9-348-port2");
+    assert_eq!(port_id("a b/c"), "a-b-c-port");
+}
+
+/// Regression: porting a port unit again (a second conflict) errored, so the issue sat in
+/// port-pending with no job. It is now rebased in place: same id, rework onto the new base, its
+/// round count kept, and no `-port-port` unit.
+#[test]
+fn a_port_unit_that_conflicts_again_is_rebased_under_its_own_id() {
+    let mut store = Store::open_in_memory().unwrap();
+    let now = Utc::now();
+    let mut original = Unit::new("u-e", UnitKind::Bug, "fix u-e", now);
+    original.branch = Some("feat-e".into());
+    original.round = 2;
+    store.upsert_unit(&original).unwrap();
+
+    let pid = queue_port(&mut store, "u-e", "conflict one", "fix", now).unwrap();
+    assert_eq!(pid, "u-e-port");
+    let port = store.get_unit(&pid).unwrap().unwrap();
+    assert_eq!(port.round, 2, "the port carries the issue's round count over");
+    assert_eq!(port.round_base, 2);
+
+    let mut worked = port.clone();
+    worked.round = 3;
+    store.upsert_unit(&worked).unwrap();
+    store.set_status(&pid, UnitStatus::Accepted, "ACCEPT", "test", now).unwrap();
+
+    let again = queue_port(&mut store, &pid, "conflict two", "fix-2", now + Duration::seconds(1)).unwrap();
+    assert_eq!(again, "u-e-port", "the port keeps its id");
+    let port = store.get_unit("u-e-port").unwrap().unwrap();
+    assert_eq!(port.status, UnitStatus::Rework);
+    assert_eq!(port.data["target_base"], "fix-2");
+    assert_eq!(port.round, 3, "the port's round count is kept across the rebase");
+    let ids: Vec<String> = store.list_units().unwrap().into_iter().map(|u| u.id).collect();
+    assert_eq!(ids.iter().filter(|id| id.contains("-port-port")).count(), 0, "{ids:?}");
+}
+
+/// A non-port unit whose id already ends in `-port` (imported from the Python queue) gets a counted
+/// port id instead of colliding with itself (it errored before and no port job was queued).
+#[test]
+fn a_unit_whose_id_ends_in_port_gets_a_counted_port_id() {
+    let mut store = Store::open_in_memory().unwrap();
+    let now = Utc::now();
+    unit(&store, "u-f-port", "feat-f");
+    let pid = queue_port(&mut store, "u-f-port", "conflict", "fix", now).unwrap();
+    assert_eq!(pid, "u-f-port2");
+    assert_eq!(store.get_unit("u-f-port2").unwrap().unwrap().kind, UnitKind::Port);
+    assert_eq!(status(&store, "u-f-port"), UnitStatus::PortPending);
 }
 
 // ----- ladder (F-209) ---------------------------------------------------------------------
