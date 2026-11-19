@@ -200,6 +200,12 @@ fn run_locked(repo: &RepoFile, store: &mut Store, o: Opts<'_>, w: &mut Work) -> 
             error: format!("fix base '{base}' is the base branch; the train never touches it"),
         });
     }
+    // 1a. A configured list file that is missing would silently drop the known failures, the
+    // exclusions or the merge order (D-99): the train refuses to start and names it.
+    let missing = repo.train.missing_list_files(Path::new(&repo.repo.path));
+    if !missing.is_empty() {
+        return Ok(TrainVerdict::Aborted { error: format!("train list file missing: {}", missing.join("; ")) });
+    }
     let wt = worktree(repo);
     w.base = base.clone();
     w.wt = wt.clone();
@@ -2079,13 +2085,14 @@ fn run_fresh(cmd: &str, wt: &Path, timeout: Duration, log: &Path, rss_mb: u64) -
     sh_contained(cmd, wt, timeout, log, rss_mb)
 }
 
-/// Lines of a repo-relative list file, trimmed, without blanks and `#` comments. A missing
-/// file is an empty list; any other read error is an error.
+/// Lines of a train list file, trimmed, without blanks and `#` comments. An empty `rel` is no
+/// list; otherwise the path resolves as [`kads_core::config::repo::resolve_list_file`] (absolute as
+/// is, else under `root`), and a missing file is an error, never an empty list (D-99).
 pub(crate) fn read_list(root: &Path, rel: &str) -> Result<Vec<String>> {
     if rel.trim().is_empty() {
         return Ok(Vec::new());
     }
-    let path = root.join(rel);
+    let path = kads_core::config::repo::resolve_list_file(root, rel);
     match fs::read_to_string(&path) {
         Ok(text) => Ok(text
             .lines()
@@ -2093,7 +2100,9 @@ pub(crate) fn read_list(root: &Path, rel: &str) -> Result<Vec<String>> {
             .filter(|l| !l.is_empty() && !l.starts_with('#'))
             .map(str::to_string)
             .collect()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            bail!("train list file '{rel}' resolves to {}, which does not exist", path.display())
+        }
         Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
     }
 }

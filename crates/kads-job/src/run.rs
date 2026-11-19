@@ -61,6 +61,49 @@ impl SessionRunner for FakeAdapter {
     }
 }
 
+/// A resume that found no session to resume (D-100).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LostResume {
+    /// The session id the request asked to resume.
+    pub session: String,
+    /// The refusal the CLI gave for it.
+    pub reason: String,
+}
+
+/// True when a refusal says the session to resume does not exist: the Claude CLI's "No
+/// conversation found with session ID: <id>" (live 2026-11-19, port-deepseek), or a plain
+/// "session not found".
+pub fn resume_target_missing(outcome: &Outcome) -> bool {
+    matches!(outcome, Outcome::Refused { reason, .. } if names_missing_session(reason))
+}
+
+fn names_missing_session(reason: &str) -> bool {
+    let r = reason.to_lowercase();
+    r.contains("no conversation found") || r.contains("session not found")
+}
+
+/// Runs `req`. When it asked to resume a session that does not exist (or the runner cannot
+/// resume at all) the same request runs again as a fresh session, with the same full prompt,
+/// and the lost id is returned so the caller can record it (D-100). A fresh session never
+/// retries.
+pub fn run_resuming(
+    runner: &dyn SessionRunner,
+    req: &SessionRequest,
+    cancel: &CancelToken,
+) -> (Result<SessionResult, AdapterError>, Option<LostResume>) {
+    let Some(session) = req.resume.clone() else {
+        return (runner.run(req, cancel), None);
+    };
+    let reason = match runner.run(req, cancel) {
+        Ok(SessionResult { outcome: Outcome::Refused { reason, .. }, .. }) if names_missing_session(&reason) => reason,
+        Err(AdapterError::NotResumable) => "the runner cannot resume".to_string(),
+        other => return (other, None),
+    };
+    let mut fresh = req.clone();
+    fresh.resume = None;
+    (runner.run(&fresh, cancel), Some(LostResume { session, reason }))
+}
+
 /// A real adapter (claude, opencode, codex, command) behind the runner trait.
 pub struct AdapterRunner(pub Box<dyn Adapter>);
 
@@ -384,7 +427,24 @@ fn attempt(store: &mut Store, ctx: &Ctx, prev: &Unit) -> Result<FixOutcome> {
         // A pairing lane renders its duet prompts against the unit's context (D-61, D-65).
         duet: brief::duet_input(cfg, &*store, prev, &wt, &logs, &branch, &base, round),
     };
-    let result = match ctx.runner.run(&req, &ctx.cancel) {
+    let (called, lost) = run_resuming(ctx.runner, &req, &ctx.cancel);
+    if let Some(lost) = &lost {
+        // D-100: the session to resume is gone; the fresh session got the full brief instead.
+        let mut ev = EventRecord::new(
+            EventKind::Recovered,
+            "fix",
+            format!("resume target {} not found ({}); started a fresh session with the full brief", lost.session, lost.reason),
+        )
+        .at(now)
+        .unit(unit_id)
+        .lane(ctx.lane.as_str())
+        .data(json!({"session": sid, "resume_missing": lost.session, "refusal": lost.reason}));
+        if let Some(name) = &account_name {
+            ev = ev.account(name.as_str());
+        }
+        store.append_event(&ev)?;
+    }
+    let result = match called {
         Ok(r) => r,
         Err(AdapterError::AccountMismatch(msg)) => {
             if let Some(acc) = &ctx.account {
@@ -801,15 +861,10 @@ pub(crate) fn settle_uncounted(store: &Store, cfg: &ConfigSet, u: &Uncounted, no
     match u.outcome {
         Outcome::Limit { reason, until, window } => {
             match u.account {
-                Some(name) => store.set_block(&AccountBlock {
-                    account: name.to_string(),
-                    kind: BlockKind::Limit,
-                    window: *window,
-                    until: *until,
-                    reason: reason.clone(),
-                    source: u.source.to_string(),
-                    set_at: now,
-                })?,
+                // A transient rate limit rests the account briefly (D-98), not until no end.
+                Some(name) => {
+                    kads_quota::rate_limit::record_session_limit(store, name, reason, *until, *window, u.source, now)?;
+                }
                 None => {
                     if let Some(until) = until {
                         store.set_rest(&Rest {

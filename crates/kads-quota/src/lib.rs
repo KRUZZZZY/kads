@@ -6,6 +6,7 @@ pub mod budget;
 pub mod limits;
 pub mod pace;
 pub mod probe;
+pub mod rate_limit;
 pub mod resources;
 
 pub use admit::{admit, choose_account, AccountChoice, Admit, ExternalUsage, QuotaView};

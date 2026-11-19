@@ -23,6 +23,9 @@ pub use inflight::{pid_exists, InFlight, InFlightEntry, IN_FLIGHT_KEY, PHASES};
 /// the run's writer keeps them from the stored record when it finishes the run.
 pub const MCP_OWNED_KEYS: &[&str] = &["submitted_result", "submitted_at", "progress", "evidence"];
 
+/// The end given to a limit block stored with neither a window nor an end (D-98).
+pub const ENDLESS_LIMIT_DEFAULT_S: i64 = 600;
+
 /// Session end states that mean the start failed (not the work: a review verdict is not here).
 /// Shared by `kads health` (a lane failing) and the lane rest's back-off (`kads-job` `rest_scope`).
 pub const FAILED_SESSION_STATES: &[&str] = &["driver-error", "killed", "transient", "lost", "refused"];
@@ -605,7 +608,32 @@ impl Store {
     // ----- account blocks -------------------------------------------------------------
 
     /// Insert or update the block keyed by (account, kind, window); no window is stored as ''.
+    ///
+    /// A limit block with neither a window nor an end would never clear (no sample supersedes it,
+    /// no time expires it), so it is stored with an end [`ENDLESS_LIMIT_DEFAULT_S`] after `set_at`
+    /// and a warning event is logged (D-98).
     pub fn set_block(&self, b: &AccountBlock) -> Result<()> {
+        let fixed;
+        let mut b = b;
+        if b.kind == BlockKind::Limit && b.window.is_none() && b.until.is_none() {
+            fixed = AccountBlock { until: Some(b.set_at + chrono::Duration::seconds(ENDLESS_LIMIT_DEFAULT_S)), ..b.clone() };
+            b = &fixed;
+            self.append_event(
+                &EventRecord::new(
+                    EventKind::Limit,
+                    "store",
+                    format!(
+                        "warning: limit on {} had no window and no end; it ends in {}m instead ({})",
+                        b.account,
+                        ENDLESS_LIMIT_DEFAULT_S / 60,
+                        b.reason
+                    ),
+                )
+                .at(b.set_at)
+                .account(b.account.as_str())
+                .data(json!({ "warning": "endless_limit", "until": b.until, "source": b.source })),
+            )?;
+        }
         self.conn.execute(
             "INSERT INTO account_blocks (account, kind, window, until, reason, source, set_at) \
              VALUES (?1,?2,?3,?4,?5,?6,?7) \

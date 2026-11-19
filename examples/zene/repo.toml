@@ -99,12 +99,16 @@ bar_jobs = 8
 # doctor_streak = 2
 # Exclusions the doctor may add in one pass (schema field).
 # doctor_max_exclusions = 3
+# Train list files (D-99). Empty (the default) means no list. An absolute path is used as is; a
+# relative one is joined onto [repo] path (the product checkout, not this directory). A set path
+# whose file is missing fails `kads config check` and the train refuses to start. Set them once
+# the files exist.
 # Test names that already fail on the base line (file, one per line). Known failures, not regressions.
-baseline_file = "merge/baseline-failures.txt"
+# baseline_file = "/abs/path/merge/baseline-failures.txt"
 # Lanes held out of the next train (file, one name per line).
-exclude_file = "merge/MERGE-EXCLUDE.txt"
+# exclude_file = "/abs/path/merge/MERGE-EXCLUDE.txt"
 # Lanes merged first, in file order (file, one name per line).
-first_file = "merge/MERGE-FIRST.txt"
+# first_file = "/abs/path/merge/MERGE-FIRST.txt"
 # Generated files: the train does not hand-merge these (schema field; see the train code for handling).
 generated_files = ["README.md", "docs/release-notes.md"]
 # Checkout the train merges into. Same as repo.path here.

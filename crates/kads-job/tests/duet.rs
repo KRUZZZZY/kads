@@ -911,3 +911,35 @@ fn a_fresh_lead_review_shows_the_packet_history_and_a_resumed_one_does_not() {
         assert!(prompt.contains("Packet P"), "the review itself is still rendered (review {i})");
     }
 }
+
+// Live 2026-11-18 (lane duet-deepseek-deepseek, Q050-492): the diagnostic job hands a duet lane's
+// runner a read-only request with no duet context (`diagnose.rs` builds `duet: None`). With the
+// shipped templates the lead-plan turn refused it: "duet prompt prompts/duet-lead-plan.md: the
+// caller gave the duet no unit context to render it against". A read-only request is one session:
+// the lead answers it alone with the caller's prompt, and no template is rendered.
+#[test]
+fn a_diagnostic_on_a_templated_duet_runs_the_lead_alone() {
+    let fx = fixture();
+    let instance = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../instances/zene");
+    let prompts = DuetPrompts {
+        plan: Some("prompts/duet-lead-plan.md".into()),
+        review: Some("prompts/duet-lead-review.md".into()),
+        retry: Some("prompts/duet-lead-retry.md".into()),
+        final_report: Some("prompts/duet-lead-final.md".into()),
+        worker: Some("agents/duet-worker.md".into()),
+    };
+    let mut built = build(vec![step("diagnosis: the test is flaky", 10, 5, None)], Vec::new(), DuetLimits::default(), false);
+    built.runner.templates = Some(DuetTemplates { dir: instance, files: prompts });
+    let mut req = request(&fx, "Diagnose why Q-TEST keeps failing.");
+    req.write = false;
+    req.purpose = "diagnostic".to_string();
+    assert!(req.duet.is_none(), "the diagnostic job gives no duet context");
+
+    let res = built.runner.run(&req, &CancelToken::default()).expect("a diagnostic is not a driver error");
+    assert_eq!(res.outcome, Outcome::Completed { rc: 0 });
+    let lead = built.lead.calls();
+    assert_eq!(lead.len(), 1, "{lead:?}");
+    assert_eq!(lead[0].purpose, "diagnostic");
+    assert_eq!(lead[0].model, "lead-model");
+    assert!(built.worker.calls().is_empty(), "no worker turn for a diagnostic");
+}

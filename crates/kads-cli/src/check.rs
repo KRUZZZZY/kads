@@ -19,6 +19,15 @@ pub fn run(ctx: &Ctx, explain_legacy: bool) -> Result<i32> {
             Ok(1)
         }
         Ok(set) => {
+            // A train list file that is set but missing is read as no list by nobody: the train
+            // refuses to start on it, so the check reports it as an error (D-99).
+            let missing = set.repo.train.missing_list_files(std::path::Path::new(&set.repo.repo.path));
+            if !missing.is_empty() {
+                for m in &missing {
+                    eprintln!("repo.toml: {m}");
+                }
+                return Ok(1);
+            }
             let fingerprint = set.fingerprint();
             println!("config ok ({})", &fingerprint[..12]);
             for w in &set.warnings {
