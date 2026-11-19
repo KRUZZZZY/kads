@@ -644,7 +644,7 @@ fn apply(
             let mut unit = run::reload(store, unit_id)?;
             push_review(&mut unit, review_entry(ctx, prev.round, facts.kind, verdict.as_str(), &summary_of_answer));
             store.upsert_unit(&unit)?;
-            record_review(store, ctx, prev, facts, verdict.as_str(), "escalate", &summary_of_answer, &[reason.clone()])?;
+            record_review(store, ctx, prev, facts, verdict.as_str(), "escalate", &summary_of_answer, std::slice::from_ref(&reason))?;
             store.append_event(&verdict_event(
                 ctx,
                 prev,

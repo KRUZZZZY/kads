@@ -425,7 +425,8 @@ fn builtin_fix_and_review_sessions_write_runs_rows() {
     assert_eq!(review(&fx, &mut store, &reviewer, "608"), ReviewOutcome::Accepted { verdict: Verdict::Accept });
 
     let runs = store.runs_for_unit("608").unwrap();
-    let rows: Vec<(String, Option<String>, Option<String>, String, u32)> = runs
+    type Row = (String, Option<String>, Option<String>, String, u32);
+    let rows: Vec<Row> = runs
         .iter()
         .map(|r| (r.role.clone(), r.lane.clone(), r.outcome.clone(), r.agent.clone(), r.attempt))
         .collect();
