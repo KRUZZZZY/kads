@@ -143,7 +143,11 @@ fn failure_notice(unit_id: &str, data: &Value, output: Option<&Value>, summary: 
     let mut text = format!("{unit_id}: train {train} failed ({reason}). {summary}");
     if let Some(repair) = output.and_then(|o| o.get("repair")).filter(|r| r.is_object()) {
         let what = head_chars(repair.get("summary").and_then(Value::as_str).unwrap_or_default(), NOTICE_REPAIR_CHARS);
-        text.push_str(&format!(" Repair queued: {what}"));
+        if what.is_empty() {
+            text.push_str(" Repair queued.");
+        } else {
+            text.push_str(&format!(" Repair queued: {what}"));
+        }
     }
     text
 }

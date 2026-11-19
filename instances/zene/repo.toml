@@ -107,8 +107,13 @@ line = 'QTest::(mouse|key|sendKeyEvent|touch)|->trigger\(|\.trigger\(|->click\(|
 hint = "calling a handler or the registry directly does not prove the GUI is wired to it"
 
 [train]
-# Full bar run before a train promotes. {jobs} is replaced by bar_jobs.
-bar_command = "ctest -j{jobs} --timeout 900"
+# Full bar run before a train promotes. {jobs} is replaced by bar_jobs. It runs from the worktree
+# root, so it builds the whole tree first ([commands].build makes only `zene`, and a bar over stale
+# test binaries proves nothing) and runs ctest in build/tests, as the Python merge_train did.
+# --no-tests=error fails a run that finds no tests. 2026-11-19: the bare `ctest` here ran at the
+# source root, found zero tests (train-36 "no ctest summary line") and left an untracked Testing/
+# that postponed every train after it ("train worktree not clean").
+bar_command = "cmake --build build -j{jobs} && cd build/tests && ctest -j{jobs} --timeout 900 --output-on-failure --no-tests=error"
 # Parallel jobs for the bar. Lowered toward bar_jobs_floor after an out-of-memory train.
 bar_jobs = 8
 bar_jobs_floor = 2
