@@ -91,7 +91,7 @@ pub struct Group {
     pub attempts: usize,
     pub not_attempts: usize,
     pub outcomes: BTreeMap<String, usize>,
-    /// Review-kind runs only: `accept` and `reject` are decided, `unclear` is not.
+    /// Review-kind runs only: `accept`, `reject` and `rework` are decided, `unclear` is not.
     pub review_runs: usize,
     pub accepted: usize,
     pub rejected: usize,
@@ -121,7 +121,8 @@ impl Group {
             self.review_runs += 1;
             match outcome.as_str() {
                 "accept" => self.accepted += 1,
-                "reject" => self.rejected += 1,
+                // A rework is a rejection of the work under review (builtin:review reports it so).
+                "reject" | "rework" => self.rejected += 1,
                 "unclear" => self.unclear += 1,
                 _ => {}
             }
@@ -390,4 +391,45 @@ pub fn suggestions(rounds: &[TierRounds], below_cuts: &BTreeMap<String, f64>) ->
 
 fn round2(x: f64) -> f64 {
     (x * 100.0).round() / 100.0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn review_run(outcome: &str) -> RunRecord {
+        RunRecord {
+            id: 0,
+            unit: "u".into(),
+            pipeline: "p".into(),
+            step: "review".into(),
+            role: "review".into(),
+            agent: "a".into(),
+            lane: None,
+            attempt: 1,
+            started: Utc::now(),
+            finished: None,
+            state: "done".into(),
+            outcome: Some(outcome.into()),
+            prompt_sha: None,
+            variant: None,
+            config_snapshot: None,
+            parent_run: None,
+            run_dir: None,
+            record: serde_json::json!({}),
+        }
+    }
+
+    /// builtin:review reports a REWORK as `rework`: it is a decided rejection, so a lane that
+    /// reworks one unit and accepts it next time has an acceptance rate of 50%, not 100%.
+    #[test]
+    fn a_rework_counts_as_a_rejection() {
+        let mut g = Group::default();
+        g.add(&review_run("rework"), true);
+        g.add(&review_run("accept"), true);
+        g.add(&review_run("unclear"), true);
+        g.finish();
+        assert_eq!((g.accepted, g.rejected, g.unclear), (1, 1, 1));
+        assert_eq!(g.acceptance_rate, Some(0.5));
+    }
 }

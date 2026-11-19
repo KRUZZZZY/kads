@@ -29,6 +29,7 @@ use crate::escalate;
 use crate::proof;
 use crate::rest_scope::{self, LaneRest, Scope};
 use crate::scope_guard;
+use crate::session_run;
 use crate::ledger::{self, Gate, LedgerKind};
 use crate::status;
 
@@ -145,8 +146,20 @@ pub fn run_fix(job: FixJob) -> Result<FixOutcome> {
         caps,
         now,
         cancel,
+        tracker: session_run::Tracker::default(),
     };
-    match attempt(store, &ctx, &prev) {
+    let result = attempt(store, &ctx, &prev);
+    // The session's `runs` row (kads stats). A failure to write it never changes the outcome.
+    let label = match &result {
+        Ok(FixOutcome::InQa) => Some("pass"),
+        Ok(FixOutcome::Retry { .. } | FixOutcome::Bounced { .. }) => Some("fail"),
+        Ok(FixOutcome::Escalated { .. }) => Some("escalate"),
+        Ok(FixOutcome::Held { .. }) => Some("hold"),
+        Ok(FixOutcome::DriverError { .. }) | Err(_) => Some("driver-error"),
+        Ok(FixOutcome::NotAnAttempt { .. } | FixOutcome::ClaimLost | FixOutcome::DiagnosticNeeded) => None,
+    };
+    let _ = session_run::finish(store, &ctx.tracker, label, now);
+    match result {
         Ok(outcome) => Ok(outcome),
         Err(e) => {
             // Infrastructure failure: put the unit back if nothing else has moved it on.
@@ -173,6 +186,7 @@ struct Ctx<'a> {
     caps: Caps,
     now: DateTime<Utc>,
     cancel: CancelToken,
+    tracker: session_run::Tracker,
 }
 
 fn attempt(store: &mut Store, ctx: &Ctx, prev: &Unit) -> Result<FixOutcome> {
@@ -335,6 +349,23 @@ fn attempt(store: &mut Store, ctx: &Ctx, prev: &Unit) -> Result<FixOutcome> {
         pid: Some(crate::owner_pid()),
         detail: String::new(),
     })?;
+    session_run::start(
+        &*store,
+        cfg,
+        &ctx.tracker,
+        &session_run::Start {
+            engine: "builtin:fix",
+            unit: prev,
+            lane: &ctx.lane,
+            agent: &ctx.model,
+            account: account_name.as_deref(),
+            attempt: round,
+            run_dir: &run_dir_text,
+            prompt: &brief_text,
+            session: sid,
+            now,
+        },
+    )?;
     let mut start_event = EventRecord::new(
         EventKind::SessionStart,
         "fix",

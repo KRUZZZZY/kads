@@ -34,6 +34,7 @@ use crate::review::{
     RejectionRecord, ReviewAnswer, ReviewAttempts, ReviewDecision, ReviewInput, ReviewKind,
 };
 use crate::run::{self, SessionRunner, Uncounted};
+use crate::session_run;
 use crate::status;
 
 /// Everything one review needs. Mirrors `FixJob`; `lane` is the review lane.
@@ -110,8 +111,17 @@ pub fn run_review(job: ReviewJob) -> Result<ReviewOutcome> {
         caps,
         now,
         cancel,
+        tracker: session_run::Tracker::default(),
     };
-    match review(store, &ctx, &prev) {
+    let result = review(store, &ctx, &prev);
+    // The session's `runs` row (kads stats). `apply` set the decided outcome; a review that did not
+    // count keeps the session's state. A failure to write it never changes the outcome.
+    let fallback = match &result {
+        Ok(ReviewOutcome::DriverError { .. }) | Err(_) => Some("driver-error"),
+        _ => None,
+    };
+    let _ = session_run::finish(store, &ctx.tracker, fallback, now);
+    match result {
         Ok(outcome) => Ok(outcome),
         Err(e) => {
             let still_reviewing = run::reload(store, &ctx.unit_id)
@@ -137,6 +147,7 @@ struct Ctx<'a> {
     caps: Caps,
     now: DateTime<Utc>,
     cancel: CancelToken,
+    tracker: session_run::Tracker,
 }
 
 /// What the decision step needs to know about the session that produced the answer.
@@ -244,6 +255,23 @@ fn review(store: &mut Store, ctx: &Ctx, prev: &Unit) -> Result<ReviewOutcome> {
         pid: Some(crate::owner_pid()),
         detail: String::new(),
     })?;
+    session_run::start(
+        &*store,
+        cfg,
+        &ctx.tracker,
+        &session_run::Start {
+            engine: "builtin:review",
+            unit: prev,
+            lane: &ctx.lane,
+            agent: &ctx.model,
+            account: account_name.as_deref(),
+            attempt: prev.round,
+            run_dir: &run_dir_text,
+            prompt: &brief_text,
+            session: sid,
+            now,
+        },
+    )?;
     let mut start_event = EventRecord::new(
         EventKind::SessionStart,
         "review",
@@ -472,6 +500,7 @@ fn apply(
             Ok(ReviewOutcome::Cancelled)
         }
         ReviewDecision::Retry { attempts, reason, .. } => {
+            ctx.tracker.set_outcome("unclear");
             let mut unit = run::reload(store, unit_id)?;
             run::set_data(&mut unit, "review_attempts", serde_json::to_value(&attempts)?);
             run::set_data(&mut unit, "last_review_text", json!(facts.text));
@@ -481,6 +510,7 @@ fn apply(
             Ok(ReviewOutcome::Retry { reason })
         }
         ReviewDecision::AdvanceToFeatureStage { verdict } => {
+            ctx.tracker.set_outcome("accept");
             let mut unit = run::reload(store, unit_id)?;
             run::set_data(&mut unit, "qa_stage", json!("feature"));
             run::set_data(&mut unit, "review_attempts", json!(ReviewAttempts::default()));
@@ -512,6 +542,7 @@ fn apply(
             small_fix,
             ..
         } => {
+            ctx.tracker.set_outcome("accept");
             let mut unit = run::reload(store, unit_id)?;
             let stage = stage_name(facts.kind);
             run::set_data(&mut unit, "head_after", json!(head_now));
@@ -573,6 +604,7 @@ fn apply(
             notes,
             instructions,
         } => {
+            ctx.tracker.set_outcome("rework");
             // The round is not counted here: the fix session that answers this rework counts it
             // when it commits. Counting it here as well spent two rounds of the cap per rework.
             let mut unit = run::reload(store, unit_id)?;
@@ -608,6 +640,7 @@ fn apply(
             reason,
             blocking: _,
         } => {
+            ctx.tracker.set_outcome(if verdict == Verdict::QaError { "unclear" } else { "reject" });
             let mut unit = run::reload(store, unit_id)?;
             push_review(&mut unit, review_entry(ctx, prev.round, facts.kind, verdict.as_str(), &summary_of_answer));
             store.upsert_unit(&unit)?;

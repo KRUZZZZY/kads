@@ -407,6 +407,51 @@ fn every_review_verdict_is_stored_in_reviews() {
     assert_eq!(review_rows(&store, "609"), vec![("code".into(), "REJECT".into())]);
 }
 
+/// Regression (live: since 2026-11-18 only train-sol and ci-triage had `runs` rows): built-in fix
+/// and review sessions write a `runs` row each, with role, lane, agent, prompt sha and outcome, so
+/// `kads stats --by lane` sees the fix and review lanes.
+#[test]
+fn builtin_fix_and_review_sessions_write_runs_rows() {
+    let fx = fixture();
+    let mut store = store_with(&[unit_of("608", UnitKind::Bug, 0)]);
+    fix_and_rework(&fx, &mut store, "608", 1);
+    let fixer = FakeAdapter::new(vec![next_step("608", 2)]);
+    assert_eq!(fix(&fx, &mut store, &fixer, "608"), FixOutcome::InQa);
+    let reviewer = FakeAdapter::new(vec![
+        FakeStep { outcome: Some("limit".to_string()), until: Some(t0() + chrono::Duration::hours(1)), ..Default::default() },
+        review_step(answer("ACCEPT", json!([]), json!({}))),
+    ]);
+    assert_eq!(review(&fx, &mut store, &reviewer, "608"), ReviewOutcome::Cancelled);
+    assert_eq!(review(&fx, &mut store, &reviewer, "608"), ReviewOutcome::Accepted { verdict: Verdict::Accept });
+
+    let runs = store.runs_for_unit("608").unwrap();
+    let rows: Vec<(String, Option<String>, Option<String>, String, u32)> = runs
+        .iter()
+        .map(|r| (r.role.clone(), r.lane.clone(), r.outcome.clone(), r.agent.clone(), r.attempt))
+        .collect();
+    let s = |x: &str| Some(x.to_string());
+    assert_eq!(
+        rows,
+        vec![
+            ("fix".into(), s("fix-1"), s("pass"), "claude-a".into(), 1),
+            ("review".into(), s("review-1"), s("rework"), "claude-r".into(), 1),
+            ("fix".into(), s("fix-1"), s("pass"), "claude-a".into(), 2),
+            ("review".into(), s("review-1"), s("limit"), "claude-r".into(), 2),
+            ("review".into(), s("review-1"), s("accept"), "claude-r".into(), 2),
+        ]
+    );
+    for run in &runs {
+        assert_ne!(run.state, "running", "every run is finished: {run:?}");
+        let sha = run.prompt_sha.as_deref().expect("prompt sha recorded");
+        assert_eq!(sha.len(), 64);
+        assert!(run.record.get("duration_s").is_some());
+    }
+    // The prompt sha is the sha256 of the brief the session was given.
+    let brief = fs::read_to_string(fx.dir.path().join("runs/608.r1/brief.md")).unwrap();
+    use sha2::{Digest, Sha256};
+    assert_eq!(runs[0].prompt_sha.as_deref(), Some(format!("{:x}", Sha256::digest(brief.as_bytes())).as_str()));
+}
+
 // ---- 3: unfounded rejection, asked again, then accepted as a note ----
 
 #[test]

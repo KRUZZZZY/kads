@@ -21,6 +21,7 @@ pub mod rest_scope;
 pub mod review_job;
 pub mod run;
 pub mod scope_guard;
+mod session_run;
 pub mod status;
 pub mod subagent;
 pub mod task_card;
