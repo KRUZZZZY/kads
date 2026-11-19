@@ -911,3 +911,26 @@ fn a_fresh_lead_review_shows_the_packet_history_and_a_resumed_one_does_not() {
         assert!(prompt.contains("Packet P"), "the review itself is still rendered (review {i})");
     }
 }
+
+/// Regression (live driver error "the caller gave the duet no unit context to render it
+/// against"): a review with the small-fix path on is a WRITE request, and a duet lane ran it as a
+/// lead-and-worker exchange it has no context for. A review is one reviewer: the lead answers it
+/// alone, with the review prompt, and may make its small fix itself; the worker is not called.
+#[test]
+fn a_writable_review_on_a_duet_lane_is_answered_by_the_lead_alone() {
+    let fx = fixture();
+    let answer = "Reviewed.\n```json\n{\"verdict\": \"ACCEPT\", \"summary\": \"ok\"}\n```\n";
+    let built = build(vec![step(answer, 10, 5, Some("lead-1"))], Vec::new(), DuetLimits::default(), false);
+    let mut req = request(&fx, "review this range");
+    req.role = LaneRole::Review;
+    req.purpose = "review".to_string();
+    assert!(req.write && req.duet.is_none());
+    let result = built.runner.run(&req, &CancelToken::default()).expect("the review runs");
+    assert!(matches!(result.outcome, Outcome::Completed { rc: 0 }), "{:?}", result.outcome);
+    assert_eq!(result.text, answer);
+    let lead_calls = built.lead.calls();
+    assert_eq!(lead_calls.len(), 1);
+    assert_eq!(lead_calls[0].model, "lead-model");
+    assert_eq!(lead_calls[0].purpose, "review");
+    assert!(built.worker.calls().is_empty(), "no worker turn for a review");
+}

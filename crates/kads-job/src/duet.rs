@@ -212,7 +212,9 @@ impl SessionRunner for DuetRunner {
     ) -> Result<SessionResult, AdapterError> {
         // A read-only request (a diagnostic) is one session that plans and writes nothing, so there is
         // no lead-and-worker exchange to run: the lead answers it alone, with the caller's own prompt.
-        if !req.write {
+        // A review is one reviewer too, even when the small-fix path makes it writable: the lead
+        // answers it and makes any small fix itself (the review never carries duet unit context).
+        if !req.write || req.role == kads_core::model::LaneRole::Review {
             let mut solo = req.clone();
             solo.model.clone_from(&self.lead_model);
             solo.duet = None;
