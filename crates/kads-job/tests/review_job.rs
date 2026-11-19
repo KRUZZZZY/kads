@@ -376,6 +376,37 @@ fn escalation_happens_when_the_configured_round_limit_is_reached() {
     assert!(verdicts.last().unwrap().summary.contains("rounds exhausted (3/3)"), "{:?}", verdicts.last());
 }
 
+/// (stage, verdict) of every `reviews` row of `unit`, in id order.
+fn review_rows(store: &Store, unit: &str) -> Vec<(String, String)> {
+    let mut stmt = store.conn().prepare("SELECT stage, verdict FROM reviews WHERE unit = ?1 ORDER BY id").unwrap();
+    stmt.query_map([unit], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().map(Result::unwrap).collect()
+}
+
+/// Regression (live `reviews` held 30 rows, all ACCEPT-NOTE): a REWORK, a REJECT and an escalation
+/// were written only as events, so acceptance rates from `reviews` were 100%.
+#[test]
+fn every_review_verdict_is_stored_in_reviews() {
+    let fx = fixture();
+    let mut store = store_with(&[unit_of("608", UnitKind::Bug, 0), unit_of("609", UnitKind::Bug, 0)]);
+    fix_and_rework(&fx, &mut store, "608", 2);
+    assert_eq!(review_rows(&store, "608"), vec![("code".into(), "REWORK".into()), ("code".into(), "REWORK".into())]);
+    let decision: String = store
+        .conn()
+        .query_row("SELECT json_extract(json, '$.decision') FROM reviews WHERE unit='608' ORDER BY id DESC", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(decision, "escalate", "the second REWORK escalated");
+
+    let fixer = FakeAdapter::new(vec![good_step("609")]);
+    assert_eq!(fix(&fx, &mut store, &fixer, "609"), FixOutcome::InQa);
+    let reviewer = FakeAdapter::new(vec![review_step(answer(
+        "REJECT",
+        entry("not-fixed", "the change does not address the report", "src/lib.txt:1"),
+        json!({}),
+    ))]);
+    assert!(matches!(review(&fx, &mut store, &reviewer, "609"), ReviewOutcome::Escalated { .. }));
+    assert_eq!(review_rows(&store, "609"), vec![("code".into(), "REJECT".into())]);
+}
+
 // ---- 3: unfounded rejection, asked again, then accepted as a note ----
 
 #[test]
@@ -595,11 +626,8 @@ fn feature_passes_two_independent_reviews() {
         .map(|r| r["stage"].as_str().unwrap().to_string())
         .collect();
     assert_eq!(stages, vec!["code", "feature"]);
-    let table_stage: String = store
-        .conn()
-        .query_row("SELECT stage FROM reviews WHERE unit='700'", [], |r| r.get(0))
-        .unwrap();
-    assert_eq!(table_stage, "feature");
+    // Both verdicts are in the reviews table: the code-stage accept and the accepting one.
+    assert_eq!(review_rows(&store, "700"), vec![("code".into(), "ACCEPT".into()), ("feature".into(), "ACCEPT".into())]);
     assert!(fx.exports("FEATURES-ACCEPTED.tsv").exists());
     assert!(!fx.exports("ACCEPTED.tsv").exists());
 }

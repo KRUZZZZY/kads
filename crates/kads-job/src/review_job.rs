@@ -486,6 +486,7 @@ fn apply(
             run::set_data(&mut unit, "review_attempts", json!(ReviewAttempts::default()));
             push_review(&mut unit, review_entry(ctx, prev.round, facts.kind, verdict.as_str(), &summary_of_answer));
             store.upsert_unit(&unit)?;
+            record_review(store, ctx, prev, facts, verdict.as_str(), "advance-feature-stage", &summary_of_answer, &[])?;
             store.append_event(&verdict_event(
                 ctx,
                 prev,
@@ -581,6 +582,7 @@ fn apply(
             run::set_data(&mut unit, "review_attempts", json!(ReviewAttempts::default()));
             push_review(&mut unit, review_entry(ctx, prev.round, facts.kind, verdict.as_str(), &summary_of_answer));
             store.upsert_unit(&unit)?;
+            record_review(store, ctx, prev, facts, verdict.as_str(), "rework", &summary_of_answer, &notes)?;
             store.append_event(&verdict_event(
                 ctx,
                 prev,
@@ -609,6 +611,7 @@ fn apply(
             let mut unit = run::reload(store, unit_id)?;
             push_review(&mut unit, review_entry(ctx, prev.round, facts.kind, verdict.as_str(), &summary_of_answer));
             store.upsert_unit(&unit)?;
+            record_review(store, ctx, prev, facts, verdict.as_str(), "escalate", &summary_of_answer, &[reason.clone()])?;
             store.append_event(&verdict_event(
                 ctx,
                 prev,
@@ -621,6 +624,34 @@ fn apply(
             Ok(ReviewOutcome::Escalated { to })
         }
     }
+}
+
+/// A `reviews` row for a verdict that did not accept the unit (an accept is written by
+/// `commit_accept`). `decision` says what the pipeline did with it: rework, escalate or
+/// advance-feature-stage.
+#[allow(clippy::too_many_arguments)]
+fn record_review(
+    store: &Store,
+    ctx: &Ctx,
+    prev: &Unit,
+    facts: &Facts,
+    verdict: &str,
+    decision: &str,
+    summary: &str,
+    notes: &[String],
+) -> Result<()> {
+    let review_json = json!({
+        "stage": stage_name(facts.kind),
+        "verdict": verdict,
+        "decision": decision,
+        "summary": summary,
+        "notes": notes,
+        "reviewer": ctx.lane,
+        "model": ctx.model,
+        "session": facts.session,
+    });
+    store.record_review(&ctx.unit_id, prev.round, &ctx.model, &ctx.model, verdict, ctx.now, &review_json)?;
+    Ok(())
 }
 
 /// The verdict event for one review. Every decision writes exactly one of these.

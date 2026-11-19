@@ -865,6 +865,43 @@ impl Store {
         Ok(())
     }
 
+    /// Record one review verdict that did not accept the unit (REWORK, REJECT, an escalation, or a
+    /// feature's code-stage accept) in `reviews`. An accept is written by [`Store::commit_accept`]
+    /// in its own transaction. With both, `reviews` holds every verdict, so acceptance rates
+    /// computed from it count the rejections too. `stage` is taken from `review_json["stage"]`
+    /// (default "code").
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_review(
+        &self,
+        unit: &str,
+        round: u32,
+        reviewer: &str,
+        model: &str,
+        verdict: &str,
+        at: DateTime<Utc>,
+        review_json: &serde_json::Value,
+    ) -> Result<()> {
+        let stage = review_json
+            .get("stage")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("code");
+        self.conn.execute(
+            "INSERT INTO reviews (unit, round, stage, reviewer, model, verdict, at, json) \
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
+            params![
+                unit,
+                i64::from(round),
+                stage,
+                reviewer,
+                model,
+                verdict,
+                ts(&at),
+                serde_json::to_string(review_json)?,
+            ],
+        )?;
+        Ok(())
+    }
+
     // ----- control requests -----------------------------------------------------------
 
     /// Queue a control request; returns its id.
