@@ -346,8 +346,16 @@ pub struct TrainCfg {
     pub bar_command: String,
     pub bar_jobs: u32,
     pub bar_jobs_floor: u32,
+    /// File of test names that already fail on the base line (one per line, `#` comments).
+    /// Like `exclude_file` and `first_file`: empty means no list; an absolute path is used as is;
+    /// a relative path is joined onto `[repo] path` (the product checkout, not the config
+    /// directory). A set path whose file does not exist is an error for `kads config check`, and
+    /// the train refuses to start (D-99); it is never read as an empty list. See
+    /// [`TrainCfg::list_files`].
     pub baseline_file: String,
+    /// File of lane branch names held out of the next train (one per line). Resolved as `baseline_file`.
     pub exclude_file: String,
+    /// File of lane branch names merged first, in file order. Resolved as `baseline_file`.
     pub first_file: String,
     pub generated_files: Vec<String>,
     pub worktree: String,
@@ -511,6 +519,51 @@ pub struct VersionSeed {
     pub feature_train: u32,
     /// Revision of the seed version.
     pub revision: u32,
+}
+
+/// One configured train list file (`[train] baseline_file`, `exclude_file` or `first_file`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrainListFile {
+    /// The key, e.g. `baseline_file`.
+    pub key: &'static str,
+    /// The value as written in repo.toml.
+    pub value: String,
+    /// Where the train reads it: an absolute value as is, a relative one under `[repo] path`.
+    pub path: std::path::PathBuf,
+}
+
+impl TrainCfg {
+    /// The list files that are set (an empty value is no list), resolved against `repo_path`
+    /// exactly as the train reads them (D-99).
+    pub fn list_files(&self, repo_path: &std::path::Path) -> Vec<TrainListFile> {
+        [("baseline_file", &self.baseline_file), ("exclude_file", &self.exclude_file), ("first_file", &self.first_file)]
+            .into_iter()
+            .filter(|(_, v)| !v.trim().is_empty())
+            .map(|(key, v)| TrainListFile { key, value: v.clone(), path: resolve_list_file(repo_path, v) })
+            .collect()
+    }
+
+    /// One line per set list file whose file does not exist, naming the key, the value and the
+    /// path it resolved to. Empty when every set file is there.
+    pub fn missing_list_files(&self, repo_path: &std::path::Path) -> Vec<String> {
+        self.list_files(repo_path)
+            .into_iter()
+            .filter(|f| !f.path.is_file())
+            .map(|f| {
+                format!(
+                    "[train] {} = \"{}\" resolves to {}, which does not exist (a relative path is under [repo] path; use an absolute path for a file elsewhere)",
+                    f.key,
+                    f.value,
+                    f.path.display()
+                )
+            })
+            .collect()
+    }
+}
+
+/// A train list file's path: `value` (trimmed) as is when absolute, else under `repo_path`.
+pub fn resolve_list_file(repo_path: &std::path::Path, value: &str) -> std::path::PathBuf {
+    repo_path.join(value.trim())
 }
 
 impl Default for TrainCfg {
