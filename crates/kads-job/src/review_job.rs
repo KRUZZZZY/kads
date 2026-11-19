@@ -64,7 +64,8 @@ pub enum ReviewOutcome {
     Accepted { verdict: Verdict },
     /// A feature passed its code review and moves to feature verification.
     FeatureStage,
-    /// Sent back to the fix lane. `round` is the unit's new round.
+    /// Sent back to the fix lane. `round` is the round the fix lane runs next; the unit's own
+    /// `round` is counted by that fix session, not here.
     Rework { round: u32 },
     /// Moved up the ladder (or to the human queue). `to` is the new rung.
     Escalated { to: String },
@@ -571,8 +572,10 @@ fn apply(
             notes,
             instructions,
         } => {
+            // The round is not counted here: the fix session that answers this rework counts it
+            // when it commits. Counting it here as well spent two rounds of the cap per rework.
             let mut unit = run::reload(store, unit_id)?;
-            unit.round += 1;
+            let next_round = unit.round + 1;
             let text = rework_notes(&blocking, &notes, &instructions);
             run::set_data(&mut unit, "notes", json!(text));
             run::set_data(&mut unit, "review_attempts", json!(ReviewAttempts::default()));
@@ -583,7 +586,7 @@ fn apply(
                 prev,
                 facts,
                 "rework",
-                &format!("{verdict}: round {} back to the fix lane", unit.round),
+                &format!("{verdict}: round {next_round} back to the fix lane"),
                 record,
             )?)?;
             // The lane is unchanged: the fix lane resumes the same session (F-114).
@@ -596,7 +599,7 @@ fn apply(
                 "review",
                 now,
             )?;
-            Ok(ReviewOutcome::Rework { round: unit.round })
+            Ok(ReviewOutcome::Rework { round: next_round })
         }
         ReviewDecision::Escalate {
             verdict,

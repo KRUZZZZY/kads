@@ -56,6 +56,11 @@ impl Fixture {
 
 /// A repository with one commit on `main`, and a config whose fix base is `main`.
 fn fixture() -> Fixture {
+    fixture_with_policy(None)
+}
+
+/// [`fixture`], with `policy` as the instance's `policy.toml` when given.
+fn fixture_with_policy(policy: Option<&str>) -> Fixture {
     let dir = tempfile::tempdir().unwrap();
     let repo = dir.path().join("remote");
     let worktrees = dir.path().join("worktrees");
@@ -119,6 +124,9 @@ bug = ["bug-easy", "bug", "bug-hard", "defer"]
 "#
         .to_string(),
     );
+    if let Some(policy) = policy {
+        sources.insert("policy.toml".to_string(), policy.to_string());
+    }
     let cfg = from_sources(&cfg_dir, &sources).unwrap_or_else(|e| panic!("config rejected: {e:?}"));
     Fixture { dir, repo, worktrees, cfg }
 }
@@ -295,7 +303,9 @@ fn rework_with_evidence_goes_back_to_the_same_lane() {
 
     let u = store.get_unit("608").unwrap().unwrap();
     assert_eq!(u.status, UnitStatus::Rework);
-    assert_eq!(u.round, 2);
+    // One fix session so far: the rework names round 2 but does not spend it; the fix session
+    // that answers it does.
+    assert_eq!(u.round, 1);
     assert_eq!(u.lane.as_deref(), Some("fix-1"), "the fix lane keeps the unit");
     let notes = u.data["notes"].as_str().unwrap();
     assert!(notes.contains("src/lib.txt:1"), "{notes}");
@@ -303,6 +313,67 @@ fn rework_with_evidence_goes_back_to_the_same_lane() {
     assert!(notes.contains("change the value in src/lib.txt"), "{notes}");
     assert!(store.accepted_rows().unwrap().is_empty());
     assert!(!fx.exports("ACCEPTED.tsv").exists());
+}
+
+/// A later fix session: a different product line, the same passing test and report, one commit.
+fn next_step(id: &str, n: u32) -> FakeStep {
+    let mut step = good_step(id);
+    step.files[0].1 = format!("fixed {n}\n");
+    step.commit_message = Some(format!("fix lib.txt, round {n}"));
+    step
+}
+
+fn rework_answer() -> FakeStep {
+    review_step(answer("REWORK", entry("not-fixed", "src/lib.txt is still wrong", "src/lib.txt:1"), json!({})))
+}
+
+/// Drives `rounds` fix sessions, each answered by a REWORK, and returns the last review's outcome.
+fn fix_and_rework(fx: &Fixture, store: &mut Store, id: &str, rounds: u32) -> Vec<ReviewOutcome> {
+    let mut outs = Vec::new();
+    for n in 1..=rounds {
+        let fixer = FakeAdapter::new(vec![next_step(id, n)]);
+        assert_eq!(fix(fx, store, &fixer, id), FixOutcome::InQa, "fix session {n}");
+        assert_eq!(store.get_unit(id).unwrap().unwrap().round, n, "round after fix session {n}");
+        let reviewer = FakeAdapter::new(vec![rework_answer()]);
+        outs.push(review(fx, store, &reviewer, id));
+    }
+    outs
+}
+
+/// Regression (live events `rounds exhausted (3/2)`): a REWORK counted a round and the fix session
+/// answering it counted another, so the round shown at escalation was double the fix sessions run.
+#[test]
+fn a_rework_spends_no_round_of_its_own_so_the_count_is_the_fix_sessions() {
+    let fx = fixture();
+    let mut store = store_with(&[unit_of("608", UnitKind::Bug, 0)]);
+    let outs = fix_and_rework(&fx, &mut store, "608", 2);
+    assert_eq!(outs[0], ReviewOutcome::Rework { round: 2 });
+    assert_eq!(outs[1], ReviewOutcome::Escalated { to: "bug".to_string() });
+    let u = store.get_unit("608").unwrap().unwrap();
+    assert_eq!(u.round, 2, "two fix sessions, two rounds");
+    let notes = u.data["notes"].as_str().unwrap();
+    assert!(notes.contains("rounds exhausted (2/2)"), "{notes}");
+}
+
+/// Regression: with `max_rounds_bug = 3` the double count escalated after two fix sessions. The
+/// unit escalates when the configured number of fix rounds has been spent, not before or after.
+#[test]
+fn escalation_happens_when_the_configured_round_limit_is_reached() {
+    let fx = fixture_with_policy(Some("[global]\nmax_rounds_bug = 3\n\n[budgets]\nimplementation_attempts_per_checkpoint = 3\n"));
+    let mut store = store_with(&[unit_of("608", UnitKind::Bug, 0)]);
+    let outs = fix_and_rework(&fx, &mut store, "608", 3);
+    assert_eq!(
+        outs,
+        vec![
+            ReviewOutcome::Rework { round: 2 },
+            ReviewOutcome::Rework { round: 3 },
+            ReviewOutcome::Escalated { to: "bug".to_string() },
+        ]
+    );
+    let verdicts = store
+        .events(&EventFilter { kind: Some(EventKind::Verdict), unit: Some("608".into()), ..Default::default() })
+        .unwrap();
+    assert!(verdicts.last().unwrap().summary.contains("rounds exhausted (3/3)"), "{:?}", verdicts.last());
 }
 
 // ---- 3: unfounded rejection, asked again, then accepted as a note ----
