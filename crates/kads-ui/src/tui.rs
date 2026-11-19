@@ -200,9 +200,15 @@ fn header(vm: &Value) -> Paragraph<'static> {
         })
         .collect();
     let mut rows = vec![title, Line::from(chips)];
-    // The health verdict (stream/observe): GREEN or RED with the first bad check.
+    // The health verdict (stream/observe): GREEN, DRAINING (amber) or RED with the first bad check.
     if let Some(h) = vm.get("kads").and_then(|k| k.get("health")).filter(|h| h.is_object()) {
-        let level = if h.get("green").and_then(Value::as_bool) == Some(true) { "ok" } else { "bad" };
+        let level = if h.get("green").and_then(Value::as_bool) == Some(true) {
+            "ok"
+        } else if h.get("state").and_then(Value::as_str) == Some("draining") {
+            "warn"
+        } else {
+            "bad"
+        };
         rows.push(Line::from(vec![Span::styled(
             format!("health: {}", text_of(h, "line")),
             Style::default().fg(level_color(level)),

@@ -3,7 +3,7 @@
 //! `headline {text, level, sub}`, `attention [{level, text}]`), plus a `panel` object with the
 //! numbers as data and a ready-made multi-line `tooltip`.
 //!
-//! Levels: `bad` (supervisor stopped, health not green, or a bad attention item), `warn` (something
+//! Levels: `bad` (supervisor stopped, health red, or a bad attention item), `warn` (something
 //! needs the owner), `busy` (agents working), `ok` (idle and green). `attention` lists what needs
 //! the owner first (level warn or bad, counted by the widget's "N to check" badge), then info lines
 //! (working agents, queue, train, usage) that only fill the tooltip.
@@ -62,6 +62,8 @@ pub fn panel(vm: &Value, supervisor: Supervisor) -> Value {
         .pointer("/kads/health/green")
         .and_then(Value::as_bool)
         .unwrap_or(false);
+    // A supervisor draining for a restart or stop: not green, not red (its check is amber).
+    let draining = s(vm, "/kads/health/state") == "draining";
     let health_line = s(vm, "/kads/health/line").to_string();
     let working = arr(vm, "/kads/agents/working");
     let ready = number(vm, "Ready");
@@ -125,7 +127,7 @@ pub fn panel(vm: &Value, supervisor: Supervisor) -> Value {
     }
 
     let level =
-        if supervisor != Supervisor::Running || !green || needs.iter().any(|n| n["level"] == "bad")
+        if supervisor != Supervisor::Running || !(green || draining) || needs.iter().any(|n| n["level"] == "bad")
         {
             "bad"
         } else if !needs.is_empty() {
@@ -141,6 +143,8 @@ pub fn panel(vm: &Value, supervisor: Supervisor) -> Value {
     } else {
         let mut parts = vec![if green {
             "KADS".to_string()
+        } else if draining {
+            "KADS · DRAINING".to_string()
         } else {
             "KADS · RED".to_string()
         }];

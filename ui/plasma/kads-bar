@@ -85,6 +85,7 @@ def health_row(vm, label):
 
 def panel_from_vm(vm, sup):
     green = bool(g(vm, "kads", "health", "green", default=False))
+    draining = g(vm, "kads", "health", "state", default="") == "draining"
     health_line = g(vm, "kads", "health", "line", default="")
     working = g(vm, "kads", "agents", "working", default=[])
     ready, accepted = number(vm, "Ready"), number(vm, "Accepted 24 h")
@@ -113,7 +114,7 @@ def panel_from_vm(vm, sup):
         if r.get("level") in ("warn", "bad"):
             needs.append({"level": r["level"], "text": f"{r.get('label', '')}: {r.get('value', '')}"})
 
-    if sup != "running" or not green or any(n["level"] == "bad" for n in needs):
+    if sup != "running" or not (green or draining) or any(n["level"] == "bad" for n in needs):
         level = "bad"
     elif needs:
         level = "warn"
@@ -125,7 +126,7 @@ def panel_from_vm(vm, sup):
     if sup != "running":
         text = f"KADS · {sup}"
     else:
-        parts = ["KADS" if green else "KADS · RED", f"{len(working)} working"]
+        parts = ["KADS" if green else ("KADS · DRAINING" if draining else "KADS · RED"), f"{len(working)} working"]
         if ready is not None:
             parts.append(f"{ready} ready")
         if accepted is not None:

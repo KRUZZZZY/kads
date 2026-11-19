@@ -3,7 +3,12 @@
 //! its last starts in a row, nothing is stuck, the config is the one on disk and the quota numbers
 //! that gate work are fresh. Every check that is not green carries the fix.
 //!
-//! `kads health` prints it (exit 1 unless green), `kads status` puts it at the top, the view model
+//! While the supervisor drains for a restart or a stop (kv [`DRAINING_KEY`], written by a live
+//! supervisor), the checks the drain itself holds (the dispatch tick, schedule jobs) are replaced by
+//! one `draining` check and the verdict reads DRAINING: not green, not red. Every other check still
+//! applies, and a drain past [`DRAIN_LIMIT_H`] hours is red.
+//!
+//! `kads health` prints it (exit 0 green, 1 red, 3 draining), `kads status` puts it at the top, the view model
 //! carries it as `kads.health`, and the supervisor sends a notice for the checks a person must act
 //! on (`notify = true`), once per distinct set. Reads only.
 
@@ -26,6 +31,11 @@ pub const FAILED_STATES: &[&str] = kads_store::FAILED_SESSION_STATES;
 pub const CONFIG_REJECTED_KEY: &str = "config.rejected";
 /// kv prefix the supervisor sets while a schedule job's run outlives its wait (`job.late.<name>`).
 pub const JOB_LATE_PREFIX: &str = "job.late.";
+/// kv key the supervisor writes once when a stop or restart begins its drain (JSON: `pid`, `since`
+/// RFC 3339, `reason`), and deletes when it exits and at start (stream/observe).
+pub const DRAINING_KEY: &str = "supervisor.draining";
+/// A drain that has lasted this many hours is red: a session may be stuck.
+pub const DRAIN_LIMIT_H: i64 = 2;
 /// A job run still going this long after the loop stopped waiting is stuck.
 const JOB_STUCK_MIN: i64 = 60;
 /// A claimed unit with no session row and no in-flight entry for this long is stuck.
@@ -56,22 +66,68 @@ impl Check {
     }
 }
 
+/// A drain in progress, as the health reads it: the live supervisor's marker and the sessions left.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Drain {
+    pub pid: u32,
+    pub since: DateTime<Utc>,
+    pub reason: String,
+    /// Sessions still working (as `kads agents` counts them).
+    pub sessions: usize,
+}
+
+/// The marker value the supervisor writes into [`DRAINING_KEY`].
+pub fn drain_marker(pid: u32, since: DateTime<Utc>, reason: &str) -> String {
+    json!({ "pid": pid, "since": since.to_rfc3339(), "reason": reason }).to_string()
+}
+
+/// The drain marker, when one is recorded and parses: (pid, since, reason).
+pub fn read_drain_marker(store: &Store) -> Option<(u32, DateTime<Utc>, String)> {
+    let text = store.kv_get(DRAINING_KEY).ok().flatten()?;
+    let v: Value = serde_json::from_str(&text).ok()?;
+    let pid = u32::try_from(v.get("pid")?.as_u64()?).ok()?;
+    let since = DateTime::parse_from_rfc3339(v.get("since")?.as_str()?).ok()?.with_timezone(&Utc);
+    let reason = v.get("reason").and_then(Value::as_str).unwrap_or("").to_string();
+    Some((pid, since, reason))
+}
+
 /// The verdict and its checks.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Health {
     pub checks: Vec<Check>,
+    /// Set while a live supervisor drains for a restart or a stop.
+    pub drain: Option<Drain>,
 }
 
 impl Health {
-    /// Green: no check is bad. Warnings are shown but do not turn it red.
+    /// Green: no check is bad and no drain is in progress. Warnings are shown but do not turn it red.
     pub fn green(&self) -> bool {
-        !self.checks.iter().any(|c| c.level == "bad")
+        self.state() == "green"
     }
 
-    /// `GREEN`, or `RED (n bad)`, with the first bad text.
+    /// `green`, `draining` (a live supervisor is draining and no check is bad) or `red`.
+    pub fn state(&self) -> &'static str {
+        if self.checks.iter().any(|c| c.level == "bad") {
+            "red"
+        } else if self.drain.is_some() {
+            "draining"
+        } else {
+            "green"
+        }
+    }
+
+    /// `GREEN`, `DRAINING`, or `RED (n bad)`, with the first bad text.
     pub fn line(&self) -> String {
         let bad: Vec<&Check> = self.checks.iter().filter(|c| c.level == "bad").collect();
         let warn = self.checks.iter().filter(|c| c.level == "warn").count();
+        if let (true, Some(d)) = (bad.is_empty(), &self.drain) {
+            return format!(
+                "DRAINING: restart or stop in progress, {} session{} left (since {})",
+                d.sessions,
+                if d.sessions == 1 { "" } else { "s" },
+                hm_local(d.since)
+            );
+        }
         if bad.is_empty() {
             let w = if warn == 0 { String::new() } else { format!(" ({warn} warning{})", if warn == 1 { "" } else { "s" }) };
             format!("GREEN{w}: dispatch ticking, jobs on time, nothing stuck")
@@ -83,6 +139,7 @@ impl Health {
     pub fn to_json(&self) -> Value {
         json!({
             "green": self.green(),
+            "state": self.state(),
             "line": self.line(),
             "checks": self.checks.iter().map(|c| json!({
                 "name": c.name, "level": c.level, "text": c.text, "fix": c.fix, "notify": c.notify,
@@ -206,6 +263,11 @@ fn job_summary(store: &Store, name: &str, at: DateTime<Utc>) -> Option<(String, 
     })
 }
 
+/// A time as local `HH:MM`.
+fn hm_local(t: DateTime<Utc>) -> String {
+    t.with_timezone(&chrono::Local).format("%H:%M").to_string()
+}
+
 fn age(now: DateTime<Utc>, t: DateTime<Utc>) -> String {
     format!("{} ago", fmt_duration(now - t))
 }
@@ -239,6 +301,17 @@ fn flow_check(cfg: &ConfigSet, store: &Store, world: &World, now: DateTime<Utc>,
 pub fn health(cfg: &ConfigSet, store: &Store, world: &World, now: DateTime<Utc>, pid_alive: Option<bool>) -> Health {
     let mut checks = Vec::new();
 
+    // 0. A drain: honoured only while the supervisor that wrote it lives (a pid file naming a dead
+    // process, or a marker whose pid is gone, is ignored).
+    let drain = read_drain_marker(store)
+        .filter(|(pid, _, _)| pid_alive != Some(false) && kads_store::pid_exists(*pid))
+        .map(|(pid, since, reason)| Drain {
+            pid,
+            since,
+            reason,
+            sessions: crate::agents::working(cfg, store).map(|w| w.len()).unwrap_or(0),
+        });
+
     // 1. The supervisor and its dispatch tick.
     let tick_limit = cfg.policy.reliability.heartbeat.tick();
     match (kv_time(store, TICK_KEY), pid_alive) {
@@ -249,6 +322,8 @@ pub fn health(cfg: &ConfigSet, store: &Store, world: &World, now: DateTime<Utc>,
             false,
         )),
         (None, _) => checks.push(Check::bad("supervisor", "no dispatch tick recorded yet", "start the supervisor: kads run", false)),
+        // The drain stops the loop: a tick that was fresh when it began is not a fault.
+        (Some(t), _) if now - t > tick_limit && drain.as_ref().is_some_and(|d| d.since - t <= tick_limit) => {}
         (Some(t), _) if now - t > tick_limit => checks.push(Check::bad(
             "supervisor",
             format!("last dispatch tick {} (limit {})", age(now, t), fmt_duration(tick_limit)),
@@ -274,9 +349,16 @@ pub fn health(cfg: &ConfigSet, store: &Store, world: &World, now: DateTime<Utc>,
 
     // 3. Schedule jobs on time.
     let jobs = job_states(cfg, store, now);
+    // While draining, a job that was on time when the drain began is held by it, not late.
+    let late_at_drain: Vec<String> = drain.as_ref().map_or_else(Vec::new, |d| {
+        job_states(cfg, store, d.since).into_iter().filter(|j| j.overdue.is_some()).map(|j| j.name).collect()
+    });
     let mut late = 0;
+    let mut held = 0;
     for j in jobs.iter().filter(|j| j.enabled) {
-        if let Some(by) = j.overdue {
+        if j.overdue.is_some() && drain.is_some() && !late_at_drain.contains(&j.name) {
+            held += 1;
+        } else if let Some(by) = j.overdue {
             late += 1;
             let last = j.last_run.map_or_else(|| "never ran".to_string(), |t| format!("last ran {}", age(now, t)));
             checks.push(Check::bad(
@@ -306,7 +388,7 @@ pub fn health(cfg: &ConfigSet, store: &Store, world: &World, now: DateTime<Utc>,
             ));
         }
     }
-    if late == 0 {
+    if late == 0 && held == 0 {
         let n = jobs.iter().filter(|j| j.enabled).count();
         checks.push(Check::ok("jobs", format!("{n} enabled job(s) on time")));
     }
@@ -351,7 +433,36 @@ pub fn health(cfg: &ConfigSet, store: &Store, world: &World, now: DateTime<Utc>,
         }
     }
 
-    Health { checks }
+    // The drain itself, first: amber while it runs, red past the limit.
+    if let Some(d) = &drain {
+        let took = now - d.since;
+        let check = if took > Duration::hours(DRAIN_LIMIT_H) {
+            Check::bad(
+                "draining",
+                format!(
+                    "draining for {}; a session may be stuck: kads agents ({} session(s) left)",
+                    fmt_duration(took),
+                    d.sessions
+                ),
+                "kads agents; end the session that hangs (its process), and the supervisor exits and restarts",
+                true,
+            )
+        } else {
+            let reason = if d.reason.is_empty() { "restart or stop requested".to_string() } else { format!("{}: restart or stop requested", d.reason) };
+            Check::warn(
+                "draining",
+                format!(
+                    "draining since {} ({reason}): {} session(s) left, starting nothing new",
+                    hm_local(d.since),
+                    d.sessions
+                ),
+                format!("wait; kads agents shows what is left (red after {DRAIN_LIMIT_H} h)"),
+            )
+        };
+        checks.insert(0, check);
+    }
+
+    Health { checks, drain }
 }
 
 /// How many of the lane's newest finished sessions failed in a row.

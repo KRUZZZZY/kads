@@ -78,9 +78,9 @@ into `repo.train.worktree` (default: the repo path).
 | `kads plan [--json] [--record]` | The starts one dispatch tick would make. Without `--record` it writes nothing. With `--record` it stores the tick's gate results and appends one `dispatch` event. It starts no session. |
 | `kads log [--since D\|T] [--until D\|T] [--lane L] [--unit U] [--kind K] [--limit 100] [--json]` | Audit events, newest last. `--limit 0` means all. |
 | `kads status [--json] [--view-model]` | Queue counts, running sessions, lane and account state, recent events. `--view-model` prints the view model pretty. The field-by-field match with the old Zene Status JSON is not finished (milestone M8). |
-| `kads status --panel` | One JSON line for a desktop panel widget: `headline {text, level, sub}` (`KADS · 6 working · 2435 ready · 6 acc/24h · train ok · use 66%`; `KADS · stopped` / `stale` without a running supervisor; `KADS · RED · …` unless health is green), `attention` (warn/bad = needs the owner; info = working agents, queue, train, usage), and `panel` (the numbers as data plus a `tooltip`). Prints JSON with level bad and exits 0 even when the store cannot be read. The KDE widgets and their reader `kads-bar` (with a `status --view-model` fallback and per-command timeouts) are in `ui/plasma/`; the reader is installed at `~/.local/share/kads/bin/kads-bar`. |
+| `kads status --panel` | One JSON line for a desktop panel widget: `headline {text, level, sub}` (`KADS · 6 working · 2435 ready · 6 acc/24h · train ok · use 66%`; `KADS · stopped` / `stale` without a running supervisor; `KADS · DRAINING · …` (level warn) while the supervisor drains for a restart or stop; `KADS · RED · …` when health is red), `attention` (warn/bad = needs the owner; info = working agents, queue, train, usage), and `panel` (the numbers as data plus a `tooltip`). Prints JSON with level bad and exits 0 even when the store cannot be read. The KDE widgets and their reader `kads-bar` (with a `status --view-model` fallback and per-command timeouts) are in `ui/plasma/`; the reader is installed at `~/.local/share/kads/bin/kads-bar`. |
 | `kads agents [--json] [--recent 8]` | Every agent working now: phase (`dispatched`, `preparing`, `running`, `reviewing`), unit, lane, model, harness, account, elapsed, tokens and cost so far; then the last finished with their outcome. Sees the supervisor's dispatched sessions that have no session row yet (claim, prepare build). |
-| `kads health [--json]` | One verdict. GREEN only when dispatch ticked recently, every enabled schedule job ran within its interval, no lane failed its last 3 sessions in a row, nothing is stuck (a prepare past its timeout, a claim with no session, a train lock over 6 h, an open stall, a job run over 1 h), the config on disk is the live one, the store passes its integrity check and the quota windows that block on staleness are fresh. Exit 1 unless green. Each red line carries its fix. The same line heads `kads status`. |
+| `kads health [--json]` | One verdict. GREEN only when dispatch ticked recently, every enabled schedule job ran within its interval, no lane failed its last 3 sessions in a row, nothing is stuck (a prepare past its timeout, a claim with no session, a train lock over 6 h, an open stall, a job run over 1 h), the config on disk is the live one, the store passes its integrity check and the quota windows that block on staleness are fresh. Exit 0 green, 1 red, 3 DRAINING (below). Each red line carries its fix. The same line heads `kads status`. `--json` has `green`, `state` (`green`, `draining`, `red`), `line` and `checks`. |
 | `kads tui [--refresh 15s]` | Terminal view with tabs Overview, Work, Resources, Activity and Why. Keys: Tab, Left, Right or 1-5 switch tabs; `r` refreshes; `q` quits. |
 
 `KADS_RESOURCES=ram=<GB>,disk=<GB>,gaming=<0|1>` pins the host readings that the floor gates use
@@ -112,6 +112,13 @@ Do not set it for a live queue: `plan --record` stores gate results computed fro
 
 The supervisor also stops on SIGINT or SIGTERM, with the same "finish running sessions, then exit"
 behaviour. There is no command that kills sessions immediately.
+
+**Draining.** A restart (`systemctl --user restart kads-zene.service` sends SIGTERM) or `kads stop` drains:
+the supervisor writes kv `supervisor.draining` (its pid, when, `signal` or `kads stop`) once, and while
+that pid lives `kads health` reads `DRAINING: restart or stop in progress, N sessions left (since HH:MM)`,
+exit 3, instead of red for the stopped tick and schedule jobs; every other check still counts, and a
+drain past 2 h is red (a session may be stuck: `kads agents`). The marker is deleted when the supervisor
+exits and at the next start; a marker whose process is gone is ignored.
 
 ### Train, autopilot, doctor, backup, CI
 

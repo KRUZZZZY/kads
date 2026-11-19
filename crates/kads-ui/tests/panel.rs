@@ -146,3 +146,23 @@ fn an_empty_view_model_still_gives_a_line() {
     assert_eq!(e["headline"]["text"], "KADS · no status");
     assert_eq!(e["headline"]["level"], "bad");
 }
+
+#[test]
+fn draining_health_is_amber_not_red() {
+    let mut v = vm();
+    v["health"][2]["level"] = json!("ok");
+    v["kads"]["health"] = json!({
+        "green": false, "state": "draining",
+        "line": "DRAINING: restart or stop in progress, 2 sessions left (since 13:45)",
+        "checks": [ { "name": "draining", "level": "warn",
+                      "text": "draining since 13:45 (signal: restart or stop requested): 2 session(s) left, starting nothing new" } ]
+    });
+    let p = panel(&v, Supervisor::Running);
+    assert!(p["headline"]["text"].as_str().unwrap().starts_with("KADS · DRAINING · 2 working"), "{p}");
+    assert_eq!(p["headline"]["level"], "warn", "draining needs a look, it is not a fault");
+    assert!(texts(&p, "warn")[0].starts_with("Health draining: draining since 13:45"), "{p}");
+    // A bad check beside the drain is red as ever.
+    v["kads"]["health"]["state"] = json!("red");
+    v["kads"]["health"]["checks"].as_array_mut().unwrap().push(json!({ "name": "config", "level": "bad", "text": "config rejected" }));
+    assert_eq!(panel(&v, Supervisor::Running)["headline"]["level"], "bad");
+}

@@ -258,6 +258,8 @@ pub fn run(ctx: &Ctx, once: bool, now_override: Option<DateTime<Utc>>) -> Result
     if rejected.is_none() {
         let _ = store.kv_delete(kads_ui::health::CONFIG_REJECTED_KEY);
     }
+    // A drain marker left by a supervisor that died while draining does not describe this one.
+    let _ = store.kv_delete(kads_ui::health::DRAINING_KEY);
     // A supervisor that died mid-work left claims behind; this one owns nothing yet, so its
     // predecessor's in-flight sessions, train lock and running sweeps are released now, each with
     // an event (stream/observe).
@@ -277,8 +279,8 @@ pub fn run(ctx: &Ctx, once: bool, now_override: Option<DateTime<Utc>>) -> Result
 
     loop {
         let now = clock(now_override);
-        if SIGNALLED.load(Ordering::SeqCst) {
-            sup.stop_requested = true;
+        if SIGNALLED.load(Ordering::SeqCst) && !sup.stop_requested {
+            sup.request_stop(&store, now, "signal");
             note(&store, now, "signal received: stopping after running sessions finish");
         }
         // A panic anywhere in a cycle is caught: it is recorded and the next cycle runs. A loop that
@@ -832,12 +834,25 @@ impl Supervisor {
         );
     }
 
+    /// Stop starting work. The first request writes the drain marker the health reads (DRAINING
+    /// instead of red while the running sessions finish); `finish` deletes it.
+    fn request_stop(&mut self, store: &Store, now: DateTime<Utc>, reason: &str) {
+        if self.stop_requested {
+            return;
+        }
+        self.stop_requested = true;
+        let marker = kads_ui::health::drain_marker(std::process::id(), now, reason);
+        if let Err(e) = store.kv_set(kads_ui::health::DRAINING_KEY, &marker, now) {
+            note(store, now, format!("drain marker not written: {e}"));
+        }
+    }
+
     /// Control requests, oldest first. Each is marked done once handled.
     fn control(&mut self, store: &Store, now: DateTime<Utc>) -> Result<()> {
         for (id, request) in store.pending_control()? {
             match request.as_str() {
                 "stop" => {
-                    self.stop_requested = true;
+                    self.request_stop(store, now, "kads stop");
                     note(store, now, "stop requested: no new work, running sessions finish");
                 }
                 "reload" => {
@@ -1322,6 +1337,7 @@ impl Supervisor {
             }
         }
         let _ = store.publish_in_flight(std::process::id(), &[], now);
+        let _ = store.kv_delete(kads_ui::health::DRAINING_KEY);
         note(store, now, "supervisor stopped");
     }
 }

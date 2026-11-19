@@ -162,7 +162,9 @@ pub enum Cmd {
         recent: usize,
     },
     /// One verdict: green only when dispatch ticked recently, every enabled job ran within its
-    /// interval, no lane failed its last starts in a row and nothing is stuck. Exit 1 unless green.
+    /// interval, no lane failed its last starts in a row and nothing is stuck. Exit 0 when green,
+    /// 1 when red, 3 while the supervisor drains for a restart or stop (DRAINING: running sessions
+    /// finish, nothing new starts; red again after 2 h or when any other check is bad).
     Health {
         #[arg(long)]
         json: bool,

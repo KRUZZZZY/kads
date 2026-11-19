@@ -107,7 +107,7 @@ pub fn build(cfg: &ConfigSet, store: &Store, world: &World, plan: &Plan, now: Da
     let lanes = lanes_section(cfg, world, plan);
     let accounts = accounts_section(cfg, world, now);
     let quotas = quotas_section(cfg, world, now);
-    let attention = attention_section(cfg, world, plan, now, &quotas, &errors, beats.as_ref());
+    let attention = attention_section(cfg, world, plan, now, &quotas, &errors, beats.as_ref(), health.drain.is_some());
     let headline = headline_section(cfg, world, &attention);
     let counts = unit_counts(cfg, &world.units, &accepted, now);
 
@@ -793,6 +793,7 @@ fn schedule_section(world: &World, now: DateTime<Utc>) -> Value {
 // ----- attention and headline --------------------------------------------------------------
 
 /// Rule-derived "needs you" items, most severe first.
+#[allow(clippy::too_many_arguments)] // every section it reads, plus whether the supervisor drains
 fn attention_section(
     cfg: &ConfigSet,
     world: &World,
@@ -801,6 +802,7 @@ fn attention_section(
     quotas: &QuotasSection,
     errors: &[String],
     beats: Option<&Heartbeat>,
+    draining: bool,
 ) -> Value {
     let mut items: Vec<(&'static str, String)> = Vec::new();
 
@@ -812,11 +814,14 @@ fn attention_section(
             if beat.stale {
                 // Only a stale tick means the supervisor is not running; the other beats are
                 // amber, since a quiet lane or an idle queue is not a fault by itself (REL-a fix).
-                let level = if name == "tick" { "bad" } else { "warn" };
+                // A supervisor draining for a restart or stop has stopped ticking on purpose; the
+                // health's `draining` check says so and turns red if it lasts.
+                let level = if name == "tick" && !draining { "bad" } else { "warn" };
+                let why = if name == "tick" && draining { " (the supervisor is draining)" } else { "" };
                 items.push((
                     level,
                     format!(
-                        "heartbeat {name} is stale: last {} (limit {})",
+                        "heartbeat {name} is stale: last {} (limit {}){why}",
                         beat.age_text(),
                         fmt_duration(beat.limit)
                     ),

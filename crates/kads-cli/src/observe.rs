@@ -89,7 +89,10 @@ pub fn full_health(ctx: &Ctx, now_arg: Option<&str>) -> Result<Health> {
     Ok(h)
 }
 
-/// `kads health`: exit 0 only when green.
+/// Exit code of `kads health` while a live supervisor drains for a restart or stop and no check is bad.
+pub const HEALTH_EXIT_DRAINING: i32 = 3;
+
+/// `kads health`: exit 0 when green, 1 when red, [`HEALTH_EXIT_DRAINING`] (3) while draining.
 pub fn run_health(ctx: &Ctx, now_arg: Option<&str>, json_out: bool) -> Result<i32> {
     let h = match full_health(ctx, now_arg) {
         Ok(h) => h,
@@ -97,7 +100,7 @@ pub fn run_health(ctx: &Ctx, now_arg: Option<&str>, json_out: bool) -> Result<i3
             // Health that cannot even be read is red, never an empty green.
             let text = format!("{e:#}");
             if json_out {
-                println!("{}", json!({ "green": false, "line": format!("RED: {text}"), "checks": [] }));
+                println!("{}", json!({ "green": false, "state": "red", "line": format!("RED: {text}"), "checks": [] }));
             } else {
                 println!("health: RED: {text}");
             }
@@ -111,5 +114,9 @@ pub fn run_health(ctx: &Ctx, now_arg: Option<&str>, json_out: bool) -> Result<i3
     } else {
         print!("{}", render_health(&h));
     }
-    Ok(if h.green() { 0 } else { 1 })
+    Ok(match h.state() {
+        "green" => 0,
+        "draining" => HEALTH_EXIT_DRAINING,
+        _ => 1,
+    })
 }

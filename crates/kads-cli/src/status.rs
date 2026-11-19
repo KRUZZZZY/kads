@@ -101,7 +101,7 @@ pub fn run(ctx: &Ctx, json: bool, view_model: bool, now_arg: Option<&str>) -> Re
     let now = Utc::now();
     let view = QuotaView::load(&store)?;
     let health = crate::observe::full_health(ctx, None).map(|h| h.to_json()).unwrap_or_else(|e| {
-        serde_json::json!({ "green": false, "line": format!("RED: {e:#}"), "checks": [] })
+        serde_json::json!({ "green": false, "state": "red", "line": format!("RED: {e:#}"), "checks": [] })
     });
     let report = StatusReport {
         at: now,
