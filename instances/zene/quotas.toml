@@ -153,3 +153,26 @@ account = "opencode-go"
 window = "monthly"
 probe = "go-monthly"
 on_stale = "use_last"
+
+# Codex (ChatGPT plan: Luna, Sol). The Codex CLI writes the plan's rate limits into every session
+# rollout; the probe reads the newest one (scripts/codex_usage_probe.py, added 2026-11-19 — before
+# this KADS had no codex reading at all, D-54 "no Codex weekly probe exists"). A reading only moves
+# when codex runs, so an old one stays valid: use_last, never assume_limited.
+[[probe]]
+name = "codex-usage"
+kind = "command"
+command = ["python3", "/home/kruzzzzy/.config/kads/zene/scripts/codex_usage_probe.py"]
+account = "codex"
+every = "10m"
+
+[[window]]
+account = "codex"
+window = "five_hour"
+probe = "codex-usage"
+on_stale = "use_last"
+
+[[window]]
+account = "codex"
+window = "seven_day"
+probe = "codex-usage"
+on_stale = "use_last"
