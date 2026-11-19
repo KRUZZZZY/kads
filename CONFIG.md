@@ -156,9 +156,9 @@ train must pass, the train's bar and settings, resource floors, and where report
 | `[train].bar_command` | string | `""` | Full bar run. `{jobs}` is replaced by `bar_jobs` (`train.rs:369`). Empty skips the bar. |
 | `[train].bar_jobs` | u32 | `8` | Parallel jobs for the bar. Lowered toward `bar_jobs_floor` after an out-of-memory train (`kads-train/src/autopilot.rs:186`). |
 | `[train].bar_jobs_floor` | u32 | `2` | Lowest value the bar job count may fall to (`autopilot.rs:186`). |
-| `[train].baseline_file` | string | `""` | File of test names that already fail on the base line. These are known failures, not regressions (`train.rs:387`). |
-| `[train].exclude_file` | string | `""` | File of lane names held out of the next train, one per line (`train.rs:483`). |
-| `[train].first_file` | string | `""` | File of lane names merged first, in file order (`train.rs:484`). |
+| `[train].baseline_file` | string | `""` | File of test names that already fail on the base line. These are known failures, not regressions (`train.rs` `bar_phase`). Resolution (all three list files, D-99): empty means no list; an absolute path is used as is; a relative path is joined onto `[repo] path` (the product checkout, not the config directory). A set path whose file does not exist is an error for `kads config check`, and the train refuses to start (verdict `aborted`, "train list file missing: ..."); it is never read as an empty list (`TrainCfg::list_files`). |
+| `[train].exclude_file` | string | `""` | File of lane names held out of the next train, one per line (`train.rs` `select`). Resolved as `baseline_file`. |
+| `[train].first_file` | string | `""` | File of lane names merged first, in file order (`train.rs` `select`). Resolved as `baseline_file`. |
 | `[train].generated_files` | [string] | `[]` | Generated files a train does not hand-merge (`train.rs:209`). |
 | `[train].worktree` | string | `""` | Checkout the train merges into (`train.rs:588`). |
 | `[train].doctor_streak` | u32 | `2` | Consecutive identical failures before the train doctor runs (`kads-train/src/doctor.rs:89`). |

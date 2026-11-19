@@ -616,3 +616,47 @@ fn an_unpinned_new_failure_queues_one_testfix_unit() {
     assert_eq!(testfix.len(), 1, "one test-fix unit");
     assert_eq!(testfix[0].id, "testfix-test_y");
 }
+
+// D-99: a configured list file that is missing is not an empty list. The train refuses to start
+// and names the key and the path it resolved to; before, the 12 known failures of train-36 were
+// silently dropped this way.
+#[test]
+fn a_missing_train_list_file_refuses_the_train() {
+    let f = fixture();
+    let mut repo = repo_cfg(&f);
+    repo.train.baseline_file = "merge/baseline-failures.txt".into();
+    let c = feature(&f.repo_dir, "feat-c", &[("c.txt", "c\n")]);
+    let now = Utc::now();
+    let mut store = Store::open_in_memory().unwrap();
+    accept(&store, "u-c", "feat-c", &c, now - Duration::hours(1));
+    let before = git(&f.repo_dir, &["rev-parse", "fix"]);
+
+    match run(&repo, &mut store, now, true, false) {
+        TrainVerdict::Aborted { error } => {
+            assert!(error.contains("baseline_file"), "{error}");
+            assert!(error.contains(&f.repo_dir.join("merge/baseline-failures.txt").display().to_string()), "{error}");
+        }
+        other => panic!("expected Aborted, got {other:?}"),
+    }
+    assert_eq!(git(&f.repo_dir, &["rev-parse", "fix"]), before, "nothing merged");
+    assert_eq!(status(&store, "u-c"), UnitStatus::Queued);
+}
+
+// D-99: an absolute list file outside the product repo is read; a failure it lists is known.
+#[test]
+fn an_absolute_baseline_file_outside_the_repo_is_read() {
+    let f = fixture();
+    let mut repo = repo_cfg(&f);
+    repo.train.bar_command = r#"if [ -e c.txt ]; then echo '  1/2 Test #1: test_y ..........***Failed    0.01 sec'; echo '50% tests passed, 1 tests failed out of 2'; exit 1; fi; echo '100% tests passed, 0 tests failed out of 2'"#.into();
+    let lists = tempfile::tempdir().unwrap();
+    let baseline = lists.path().join("baseline-failures.txt");
+    fs::write(&baseline, "# known\ntest_y\n").unwrap();
+    repo.train.baseline_file = baseline.display().to_string();
+    let c = feature(&f.repo_dir, "feat-c", &[("c.txt", "c\n")]);
+    let now = Utc::now();
+    let mut store = Store::open_in_memory().unwrap();
+    accept(&store, "u-c", "feat-c", &c, now - Duration::hours(1));
+
+    let (_train, merged) = promoted_parts(run(&repo, &mut store, now, true, false));
+    assert_eq!(merged, vec!["u-c".to_string()]);
+}

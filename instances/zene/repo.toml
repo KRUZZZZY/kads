@@ -131,12 +131,16 @@ freshen_skip_merged = true
 # After a promotion the worktrees KADS made for the merged units are removed (D-85); each holds a
 # build tree of about 2 GB. Branches and commits stay. The Python-era trees (zene-feat-*) are not touched.
 remove_merged_worktrees = true
+# Train list files (D-99): an absolute path is used as is, a relative one is joined onto [repo] path.
+# A missing file fails `kads config check` and the train refuses to start. These live with the
+# Python pipeline's merge state, not in the product checkout (train-36 lost its 12 known failures
+# when they were written relative).
 # Test names that already fail on the base line (known failures, not regressions).
-baseline_file = "merge/baseline-failures.txt"
+baseline_file = "/home/kruzzzzy/.local/share/zene-bunny-fix/qwen/merge/baseline-failures.txt"
 # Lanes held out of the next train (one name per line).
-exclude_file = "merge/MERGE-EXCLUDE.txt"
+exclude_file = "/home/kruzzzzy/.local/share/zene-bunny-fix/qwen/merge/MERGE-EXCLUDE.txt"
 # Lanes merged first, in file order (one name per line).
-first_file = "merge/MERGE-FIRST.txt"
+first_file = "/home/kruzzzzy/.local/share/zene-bunny-fix/qwen/merge/MERGE-FIRST.txt"
 # Generated files the train does not hand-merge.
 generated_files = ["README.md", "docs/release-notes.md"]
 # Checkout the train merges into. Same as repo.path.

@@ -173,8 +173,36 @@ fn clear_reason(cfg: &ConfigSet, b: &AccountBlock, samples: &[QuotaSample], now:
     if b.until.is_some_and(|u| u <= now) {
         return Some("expired".to_string());
     }
-    let window = b.window?;
+    let Some(window) = b.window else {
+        return transient_clear_reason(cfg, b, samples);
+    };
     let latest = samples.iter().find(|s| s.account == b.account && s.window == window)?;
     (latest.observed_at > b.set_at && latest.used_pct < limit_for(cfg, &b.account, window))
         .then(|| format!("newer sample at {}% clears it", latest.used_pct))
+}
+
+/// A transient rate-limit block (no window, D-98) clears as soon as a sample of the account newer
+/// than the block shows every window of the account below its limit: the provider was busy, the
+/// account was not spent.
+fn transient_clear_reason(cfg: &ConfigSet, b: &AccountBlock, samples: &[QuotaSample]) -> Option<String> {
+    if !crate::rate_limit::is_transient(&b.reason) {
+        return None;
+    }
+    let mine: Vec<&QuotaSample> = samples.iter().filter(|s| s.account == b.account).collect();
+    if !mine.iter().any(|s| s.observed_at > b.set_at) {
+        return None;
+    }
+    let configured = cfg.quotas.window.iter().filter(|w| w.account == b.account).map(|w| w.window);
+    let mut windows: Vec<_> = mine.iter().map(|s| s.window).chain(configured).collect();
+    windows.sort_by_key(|w| w.as_str());
+    windows.dedup();
+    let mut parts = Vec::new();
+    for w in windows {
+        let latest = mine.iter().find(|s| s.window == w)?;
+        if latest.used_pct >= limit_for(cfg, &b.account, w) {
+            return None;
+        }
+        parts.push(format!("{w} {}%", latest.used_pct));
+    }
+    Some(format!("fresh sample shows every window below its limit: {}", parts.join(", ")))
 }

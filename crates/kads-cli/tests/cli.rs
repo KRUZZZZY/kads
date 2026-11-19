@@ -331,3 +331,25 @@ fn missing_home_reports_repo_toml_and_exits_1() {
     assert_eq!(code(&out), 1);
     assert!(stderr(&out).contains("repo.toml"), "{}", stderr(&out));
 }
+
+/// D-99: a train list file that is set but missing fails `kads config check`, with the key and
+/// the path it resolved to; an absolute path to an existing file passes.
+#[test]
+fn config_check_errors_on_a_missing_train_list_file() {
+    let (tmp, home) = home();
+    let text = read(&home, "repo.toml");
+    let edited = text.replacen("[train]\n", "[train]\nbaseline_file = \"merge/baseline-failures.txt\"\n", 1);
+    assert_ne!(edited, text, "[train] not found");
+    std::fs::write(home.join("repo.toml"), &edited).unwrap();
+    let out = kads(&home, &["config", "check"]);
+    assert_eq!(code(&out), 1, "{}{}", stdout(&out), stderr(&out));
+    let err = stderr(&out);
+    assert!(err.contains("baseline_file") && err.contains("merge/baseline-failures.txt") && err.contains("does not exist"), "{err}");
+
+    let list = tmp.path().join("baseline-failures.txt");
+    std::fs::write(&list, "test_a\n").unwrap();
+    let fixed = text.replacen("[train]\n", &format!("[train]\nbaseline_file = \"{}\"\n", list.display()), 1);
+    std::fs::write(home.join("repo.toml"), &fixed).unwrap();
+    let out = kads(&home, &["config", "check"]);
+    assert_eq!(code(&out), 0, "{}{}", stdout(&out), stderr(&out));
+}

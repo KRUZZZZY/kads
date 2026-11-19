@@ -833,3 +833,52 @@ fn use_last_stale_note_names_the_age_and_only_when_stale() {
     // Under assume_limited the stale sample is not used: there is no such note.
     assert_eq!(stale_used_note(&config(), &stale, "work", WindowKind::FiveHour, t), None);
 }
+
+/// D-98: a 429 block clears as soon as a fresh sample shows every window below its limit; a real
+/// usage limit with its reset does not.
+#[test]
+fn a_transient_rate_limit_clears_on_a_fresh_sample_below_every_limit() {
+    use kads_quota::rate_limit::record_session_limit;
+    let cfg = config();
+    let mut store = Store::open_in_memory().unwrap();
+    let t = now();
+    let b = record_session_limit(&store, "personal", "API error 429: rate limited", None, None, "fix", t).unwrap();
+    assert_eq!(b.until, Some(plus(t, 600)));
+    let view = QuotaView::load(&store).unwrap();
+    assert!(matches!(admit(&cfg, &view, "personal", false, plus(t, 60)), Admit::Limit { .. }));
+    // A real usage limit on the other account, with the reset it names.
+    let reset = plus(t, 3 * 3600);
+    record_session_limit(&store, "work", "You've hit your usage limit", Some(reset), None, "fix", t).unwrap();
+
+    // Only five_hour sampled: seven_day has no sample yet, so the block stays.
+    apply_sample(&mut store, &cfg, &sample("personal", WindowKind::FiveHour, 3.0, plus(t, 60), None), plus(t, 60)).unwrap();
+    assert!(store.blocks().unwrap().iter().any(|b| b.account == "personal"), "seven_day unknown");
+    let events = apply_sample(&mut store, &cfg, &sample("personal", WindowKind::SevenDay, 18.0, plus(t, 61), None), plus(t, 61)).unwrap();
+    assert!(events.iter().any(|e| e.summary.contains("limit cleared: personal")), "{events:?}");
+    assert!(!store.blocks().unwrap().iter().any(|b| b.account == "personal"));
+
+    for s in fresh("work", plus(t, 62), 3.0, 18.0) {
+        apply_sample(&mut store, &cfg, &s, plus(t, 62)).unwrap();
+    }
+    let work: Vec<_> = store.blocks().unwrap().into_iter().filter(|b| b.account == "work").collect();
+    assert_eq!(work.len(), 1, "a usage limit keeps its reset: {work:?}");
+    assert_eq!(work[0].until, Some(reset));
+}
+
+/// D-98: consecutive 429s within an hour double the rest up to 2 h; one after a quiet hour starts over.
+#[test]
+fn rate_limit_backoff_doubles_within_the_hour_and_resets_after() {
+    use kads_quota::rate_limit::record_session_limit;
+    let store = Store::open_in_memory().unwrap();
+    let t = now();
+    let mut got = Vec::new();
+    for i in 0..6 {
+        let at = plus(t, i * 600);
+        let b = record_session_limit(&store, "personal", "overloaded", None, None, "fix", at).unwrap();
+        got.push((b.until.unwrap() - at).num_minutes());
+    }
+    assert_eq!(got, vec![10, 20, 40, 80, 120, 120]);
+    let quiet = plus(t, 5 * 600 + 3601);
+    let b = record_session_limit(&store, "personal", "overloaded", None, None, "fix", quiet).unwrap();
+    assert_eq!(b.until, Some(plus(quiet, 600)));
+}

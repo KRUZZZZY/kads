@@ -538,3 +538,40 @@ fn claim_unit_synced_moves_the_position_in_the_same_write() {
     assert!(!again);
     assert_eq!(store.get_unit("p2").unwrap().unwrap().lane.as_deref(), Some("fix-1"));
 }
+
+/// D-98: a limit block with neither a window nor an end would never clear. The store gives it a
+/// short end and logs a warning instead of keeping it forever.
+#[test]
+fn a_limit_block_with_no_window_and_no_end_gets_a_short_end_and_a_warning() {
+    let store = Store::open_in_memory().unwrap();
+    store
+        .set_block(&AccountBlock {
+            account: "personal".into(),
+            kind: BlockKind::Limit,
+            window: None,
+            until: None,
+            reason: "API error 429: rate limited".into(),
+            source: "fix".into(),
+            set_at: t0(),
+        })
+        .unwrap();
+    let blocks = store.blocks().unwrap();
+    assert_eq!(blocks.len(), 1);
+    assert_eq!(blocks[0].until, Some(t0() + Duration::seconds(kads_store::ENDLESS_LIMIT_DEFAULT_S)));
+    let ev = store.events(&EventFilter { kind: Some(EventKind::Limit), ..Default::default() }).unwrap();
+    assert!(ev.iter().any(|e| e.summary.starts_with("warning:") && e.account.as_deref() == Some("personal")), "{ev:?}");
+
+    // A manual block may still have no end; only limits are guarded.
+    store
+        .set_block(&AccountBlock {
+            account: "work".into(),
+            kind: BlockKind::Manual,
+            window: None,
+            until: None,
+            reason: "operator".into(),
+            source: "operator".into(),
+            set_at: t0(),
+        })
+        .unwrap();
+    assert!(store.blocks().unwrap().iter().any(|b| b.account == "work" && b.until.is_none()));
+}
