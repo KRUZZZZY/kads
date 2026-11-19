@@ -801,15 +801,10 @@ pub(crate) fn settle_uncounted(store: &Store, cfg: &ConfigSet, u: &Uncounted, no
     match u.outcome {
         Outcome::Limit { reason, until, window } => {
             match u.account {
-                Some(name) => store.set_block(&AccountBlock {
-                    account: name.to_string(),
-                    kind: BlockKind::Limit,
-                    window: *window,
-                    until: *until,
-                    reason: reason.clone(),
-                    source: u.source.to_string(),
-                    set_at: now,
-                })?,
+                // A transient rate limit rests the account briefly (D-98), not until no end.
+                Some(name) => {
+                    kads_quota::rate_limit::record_session_limit(store, name, reason, *until, *window, u.source, now)?;
+                }
                 None => {
                     if let Some(until) = until {
                         store.set_rest(&Rest {

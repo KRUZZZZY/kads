@@ -1289,3 +1289,25 @@ fn with_escalate_a_unit_that_keeps_failing_a_check_moves_up_and_never_reaches_re
         .unwrap();
     assert_eq!(gates.iter().filter(|e| e.actor == "check").count(), 2, "one event per failed check, for the prevention job");
 }
+
+/// D-98: a 429 from a session is transient. It rests the account 10 minutes, then 20 on the next
+/// 429 within the hour; it never leaves a block with neither a window nor an end.
+#[test]
+fn a_rate_limit_rests_the_account_briefly_and_backs_off() {
+    let fx = two_lane_fixture();
+    let mut store = store_with(&[unit_of("608", UnitKind::Bug, "bug-easy", 0), unit_of("700", UnitKind::Bug, "bug-easy", 0)]);
+    let rate = || {
+        Ok(Outcome::Limit { reason: "API error 429: rate limited".to_string(), until: None, window: None })
+    };
+    fix_on(&fx, &mut store, rate(), "608", "fix-1", t0());
+    let blocks: Vec<_> = store.blocks().unwrap().into_iter().filter(|b| b.account == "work").collect();
+    assert_eq!(blocks.len(), 1, "{blocks:?}");
+    assert_eq!(blocks[0].kind, BlockKind::Limit);
+    assert_eq!(blocks[0].until, Some(t0() + Duration::minutes(10)), "{blocks:?}");
+
+    let later = t0() + Duration::minutes(15);
+    fix_on(&fx, &mut store, rate(), "700", "fix-2", later);
+    let blocks: Vec<_> = store.blocks().unwrap().into_iter().filter(|b| b.account == "work").collect();
+    assert_eq!(blocks.len(), 1, "{blocks:?}");
+    assert_eq!(blocks[0].until, Some(later + Duration::minutes(20)), "doubled: {blocks:?}");
+}
