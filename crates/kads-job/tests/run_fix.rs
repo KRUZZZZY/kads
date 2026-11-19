@@ -1311,3 +1311,78 @@ fn a_rate_limit_rests_the_account_briefly_and_backs_off() {
     assert_eq!(blocks.len(), 1, "{blocks:?}");
     assert_eq!(blocks[0].until, Some(later + Duration::minutes(20)), "doubled: {blocks:?}");
 }
+
+/// Refuses a resume the way the Claude CLI does when the session is gone; a fresh request runs
+/// the wrapped fake. Records every request it was handed.
+struct LostSessionRunner {
+    fresh: FakeAdapter,
+    seen: std::sync::Mutex<Vec<SessionRequest>>,
+}
+
+impl SessionRunner for LostSessionRunner {
+    fn run(&self, req: &SessionRequest, cancel: &CancelToken) -> Result<SessionResult, AdapterError> {
+        self.seen.lock().unwrap().push(req.clone());
+        if let Some(id) = &req.resume {
+            return Ok(SessionResult {
+                outcome: Outcome::Refused {
+                    reason: format!("exited rc=1 with no tokens within 0s: No conversation found with session ID: {id}"),
+                    until: None,
+                },
+                usage: Usage::default(),
+                session_id: None,
+                text: String::new(),
+                log_path: req.run_dir.join("session.log"),
+                started: t0(),
+                finished: t0(),
+                account_proof: None,
+            });
+        }
+        self.fresh.run_fake(req, cancel)
+    }
+
+    fn name(&self) -> String {
+        "fake".to_string()
+    }
+}
+
+/// D-100 (live 2026-11-19, port-deepseek): a resume whose session no longer exists was refused
+/// ("No conversation found with session ID: ...") and the lane rested. Now the same brief runs
+/// as a fresh session, and a `recovered` event records the lost id.
+#[test]
+fn a_resume_of_a_missing_session_starts_fresh_with_the_full_brief() {
+    let fx = fixture();
+    let mut unit = unit_of("608", UnitKind::Bug, "bug-easy", 1);
+    unit.resume = Some(kads_core::records::ResumeRef {
+        adapter: "fake".to_string(),
+        session: "ef7b3233-gone".to_string(),
+        model: "claude-a".to_string(),
+        account: Some("work".to_string()),
+        context_tokens: None,
+    });
+    let mut store = store_with(&[unit]);
+    let runner = LostSessionRunner {
+        fresh: FakeAdapter::new(vec![FakeStep {
+            files: vec![("src/lib.txt".to_string(), "fixed\n".to_string())],
+            commit_message: Some("fix 608".to_string()),
+            session_id: Some("new-session".to_string()),
+            ..Default::default()
+        }]),
+        seen: std::sync::Mutex::new(Vec::new()),
+    };
+
+    let out = fix_with(&fx, &mut store, &runner, "608");
+    assert!(!matches!(out, FixOutcome::NotAnAttempt { .. } | FixOutcome::DriverError { .. }), "{out:?}");
+    let seen = runner.seen.lock().unwrap().clone();
+    assert_eq!(seen.len(), 2, "the resume, then a fresh session");
+    assert_eq!(seen[0].resume.as_deref(), Some("ef7b3233-gone"));
+    assert_eq!(seen[1].resume, None);
+    assert_eq!(seen[1].prompt, seen[0].prompt, "the fresh session gets the full brief");
+
+    let events = store.events(&EventFilter { kind: Some(EventKind::Recovered), ..Default::default() }).unwrap();
+    assert!(events.iter().any(|e| e.summary.contains("resume target ef7b3233-gone not found")), "{events:?}");
+    let sessions = store.sessions_for_unit("608").unwrap();
+    assert!(sessions.iter().all(|s| s.state != "refused"), "{sessions:?}");
+    assert!(!store.rests().unwrap().iter().any(|r| r.target.starts_with("lane:")), "the lane does not rest");
+    let u = store.get_unit("608").unwrap().unwrap();
+    assert_eq!(u.resume.as_ref().map(|r| r.session.as_str()), Some("new-session"));
+}
