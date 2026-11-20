@@ -386,3 +386,91 @@ fn a_pending_repair_that_does_not_apply_is_set_aside() {
         .collect();
     assert!(notices.iter().any(|n| n.contains("r1") && n.contains("set aside")), "{notices:?}");
 }
+
+/// D-103: a "full build" that compiles the test sources, as a shell stand-in for the compiler. It
+/// fails like GCC when `tests/T.cpp` carries a stray `#endif`, naming the file by its absolute path
+/// (as CMake passes sources), and checks `{jobs}` was replaced by the bar's job count.
+const FULL_BUILD: &str = r#"[ {jobs} = 8 ] || { echo "jobs not replaced: {jobs}"; exit 3; }; if grep -q '^#endif' tests/T.cpp; then echo "[3/9] Building CXX object tests/CMakeFiles/t.dir/T.cpp.o"; echo "$PWD/tests/T.cpp:2:2: error: '#endif' without '#if'"; echo 'ninja: build stopped: subcommand failed.'; exit 1; fi"#;
+
+fn train_summaries(store: &Store) -> Vec<String> {
+    store
+        .events(&kads_store::EventFilter { kind: Some(kads_core::model::EventKind::Train), ..Default::default() })
+        .unwrap()
+        .into_iter()
+        .map(|e| e.summary)
+        .collect()
+}
+
+/// D-103: a merge that breaks only a target the default build does not make (a test source) is
+/// caught by `full_build_command`, pinned by reversal to the merge that touched the file the
+/// compiler names, and taken off; the innocent merges after it promote.
+#[test]
+fn a_test_target_break_is_pinned_to_its_merge_by_the_full_build() {
+    let f = fixture();
+    write(&f.repo, "tests/T.cpp", "int t() { return 0; }\n");
+    commit(&f.repo, "test source");
+    git(&f.repo, &["branch", "-f", "main", "fix"]);
+    let mut repo = cfg(&f);
+    repo.commands.build = "true".into(); // the default target never sees tests/
+    repo.train.full_build_command = FULL_BUILD.into();
+    let a = feature(&f.repo, "feat-a", &[("a.txt", "a\n")]);
+    let b = feature(&f.repo, "feat-b", &[("tests/T.cpp", "int t() { return 0; }\n#endif\n")]);
+    let c = feature(&f.repo, "feat-c", &[("c.txt", "c\n")]);
+    let mut store = Store::open_in_memory().unwrap();
+    accept(&store, "u-a", "feat-a", &a, 30);
+    accept(&store, "u-b", "feat-b", &b, 20);
+    accept(&store, "u-c", "feat-c", &c, 10);
+    let v = run(&repo, &mut store);
+    assert_eq!(merged(&v), vec!["u-a".to_string(), "u-c".to_string()]);
+    assert_eq!(status(&store, "u-b"), UnitStatus::PortPending);
+    let events = train_summaries(&store);
+    assert!(
+        events.iter().any(|s| s.contains("culprit u-b") && s.contains("build broke after merge (pinned by reversal: tests/T.cpp)")),
+        "{events:?}"
+    );
+    let log = git(&f.repo, &["log", "--format=%s", "fix..train-1"]);
+    assert!(!log.contains("Revert"), "no revert commit stays on the train: {log}");
+    assert!(git(&f.repo, &["status", "--porcelain"]).is_empty());
+}
+
+/// D-103: a full-tree break whose log names no file is still bisected with the full build command.
+#[test]
+fn a_full_build_break_with_no_location_is_bisected_with_the_full_build() {
+    let f = fixture();
+    let mut repo = cfg(&f);
+    repo.commands.build = "true".into();
+    repo.train.full_build_command = "[ {jobs} = 8 ] && test ! -e tests/broken".into();
+    let a = feature(&f.repo, "feat-a", &[("a.txt", "a\n")]);
+    let b = feature(&f.repo, "feat-b", &[("tests/broken", "x\n")]);
+    let c = feature(&f.repo, "feat-c", &[("c.txt", "c\n")]);
+    let mut store = Store::open_in_memory().unwrap();
+    accept(&store, "u-a", "feat-a", &a, 30);
+    accept(&store, "u-b", "feat-b", &b, 20);
+    accept(&store, "u-c", "feat-c", &c, 10);
+    let v = run(&repo, &mut store);
+    assert_eq!(merged(&v), vec!["u-a".to_string(), "u-c".to_string()]);
+    assert_eq!(status(&store, "u-b"), UnitStatus::PortPending);
+    let events = train_summaries(&store);
+    assert!(events.iter().any(|s| s.contains("culprit u-b") && s.ends_with("build broke after merge")), "{events:?}");
+}
+
+/// D-103: without `full_build_command` the build step is unchanged (the default target passes), and
+/// a bar whose own build breaks fails the train naming the first compile error, not the generic text.
+#[test]
+fn without_the_key_a_bar_build_break_names_the_compile_error() {
+    let f = fixture();
+    let mut repo = cfg(&f);
+    repo.commands.build = "true".into();
+    repo.train.bar_command = r#"if [ -e tests/T.cpp ]; then echo "tests/src/core/ExportWavWriteErrorTest.cpp:267:2: error: '#endif' without '#if'"; exit 2; fi; echo '100% tests passed, 0 tests failed out of 2'"#.into();
+    let b = feature(&f.repo, "feat-b", &[("tests/T.cpp", "#endif\n")]);
+    let mut store = Store::open_in_memory().unwrap();
+    accept(&store, "u-b", "feat-b", &b, 10);
+    match run(&repo, &mut store) {
+        TrainVerdict::Failed { reason } => assert_eq!(
+            reason,
+            "bar build failed: tests/src/core/ExportWavWriteErrorTest.cpp:267: '#endif' without '#if'; set [train] full_build_command so the train can blame the merge"
+        ),
+        other => panic!("expected Failed, got {other:?}"),
+    }
+    assert_eq!(status(&store, "u-b"), UnitStatus::Queued, "nobody is blamed by the bar");
+}

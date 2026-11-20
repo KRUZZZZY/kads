@@ -664,13 +664,14 @@ fn build_phase(
     budget: &mut Budget,
     pending: &[RepairRecord],
 ) -> Result<Option<TrainVerdict>> {
-    if repo.commands.build.trim().is_empty() {
+    let cmd = train_build_command(store, repo)?;
+    if cmd.trim().is_empty() {
         return Ok(None);
     }
     loop {
         w.seq += 1;
         let log = w.logs.join(format!("build-{}.log", w.seq));
-        let run = run_fresh(&repo.commands.build, &w.wt, BUILD_TIMEOUT, &log, rss_limit_mb(repo));
+        let run = run_fresh(&cmd, &w.wt, BUILD_TIMEOUT, &log, rss_limit_mb(repo));
         if run.cmd.rc == 0 && !run.cmd.timed_out {
             return Ok(None);
         }
@@ -686,12 +687,17 @@ fn build_phase(
         if w.merged.is_empty() {
             return finish_failed(store, o.now, w, format!("build fails (rc {}) with no merge left to revert", run.cmd.rc)).map(Some);
         }
+        // D-103: a merge touching the file the compiler names is tried first, by reversal; it
+        // spends no bisection.
+        if try_pin_build(store, repo, o, w, &cmd, &text, pending)? {
+            budget.drops += 1;
+            continue;
+        }
         if budget.bisects == 0 {
             let reason = format!("build broken (rc {}); bisect budget spent (bisect_per_run {}), no merge is blamed", run.cmd.rc, repo.train.bisect_per_run);
             return finish_failed(store, o.now, w, reason).map(Some);
         }
         budget.bisects -= 1;
-        let cmd = repo.commands.build.clone();
         let rss = rss_limit_mb(repo);
         let found = bisect(w, !pending.is_empty(), |wt, logs, tag| {
             let log = logs.join(format!("bisect-build-{tag}.log"));
@@ -740,10 +746,7 @@ fn bar_phase(
     pending: &[RepairRecord],
     run_no: u32,
 ) -> Result<Bar> {
-    let jobs = store
-        .kv_get(BAR_JOBS_KEY)?
-        .and_then(|v| v.trim().parse::<u32>().ok())
-        .unwrap_or(repo.train.bar_jobs);
+    let jobs = bar_jobs(store, repo)?;
     let cmd = repo.train.bar_command.replace("{jobs}", &jobs.to_string());
     let log = if run_no <= 1 { w.logs.join("bar.log") } else { w.logs.join(format!("bar-{run_no}.log")) };
     w.bar_log = log.clone();
@@ -759,11 +762,7 @@ fn bar_phase(
     let failing = failing_tests(&text)?;
     if let Err(why) = judge_bar(&text, c.rc, &failing) {
         let reason = if c.rc != 0 && failing.is_empty() {
-            if is_oom_kill(c.rc, &text) {
-                format!("{OOM_REASON} (rc {})", c.rc)
-            } else {
-                format!("bar exited rc {} with no failing test parsed from its output", c.rc)
-            }
+            bar_no_test_reason(c.rc, &text, &w.wt, !repo.train.full_build_command.trim().is_empty())
         } else {
             format!("bar output rejected: {why}")
         };
@@ -1540,6 +1539,189 @@ fn try_pin(store: &mut Store, repo: &RepoFile, o: Opts, w: &mut Work, name: &str
     Ok(true)
 }
 
+/// The bar's job count: the value the autopilot lowered it to after an out-of-memory train (kv
+/// `train.bar_jobs`), else `[train] bar_jobs`.
+fn bar_jobs(store: &Store, repo: &RepoFile) -> Result<u32> {
+    Ok(store
+        .kv_get(BAR_JOBS_KEY)?
+        .and_then(|v| v.trim().parse::<u32>().ok())
+        .unwrap_or(repo.train.bar_jobs))
+}
+
+/// The command of the train's build step (D-103): `[train] full_build_command` with `{jobs}` replaced
+/// by the bar's job count when it is set, else `[commands] build`. The whole tree contains the
+/// default target, so the full build runs in place of the default one, not after it. Empty: no build
+/// step.
+fn train_build_command(store: &Store, repo: &RepoFile) -> Result<String> {
+    let full = repo.train.full_build_command.trim();
+    if full.is_empty() {
+        return Ok(repo.commands.build.clone());
+    }
+    Ok(full.replace("{jobs}", &bar_jobs(store, repo)?.to_string()))
+}
+
+/// One compiler error location from a build log (D-103).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CompileError {
+    /// Relative to the worktree when the log names a path inside it; otherwise as the log has it.
+    pub(crate) file: String,
+    pub(crate) line: u32,
+    pub(crate) message: String,
+}
+
+/// GCC / Clang `path:line:col: error: msg`, `path:line: error: msg` and `fatal error:`.
+const COMPILE_ERROR_RE: &str = r"(?m)^\s*([^\s:][^:\n]*?):(\d+)(?::\d+)?:\s*(?:fatal\s+)?error:\s*(.*?)\s*$";
+
+/// Compiler error locations of a build log, in log order, one per distinct file:line. Paths are made
+/// relative to `wt` (an absolute path under it loses the prefix; a relative one loses leading `./` and
+/// `../`, as ninja prints them from the build directory). Paths in a build directory (first component
+/// `build*` or `cmake-build*`, or a `CMakeFiles` / `*_autogen` component) are generated and left out.
+/// `In file included from` lines, notes and warnings are not errors and never match.
+pub(crate) fn compile_errors(log: &str, wt: &Path) -> Vec<CompileError> {
+    let ansi = Regex::new(r"\x1b\[[0-9;]*[A-Za-z]").expect("static regex");
+    let clean = ansi.replace_all(log, "");
+    let re = Regex::new(COMPILE_ERROR_RE).expect("static regex");
+    let mut roots = vec![wt.to_path_buf()];
+    if let Ok(c) = wt.canonicalize() {
+        if c != wt {
+            roots.push(c);
+        }
+    }
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::new();
+    for c in re.captures_iter(&clean) {
+        let Some(file) = normalise_error_path(c[1].trim(), &roots) else { continue };
+        let line: u32 = c[2].parse().unwrap_or(0);
+        if seen.insert((file.clone(), line)) {
+            out.push(CompileError { file, line, message: c[3].to_string() });
+        }
+    }
+    out
+}
+
+/// A compile error's path relative to the worktree, or None for a generated (build directory) file.
+fn normalise_error_path(raw: &str, roots: &[PathBuf]) -> Option<String> {
+    let p = Path::new(raw);
+    let rel: String = if p.is_absolute() {
+        match roots.iter().find_map(|r| p.strip_prefix(r).ok()) {
+            Some(inside) => inside.to_string_lossy().into_owned(),
+            None => return Some(raw.to_string()),
+        }
+    } else {
+        let mut rest = raw;
+        while let Some(r) = rest.strip_prefix("./").or_else(|| rest.strip_prefix("../")) {
+            rest = r;
+        }
+        rest.to_string()
+    };
+    let first = rel.split('/').next().unwrap_or("");
+    let generated = first.starts_with("build")
+        || first.starts_with("cmake-build")
+        || rel.split('/').any(|c| c == "CMakeFiles" || c.ends_with("_autogen"));
+    if rel.is_empty() || generated {
+        return None;
+    }
+    Some(rel)
+}
+
+/// Whether a file a merge changed (worktree-relative) is the file a compile error names.
+fn names_file(changed: &str, error_file: &str) -> bool {
+    error_file == changed || error_file.ends_with(&format!("/{changed}"))
+}
+
+/// Merges tried by reversal for one build break, newest first.
+const BUILD_PIN_TRIES: usize = 3;
+
+/// D-103: pins a build break by reversal before any bisection. The merges (newest first, at most
+/// [`BUILD_PIN_TRIES`]) whose changed files include a file the compiler names in `log_text` are
+/// reverted one at a time and the build `cmd` rerun; the first whose reversal builds is taken off the
+/// train. Each revert is undone as `try_pin` does (reset to the commit it started from, on the train
+/// branch), and a confirmed culprit is dropped the normal way. False when nothing was pinned, so the
+/// caller bisects.
+#[allow(clippy::too_many_arguments)]
+fn try_pin_build(
+    store: &mut Store,
+    repo: &RepoFile,
+    o: Opts,
+    w: &mut Work,
+    cmd: &str,
+    log_text: &str,
+    pending: &[RepairRecord],
+) -> Result<bool> {
+    let errors = compile_errors(log_text, &w.wt);
+    if errors.is_empty() {
+        w.notes.push("build broke; no compile error location in its log to pin".into());
+        return Ok(false);
+    }
+    let range = format!("{}..HEAD", w.base);
+    let merges = git(&w.wt, &["log", "--merges", "--format=%H", range.as_str()])?;
+    let mut touching: Vec<(usize, String)> = Vec::new();
+    for m in merges.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        let Some(pos) = w.merged.iter().position(|x| x.merge_sha == m) else { continue };
+        let files = git(&w.wt, &["diff", "--name-only", format!("{m}^1").as_str(), m])?;
+        let hit = errors.iter().find(|e| files.lines().map(str::trim).any(|f| !f.is_empty() && names_file(f, &e.file)));
+        if let Some(e) = hit {
+            touching.push((pos, e.file.clone()));
+            if touching.len() >= BUILD_PIN_TRIES {
+                break;
+            }
+        }
+    }
+    if touching.is_empty() {
+        let first = &errors[0];
+        w.notes.push(format!("build broke at {}:{}; no merge touches that file", first.file, first.line));
+        return Ok(false);
+    }
+    for (pos, file) in touching {
+        let victim = w.merged[pos].clone();
+        let pre = rev_parse(&w.wt, "HEAD")?;
+        let rv = git_rc(&w.wt, &["revert", "-m", "1", "--no-edit", victim.merge_sha.as_str()])?;
+        if rv.rc != 0 {
+            let _ = git_rc(&w.wt, &["revert", "--abort"]);
+            w.notes.push(format!("revert of {} for the build break in {file} conflicted", victim.branch));
+            continue;
+        }
+        w.seq += 1;
+        let log = w.logs.join(format!("pin-build-{}.log", w.seq));
+        let r = run_fresh(cmd, &w.wt, BUILD_TIMEOUT, &log, rss_limit_mb(repo));
+        let built = r.cmd.rc == 0 && !r.cmd.timed_out;
+        let infra = if built { None } else { infra_failure(&r, &fs::read_to_string(&log).unwrap_or_default()) };
+        git(&w.wt, &["reset", "-q", "--hard", pre.as_str()])?;
+        if let Some(why) = infra {
+            w.notes.push(format!("the build {why} while {} was reverted; pinning stopped ({})", victim.branch, log.display()));
+            return Ok(false);
+        }
+        if !built {
+            w.notes.push(format!("reverting {} did not fix the build break in {file}; undone", victim.branch));
+            continue;
+        }
+        // Confirmed: the train is rebuilt without the culprit (no revert commit stays on it).
+        w.notes.push(format!("pin: the build breaks at {} ({file})", victim.branch));
+        drop_merge(store, repo, o, w, pos, &format!("build broke after merge (pinned by reversal: {file})"), pending)?;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+/// Why a bar that exited non-zero with no failing test parsed failed (D-103): the out-of-memory kill
+/// first; then the first compiler error, when the bar's own build broke (no test ran, so nobody is
+/// blamed here; the build step with `full_build_command` is where a compile break is pinned); else
+/// the generic text.
+pub(crate) fn bar_no_test_reason(rc: i32, text: &str, wt: &Path, full_build_set: bool) -> String {
+    if is_oom_kill(rc, text) {
+        return format!("{OOM_REASON} (rc {rc})");
+    }
+    if let Some(e) = compile_errors(text, wt).first() {
+        let hint = if full_build_set {
+            "the build step passed, so the bar builds more than [train] full_build_command; widen it so the train can blame the merge"
+        } else {
+            "set [train] full_build_command so the train can blame the merge"
+        };
+        return format!("bar build failed: {}:{}: {}; {hint}", e.file, e.line, e.message);
+    }
+    format!("bar exited rc {rc} with no failing test parsed from its output")
+}
+
 /// Puts a conflicting unit on its port job (F-180). If the port job cannot be queued, the
 /// unit is only marked port-pending, and the train notes say why.
 fn port_pending(
@@ -2218,5 +2400,121 @@ mod bar_tests {
     #[test]
     fn test_rejects_resource_trip_even_with_complete_summary() {
         assert!(judge("100% tests passed, 0 tests failed out of 8", RESOURCE_RC).is_err());
+    }
+}
+
+#[cfg(test)]
+mod compile_error_tests {
+    //! D-103: compiler error locations from build logs, and the bar's reason when its build broke.
+    use super::*;
+
+    const WT: &str = "/work/zene-train";
+
+    fn files(log: &str) -> Vec<(String, u32)> {
+        compile_errors(log, Path::new(WT)).into_iter().map(|e| (e.file, e.line)).collect()
+    }
+
+    #[test]
+    fn the_live_train_36_line_is_found() {
+        let log = "tests/src/core/ExportWavWriteErrorTest.cpp:267:2: error: '#endif' without '#if'\n";
+        let e = compile_errors(log, Path::new(WT));
+        assert_eq!(
+            e,
+            vec![CompileError {
+                file: "tests/src/core/ExportWavWriteErrorTest.cpp".into(),
+                line: 267,
+                message: "'#endif' without '#if'".into()
+            }]
+        );
+    }
+
+    #[test]
+    fn gcc_absolute_path_under_the_worktree_is_made_relative() {
+        let log = "/work/zene-train/src/core/Song.cpp:12:5: error: 'foo' was not declared in this scope\n";
+        assert_eq!(files(log), vec![("src/core/Song.cpp".to_string(), 12)]);
+    }
+
+    #[test]
+    fn ninja_relative_path_from_the_build_dir_loses_its_dotdots() {
+        let log = "[412/2200] Building CXX object tests/CMakeFiles/x.dir/src/core/X.cpp.o\n\
+                   FAILED: tests/CMakeFiles/x.dir/src/core/X.cpp.o\n\
+                   /usr/bin/c++ -I../include -c ../tests/src/core/X.cpp\n\
+                   ../tests/src/core/X.cpp:3:10: fatal error: missing.h: No such file or directory\n\
+                   compilation terminated.\n\
+                   ninja: build stopped: subcommand failed.\n";
+        let e = compile_errors(log, Path::new(WT));
+        assert_eq!(e.len(), 1);
+        assert_eq!(e[0].file, "tests/src/core/X.cpp");
+        assert_eq!(e[0].message, "missing.h: No such file or directory");
+    }
+
+    #[test]
+    fn clang_with_colour_and_make_noise() {
+        let log = "\x1b[1m/work/zene-train/src/gui/A.cpp:7:1: \x1b[0m\x1b[0;1;31merror: \x1b[0m\x1b[1munknown type name 'Foo'\x1b[0m\n\
+                   1 error generated.\n\
+                   make[2]: *** [src/CMakeFiles/zene.dir/build.make:76: src/gui/A.cpp.o] Error 1\n\
+                   make[1]: *** [CMakeFiles/Makefile2:1234: src/CMakeFiles/zene.dir/all] Error 2\n";
+        assert_eq!(files(log), vec![("src/gui/A.cpp".to_string(), 7)]);
+    }
+
+    #[test]
+    fn path_line_error_without_a_column() {
+        let log = "src/core/B.cpp:44: error: expected ';' before '}' token\n";
+        assert_eq!(files(log), vec![("src/core/B.cpp".to_string(), 44)]);
+    }
+
+    #[test]
+    fn include_chains_notes_and_warnings_are_not_errors() {
+        let log = "In file included from /work/zene-train/include/Engine.h:5,\n\
+                   \x20                from /work/zene-train/src/core/C.cpp:3:\n\
+                   /work/zene-train/include/Mixer.h:88:7: error: redefinition of 'class Mixer'\n\
+                   /work/zene-train/include/Mixer.h:20:7: note: previous definition of 'class Mixer'\n\
+                   /work/zene-train/src/core/C.cpp:9:3: warning: unused variable 'x' [-Wunused-variable]\n";
+        assert_eq!(files(log), vec![("include/Mixer.h".to_string(), 88)]);
+    }
+
+    #[test]
+    fn build_directory_and_system_paths() {
+        let log = "/work/zene-train/build/src/moc_Foo.cpp:12:1: error: generated\n\
+                   build/tests/x_autogen/mocs.cpp:3:1: error: generated too\n\
+                   /usr/include/c++/14/bits/x.h:1:1: error: outside\n";
+        // Generated files are dropped; a path outside the worktree is kept as is (it matches no merge).
+        assert_eq!(files(log), vec![("/usr/include/c++/14/bits/x.h".to_string(), 1)]);
+    }
+
+    #[test]
+    fn repeated_locations_count_once() {
+        let log = "a/b.cpp:1:1: error: x\na/b.cpp:1:9: error: y\na/b.cpp:2:1: error: z\n";
+        assert_eq!(files(log), vec![("a/b.cpp".to_string(), 1), ("a/b.cpp".to_string(), 2)]);
+    }
+
+    #[test]
+    fn a_merge_file_names_the_error_by_path_or_suffix() {
+        assert!(names_file("tests/src/core/X.cpp", "tests/src/core/X.cpp"));
+        assert!(names_file("src/X.cpp", "/elsewhere/checkout/src/X.cpp"));
+        assert!(!names_file("X.cpp", "src/AX.cpp"));
+    }
+
+    #[test]
+    fn the_bar_reason_names_the_first_compile_error() {
+        let log = "[1/9] Building CXX\n\
+                   tests/src/core/ExportWavWriteErrorTest.cpp:267:2: error: '#endif' without '#if'\n\
+                   ninja: build stopped: subcommand failed.\n";
+        assert_eq!(
+            bar_no_test_reason(2, log, Path::new(WT), false),
+            "bar build failed: tests/src/core/ExportWavWriteErrorTest.cpp:267: '#endif' without '#if'; \
+             set [train] full_build_command so the train can blame the merge"
+        );
+        assert!(bar_no_test_reason(2, log, Path::new(WT), true).contains("widen it"));
+    }
+
+    #[test]
+    fn the_bar_reason_keeps_oom_first_and_the_generic_text_last() {
+        let oom = "x.cpp:1:1: error: y\nc++: fatal error: Killed signal terminated program cc1plus\nout of memory\n";
+        assert!(bar_no_test_reason(1, oom, Path::new(WT), false).starts_with(OOM_REASON));
+        assert_eq!(
+            bar_no_test_reason(2, "ctest: something odd\n", Path::new(WT), false),
+            "bar exited rc 2 with no failing test parsed from its output"
+        );
     }
 }

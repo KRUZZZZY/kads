@@ -114,6 +114,11 @@ hint = "calling a handler or the registry directly does not prove the GUI is wir
 # source root, found zero tests (train-36 "no ctest summary line") and left an untracked Testing/
 # that postponed every train after it ("train worktree not clean").
 bar_command = "cmake --build build -j{jobs} && cd build/tests && ctest -j{jobs} --timeout 900 --output-on-failure --no-tests=error"
+# The train's build step builds the whole tree, tests included, in place of [commands].build
+# (D-103), so a compile break in a test source is pinned to its merge before the bar runs.
+# Live 2026-11-20: train-36 failed 4 times on a test-only '#endif' break that the `zene`-only
+# build never compiled and the bar could not blame. {jobs} is the bar's job count.
+full_build_command = "cmake --build build -j{jobs}"
 # Parallel jobs for the bar. Lowered toward bar_jobs_floor after an out-of-memory train.
 bar_jobs = 8
 bar_jobs_floor = 2

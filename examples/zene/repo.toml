@@ -79,6 +79,11 @@ timeout_s = 3600
 [train]
 # Full bar run before a train promotes. {jobs} is replaced by bar_jobs.
 bar_command = "ctest -j{jobs} --timeout 900"
+# The train's build step builds the whole tree, tests included, in place of [commands].build
+# (D-103), so a compile break in a test source is pinned to its merge before the bar runs.
+# Live 2026-11-20: train-36 failed 4 times on a test-only '#endif' break that the `zene`-only
+# build never compiled and the bar could not blame. {jobs} is the bar's job count.
+full_build_command = "cmake --build build -j{jobs}"
 # Parallel jobs for the bar. Lower this if the machine thrashes.
 bar_jobs = 8
 # Lowest value the bar's parallel job count may be reduced to.

@@ -344,6 +344,11 @@ pub struct TrainCfg {
     pub max_reverts: u32,
     pub bisect_per_run: u32,
     pub bar_command: String,
+    /// Whole-tree build the train runs in its build step in place of `[commands] build`, when set
+    /// (D-103). `{jobs}` is replaced by the bar's job count. A compile break in a target the default
+    /// build does not make (tests) is then pinned or bisected to its merge like any build break.
+    /// Empty: the build step runs `[commands] build` as before.
+    pub full_build_command: String,
     pub bar_jobs: u32,
     pub bar_jobs_floor: u32,
     /// File of test names that already fail on the base line (one per line, `#` comments).
@@ -576,6 +581,7 @@ impl Default for TrainCfg {
             max_reverts: 6,
             bisect_per_run: 2,
             bar_command: String::new(),
+            full_build_command: String::new(),
             bar_jobs: 8,
             bar_jobs_floor: 2,
             baseline_file: String::new(),

@@ -80,6 +80,7 @@ const CONFIG_FIELDS: &[&str] = &[
     "max_reruns",
     "handoff_sol",
     "bar_command",
+    "full_build_command",
     "bar_jobs",
     "bar_jobs_floor",
     "baseline_file",
