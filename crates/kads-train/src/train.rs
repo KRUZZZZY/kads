@@ -573,13 +573,13 @@ fn run_locked(repo: &RepoFile, store: &mut Store, o: Opts<'_>, w: &mut Work) -> 
         }),
     )?;
     if repo.train.remove_merged_worktrees {
-        let removed = remove_merged_worktrees(store, &wt, &merged);
-        if !removed.is_empty() {
+        let (removed, kept) = remove_merged_worktrees(store, repo, &wt, &merged);
+        if !removed.is_empty() || !kept.is_empty() {
             record_event(
                 store,
                 o.now,
-                &format!("train {name}: removed {} merged worktree(s)", removed.len()),
-                json!({ "train": name, "removed": removed }),
+                &format!("train {name}: removed {} merged worktree(s), kept {}", removed.len(), kept.len()),
+                json!({ "train": name, "removed": removed, "kept": kept }),
             )?;
         }
     }
@@ -1974,11 +1974,15 @@ fn insert_member(
 }
 
 /// Remove the worktrees of merged units that KADS made (D-85): the unit's recorded `data.worktree`,
-/// when it is a directory whose name starts with `kads-`. `--force` because a build tree is untracked
-/// content; the branch and its commits are not touched. A failure is skipped: disk hygiene never fails
-/// a promoted train. Returns the paths removed.
-fn remove_merged_worktrees(store: &Store, train_wt: &Path, merged: &[String]) -> Vec<String> {
+/// when it is a directory whose name starts with `kads-`. The branch and its commits are not
+/// touched. The removal goes through the collector's guards (D-104,
+/// [`crate::worktree_gc::remove_worktree`]): a tree with uncommitted changes outside the build
+/// directory, a detached head on no branch, a process inside it, or a submodule alternates file that
+/// borrows from it and cannot be repointed keeps it. A failure is skipped: disk hygiene never fails
+/// a promoted train. Returns the paths removed and, separately, each kept path with its reason.
+fn remove_merged_worktrees(store: &Store, repo: &RepoFile, train_wt: &Path, merged: &[String]) -> (Vec<String>, Vec<String>) {
     let mut removed = Vec::new();
+    let mut kept = Vec::new();
     for id in merged {
         let Ok(Some(unit)) = store.get_unit(id) else { continue };
         let Some(path) = unit.data.get("worktree").and_then(serde_json::Value::as_str) else { continue };
@@ -1987,11 +1991,12 @@ fn remove_merged_worktrees(store: &Store, train_wt: &Path, merged: &[String]) ->
         if !ours || !dir.is_dir() {
             continue;
         }
-        if git_rc(train_wt, &["worktree", "remove", "--force", path]).is_ok_and(|out| out.rc == 0) {
-            removed.push(path.to_string());
+        match crate::worktree_gc::remove_worktree(train_wt, dir, &repo.worktree_gc.build_dir) {
+            Ok(_) => removed.push(path.to_string()),
+            Err(why) => kept.push(format!("{path}: {why}")),
         }
     }
-    removed
+    (removed, kept)
 }
 
 fn record_event(store: &Store, now: DateTime<Utc>, summary: &str, data: serde_json::Value) -> Result<()> {

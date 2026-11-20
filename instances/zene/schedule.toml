@@ -120,3 +120,11 @@ name = "prevention"
 task = "prevention"
 every = "6h"
 enabled = true
+
+[[job]]
+name = "worktree-gc"
+# The worktree garbage collector (D-104, [worktree_gc] in repo.toml): strips build/ of resting and idle
+# units, removes final units' worktrees. Also runs at once under disk pressure (pressure_every apart).
+task = "worktree-gc"
+every = "1h"
+enabled = true

@@ -22,7 +22,7 @@ use kads_train::{run_autopilot, run_train, TrainCtx, TrainVerdict};
 use serde::Serialize;
 use serde_json::json;
 
-use crate::cli::{AccountCmd, AutopilotCmd, QueueCmd, QuotaCmd, StageCmd, TrainCmd, UnitCmd};
+use crate::cli::{AccountCmd, AutopilotCmd, QueueCmd, QuotaCmd, StageCmd, TrainCmd, UnitCmd, WorktreeCmd};
 use crate::ctx::Ctx;
 use crate::dispatch_cmds::{self, parse_now, WhyOpts};
 use crate::log::parse_when;
@@ -508,6 +508,54 @@ fn fix_base_sha(repo: &RepoFile) -> Option<String> {
     }
     let sha = String::from_utf8_lossy(&out.stdout).trim().to_string();
     (!sha.is_empty()).then_some(sha)
+}
+
+// ---------------------------------------------------------------------------------------------
+// worktree gc (D-104)
+// ---------------------------------------------------------------------------------------------
+
+pub fn worktree(ctx: &Ctx, now_arg: Option<&str>, cmd: WorktreeCmd) -> Result<i32> {
+    let WorktreeCmd::Gc { dry_run, pressure, all, json } = cmd;
+    let (set, store) = open(ctx)?;
+    let now = parse_now(now_arg)?;
+    if !dry_run && !set.repo.worktree_gc.enabled {
+        eprintln!("kads: [worktree_gc] enabled = false in repo.toml; only `kads worktree gc --dry-run` runs");
+        return Ok(1);
+    }
+    let before = disk_free_gb(&set);
+    let pressure = pressure || kads_train::worktree_gc::under_pressure(&set, before);
+    let report = kads_train::worktree_gc::run(&store, &set, kads_train::worktree_gc::Opts { now, dry_run, pressure })?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        let gb = kads_train::worktree_gc::gb;
+        let rows: Vec<Vec<String>> = report
+            .items
+            .iter()
+            .filter(|i| all || i.action != kads_train::worktree_gc::Action::Keep)
+            .map(|i| {
+                vec![
+                    i.dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
+                    i.units.join(","),
+                    i.class.clone(),
+                    i.action.as_str().to_string(),
+                    if i.bytes > 0 { gb(i.bytes) } else { String::new() },
+                    if dry_run { String::new() } else { i.outcome.clone() },
+                    i.reason.clone(),
+                ]
+            })
+            .collect();
+        println!("worktree root {}", report.root.display());
+        if !rows.is_empty() {
+            print!("{}", table(&["DIR", "UNITS", "CLASS", "ACTION", "SIZE", "OUTCOME", "REASON"], &rows));
+        }
+        let fmt = |v: Option<f64>| v.map_or_else(|| "?".to_string(), |g| format!("{g:.1} GB"));
+        println!("{}; free disk {} -> {}", report.summary(), fmt(before), fmt(disk_free_gb(&set)));
+    }
+    if !dry_run {
+        store.append_event(&operator(now, format!("worktree gc by operator: {}", report.summary())))?;
+    }
+    Ok(i32::from(report.items.iter().any(|i| i.outcome.starts_with("failed"))))
 }
 
 // ---------------------------------------------------------------------------------------------

@@ -241,6 +241,7 @@ pub fn run(cli: cli::Cli) -> anyhow::Result<i32> {
         Cmd::Autopilot { command } => ops_cmds::autopilot(&ctx, now.as_deref(), command),
         Cmd::Train { command } => ops_cmds::train(&ctx, now.as_deref(), command),
         Cmd::Stage { command } => ops_cmds::stage(&ctx, now.as_deref(), command),
+        Cmd::Worktree { command } => ops_cmds::worktree(&ctx, now.as_deref(), command),
         Cmd::Notify { check, text } => ops_cmds::notify(&ctx, now.as_deref(), check, text.as_deref()),
         Cmd::Unit { command } => ops_cmds::unit(&ctx, now.as_deref(), command),
         Cmd::Submit {

@@ -447,6 +447,15 @@ const CONFIG_FIELDS: &[&str] = &[
     "lane_rest_max_s",
     "escalate_lanes",
     "escalate_window",
+    // repo.rs: WorktreeGcCfg (`[worktree_gc]`, D-104)
+    "worktree_gc",
+    "idle_hours",
+    "strip_build",
+    "remove_terminal",
+    "remove_orphans",
+    "build_dir",
+    "pressure_margin_gb",
+    "pressure_every",
 ];
 
 /// True when `word` occurs in `doc` as a whole identifier (not as part of a longer one).

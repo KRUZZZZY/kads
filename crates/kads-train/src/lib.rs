@@ -5,7 +5,7 @@
 //! in [`verdict`]. The conflict forecast and freshness gate are in [`forecast`]. Port jobs are in [`port`],
 //! the train doctor in [`doctor`], the CI gate and submission in [`ci`], the CI watch in
 //! [`ci_watch`], accepted CI repairs in [`ci_repair`], and the local backup with its secret scan in
-//! [`backup`].
+//! [`backup`]. The worktree garbage collector (D-104) is in [`worktree_gc`].
 
 pub mod autopilot;
 pub mod backup;
@@ -24,6 +24,7 @@ pub mod train;
 pub mod verdict;
 pub mod versions;
 pub mod watch;
+pub mod worktree_gc;
 
 pub use autopilot::{run_autopilot, AutopilotReport};
 pub use backup::{backup, secret_scan, train_record, verify_train_record, BackupReport, TrainRecordReport};

@@ -872,3 +872,68 @@ fn a_failing_notify_command_is_noted_and_the_cycle_continues() {
     let failures = notify_failures(&fx.home);
     assert_eq!(failures.len(), 2, "each failed send is noted and the cycle moves on: {failures:?}");
 }
+
+// ----- worktree-gc (D-104) -----------------------------------------------------------------
+
+/// A unit worktree `kads-<id>` with a build directory, and its unit (queued, status since T0).
+fn gc_unit(fx: &Fixture, id: &str) -> PathBuf {
+    let wt = fx.worktrees.join(format!("kads-{id}"));
+    git(&fx.repo, &["worktree", "add", "-q", "-b", &format!("bugs/{id}"), wt.to_str().unwrap(), "main"]);
+    write(&wt.join("build/obj.o"), "object\n");
+    let at = DateTime::parse_from_rfc3339(T0).unwrap().with_timezone(&Utc);
+    let mut u = kads_core::records::Unit::new(id, kads_core::model::UnitKind::Bug, id, at);
+    u.status = UnitStatus::Queued;
+    u.data = json!({ "worktree": wt.display().to_string() });
+    store(&fx.home).upsert_unit(&u).unwrap();
+    wt
+}
+
+fn gc_config(fx: &Fixture, floor: f64) {
+    let repo = fs::read_to_string(fx.home.join("repo.toml")).unwrap();
+    let repo = repo.replace("disk_floor_gb = 0.0", &format!("disk_floor_gb = {floor:.1}"));
+    let repo = if repo.contains("[worktree_gc]") { repo } else { format!("{repo}\n[worktree_gc]\nenabled = true\npressure_every = \"10m\"\n") };
+    write(&fx.home.join("repo.toml"), &repo);
+    write(
+        &fx.home.join("schedule.toml"),
+        "[[job]]\nname = \"dispatch\"\ntask = \"dispatch\"\nevery = \"1s\"\n\n[[job]]\nname = \"worktree-gc\"\ntask = \"worktree-gc\"\nevery = \"1d\"\n",
+    );
+}
+
+fn gc_last_run(fx: &Fixture) -> Option<String> {
+    store(&fx.home).kv_get("job.worktree-gc.last_run").unwrap()
+}
+
+#[test]
+fn disk_pressure_runs_worktree_gc_before_its_interval_rate_limited() {
+    let fx = fixture();
+    gc_config(&fx, 0.0);
+    let wt = gc_unit(&fx, "q1");
+    // The daily job ran an hour ago: not due by its schedule.
+    store(&fx.home).kv_set("job.worktree-gc.last_run", "2026-11-16T11:00:00+00:00", Utc::now()).unwrap();
+
+    // No pressure: nothing runs.
+    let out = run_once(&fx, T0);
+    assert_eq!(code(&out), 0, "{}", text(&out.stderr));
+    assert_eq!(gc_last_run(&fx).as_deref(), Some("2026-11-16T11:00:00+00:00"));
+    assert!(wt.join("build/obj.o").exists());
+
+    // Free disk under the floor: the job runs at once, with the idle age dropped for builds.
+    gc_config(&fx, 1.0e9);
+    let out = run_once(&fx, T0);
+    assert_eq!(code(&out), 0, "{}", text(&out.stderr));
+    assert!(!wt.join("build").exists(), "the young queued unit's build was stripped under pressure");
+    assert!(wt.join("README.md").exists(), "the worktree itself stays");
+    let gc = events_of(&fx.home, "housekeeping");
+    assert!(
+        gc.iter().any(|e| e["actor"] == "worktree-gc" && e["data"]["action"] == "strip-build" && e["data"]["pressure"] == true),
+        "{gc:#?}"
+    );
+    let ran = gc_last_run(&fx).unwrap();
+
+    // Still under pressure five seconds later: pressure_every (10m) holds the next run back.
+    write(&wt.join("build/obj.o"), "object\n");
+    let out = run_once(&fx, T1);
+    assert_eq!(code(&out), 0, "{}", text(&out.stderr));
+    assert_eq!(gc_last_run(&fx).unwrap(), ran);
+    assert!(wt.join("build/obj.o").exists());
+}

@@ -130,6 +130,7 @@ exits and at the next start; a marker whose process is gone is ignored.
 | `kads doctor [--json]` | Health rules over config and store. Exit 1 when any finding is bad. Rules are listed in section 8. |
 | `kads prove [FILE] [--show] [--json]` | Prove the automation's rules by visiting every state they can reach (D-86): nothing gets stuck, no two rules contradict, and every written law holds; a broken law prints the shortest run that breaks it. With no FILE it proves the live configuration (written as a flow) and the home's `flows.toml`. `--show` prints the flow and stops. Exit 1 when anything is broken or a flow does not compile. Guide: `spec/FLOWS.md`. |
 | `kads flow status [--db FILE] [--json]` | The flow that drives the supervisor (D-97): its mode (`[flow] drive` in `flows.toml`: `off`, `shadow`, `on`), what each process, state, counter and variable is bound to, how many real units are in each flow state, decisions compared with the engine's since start, disagreements and faults, the last five, and every real state the flow does not describe. `--db` reads a copy of the store (`sqlite3 kads.db ".backup copy.db"`) instead of the instance's. Exit 1 when the flow is broken, disagrees, faulted, or leaves real state undescribed. `kads health` shows the same as the `flow` check: amber for shadow disagreements, red when `on` and the flow cannot be evaluated. `kads why` names the flow rule and the false condition when the flow holds a dispatch (gate `flow`). |
+| `kads worktree gc [--dry-run] [--pressure] [--all] [--json]` | The worktree garbage collector once (D-104, `[worktree_gc]` in CONFIG.md): strips build directories of resting and idle units and removes the worktrees of final units and of old `kads-*` directories no unit names. Prints each directory acted on (`--all`: kept ones too) with its unit, class, action, size, outcome and reason, then bytes freed and free disk before and after. `--dry-run` measures and writes nothing; `--pressure` uses disk-pressure mode (idle age 0 for builds). Refuses (exit 1) without `--dry-run` while `[worktree_gc] enabled = false`. Exit 1 when an action failed. |
 | `kads backup <OUT_DIR>` | Snapshot trains, members, accepted ledger and events into `OUT_DIR`. Secret-scanned: a finding deletes the snapshot and fails. |
 
 CI is on (owner 2026-11-17): the `ci` schedule job (`ci-watch`, every 5m) submits the promoted fix base,
@@ -458,6 +459,13 @@ Findings are sorted bad first. Exit 1 means at least one bad finding. Rules and 
   Retention is manual for now. Measure first, then remove the old folders yourself.
 - **On this machine `rm` moves files to the trash** (`mavis-trash`). A trashed directory does not free
   space until the trash is purged on purpose. Check `df` after any removal.
+- **Per-unit worktrees** (`<worktree_root>/kads-<unit>`, ~3 GB each with `build/`) are freed by the
+  `worktree-gc` job (D-104, hourly in the zene instance) and on demand by `kads worktree gc`. Preview first:
+  `kads worktree gc --dry-run --all`. When free disk falls under `disk_floor_gb + [worktree_gc]
+  pressure_margin_gb` the job runs before the next dispatch (at most every `pressure_every`) and strips
+  builds with no idle age. It never removes a live unit's tree, a dirty tree, or anything not named
+  `kads-*`; actions are `housekeeping` events in `kads log`. It deletes directly (not through the trash),
+  so `df` shows the space at once.
 - **Session starts are gated by floors** in `repo.toml [resources]`: `ram_floor_gb` (example 6), a higher
   `ram_floor_gaming_gb` (12) while `gaming_command` (`gamemoded -s`) reports a game, and `disk_floor_gb`
   (40) on `disk_path`. The `disk_floor` gate in `why` shows the number. The merge train also postpones

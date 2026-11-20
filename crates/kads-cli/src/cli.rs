@@ -264,6 +264,12 @@ pub enum Cmd {
         #[command(subcommand)]
         command: TrainCmd,
     },
+    /// Per-unit worktrees under `[repo] worktree_root` (D-104): `worktree gc [--dry-run]` frees
+    /// build directories and finished worktrees.
+    Worktree {
+        #[command(subcommand)]
+        command: WorktreeCmd,
+    },
     /// Pipeline stages: list them, run one now.
     Stage {
         #[command(subcommand)]
@@ -576,6 +582,28 @@ pub enum TrainCmd {
     RepairCheckout {
         /// The commit, branch or ref the worktree starts from.
         rev: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum WorktreeCmd {
+    /// Run the worktree garbage collector once (D-104): strip the build directory of resting and
+    /// idle units, remove the worktrees of final units and of old `kads-*` directories no unit
+    /// names. Prints each directory, its action, the reason and the size. Live units, dirty trees
+    /// and non-`kads-*` directories are never removed.
+    Gc {
+        /// Print what would be done (with sizes) and change nothing.
+        #[arg(long)]
+        dry_run: bool,
+        /// Disk-pressure mode regardless of free space: the idle age for build stripping is 0.
+        #[arg(long)]
+        pressure: bool,
+        /// Show the directories kept too.
+        #[arg(long)]
+        all: bool,
+        /// JSON report.
+        #[arg(long)]
+        json: bool,
     },
 }
 

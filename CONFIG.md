@@ -190,7 +190,7 @@ train must pass, the train's bar and settings, resource floors, and where report
 | `[train.freshness].min_overlap_files` | u32 | `1` | Files a branch shares with the base's movement needed for it to count as stale. |
 | `[train.freshness].min_wait_h` | f64 | `3.0` | Hours the oldest stale branch must have waited (its commit age) before an early train. |
 | `[train].freshen_skip_merged` | bool | `false` | A fix branch a train already merged (one of its accepted heads is in the fix base) is not freshened again, so the base is not merged into it (`kads-job/src/run.rs`, `merged_by_train`). Independent of `[train.freshness]`: that table does not turn it on. Absent or false: the base is merged in as before. Python `freshen()` (`qwen/qwenfix.py:1162`) skips always; the zene instance sets it `true` (D-70). |
-| `[train].remove_merged_worktrees` | bool | `false` | After a train promotes, remove the worktree of each merged unit when KADS made it (directory name starts with `kads-`). `git worktree remove --force`; the branch and commits stay; a failure is skipped (D-85). The zene instance sets it `true`. |
+| `[train].remove_merged_worktrees` | bool | `false` | After a train promotes, remove the worktree of each merged unit when KADS made it (directory name starts with `kads-`). The branch and commits stay; a failure is skipped (D-85). Since D-104 the removal goes through the worktree collector's guards (`kads-train/src/worktree_gc.rs` `remove_worktree`): a tree with uncommitted changes outside the build directory, a detached head on no branch, a process inside it, or a submodule alternates file that borrows from it and cannot be repointed is kept and named in the promotion event's `kept` list. The zene instance sets it `true`. |
 | `[resources].ram_floor_gb` | f64 | `6.0` | Free RAM, in GB, that must remain after a new session starts. Used by the `ram_floor` gate. |
 | `[resources].ram_floor_gaming_gb` | f64 | `12.0` | RAM floor used while a game is running. |
 | `[resources].gaming_command` | [string] | `[]` | Command whose result says whether a game is running (`kads-ui/src/snapshot.rs:42`). Empty disables the gaming floor. |
@@ -252,6 +252,58 @@ timeout_s = 7200
 [train]
 bar_command = "ctest -j{jobs} --timeout 900"
 bar_jobs = 8
+```
+
+### `[worktree_gc]` (D-104)
+
+The worktree garbage collector. It runs as the `worktree-gc` schedule task (schedule.toml `[[job]]
+task = "worktree-gc"`; the job's `every` is the interval, its `enabled` turns the schedule off) and as
+`kads worktree gc [--dry-run] [--pressure] [--all] [--json]`. It looks only at direct children of `[repo]
+worktree_root` named `kads-*`; the repository, `[train].worktree` and anything under `[repair].trees_dir`
+are never touched, nor is any other directory (Python-era `zene-*` trees included). Code:
+`crates/kads-train/src/worktree_gc.rs`.
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `[worktree_gc].enabled` | bool | `false` | Off: the task reports `skipped` and `kads worktree gc` runs only with `--dry-run`. The zene instance sets `true`. |
+| `[worktree_gc].idle_hours` | f64 | `24.0` | Hours since a waiting unit's last status change or session start/end after which its build directory is stripped; also the age (newest mtime of the directory, its `.git`, and its admin `HEAD`, `index`, `logs/HEAD`) after which an orphan `kads-*` worktree (no unit names it) is removed whole. |
+| `[worktree_gc].strip_build` | bool | `true` | Strip `<worktree>/<build_dir>` of resting and idle units (and of blocked whole removals). |
+| `[worktree_gc].remove_terminal` | bool | `true` | Remove the whole worktree of final units (`integrated`, `dropped`, `driver-error`, `no-result`, or merged into another unit) and of accepted units whose head is already in the fix base. Off: those get their build stripped only. |
+| `[worktree_gc].remove_orphans` | bool | `true` | Remove a `kads-*` worktree no unit names once it is older than `idle_hours`. |
+| `[worktree_gc].build_dir` | string | `"build"` | The build directory inside a worktree. A relative path with no `..`. A build directory that git tracks files in, or that is a symlink, is never stripped. Also used by the train's D-85 removal to ignore build output in its clean check. |
+| `[worktree_gc].pressure_margin_gb` | f64 | `10.0` | Disk pressure: free disk on `[resources].disk_path` below `disk_floor_gb` plus this margin. Then the task runs at once, before the cycle's dispatch, whether or not its `every` is due, and the idle age for build stripping is 0. Whole-worktree rules do not change under pressure. |
+| `[worktree_gc].pressure_every` | duration | `"10m"` | Shortest time between two pressure runs (the job's own last run is the limiter). |
+
+The state -> action table (`class_of`). A directory several units name takes the most protected class.
+
+| Unit state | Class | Action |
+|---|---|---|
+| a running session row, an in-flight dispatch (`supervisor.in_flight`), status `fixing`, `reviewing`, `negctl`, step state `running`, or any process whose working directory is inside the tree | live | none, ever |
+| `in-qa`, `feature-verify`, `integrating` | keep | none (pressure included) |
+| `waiting`, `queued`, `retry`, `precheck`, `rework`, `escalated`, `port-pending`, `integration-request`, `blocked-build`, `blocked-diagnostic`, `build-failed` | idle | strip build once idle past `idle_hours` (at once under pressure) |
+| `accepted`, `held`, `human-queue`, `parked`, `deferred`, `frontier-exhausted`, `budget-exhausted` | rest | strip build |
+| `integrated`, `dropped`, `driver-error`, `no-result`, `merged_into` set; `accepted` with its head in the fix base | done | remove the worktree |
+| no unit | orphan | remove past `idle_hours`; under pressure younger ones get their build stripped |
+
+A whole removal happens only when the directory is a linked git worktree, `git status` shows nothing
+outside the build directory (tracked, untracked, or inside a submodule), its head is on a branch (or
+contained in one), and no process runs in it. Before `git worktree remove --force` (forced only after
+those checks; git refuses a tree with submodules otherwise) every `objects/info/alternates` file in the
+common git directory (its own, `modules/**`, `worktrees/*/modules/**`) that points into the victim's
+module store is repointed at `<common>/modules/<path>/objects`, backed up as `alternates.kads-gc.bak`, and
+verified with `git ls-tree -r HEAD` in the borrowing store; a line that points elsewhere into the victim,
+or a store that does not verify (all files restored), keeps the worktree and strips only its build. Then
+`git worktree prune`. A blocked removal falls back to stripping the build. Every action is a
+`housekeeping` event from actor `worktree-gc` with `bytes_freed` (allocated blocks, measured before
+acting), shown by `kads log`.
+
+**Example**
+
+```toml
+[worktree_gc]
+enabled = true
+idle_hours = 24.0
+pressure_margin_gb = 15.0
 ```
 
 ### `[build_pool]` (D-66)
@@ -1076,7 +1128,7 @@ Recurring and one-off jobs (`[[job]]`), each running a named task.
 | Key | Type | Default | Meaning |
 |---|---|---|---|
 | `[[job]]`.name | string | **required** | Job name. Unique. |
-| `[[job]]`.task | string | **required** | `dispatch`, `review`, `quota-probe`, `train`, `train-watch`, `autopilot`, `digest`, `ci`, `backup`, `doctor`, `import-new` (D-84; new units pass intake, D-89), `sweep` (D-91: recovers stale records, takes in finished sweeps' findings, then starts the next sweep of the fix base; also due right after a promotion), `patrol` (D-90: one scan per run within `[patrol]`'s bounds) or `clef-pass` (D-89: ranks units intake queued while Clef was unavailable), or `stage:<name>` to run a stage from stages.toml. |
+| `[[job]]`.task | string | **required** | `dispatch`, `review`, `quota-probe`, `train`, `train-watch`, `autopilot`, `digest`, `ci`, `backup`, `doctor`, `import-new` (D-84; new units pass intake, D-89), `sweep` (D-91: recovers stale records, takes in finished sweeps' findings, then starts the next sweep of the fix base; also due right after a promotion), `patrol` (D-90: one scan per run within `[patrol]`'s bounds) `clef-pass` (D-89: ranks units intake queued while Clef was unavailable) or `worktree-gc` (D-104: the worktree garbage collector, `[worktree_gc]` in repo.toml; also run at once, at most every `pressure_every`, when free disk is under the floor plus `pressure_margin_gb`), or `stage:<name>` to run a stage from stages.toml. |
 | `[[job]]`.enabled | bool | `true` | `false` keeps the job defined but not run. |
 | `[[job]]`.every | duration | unset | Repeat interval. Set exactly one of `every` or `at`. |
 | `[[job]]`.at | `HH:MM` | unset | Time of day, 24-hour, in the local clock of the host. Set exactly one of `every` or `at`. |

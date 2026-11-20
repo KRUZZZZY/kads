@@ -245,6 +245,19 @@ const REPO_KEYS: &[Key] = &[
     k("prompt_vars", "object"),
     k("session_env", "object"),
     kt("repair", "object", REPAIR_KEYS),
+    kt("worktree_gc", "object", WORKTREE_GC_KEYS),
+];
+
+/// `[worktree_gc]` (D-104).
+const WORKTREE_GC_KEYS: &[Key] = &[
+    k("enabled", "bool"),
+    k("idle_hours", "number"),
+    k("strip_build", "bool"),
+    k("remove_terminal", "bool"),
+    k("remove_orphans", "bool"),
+    k("build_dir", "string"),
+    k("pressure_margin_gb", "number"),
+    k("pressure_every", "string"),
 ];
 
 const PAIRING_PROFILE: &[Key] = &[

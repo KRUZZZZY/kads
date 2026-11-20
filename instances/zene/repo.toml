@@ -261,6 +261,27 @@ gaming_command = ["gamemoded", "-s"]
 disk_floor_gb = 40.0
 disk_path = "/home/kruzzzzy/Documents/AI_KOS_PROJECT/projects/zene-studio-program"
 
+[worktree_gc]
+# The worktree garbage collector (D-104; schedule.toml job `worktree-gc`, hourly). Live 2026-11-20:
+# trains failed for 72 h, 73 kads-* worktrees held 211 GB, free disk fell under disk_floor_gb and every
+# dispatch stalled. Only direct kads-* children of [repo] worktree_root are touched; zene-cachyos (the
+# repo and train worktree), zene-sol-repairs and the Python-era zene-* trees never are.
+enabled = true
+# Waiting units (queued, rework, port-pending, ...) idle this long lose build/; orphan kads-* trees this
+# old (no unit) are removed whole.
+idle_hours = 24.0
+# Accepted, held and human-queue units lose build/ (prepare-tree.sh rebuilds it; ccache makes it cheap).
+strip_build = true
+# Integrated, dropped, driver-error and no-result units (and accepted ones already in the fix base) lose
+# the whole worktree; the branch and commits stay. A dirty tree only ever loses build/.
+remove_terminal = true
+remove_orphans = true
+build_dir = "build"
+# Under disk_floor_gb + 10 GB free the job runs at once (at most every 10 minutes) and strips every
+# non-live, non-review build regardless of idle age.
+pressure_margin_gb = 10.0
+pressure_every = "10m"
+
 [paths]
 # The previous Python pipeline's directory, read by import-legacy.
 legacy_dir = "/home/kruzzzzy/.local/share/zene-bunny-fix/qwen"

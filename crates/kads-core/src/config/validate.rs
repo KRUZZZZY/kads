@@ -50,7 +50,7 @@ const STAGE_KINDS: &[&str] = &["finder", "triage", "classifier", "check", "metri
 const ON_FAIL: &[&str] = &["log", "hold", "notify"];
 const EFFECTS: &[&str] = &["block", "prefer"];
 const JOB_TASKS: &[&str] =
-    &["dispatch", "review", "quota-probe", "train", "train-watch", "autopilot", "digest", "ci", "backup", "doctor", "import-new", "sweep", "patrol", "clef-pass", "prevention"];
+    &["dispatch", "review", "quota-probe", "train", "train-watch", "autopilot", "digest", "ci", "backup", "doctor", "import-new", "sweep", "patrol", "clef-pass", "prevention", "worktree-gc"];
 /// Terminal rungs that a ladder may name besides a tier.
 const LADDER_TERMINALS: &[&str] = &["human", "defer"];
 
@@ -200,6 +200,7 @@ pub fn validate(set: &ConfigSet) -> Result<Vec<String>, Vec<ConfigError>> {
     let mut c = Checker { set, errs: Vec::new(), warnings: Vec::new() };
     c.repo();
     c.build_pool();
+    c.worktree_gc();
     c.providers();
     c.accounts();
     c.quotas();
@@ -1388,6 +1389,28 @@ impl Checker<'_> {
                     format!("{who}: task '{}' is not one of {} or stage:<name>", j.task, JOB_TASKS.join(", ")),
                 );
             }
+        }
+    }
+
+    /// `[worktree_gc]` (D-104): the ages, margin and build directory.
+    fn worktree_gc(&mut self) {
+        let g = &self.set.repo.worktree_gc;
+        let n = lit("[worktree_gc]");
+        if !(g.idle_hours.is_finite() && g.idle_hours >= 0.0) {
+            self.err(REPO, &n, "worktree_gc.idle_hours must be a finite number of 0 or more");
+        }
+        if !(g.pressure_margin_gb.is_finite() && g.pressure_margin_gb >= 0.0) {
+            self.err(REPO, &n, "worktree_gc.pressure_margin_gb must be a finite number of 0 or more");
+        }
+        if let Err(e) = parse_duration(&g.pressure_every) {
+            self.err(REPO, &n, format!("worktree_gc.pressure_every: {e}"));
+        }
+        let b = std::path::Path::new(g.build_dir.trim());
+        let plain = !g.build_dir.trim().is_empty()
+            && b.is_relative()
+            && b.components().all(|c| matches!(c, std::path::Component::Normal(_)));
+        if !plain {
+            self.err(REPO, &n, format!("worktree_gc.build_dir '{}' must be a relative path inside the worktree (no '..')", g.build_dir));
         }
     }
 

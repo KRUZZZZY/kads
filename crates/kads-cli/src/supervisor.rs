@@ -489,6 +489,35 @@ fn sweep_kicked(store: &Store, job: &JobCfg, last: Option<DateTime<Utc>>) -> boo
     last.is_none_or(|l| kick.with_timezone(&Utc) > l)
 }
 
+/// True for a `worktree-gc` job (D-104) when free disk is under `[resources] disk_floor_gb` plus
+/// `[worktree_gc] pressure_margin_gb` and its last run is at least `pressure_every` ago. The job
+/// then runs before this cycle's dispatch, so a `disk_floor` stall frees space within one cycle;
+/// `pressure_every` bounds how often (the job's own `last_run` is the limiter).
+fn gc_pressure_kicked(set: &ConfigSet, job: &JobCfg, last: Option<DateTime<Utc>>, now: DateTime<Utc>) -> bool {
+    if job.task != "worktree-gc" || !set.repo.worktree_gc.enabled {
+        return false;
+    }
+    let every = parse_duration(&set.repo.worktree_gc.pressure_every).unwrap_or_else(|_| chrono::Duration::minutes(10));
+    if last.is_some_and(|l| now - l < every) {
+        return false;
+    }
+    kads_train::worktree_gc::under_pressure(set, disk_free(set))
+}
+
+/// The `worktree-gc` task (D-104): one collector run, in pressure mode when free disk is under the
+/// floor plus the margin. The summary carries the bytes freed and the free space before and after.
+fn worktree_gc_job(store: &Store, set: &ConfigSet, now: DateTime<Utc>) -> Result<String> {
+    if !set.repo.worktree_gc.enabled {
+        return Ok("skipped: [worktree_gc] enabled = false".into());
+    }
+    let before = disk_free(set);
+    let pressure = kads_train::worktree_gc::under_pressure(set, before);
+    let report = kads_train::worktree_gc::run(store, set, kads_train::worktree_gc::Opts { now, dry_run: false, pressure })?;
+    let after = disk_free(set);
+    let fmt = |v: Option<f64>| v.map_or_else(|| "?".to_string(), |g| format!("{g:.1} GB"));
+    Ok(format!("{}; free disk {} -> {}", report.summary(), fmt(before), fmt(after)))
+}
+
 fn job_last_run(store: &Store, job: &str) -> Result<Option<DateTime<Utc>>> {
     match store.kv_get(&format!("job.{job}.last_run"))? {
         None => Ok(None),
@@ -591,7 +620,7 @@ impl Supervisor {
                     continue;
                 }
             };
-            if !due(&when, last, now) && !sweep_kicked(store, job, last) {
+            if !due(&when, last, now) && !sweep_kicked(store, job, last) && !gc_pressure_kicked(&set, job, last, now) {
                 continue;
             }
             // A pause window that stops this job uses up its due time and reports it skipped (D-66).
@@ -953,6 +982,7 @@ fn run_inline_job(
             "ci" => ci_job(ctx, store, set, now),
             "patrol" => crate::patrol::patrol_job(store, set, now),
             "prevention" => kads_job::prevention::run(store, set, now),
+            "worktree-gc" => worktree_gc_job(store, set, now),
             "clef-pass" => {
                 let mut intake = kads_job::intake::Intake::new(set);
                 let r = intake.clef_pass_report(store, now)?;

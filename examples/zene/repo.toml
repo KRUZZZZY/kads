@@ -131,6 +131,13 @@ disk_floor_gb = 40.0
 # Filesystem path checked against disk_floor_gb.
 disk_path = "/home/kruzzzzy/Documents/AI_KOS_PROJECT/projects/zene-studio-program"
 
+# The worktree garbage collector (D-104; add a schedule.toml job with task = "worktree-gc"). Off by
+# default; see CONFIG.md [worktree_gc] for the state -> action table.
+# [worktree_gc]
+# enabled = true
+# idle_hours = 24.0
+# pressure_margin_gb = 10.0
+
 [paths]
 # Directory of the previous (Python) pipeline's files, kept for reference and import.
 legacy_dir = "/home/kruzzzzy/.local/share/zene-bunny-fix/qwen"

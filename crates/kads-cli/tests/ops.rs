@@ -517,3 +517,46 @@ fn lane_note_shows_in_lane_show_and_why() {
     let why = h.run(&["why", "sonnet-1"]);
     assert!(stdout(&why).contains("note: owner-note-test"), "{}", stdout(&why));
 }
+
+// ---------------------------------------------------------------------------------------------
+// worktree gc (D-104)
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn worktree_gc_dry_run_prints_then_real_run_removes_and_logs() {
+    let h = setup();
+    h.use_temp_repo();
+    let repo = h.user_home.join("repo");
+    let wt = h.user_home.join("worktrees/kads-done1");
+    git(&repo, &["worktree", "add", "-q", "-b", "bugs/done1", wt.to_str().unwrap(), "fix-base"]);
+    std::fs::create_dir_all(wt.join("build")).unwrap();
+    std::fs::write(wt.join("build/obj.o"), vec![0u8; 8192]).unwrap();
+    let now = chrono::DateTime::parse_from_rfc3339(NOW).unwrap().with_timezone(&chrono::Utc);
+    let mut u = kads_core::records::Unit::new("done1", kads_core::model::UnitKind::Bug, "done", now);
+    u.status = UnitStatus::Integrated;
+    u.data = serde_json::json!({ "worktree": wt.display().to_string() });
+    h.store().upsert_unit(&u).unwrap();
+
+    let out = h.run(&["worktree", "gc", "--dry-run"]);
+    assert_eq!(code(&out), 0, "{}{}", stdout(&out), stderr(&out));
+    let text = stdout(&out);
+    assert!(text.contains("kads-done1") && text.contains("remove") && text.contains("would free"), "{text}");
+    assert!(wt.join("build/obj.o").exists(), "the dry run removes nothing");
+
+    // Off by default: only the dry run runs.
+    let out = h.run(&["worktree", "gc"]);
+    assert_eq!(code(&out), 1, "{}{}", stdout(&out), stderr(&out));
+    assert!(stderr(&out).contains("enabled = false"), "{}", stderr(&out));
+    assert!(wt.exists());
+
+    let repo_toml = h.read("repo.toml");
+    h.write("repo.toml", &format!("{repo_toml}\n[worktree_gc]\nenabled = true\n"));
+    let out = h.run(&["worktree", "gc", "--json"]);
+    assert_eq!(code(&out), 0, "{}{}", stdout(&out), stderr(&out));
+    let v: Value = serde_json::from_str(&stdout(&out)).unwrap();
+    let item = v["items"].as_array().unwrap().iter().find(|i| i["units"][0] == "done1").unwrap();
+    assert_eq!(item["outcome"], "removed", "{item:#}");
+    assert!(!wt.exists());
+    let log = h.run(&["log", "--kind", "housekeeping", "--limit", "0"]);
+    assert!(stdout(&log).contains("removed worktree"), "{}", stdout(&log));
+}

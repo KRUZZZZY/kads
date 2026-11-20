@@ -1053,9 +1053,12 @@ pub(crate) fn slug(s: &str) -> String {
         .collect()
 }
 
-pub(crate) fn worktree_path(cfg: &ConfigSet, repo: &Path, unit_id: &str) -> PathBuf {
+/// The directory per-unit worktrees are made in: `[repo] worktree_root` (relative to the config
+/// directory when relative), else the repository's parent. The worktree garbage collector (D-104)
+/// works under the same root.
+pub fn worktree_root(cfg: &ConfigSet, repo: &Path) -> PathBuf {
     let configured = cfg.repo.repo.worktree_root.trim();
-    let root = if configured.is_empty() {
+    if configured.is_empty() {
         repo.parent().map_or_else(|| repo.to_path_buf(), Path::to_path_buf)
     } else {
         let p = PathBuf::from(configured);
@@ -1064,8 +1067,19 @@ pub(crate) fn worktree_path(cfg: &ConfigSet, repo: &Path, unit_id: &str) -> Path
         } else {
             cfg.dir.join(p)
         }
-    };
-    root.join(format!("kads-{}", slug(unit_id)))
+    }
+}
+
+/// The directory-name prefix of every per-unit worktree KADS makes.
+pub const WORKTREE_PREFIX: &str = "kads-";
+
+/// The worktree directory name of a unit: [`WORKTREE_PREFIX`] plus the slugged id.
+pub fn worktree_dir_name(unit_id: &str) -> String {
+    format!("{WORKTREE_PREFIX}{}", slug(unit_id))
+}
+
+pub(crate) fn worktree_path(cfg: &ConfigSet, repo: &Path, unit_id: &str) -> PathBuf {
+    worktree_root(cfg, repo).join(worktree_dir_name(unit_id))
 }
 
 /// The worktree that already has `branch` checked out, if any (D-77). Git allows a branch in one

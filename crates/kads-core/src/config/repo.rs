@@ -56,6 +56,55 @@ pub struct RepoFile {
     /// item a). Absent or `enabled = false` adds no check row and changes nothing.
     #[serde(default)]
     pub proof: ProofCfg,
+    /// `[worktree_gc]`: the worktree garbage collector (D-104), run by the `worktree-gc` schedule
+    /// task and `kads worktree gc`. Absent or `enabled = false`: the task does nothing.
+    #[serde(default)]
+    pub worktree_gc: WorktreeGcCfg,
+}
+
+/// `[worktree_gc]` (D-104): what the worktree garbage collector may free under `[repo]
+/// worktree_root`. It only touches direct children named `kads-*` (the per-unit worktrees KADS
+/// makes); the train worktree, the repository, repair trees and every other directory are never
+/// touched.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields, default)]
+pub struct WorktreeGcCfg {
+    /// Off by default: the `worktree-gc` task reports "disabled" and `kads worktree gc` only
+    /// previews (`--dry-run`).
+    pub enabled: bool,
+    /// Hours without a session (and without a status change) after which a waiting unit's build
+    /// directory is stripped and an orphan `kads-*` worktree (no unit) is removed.
+    pub idle_hours: f64,
+    /// Remove `<worktree>/<build_dir>` of resting and idle units.
+    pub strip_build: bool,
+    /// Remove the whole worktree (`git worktree remove`; branch and commits kept) of units that
+    /// are final or whose work is already in the fix base.
+    pub remove_terminal: bool,
+    /// Remove a `kads-*` worktree that no unit names, once older than `idle_hours`.
+    pub remove_orphans: bool,
+    /// The build directory inside a worktree, relative to it.
+    pub build_dir: String,
+    /// Disk pressure: free space on `[resources] disk_path` below `disk_floor_gb` plus this margin
+    /// runs the task at once (at most every `pressure_every`) with the idle age for build
+    /// stripping dropped to 0.
+    pub pressure_margin_gb: f64,
+    /// Shortest interval between two pressure runs (`15s|10m|3h|1d`).
+    pub pressure_every: String,
+}
+
+impl Default for WorktreeGcCfg {
+    fn default() -> Self {
+        WorktreeGcCfg {
+            enabled: false,
+            idle_hours: 24.0,
+            strip_build: true,
+            remove_terminal: true,
+            remove_orphans: true,
+            build_dir: "build".into(),
+            pressure_margin_gb: 10.0,
+            pressure_every: "10m".into(),
+        }
+    }
 }
 
 /// `[proof]`: every fix or feature session writes a machine-readable proof record (the claim and the
