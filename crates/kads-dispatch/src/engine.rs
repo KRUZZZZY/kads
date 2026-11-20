@@ -202,6 +202,24 @@ struct Tick {
     planned_ram_gb: f64,
     /// Band state measured once at the start of the tick (D-95); None without `[[band]]`.
     bands: Option<BandState>,
+    /// The world's running units by canonical identity, built on first use (D-105).
+    running_aliases: std::cell::OnceCell<RunningAliases>,
+    /// Each unit's ranking keys, by unit id, computed once per tick (D-105): the keys depend only on
+    /// the config and the unit, and every fix lane ranks largely the same units.
+    sort_keys: std::cell::RefCell<std::collections::HashMap<String, Keyed>>,
+}
+
+/// Units whose status is running, by `canonical_unit` of their id, each list in world order (D-105).
+/// [`alias_holder`] scanned every world unit for every candidate it was asked about: with 6,000
+/// units and 13 lanes that was the bulk of a tick's CPU.
+type RunningAliases = std::collections::HashMap<String, Vec<(String, Option<String>)>>;
+
+fn running_aliases(w: &World) -> RunningAliases {
+    let mut out = RunningAliases::new();
+    for o in w.units.iter().filter(|o| o.status.is_running()) {
+        out.entry(canonical_unit(&o.id)).or_default().push((o.id.clone(), o.lane.clone()));
+    }
+    out
 }
 
 /// Everything one gate may read for one lane.
@@ -1628,6 +1646,8 @@ fn fix_survivors<'a>(
     let mut survivors: Vec<(Class, &Unit)> = Vec::new();
     let prefers = applying_policies(cfg, w, lane, "prefer");
     let any_set = if lane.any_tier { cfg.any_tier_set() } else { Vec::new() };
+    // The lane's part of `unit_hold`, worked out at the first unit that reaches it (D-105).
+    let holds = std::cell::OnceCell::new();
     for u in &w.units {
         if !fix_candidate(cfg, lane, u) {
             continue;
@@ -1681,7 +1701,7 @@ fn fix_survivors<'a>(
             f.filtered_policies.insert(name.to_string());
             continue;
         }
-        if let Some(name) = crate::queue::unit_hold(cfg, w, lane, u) {
+        if let Some(name) = crate::queue::unit_hold_in(cfg, holds.get_or_init(|| crate::queue::lane_holds(cfg, w, lane)), u) {
             f.filtered_by_policy += 1;
             f.filtered_policies.insert(name);
             continue;
@@ -1714,7 +1734,7 @@ fn rank_by_class<'a>(cfg: &ConfigSet, specs: &[Spec], survivors: &[(Class, &'a U
         let mut keyed: Vec<(&Unit, Keyed)> = survivors
             .iter()
             .filter(|(c, _)| *c == class)
-            .map(|(_, u)| (*u, rank::keyed(cfg, specs, u)))
+            .map(|(_, u)| (*u, rank::sort_keys(cfg, specs, u)))
             .collect();
         if keyed.is_empty() {
             continue;
@@ -1729,10 +1749,24 @@ fn rank_by_class<'a>(cfg: &ConfigSet, specs: &[Spec], survivors: &[(Class, &'a U
 /// then priority, pct and age (D-15).
 fn pick_fix(cfg: &ConfigSet, w: &World, survivors: &[(Class, &Unit)], tick: &Tick) -> Outcome {
     let specs = rank::specs(cfg);
-    match rank_by_class(cfg, &specs, survivors).into_iter().next() {
-        Some((class, ranked)) => pick_first_unclaimed(w, &ranked, tick, class.label()),
-        None => Outcome::NoWork,
-    }
+    // Only the first non-empty class is ranked: it wins (as `rank_by_class(..).next()` did), and
+    // its units' keys come from the tick's memo (D-105).
+    let Some(class) = Class::ORDER.into_iter().find(|class| survivors.iter().any(|(c, _)| c == class)) else {
+        return Outcome::NoWork;
+    };
+    let mut memo = tick.sort_keys.borrow_mut();
+    let mut keyed: Vec<(&Unit, Keyed)> = survivors
+        .iter()
+        .filter(|(c, _)| *c == class)
+        .map(|(_, u)| {
+            let keys = memo.entry(u.id.clone()).or_insert_with(|| rank::sort_keys(cfg, &specs, u)).clone();
+            (*u, keys)
+        })
+        .collect();
+    drop(memo);
+    keyed.sort_by(|a, b| rank::compare(&specs, &a.1, &b.1));
+    let ranked: Vec<&Unit> = keyed.into_iter().map(|(u, _)| u).collect();
+    pick_first_unclaimed(w, &ranked, tick, class.label())
 }
 
 /// One fix candidate of a lane, as the lane would take them: its class, its unit id and the keys
@@ -1840,7 +1874,7 @@ fn pick_first_unclaimed(w: &World, units: &[&Unit], tick: &Tick, class: &'static
             by.insert(lane.clone());
             continue;
         }
-        match alias_holder(w, &tick.starts, u) {
+        match tick_alias_holder(w, tick, u) {
             None => {
                 return Outcome::Pick { unit: u.id.clone(), class, candidates };
             }
@@ -1863,7 +1897,35 @@ fn pick_first_unclaimed(w: &World, units: &[&Unit], tick: &Tick, class: &'static
 /// True when `u` cannot start this tick: its own id was claimed, or its canonical identity is
 /// held by another unit (`alias_holder`).
 fn claimed_now(w: &World, tick: &Tick, u: &Unit) -> bool {
-    tick.claimed.contains_key(&u.id) || alias_holder(w, &tick.starts, u).is_some()
+    tick.claimed.contains_key(&u.id) || tick_alias_holder(w, tick, u).is_some()
+}
+
+/// [`alias_holder`] within a tick: the same answer, with the running units looked up through the
+/// tick's index instead of a scan of every unit.
+fn tick_alias_holder(w: &World, tick: &Tick, u: &Unit) -> Option<AliasHolder> {
+    let mine = canonical_unit(&u.id);
+    if let Some(found) = planned_or_running_alias(w, &tick.starts, u, &mine) {
+        return Some(found);
+    }
+    tick.running_aliases
+        .get_or_init(|| running_aliases(w))
+        .get(&mine)?
+        .iter()
+        .find(|(id, _)| *id != u.id)
+        .map(|(id, lane)| AliasHolder { unit: id.clone(), lane: lane.clone() })
+}
+
+/// The alias held by a start planned this tick or a running session, the first two sources
+/// [`alias_holder`] looks in.
+fn planned_or_running_alias(w: &World, planned: &[Start], u: &Unit, mine: &str) -> Option<AliasHolder> {
+    let same = |other: &str| other != u.id && canonical_unit(other) == mine;
+    if let Some(s) = planned.iter().find(|s| same(&s.unit)) {
+        return Some(AliasHolder { unit: s.unit.clone(), lane: Some(s.lane.clone()) });
+    }
+    w.running
+        .iter()
+        .find(|s| same(&s.unit))
+        .map(|s| AliasHolder { unit: s.unit.clone(), lane: Some(s.lane.clone()) })
 }
 
 /// The identity a unit's claim is kept under, as PY `qwen/issue_ledger.py` `issue_id` computes it:
@@ -1906,11 +1968,8 @@ impl AliasHolder {
 pub fn alias_holder(w: &World, planned: &[Start], u: &Unit) -> Option<AliasHolder> {
     let mine = canonical_unit(&u.id);
     let same = |other: &str| other != u.id && canonical_unit(other) == mine;
-    if let Some(s) = planned.iter().find(|s| same(&s.unit)) {
-        return Some(AliasHolder { unit: s.unit.clone(), lane: Some(s.lane.clone()) });
-    }
-    if let Some(s) = w.running.iter().find(|s| same(&s.unit)) {
-        return Some(AliasHolder { unit: s.unit.clone(), lane: Some(s.lane.clone()) });
+    if let Some(found) = planned_or_running_alias(w, planned, u, &mine) {
+        return Some(found);
     }
     w.units
         .iter()

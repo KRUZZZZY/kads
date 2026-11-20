@@ -74,7 +74,7 @@ fn world_with(
 ) -> World {
     World {
         now: now(),
-        units,
+        units: units.into(),
         running,
         quota: QuotaView::default(),
         rests: Vec::new(),
@@ -372,6 +372,59 @@ fn test_canonical_claim_prevents_two_aliases_running() {
     done.status = UnitStatus::Integrated;
     let plan = evaluate(&cfg, &world_with(vec![done, unit("U1-port", UnitStatus::Queued)], Vec::new(), BTreeMap::new()));
     assert!(plan.starts.iter().any(|s| s.unit == "U1-port"), "{:?}", started_units(&plan));
+}
+
+#[test]
+fn a_running_alias_unit_with_no_session_still_holds_the_claim() {
+    // D-105: the tick looks running units up through its alias index; a unit whose status is running
+    // holds its canonical identity even before its session row exists.
+    let lanes = format!("{}{}", lane_toml("A", "fix", "any", ""), lane_toml("B", "fix", "any", ""));
+    let cfg = config(&lanes, "");
+    let mut u1 = unit("U1", UnitStatus::Fixing);
+    u1.lane = Some("A".to_string());
+    let plan = evaluate(&cfg, &world(vec![u1, unit("U1-port", UnitStatus::Queued), unit("U1-port2", UnitStatus::Queued)]));
+    assert!(plan.starts.is_empty(), "{:?}", started_units(&plan));
+    for lane in ["A", "B"] {
+        let r = result_of(&plan, lane);
+        assert!(!r.passed, "{lane}: {r:?}");
+        assert!(r.reason.contains("U1 (lane A)"), "{lane}: {}", r.reason);
+    }
+}
+
+#[test]
+fn lane_serves_step_agrees_with_lane_steps() {
+    // D-105: the allocation-free check answers exactly what `lane_steps(..).contains` did.
+    let lanes = format!(
+        "{}{}{}",
+        lane_toml("F", "fix", "any", ""),
+        lane_toml("R", "review", "any", ""),
+        lane_toml("X", "fix", "any", "roles = [\"review\"]")
+    );
+    let cfg = config(&lanes, "");
+    let mut steps: Vec<String> = cfg.pipeline.step.iter().map(|s| s.name.clone()).collect();
+    steps.push("no-such-step".to_string());
+    for lane in &cfg.lanes.lane {
+        for step in &steps {
+            assert_eq!(
+                cfg.lane_serves_step(lane, step),
+                cfg.lane_steps(lane).iter().any(|s| s == step),
+                "lane {} step {step}",
+                lane.name
+            );
+        }
+    }
+}
+
+#[test]
+fn position_of_every_status_matches_the_status_map() {
+    // D-105: the borrowing position reads the status map exactly as `StatusMap::parse_entry` does.
+    let cfg = config(&lane_toml("F", "fix", "any", ""), "");
+    let map = cfg.status_map();
+    for status in UnitStatus::ALL {
+        let u = unit("U", *status);
+        let expected = map.position(*status).unwrap_or_else(|| ("hold".to_string(), kads_core::model::StepState::Held));
+        assert_eq!(kads_dispatch::position::position(&cfg, &u), expected, "{status:?}");
+    }
 }
 
 #[test]

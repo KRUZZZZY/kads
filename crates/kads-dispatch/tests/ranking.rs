@@ -71,7 +71,7 @@ fn world(units: Vec<Unit>) -> World {
 fn world_with(units: Vec<Unit>, running: Vec<SessionRecord>) -> World {
     World {
         now: now(),
-        units,
+        units: units.into(),
         running,
         quota: QuotaView::default(),
         rests: Vec::new(),

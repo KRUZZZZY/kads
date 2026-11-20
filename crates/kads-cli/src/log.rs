@@ -33,6 +33,7 @@ pub fn run(ctx: &Ctx, args: &LogArgs) -> Result<i32> {
             .map(|k| k.parse::<EventKind>().map_err(|e| anyhow!(e)))
             .transpose()?,
         limit: (args.limit > 0).then_some(args.limit),
+        after_id: None,
     };
     for event in store.events(&filter)? {
         if args.json {

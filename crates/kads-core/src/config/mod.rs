@@ -516,6 +516,22 @@ impl ConfigSet {
             .collect()
     }
 
+    /// Whether `step` is one of [`ConfigSet::lane_steps`], without building the list (D-105: dispatch
+    /// asks it for every waiting unit and every lane, each tick).
+    pub fn lane_serves_step(&self, lane: &Lane, step: &str) -> bool {
+        let kind = match lane.role {
+            LaneRole::Fix => RoleKind::Work,
+            LaneRole::Review => RoleKind::Review,
+        };
+        let serves_role = |role: &str| match &lane.roles {
+            Some(explicit) => explicit.iter().any(|r| r == role),
+            None => self.roles.role.iter().any(|r| r.kind == kind && r.name == role),
+        };
+        self.pipeline.step.iter().any(|s| {
+            s.name == step && serves_role(&s.role) && (s.lane.is_none() || s.lane.as_deref() == Some(lane.name.as_str()))
+        })
+    }
+
     /// The pipeline's status map as typed pairs. Entries that do not parse are skipped here;
     /// [`validate::validate`] reports them at load, so a loaded set has none.
     pub fn status_map(&self) -> StatusMap {

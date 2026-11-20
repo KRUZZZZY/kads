@@ -2,6 +2,7 @@
 //! by hand, so the gates never touch SQLite directly.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
 use kads_core::records::{Rest, SessionRecord, Unit};
@@ -19,10 +20,63 @@ pub struct Resources {
     pub gaming: bool,
 }
 
+/// The units of a [`World`] (D-105): shared with the store's parsed copy, so loading a world does not
+/// copy every unit. It reads like a `Vec<Unit>`; a change through it copies the units first
+/// (`Arc::make_mut`), so the store's copy is never changed.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Units(Arc<Vec<Unit>>);
+
+impl Units {
+    pub fn shared(units: Arc<Vec<Unit>>) -> Units {
+        Units(units)
+    }
+}
+
+impl std::ops::Deref for Units {
+    type Target = Vec<Unit>;
+    fn deref(&self) -> &Vec<Unit> {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for Units {
+    fn deref_mut(&mut self) -> &mut Vec<Unit> {
+        Arc::make_mut(&mut self.0)
+    }
+}
+
+impl From<Vec<Unit>> for Units {
+    fn from(units: Vec<Unit>) -> Units {
+        Units(Arc::new(units))
+    }
+}
+
+impl FromIterator<Unit> for Units {
+    fn from_iter<I: IntoIterator<Item = Unit>>(iter: I) -> Units {
+        Units(Arc::new(iter.into_iter().collect()))
+    }
+}
+
+impl<'a> IntoIterator for &'a Units {
+    type Item = &'a Unit;
+    type IntoIter = std::slice::Iter<'a, Unit>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.iter()
+    }
+}
+
+impl IntoIterator for Units {
+    type Item = Unit;
+    type IntoIter = std::vec::IntoIter<Unit>;
+    fn into_iter(self) -> Self::IntoIter {
+        Arc::unwrap_or_clone(self.0).into_iter()
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct World {
     pub now: DateTime<Utc>,
-    pub units: Vec<Unit>,
+    pub units: Units,
     pub running: Vec<SessionRecord>,
     pub quota: QuotaView,
     pub rests: Vec<Rest>,
@@ -37,7 +91,7 @@ pub struct World {
 
 impl World {
     pub fn load(store: &Store, now: DateTime<Utc>, resources: Resources) -> Result<World> {
-        let units = store.list_units()?;
+        let units = Units::shared(store.units_shared()?);
         let mut running = store.running_sessions()?;
         // Sessions the live supervisor has dispatched that have no session row yet (claim or
         // prepare). The supervisor publishes them each cycle; any process counts them here, so

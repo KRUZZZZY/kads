@@ -138,18 +138,25 @@ pub struct Keyed {
 
 /// The key and shown text of one term for one unit. `unit.data` flags read `false` when unset.
 pub fn term_key(cfg: &ConfigSet, term: Term, u: &Unit) -> (Key, String) {
+    term_key_shown(cfg, term, u, true)
+}
+
+/// [`term_key`]; with `show` false the text is left empty and not formatted (D-105: a tick sorts
+/// thousands of candidates per lane and only compares the keys).
+fn term_key_shown(cfg: &ConfigSet, term: Term, u: &Unit, show: bool) -> (Key, String) {
+    let text = |make: &dyn Fn() -> String| if show { make() } else { String::new() };
     let flag = |name: &str| u.data.get(name).and_then(serde_json::Value::as_bool).unwrap_or(false);
-    let yes_no = |b: bool| (Key::Num(if b { 1.0 } else { 0.0 }), if b { "yes" } else { "no" }.to_string());
+    let yes_no = |b: bool| (Key::Num(if b { 1.0 } else { 0.0 }), text(&|| if b { "yes" } else { "no" }.to_string()));
     match term {
         Term::Ci => yes_no(u.ci),
         Term::Urgent => yes_no(u.urgent),
         Term::Terra => yes_no(flag("terra") || sweep_terra(cfg, u)),
         Term::Pinned => yes_no(flag("pinned")),
         Term::Rework => yes_no(matches!(u.status, UnitStatus::Rework | UnitStatus::Retry)),
-        Term::Priority => (Key::Num(u.priority as f64), u.priority.to_string()),
+        Term::Priority => (Key::Num(u.priority as f64), text(&|| u.priority.to_string())),
         Term::Pct => {
             let p = u.pct.unwrap_or(0.5);
-            (Key::Num(p), format!("{p:.2}"))
+            (Key::Num(p), text(&|| format!("{p:.2}")))
         }
         Term::TierRank => {
             // The position of the unit's tier in the ladder of its kind (tiers.toml `[ladder]`).
@@ -162,28 +169,28 @@ pub fn term_key(cfg: &ConfigSet, term: Term, u: &Unit) -> (Key, String) {
             };
             let index = u.tier.as_deref().and_then(|t| ladder.iter().position(|x| x == t));
             match index {
-                Some(i) => (Key::Num(i as f64), i.to_string()),
-                None => (Key::Num(ladder.len() as f64), "unranked".to_string()),
+                Some(i) => (Key::Num(i as f64), text(&|| i.to_string())),
+                None => (Key::Num(ladder.len() as f64), text(&|| "unranked".to_string())),
             }
         }
-        Term::Escalation => (Key::Num(f64::from(u.escalation_level)), u.escalation_level.to_string()),
-        Term::Age => (Key::Time(u.created_at), fmt_local(u.created_at)),
+        Term::Escalation => (Key::Num(f64::from(u.escalation_level)), text(&|| u.escalation_level.to_string())),
+        Term::Age => (Key::Time(u.created_at), text(&|| fmt_local(u.created_at))),
         Term::Kind => {
             let kinds = cfg.policy.ranking.as_ref().map(|r| r.kind_order.as_slice()).unwrap_or(&[]);
             let index = kinds.iter().position(|k| k == u.kind.as_str());
             match index {
-                Some(i) => (Key::Num(i as f64), u.kind.as_str().to_string()),
-                None => (Key::Num(kinds.len() as f64), u.kind.as_str().to_string()),
+                Some(i) => (Key::Num(i as f64), text(&|| u.kind.as_str().to_string())),
+                None => (Key::Num(kinds.len() as f64), text(&|| u.kind.as_str().to_string())),
             }
         }
-        Term::Round => (Key::Num(f64::from(u.round)), u.round.to_string()),
+        Term::Round => (Key::Num(f64::from(u.round)), text(&|| u.round.to_string())),
         // Clef's urgency rank from intake (D-89): `data.clef_rank`, 0 least and 1 most urgent. A unit
         // Clef has not ranked reads `[intake].default_rank`, so the existing queue keeps its order.
         Term::Clef => match clef_rank(u) {
-            Some(r) => (Key::Num(r), format!("{r:.2}")),
+            Some(r) => (Key::Num(r), text(&|| format!("{r:.2}"))),
             None => {
                 let d = cfg.policy.intake.default_rank;
-                (Key::Num(d), format!("{d:.2} (unranked)"))
+                (Key::Num(d), text(&|| format!("{d:.2} (unranked)")))
             }
         },
     }
@@ -202,17 +209,37 @@ fn sweep_terra(cfg: &ConfigSet, u: &Unit) -> bool {
     if !gate.enabled {
         return false;
     }
-    let Ok(expr) = Expr::parse(&gate.item_filter) else { return false };
     let facts = |path: &str| path.strip_prefix("unit.").and_then(|field| unit_fact(cfg, u, field));
-    expr.eval_bool(&facts)
+    // The filter is parsed once per text, not once per unit (D-105): a tick ranks thousands.
+    PARSED_FILTER.with(|cell| {
+        let mut cached = cell.borrow_mut();
+        if cached.as_ref().is_none_or(|(text, _)| *text != gate.item_filter) {
+            *cached = Some((gate.item_filter.clone(), Expr::parse(&gate.item_filter).ok()));
+        }
+        cached.as_ref().and_then(|(_, expr)| expr.as_ref()).is_some_and(|expr| expr.eval_bool(&facts))
+    })
+}
+
+thread_local! {
+    /// The last `[sweep_gate].item_filter` parsed by [`sweep_terra`], with its parse (None: invalid).
+    static PARSED_FILTER: std::cell::RefCell<Option<(String, Option<Expr>)>> = const { std::cell::RefCell::new(None) };
 }
 
 /// Keys for every term of `specs`, for one unit.
 pub fn keyed(cfg: &ConfigSet, specs: &[Spec], u: &Unit) -> Keyed {
+    keyed_shown(cfg, specs, u, true)
+}
+
+/// [`keyed`] with every shown text empty: for sorting only (D-105).
+pub fn sort_keys(cfg: &ConfigSet, specs: &[Spec], u: &Unit) -> Keyed {
+    keyed_shown(cfg, specs, u, false)
+}
+
+fn keyed_shown(cfg: &ConfigSet, specs: &[Spec], u: &Unit, show: bool) -> Keyed {
     let mut keys = Vec::with_capacity(specs.len());
     let mut shown = Vec::with_capacity(specs.len());
     for s in specs {
-        let (k, text) = term_key(cfg, s.term, u);
+        let (k, text) = term_key_shown(cfg, s.term, u, show);
         keys.push(k);
         shown.push(text);
     }

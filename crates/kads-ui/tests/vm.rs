@@ -194,7 +194,7 @@ fn fixture() -> (ConfigSet, Store, World, kads_dispatch::Plan) {
 
     let world = World {
         now: now(),
-        units: store.list_units().unwrap(),
+        units: store.list_units().unwrap().into(),
         running: store.running_sessions().unwrap(),
         quota: QuotaView::load(&store).unwrap(),
         rests: store.rests().unwrap(),
@@ -378,7 +378,7 @@ fn draw_survives_an_empty_or_odd_view_model() {
 fn vm_of(cfg: &ConfigSet, store: &Store) -> Value {
     let world = World {
         now: now(),
-        units: store.list_units().unwrap(),
+        units: store.list_units().unwrap().into(),
         running: store.running_sessions().unwrap(),
         quota: QuotaView::load(store).unwrap(),
         rests: store.rests().unwrap(),

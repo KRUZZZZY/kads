@@ -104,7 +104,7 @@ fn world(units: Vec<Unit>, exclusive: Option<bool>) -> World {
     }
     World {
         now: now(),
-        units,
+        units: units.into(),
         running: Vec::new(),
         // Both accounts healthy at 10%, so the lane's account is admitted.
         quota: QuotaView {

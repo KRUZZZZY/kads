@@ -120,6 +120,14 @@ exit 3, instead of red for the stopped tick and schedule jobs; every other check
 drain past 2 h is red (a session may be stuck: `kads agents`). The marker is deleted when the supervisor
 exits and at the next start; a marker whose process is gone is ignored.
 
+**Cycle cost (D-105).** An idle supervisor (no sessions, nothing due but dispatch and review) should
+use about 1% of one core and read almost nothing from `kads.db`. To see where a cycle's time goes, start
+a supervisor with `KADS_CYCLE_PROFILE=1`: each cycle prints one stderr line (the journal, under systemd)
+with every phase's wall time, the loop thread's CPU time and the bytes it read, for example
+`dispatch=111ms/86cpu/37KB stalls=95ms/73cpu/13KB health=40ms/19cpu/13KB`. Off by default; it changes
+nothing else. Without a restart, `/proc/<pid>/task/<pid>/stat` (fields 14+15, CPU ticks) and
+`/proc/<pid>/io` (`rchar`) sampled over a minute give the same totals for the loop thread.
+
 ### Train, autopilot, doctor, backup, CI
 
 | Command | What it does |
@@ -410,6 +418,14 @@ finding must reach the owner, that is a gap to close before cutover (see `spec/C
   process that is not a `kads run` is stale and is replaced.
 - **Last good config** `state/config-last-good.json` is written each time a config validates. If the live
   files are rejected at startup, the supervisor starts on this copy and records the rejection.
+- **Read aids (D-105).** Opening the store for writing creates, when missing, a one-row `units_version`
+  table with three triggers on `units` (a counter every unit insert, update and delete raises), an index
+  `idx_quota_samples_latest` and two event indexes `idx_events_kind_id`, `idx_events_kind_at`. They are
+  not a numbered migration: the schema version is unchanged, so an older binary still opens the store
+  (it keeps the counter and the indexes current and ignores them). Rolling back needs nothing; to remove
+  them by hand: `DROP TRIGGER units_version_ins; DROP TRIGGER units_version_upd; DROP TRIGGER
+  units_version_del; DROP TABLE units_version; DROP INDEX idx_quota_samples_latest; DROP INDEX
+  idx_events_kind_id; DROP INDEX idx_events_kind_at;` (a current binary recreates them at its next open).
 
 ---
 

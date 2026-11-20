@@ -4,6 +4,8 @@
 //! decides "which lane may take this unit" or "does this count against a cap" is stated here once,
 //! and `engine` and `explain` both call it.
 
+use std::borrow::Cow;
+
 use kads_core::config::lanes::Lane;
 use kads_core::config::roles::RoleKind;
 use kads_core::config::ConfigSet;
@@ -18,23 +20,27 @@ pub const HOLD_STEP: &str = "hold";
 /// Otherwise the position is derived from the status through the status map; a status the map
 /// does not name is held.
 pub fn position(cfg: &ConfigSet, unit: &Unit) -> (String, StepState) {
-    if let (Some(step), Some(state)) = (&unit.step, unit.state) {
-        return (step.clone(), state);
-    }
-    derived_position(cfg, unit).unwrap_or_else(|| (HOLD_STEP.to_string(), StepState::Held))
+    let (step, state) = position_ref(cfg, unit);
+    (step.into_owned(), state)
 }
 
-/// The status-map position of a unit's status. The canonical key is looked up directly, which is
-/// the common case and avoids parsing the whole map; any other spelling falls back to the typed map.
-fn derived_position(cfg: &ConfigSet, unit: &Unit) -> Option<(String, StepState)> {
-    let status = unit.status.as_str();
-    match cfg.pipeline.status_map.get(status) {
-        Some(value) => {
-            let (_, step, state) = kads_core::config::pipeline::StatusMap::parse_entry(status, value).ok()?;
-            Some((step, state))
-        }
-        None => cfg.unit_position(unit.status),
+/// [`position`] without copying the step name when it can be borrowed from the unit or the config
+/// (D-105: the engine asks it for every unit and every lane, each tick).
+fn position_ref<'a>(cfg: &'a ConfigSet, unit: &'a Unit) -> (Cow<'a, str>, StepState) {
+    if let (Some(step), Some(state)) = (&unit.step, unit.state) {
+        return (Cow::Borrowed(step.as_str()), state);
     }
+    let status = unit.status.as_str();
+    let derived = match cfg.pipeline.status_map.get(status) {
+        // `StatusMap::parse_entry` without the copy: the same split, trim and checks.
+        Some(value) => value.split_once(':').and_then(|(step, state)| {
+            let step = step.trim();
+            let state = state.parse::<StepState>().ok()?;
+            (!step.is_empty() && status.parse::<kads_core::model::UnitStatus>().is_ok()).then_some((Cow::Borrowed(step), state))
+        }),
+        None => cfg.unit_position(unit.status).map(|(step, state)| (Cow::Owned(step), state)),
+    };
+    derived.unwrap_or((Cow::Borrowed(HOLD_STEP), StepState::Held))
 }
 
 /// The role kind of the role a step runs. `None` for a pseudo-step (`complete`, `hold`, ...) or a
@@ -47,7 +53,7 @@ pub fn step_kind(cfg: &ConfigSet, step: &str) -> Option<RoleKind> {
 /// Whether the lane serves the step (its roles include the step's role, and the step's `lane` pin
 /// is this lane or absent).
 pub fn serves_step(cfg: &ConfigSet, lane: &Lane, step: &str) -> bool {
-    cfg.lane_steps(lane).iter().any(|s| s == step)
+    cfg.lane_serves_step(lane, step)
 }
 
 /// Whether the unit is a fan-out parent waiting for its children (`data.join`, D-30). The parent
@@ -61,7 +67,7 @@ pub fn waits_for_children(unit: &Unit) -> bool {
 /// Whether the unit is waiting (state `waiting`, and not a fan-out parent) at a step of the given
 /// role kind.
 pub fn waiting_at_kind(cfg: &ConfigSet, unit: &Unit, kind: RoleKind) -> bool {
-    let (step, state) = position(cfg, unit);
+    let (step, state) = position_ref(cfg, unit);
     state == StepState::Waiting && !waits_for_children(unit) && step_kind(cfg, &step) == Some(kind)
 }
 
@@ -69,7 +75,7 @@ pub fn waiting_at_kind(cfg: &ConfigSet, unit: &Unit, kind: RoleKind) -> bool {
 /// its children. This is the take-set of the lane before the per-unit filters (kind, tier, holds,
 /// policies) apply.
 pub fn waiting_at_served_step(cfg: &ConfigSet, lane: &Lane, unit: &Unit) -> bool {
-    let (step, state) = position(cfg, unit);
+    let (step, state) = position_ref(cfg, unit);
     state == StepState::Waiting && !waits_for_children(unit) && serves_step(cfg, lane, &step)
 }
 

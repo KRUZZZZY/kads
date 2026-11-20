@@ -86,7 +86,7 @@ fn world(paces: BTreeMap<String, Pace>) -> World {
     review.status = UnitStatus::InQa;
     World {
         now: now(),
-        units: vec![fix, review],
+        units: vec![fix, review].into(),
         running: Vec::new(),
         quota: QuotaView { paces, ..Default::default() },
         rests: Vec::new(),

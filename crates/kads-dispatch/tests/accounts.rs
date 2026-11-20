@@ -128,7 +128,7 @@ fn unit_at(id: &str, step: &str) -> Unit {
 fn world(units: Vec<Unit>, quota: QuotaView) -> World {
     World {
         now: now(),
-        units,
+        units: units.into(),
         running: Vec::new(),
         quota,
         rests: Vec::new(),

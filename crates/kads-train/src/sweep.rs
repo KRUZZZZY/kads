@@ -23,7 +23,8 @@ use kads_store::Store;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value as Json;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::{Mutex, OnceLock};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -58,13 +59,50 @@ impl Containment for GitContainment {
         if ancestor.is_empty() || descendant.is_empty() {
             return false;
         }
-        Command::new("git")
+        // Whether one commit contains another never changes, so a definite answer (exit 0: yes,
+        // exit 1: no) is kept for the process (D-105): the dispatch world asks it for every accepted
+        // Terra fix, several times per supervisor cycle. Anything else (a commit not fetched yet, a
+        // git failure) is false now and asked again next time, as before.
+        let key = (self.repo.clone(), ancestor.to_string(), descendant.to_string());
+        if let Some(known) = ancestry_memo().lock().ok().and_then(|m| m.get(&key).copied()) {
+            return known;
+        }
+        let code = Command::new("git")
             .arg("-C")
             .arg(&self.repo)
             .args(["merge-base", "--is-ancestor", ancestor, descendant])
             .status()
-            .is_ok_and(|s| s.success())
+            .ok()
+            .and_then(|s| s.code());
+        let answer = code == Some(0);
+        // Only commit ids are kept, never a ref, which can move. (A short id that later became
+        // ambiguous makes git fail, not name another commit.)
+        if matches!(code, Some(0 | 1)) && is_commit_id(ancestor) && is_commit_id(descendant) {
+            if let Ok(mut memo) = ancestry_memo().lock() {
+                if memo.len() >= ANCESTRY_MEMO_MAX {
+                    memo.clear();
+                }
+                memo.insert(key, answer);
+            }
+        }
+        answer
     }
+}
+
+/// Definite `git merge-base --is-ancestor` answers, by (repository, ancestor, descendant) (D-105).
+type AncestryMemo = Mutex<HashMap<(PathBuf, String, String), bool>>;
+
+/// Answers kept before the memo is emptied (a bound, not a tuning knob).
+const ANCESTRY_MEMO_MAX: usize = 100_000;
+
+fn ancestry_memo() -> &'static AncestryMemo {
+    static MEMO: OnceLock<AncestryMemo> = OnceLock::new();
+    MEMO.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// A hexadecimal commit id, full or abbreviated (7 to 64 hex digits; the store keeps 12).
+fn is_commit_id(s: &str) -> bool {
+    (7..=64).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 fn git_out(dir: &Path, args: &[&str]) -> Option<String> {
@@ -134,7 +172,19 @@ pub fn active(cfg: &SweepGateCfg, base: &str) -> bool {
 
 /// True when a unit is a Terra finding under the configured `item_filter`.
 pub fn is_terra(cfg: &SweepGateCfg, u: &Unit) -> bool {
-    Expr::parse(&cfg.item_filter).is_ok_and(|e| e.eval_bool(&UnitCtx(u)))
+    // Parsed once per filter text, not once per unit (D-105): the dispatch world asks for every unit.
+    ITEM_FILTER.with(|cell| {
+        let mut cached = cell.borrow_mut();
+        if cached.as_ref().is_none_or(|(text, _)| *text != cfg.item_filter) {
+            *cached = Some((cfg.item_filter.clone(), Expr::parse(&cfg.item_filter).ok()));
+        }
+        cached.as_ref().and_then(|(_, e)| e.as_ref()).is_some_and(|e| e.eval_bool(&UnitCtx(u)))
+    })
+}
+
+thread_local! {
+    /// The last `item_filter` [`is_terra`] parsed, with its parse (None: it does not parse).
+    static ITEM_FILTER: std::cell::RefCell<Option<(String, Option<Expr>)>> = const { std::cell::RefCell::new(None) };
 }
 
 /// The `unit.*` facts of one unit, for expressions outside dispatch. `lane.*` is missing here.
@@ -566,11 +616,12 @@ fn accepted_by_unit(store: &Store) -> Result<BTreeMap<String, AcceptedRow>> {
 
 /// The Terra findings in the store, keyed by unit id.
 fn terra_units(store: &Store, cfg: &SweepGateCfg) -> Result<BTreeMap<String, Unit>> {
+    // Shared, not copied (D-105): only the Terra findings are cloned.
     Ok(store
-        .list_units()?
-        .into_iter()
+        .units_shared()?
+        .iter()
         .filter(|u| is_terra(cfg, u))
-        .map(|u| (u.id.clone(), u))
+        .map(|u| (u.id.clone(), u.clone()))
         .collect())
 }
 
@@ -817,4 +868,33 @@ fn ts(t: DateTime<Utc>) -> String {
 /// fresh (test_failed_sweep_does_not_satisfy_gate failed once that way).
 fn ts_precise(t: DateTime<Utc>) -> String {
     t.to_rfc3339_opts(SecondsFormat::Nanos, true)
+}
+
+#[cfg(test)]
+mod d105_tests {
+    use super::*;
+    use kads_core::model::UnitKind;
+
+    #[test]
+    fn only_hex_commit_ids_are_kept_in_the_ancestry_memo() {
+        assert!(is_commit_id("0123456789ab"));
+        assert!(is_commit_id(&"a".repeat(40)));
+        assert!(!is_commit_id("abc123"), "too short to be an id");
+        assert!(!is_commit_id("050/m0-train-15"), "a ref can move");
+        assert!(!is_commit_id("HEAD"));
+    }
+
+    #[test]
+    fn is_terra_follows_a_changed_filter() {
+        // The parse is cached by filter text: a new text is parsed again, not answered from the old.
+        let mut u = Unit::new("T", UnitKind::Bug, "t", Utc::now());
+        u.data = serde_json::json!({"cluster": "gui-menu"}).as_object().unwrap().clone().into_iter().collect();
+        let gui = SweepGateCfg { item_filter: r#"unit.cluster starts_with "gui-""#.to_string(), ..SweepGateCfg::default() };
+        let other = SweepGateCfg { item_filter: r#"unit.cluster == "audio""#.to_string(), ..SweepGateCfg::default() };
+        let broken = SweepGateCfg { item_filter: "unit.cluster ==".to_string(), ..SweepGateCfg::default() };
+        assert!(is_terra(&gui, &u));
+        assert!(!is_terra(&other, &u));
+        assert!(is_terra(&gui, &u));
+        assert!(!is_terra(&broken, &u), "a filter that does not parse matches nothing");
+    }
 }

@@ -42,7 +42,7 @@ fn lane(name: &str, kind: &str, extra: &str) -> String {
 fn world(units: Vec<Unit>) -> World {
     World {
         now: now(),
-        units,
+        units: units.into(),
         running: Vec::new(),
         quota: QuotaView::default(),
         rests: Vec::new(),

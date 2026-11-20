@@ -57,7 +57,7 @@ fn world_at(at: DateTime<Utc>, units: Vec<Unit>, running: Vec<SessionRecord>, bu
     };
     World {
         now: at,
-        units,
+        units: units.into(),
         running,
         quota: QuotaView { samples: vec![sample], ..Default::default() },
         rests: Vec::new(),

@@ -30,6 +30,8 @@ pub const ENDLESS_LIMIT_DEFAULT_S: i64 = 600;
 /// Shared by `kads health` (a lane failing) and the lane rest's back-off (`kads-job` `rest_scope`).
 pub const FAILED_SESSION_STATES: &[&str] = &["driver-error", "killed", "transient", "lost", "refused"];
 
+use std::cell::RefCell;
+use std::sync::Arc;
 use std::fmt::Display;
 use std::path::Path;
 use std::str::FromStr;
@@ -75,11 +77,44 @@ pub struct EventFilter {
     pub unit: Option<String>,
     pub kind: Option<EventKind>,
     pub limit: Option<usize>,
+    /// Only events whose id is greater (D-105: a reader with a cursor reads what is new, through
+    /// the primary key, instead of the whole log).
+    pub after_id: Option<i64>,
 }
 
 pub struct Store {
     conn: Connection,
+    /// The parsed `units` table at a `units_version` value (D-105). `list_units` answers from it
+    /// while the version is unchanged, instead of reading and parsing every unit row again.
+    units_cache: RefCell<Option<(i64, Arc<Vec<Unit>>)>>,
 }
+
+/// The read aids of D-105, created when missing, outside the numbered migrations, so an older binary
+/// still opens the store (it keeps the counter running and the index current, and ignores both):
+/// - the `units_version` table and its triggers: one row whose counter every insert, update and
+///   delete on `units` raises, from any connection or process, so a reader can tell in one tiny query
+///   whether the units it parsed are still current;
+/// - an index for `latest_samples`, whose per-(account, window) newest-row subquery otherwise scans
+///   the whole sample table once per row (0.2 s of CPU per call at 2,400 samples);
+/// - indexes on events by kind and id, and by kind and time: "the newest N of a kind" (the flow
+///   status in every health check) otherwise walks the whole log backwards when that kind is rare,
+///   and "a kind since a time" (each job's last summary) otherwise reads every event of the kind.
+const READ_AIDS_SQL: &str = "
+CREATE INDEX IF NOT EXISTS idx_quota_samples_latest ON quota_samples(account, window, observed_at, id);
+CREATE INDEX IF NOT EXISTS idx_events_kind_id ON events(kind, id);
+CREATE INDEX IF NOT EXISTS idx_events_kind_at ON events(kind, at);
+CREATE TABLE IF NOT EXISTS units_version (id INTEGER PRIMARY KEY CHECK (id = 1), n INTEGER NOT NULL);
+INSERT OR IGNORE INTO units_version (id, n) VALUES (1, 0);
+CREATE TRIGGER IF NOT EXISTS units_version_ins AFTER INSERT ON units
+    BEGIN UPDATE units_version SET n = n + 1 WHERE id = 1; END;
+CREATE TRIGGER IF NOT EXISTS units_version_upd AFTER UPDATE ON units
+    BEGIN UPDATE units_version SET n = n + 1 WHERE id = 1; END;
+CREATE TRIGGER IF NOT EXISTS units_version_del AFTER DELETE ON units
+    BEGIN UPDATE units_version SET n = n + 1 WHERE id = 1; END;
+";
+
+/// The triggers and the index [`READ_AIDS_SQL`] creates.
+const READ_AIDS_OBJECTS: i64 = 6;
 
 impl Store {
     /// Open (creating it and its parent directory if needed) a file database in WAL mode,
@@ -96,8 +131,9 @@ impl Store {
             return Err(StoreError::Other(format!("journal_mode is '{mode}', expected 'wal'")));
         }
         configure(&conn)?;
-        let mut store = Store { conn };
+        let mut store = Store::wrap(conn);
         store.migrate()?;
+        store.ensure_read_aids()?;
         Ok(store)
     }
 
@@ -105,8 +141,9 @@ impl Store {
     pub fn open_in_memory() -> Result<Store> {
         let conn = Connection::open_in_memory()?;
         configure(&conn)?;
-        let mut store = Store { conn };
+        let mut store = Store::wrap(conn);
         store.migrate()?;
+        store.ensure_read_aids()?;
         Ok(store)
     }
 
@@ -120,7 +157,7 @@ impl Store {
         let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
         let conn = Connection::open_with_flags(path, flags)?;
         conn.busy_timeout(Duration::from_millis(2000))?;
-        let store = Store { conn };
+        let store = Store::wrap(conn);
         let latest = migrations::MIGRATIONS.len() as i64;
         let current = store.schema_version();
         if current < latest {
@@ -129,6 +166,41 @@ impl Store {
             )));
         }
         Ok(store)
+    }
+
+    fn wrap(conn: Connection) -> Store {
+        Store { conn, units_cache: RefCell::new(None) }
+    }
+
+    /// Create the D-105 read aids ([`READ_AIDS_SQL`]) when any is missing. A store that has them all
+    /// is not written to.
+    fn ensure_read_aids(&self) -> Result<()> {
+        let present: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE name IN \
+             ('units_version_ins', 'units_version_upd', 'units_version_del', 'idx_quota_samples_latest', \
+              'idx_events_kind_id', 'idx_events_kind_at')",
+            [],
+            |r| r.get(0),
+        )?;
+        if present == READ_AIDS_OBJECTS && self.units_version().is_some() {
+            return Ok(());
+        }
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute_batch(READ_AIDS_SQL)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// The committed `units_version` counter, or None when the store has none (a read-only handle
+    /// on a store no current binary has opened for writing) or the connection is inside a
+    /// transaction, whose uncommitted unit writes must never be cached.
+    fn units_version(&self) -> Option<i64> {
+        if !self.conn.is_autocommit() {
+            return None;
+        }
+        self.conn
+            .query_row("SELECT n FROM units_version WHERE id = 1", [], |r| r.get(0))
+            .ok()
     }
 
     fn migrate(&mut self) -> Result<()> {
@@ -203,6 +275,10 @@ impl Store {
             args.push(Value::Text(kind.as_str().to_string()));
             sql.push_str(&format!(" AND kind = ?{}", args.len()));
         }
+        if let Some(after) = f.after_id {
+            args.push(Value::Integer(after));
+            sql.push_str(&format!(" AND id > ?{}", args.len()));
+        }
         // With a limit we need the newest rows, so read descending and flip afterwards.
         let newest_first = f.limit.is_some();
         sql.push_str(if newest_first { " ORDER BY id DESC" } else { " ORDER BY id ASC" });
@@ -232,8 +308,28 @@ impl Store {
         json.map(|j| serde_json::from_str(&j).map_err(StoreError::from)).transpose()
     }
 
+    /// Every unit, in id order. Answered from the parsed copy while `units_version` shows no unit
+    /// write since it was read (D-105): the supervisor lists all units several times per cycle.
     pub fn list_units(&self) -> Result<Vec<Unit>> {
-        query_units(&self.conn, "SELECT json FROM units ORDER BY id", [])
+        Ok(Arc::unwrap_or_clone(self.units_shared()?))
+    }
+
+    /// [`Store::list_units`] without the copy: the parsed units shared with the cache (D-105). A
+    /// unit is several kilobytes of JSON, so a reader that only filters or looks takes this.
+    pub fn units_shared(&self) -> Result<Arc<Vec<Unit>>> {
+        // The version is read before the rows: a write between the two leaves the copy tagged
+        // older than its rows, which only costs one more read, never a stale answer.
+        let Some(version) = self.units_version() else {
+            return Ok(Arc::new(query_units(&self.conn, "SELECT json FROM units ORDER BY id", [])?));
+        };
+        if let Some((at, units)) = self.units_cache.borrow().as_ref() {
+            if *at == version {
+                return Ok(Arc::clone(units));
+            }
+        }
+        let units = Arc::new(query_units(&self.conn, "SELECT json FROM units ORDER BY id", [])?);
+        *self.units_cache.borrow_mut() = Some((version, Arc::clone(&units)));
+        Ok(units)
     }
 
     pub fn units_with_status(&self, statuses: &[UnitStatus]) -> Result<Vec<Unit>> {

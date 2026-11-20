@@ -781,7 +781,8 @@ fn warn_if_hung(store: &Store, cfg: &ConfigSet, s: &SessionRecord, now: DateTime
 fn release_stuck_running(store: &mut Store, cfg: &ConfigSet, now: DateTime<Utc>, busy: &[String]) -> anyhow::Result<()> {
     let lost_after = cfg.policy.reliability.session_lost_after();
     let running = store.running_sessions()?;
-    for u in store.list_units()? {
+    // Shared, not copied (D-105): only the few units released are cloned.
+    for u in store.units_shared()?.iter() {
         if u.pipeline.is_none() || u.state != Some(StepState::Running) || busy.contains(&u.id) {
             continue;
         }
@@ -824,7 +825,7 @@ fn release_stuck_running(store: &mut Store, cfg: &ConfigSet, now: DateTime<Utc>,
 fn release_stale_classic(store: &mut Store, cfg: &ConfigSet, now: DateTime<Utc>, busy: &[String]) -> anyhow::Result<()> {
     let lost_after = cfg.policy.reliability.session_lost_after();
     let running = store.running_sessions()?;
-    for u in store.list_units()? {
+    for u in store.units_shared()?.iter() {
         if u.pipeline.is_some() || busy.contains(&u.id) {
             continue;
         }
@@ -854,7 +855,7 @@ fn release_stale_classic(store: &mut Store, cfg: &ConfigSet, now: DateTime<Utc>,
 /// A held unit whose `data.hold_until` has passed goes back to waiting: at its step for a
 /// pipeline unit, to Queued for a classic one.
 fn release_expired_holds(store: &mut Store, cfg: &ConfigSet, now: DateTime<Utc>) -> anyhow::Result<()> {
-    for u in store.list_units()? {
+    for u in store.units_shared()?.iter() {
         let held = if u.pipeline.is_some() {
             u.state == Some(StepState::Held)
         } else {

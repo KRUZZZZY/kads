@@ -45,7 +45,7 @@ use kads_train::{run_autopilot, run_train, TrainCtx};
 use serde_json::{json, Value};
 
 use crate::ctx::{format_errors, Ctx};
-use crate::dispatch_cmds::{parse_now, tick, tick_with};
+use crate::dispatch_cmds::{parse_now, tick_with};
 use crate::doctor::{self, Severity};
 use crate::reliability;
 use crate::runners::{account_spec, build_agent_runner, build_runner, BuildEnvRunner};
@@ -96,6 +96,66 @@ const MACHINE_EVERY: Duration = Duration::from_secs(60);
 const HEALTH_NOTIFIED: &str = "health.notified";
 /// Store snapshots kept in `state/backups/` (`kads-db-<stamp>.db`), one taken per day at most.
 const DB_SNAPSHOTS_KEPT: usize = 3;
+
+/// Environment variable that turns on the per-phase cycle profile (D-105): with it set to `1`, each
+/// cycle prints one stderr line per phase with its wall time, the loop thread's CPU time and the
+/// bytes it read (`rchar`). Off by default; nothing else changes.
+pub const PROFILE_ENV: &str = "KADS_CYCLE_PROFILE";
+
+/// The cycle profile (D-105): a phase's wall time, loop-thread CPU and `rchar` since the last mark.
+struct Profile {
+    on: bool,
+    at: Instant,
+    cpu: f64,
+    rchar: u64,
+    lines: Vec<String>,
+}
+
+impl Profile {
+    fn new() -> Profile {
+        let on = std::env::var(PROFILE_ENV).is_ok_and(|v| v.trim() == "1");
+        let (cpu, rchar) = if on { (thread_cpu_s(), thread_rchar()) } else { (0.0, 0) };
+        Profile { on, at: Instant::now(), cpu, rchar, lines: Vec::new() }
+    }
+
+    fn mark(&mut self, phase: &str) {
+        if !self.on {
+            return;
+        }
+        let (cpu, rchar) = (thread_cpu_s(), thread_rchar());
+        self.lines.push(format!(
+            "{phase}={:.0}ms/{:.0}cpu/{}KB",
+            self.at.elapsed().as_secs_f64() * 1000.0,
+            (cpu - self.cpu) * 1000.0,
+            rchar.saturating_sub(self.rchar) / 1024
+        ));
+        self.at = Instant::now();
+        self.cpu = cpu;
+        self.rchar = rchar;
+    }
+
+    fn print(&self) {
+        if self.on {
+            eprintln!("kads cycle profile: {}", self.lines.join(" "));
+        }
+    }
+}
+
+/// CPU seconds the calling thread has used.
+fn thread_cpu_s() -> f64 {
+    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    // SAFETY: clock_gettime writes one timespec through a valid pointer.
+    unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut ts) };
+    ts.tv_sec as f64 + ts.tv_nsec as f64 / 1e9
+}
+
+/// Bytes the calling thread has read through read-like syscalls (`rchar` of /proc/thread-self/io).
+fn thread_rchar() -> u64 {
+    fs::read_to_string("/proc/thread-self/io")
+        .ok()
+        .and_then(|t| t.lines().find_map(|l| l.strip_prefix("rchar:").and_then(|v| v.trim().parse().ok())))
+        .unwrap_or(0)
+}
 
 /// Set by the SIGINT and SIGTERM handler. The loop reads it; the handler only stores to it.
 static SIGNALLED: AtomicBool = AtomicBool::new(false);
@@ -567,8 +627,16 @@ impl Supervisor {
     /// One pass: config, control requests, schedule jobs, dispatch, notices.
     fn cycle(&mut self, ctx: &Ctx, store: &mut Store, now: DateTime<Utc>) -> Result<()> {
         // The heartbeat `kads status` and `kads doctor` read (D-45): written every cycle.
+        let mut prof = Profile::new();
+        let result = self.cycle_phases(ctx, store, now, &mut prof);
+        prof.print();
+        result
+    }
+
+    fn cycle_phases(&mut self, ctx: &Ctx, store: &mut Store, now: DateTime<Utc>, prof: &mut Profile) -> Result<()> {
         store.kv_set(kads_ui::heartbeat::TICK_KEY, &now.to_rfc3339(), now)?;
         self.poll_config(store, now);
+        prof.mark("config");
         self.control(store, now)?;
         if self.stop_requested {
             return Ok(());
@@ -581,6 +649,7 @@ impl Supervisor {
         if let Err(e) = reliability::recover_with(store, &set, now, &reliability::process_alive, &busy) {
             note(store, now, format!("recovery sweep failed: {e:#}"));
         }
+        prof.mark("recover");
         // Prepaid budgets (stream/observe): a spent account is blocked before dispatch sees it.
         match kads_quota::budget::enforce(store, &set, now) {
             Ok(lines) => {
@@ -590,7 +659,9 @@ impl Supervisor {
             }
             Err(e) => note(store, now, format!("budget check failed: {e:#}")),
         }
+        prof.mark("budget");
         self.sample_machine(store, &set, now);
+        prof.mark("machine");
         // Check steps run inline, before dispatch: no session and no lane (DESIGN-ROLES §3).
         if !self.stop_requested {
             let runs_root = ctx.home.join(&set.repo.paths.state_dir).join(&set.repo.paths.runs_dir);
@@ -598,6 +669,7 @@ impl Supervisor {
                 note(store, now, format!("check steps failed: {e:#}"));
             }
         }
+        prof.mark("checks");
         let mut dispatch_due = false;
         for job in &set.schedule.job {
             if self.stop_requested {
@@ -642,7 +714,9 @@ impl Supervisor {
                 Ok(summary) => note(store, now, format!("job '{}': {summary}", job.name)),
                 Err(e) => note(store, now, format!("job '{}' failed: {e:#}", job.name)),
             }
+            prof.mark(&format!("job:{}", job.name));
         }
+        prof.mark("jobs");
         self.update_build_pool(store, &set)?;
         if dispatch_due && !self.stop_requested {
             self.dispatch(ctx, store, &set, now)?;
@@ -650,14 +724,19 @@ impl Supervisor {
             // Every cycle, dispatching or not: phases move (dispatched -> preparing) between ticks.
             self.publish_in_flight(store, now);
         }
+        prof.mark(if dispatch_due { "dispatch" } else { "publish" });
         long_session_notices(store, &set, now)?;
+        prof.mark("long");
         // Stall detection runs after dispatch, so a start made this cycle counts as progress.
         if let Err(e) = reliability::check_stalls(store, &set, now) {
             note(store, now, format!("stall check failed: {e:#}"));
         }
+        prof.mark("stalls");
         self.health_notices(store, &set, now);
+        prof.mark("health");
         notify_from(store, &set, now, Some(self.history_until))?;
         flush_quiet(store, &set, now)?;
+        prof.mark("notify");
         Ok(())
     }
 
@@ -684,7 +763,8 @@ impl Supervisor {
     /// nothing while it stays the same; the record clears when they clear, so a return is told
     /// again (stream/observe).
     fn health_notices(&self, store: &Store, set: &ConfigSet, now: DateTime<Utc>) {
-        let Ok((world, _)) = tick(set, store, now) else { return };
+        // The world a tick reads; its plan is not needed here, so none is evaluated (D-105).
+        let Ok(world) = kads_train::sweep::dispatch_world(set, store, now, kads_ui::live_resources(set)) else { return };
         let h = kads_ui::health::health(set, store, &world, now, None);
         let mut lines = h.actionable();
         lines.sort();
@@ -1803,12 +1883,15 @@ fn notify(store: &Store, set: &ConfigSet, now: DateTime<Utc>) -> Result<()> {
 /// [`notify`], where `history_until` (the newest event id when the supervisor started) bounds what a
 /// first start treats as history. None: every notice already recorded is history.
 fn notify_from(store: &Store, set: &ConfigSet, now: DateTime<Utc>, history_until: Option<i64>) -> Result<()> {
+    let stored = store.kv_get(NOTIFY_CURSOR)?.map(|text| text.parse::<i64>().unwrap_or(0));
+    // With a cursor only the notices after it are read (D-105); the first start reads them all.
     let events = store.events(&EventFilter {
         kind: Some(EventKind::Notify),
+        after_id: stored,
         ..EventFilter::default()
     })?;
-    let cursor = match store.kv_get(NOTIFY_CURSOR)? {
-        Some(text) => text.parse::<i64>().unwrap_or(0),
+    let cursor = match stored {
+        Some(cursor) => cursor,
         None => {
             // First start on this home: notices already in the log are history, not news. Only those
             // recorded before this supervisor started are history: the first cycle's jobs ran before

@@ -16,4 +16,4 @@ pub use explain::{
     clears_text, clears_text_at, plan_json, render_slots, render_unit, render_why, slots_json, slots_view,
     world_summary,
 };
-pub use world::{Resources, World};
+pub use world::{Resources, Units, World};

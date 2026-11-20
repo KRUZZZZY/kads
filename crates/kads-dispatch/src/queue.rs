@@ -3,7 +3,7 @@
 //! their behaviour; these helpers are the only places the two modes differ.
 
 use kads_core::config::lanes::Lane;
-use kads_core::config::policy::Scope;
+use kads_core::config::policy::{Policy, Scope};
 use kads_core::config::ConfigSet;
 use kads_core::model::{LaneKind, UnitKind};
 use kads_core::records::Unit;
@@ -36,11 +36,15 @@ pub fn lane_takes_kind(cfg: &ConfigSet, lane: &Lane, u: &Unit) -> bool {
 /// scope names the unit's kind and whose other dimensions take the lane. None in split mode, where
 /// those holds refuse lanes instead (gate `policy_hold`).
 pub fn unit_hold(cfg: &ConfigSet, w: &World, lane: &Lane, u: &Unit) -> Option<String> {
+    unit_hold_in(cfg, &lane_holds(cfg, w, lane), u)
+}
+
+/// The block policies that may hold a unit from this lane, in config order: the part of
+/// [`unit_hold`] that does not depend on the unit (D-105: worked out once per lane and tick, not
+/// once per unit). Empty outside single-queue mode.
+pub fn lane_holds<'a>(cfg: &'a ConfigSet, w: &World, lane: &Lane) -> Vec<&'a Policy> {
     if !single(cfg) {
-        return None;
-    }
-    if u.kind == UnitKind::Feature && !cfg.policy.global.features_on {
-        return Some("features_on".to_string());
+        return Vec::new();
     }
     let view = lane_view(cfg, lane);
     cfg.policy
@@ -48,12 +52,24 @@ pub fn unit_hold(cfg: &ConfigSet, w: &World, lane: &Lane, u: &Unit) -> Option<St
         .iter()
         .filter(|p| p.effect == "block" && !p.blocks.kinds.is_empty())
         .filter(|p| policy_active(cfg, w, &p.name, 0))
-        .find(|p| {
+        .filter(|p| {
             let rest = Scope { kinds: Vec::new(), ..p.blocks.clone() };
-            rest.matches_all(&view)
-                && !p.exempt.matches_any(&view)
-                && p.blocks.kinds.iter().any(|k| *k != LaneKind::Any && k.accepts(u.kind, u.ci))
+            rest.matches_all(&view) && !p.exempt.matches_any(&view)
         })
+        .collect()
+}
+
+/// [`unit_hold`] with the lane's part given ([`lane_holds`] of the same lane and world).
+pub fn unit_hold_in(cfg: &ConfigSet, holds: &[&Policy], u: &Unit) -> Option<String> {
+    if !single(cfg) {
+        return None;
+    }
+    if u.kind == UnitKind::Feature && !cfg.policy.global.features_on {
+        return Some("features_on".to_string());
+    }
+    holds
+        .iter()
+        .find(|p| p.blocks.kinds.iter().any(|k| *k != LaneKind::Any && k.accepts(u.kind, u.ci)))
         .map(|p| p.name.clone())
 }
 

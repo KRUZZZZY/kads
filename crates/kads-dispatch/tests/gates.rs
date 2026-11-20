@@ -121,7 +121,7 @@ fn unit(id: &str, status: UnitStatus) -> Unit {
 fn base_world(units: Vec<Unit>) -> World {
     World {
         now: now(),
-        units,
+        units: units.into(),
         running: Vec::new(),
         // Both accounts healthy at 10%, so a lane's own account is admitted unless a test says so.
         quota: quota(vec![sample("work", 10.0, now()), sample("personal", 10.0, now())], Vec::new()),
@@ -250,7 +250,7 @@ fn failover_pin_blocks_when_pinned_account_is_limited() {
     assert!(plan.starts.is_empty());
 
     let mut free = w.clone();
-    free.units = vec![unit("U1", UnitStatus::Queued)];
+    free.units = vec![unit("U1", UnitStatus::Queued)].into();
     let plan = evaluate(&cfg, &free);
     assert_eq!(started(&plan), vec![("L".to_string(), "U1".to_string())]);
     assert_eq!(plan.starts[0].account.as_deref(), Some("personal"));
