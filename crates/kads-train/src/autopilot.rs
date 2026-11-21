@@ -48,6 +48,9 @@ pub struct AutopilotReport {
     pub escalated_exhausted: Vec<String>,
     /// Budget-exhausted units parked with their evidence after their one escalation (`[self_heal]`).
     pub parked: Vec<String>,
+    /// Waiting units moved on (D-118): dependencies met, a split parent whose stages all merged, or
+    /// a port-pending original whose port merged.
+    pub settled: Vec<String>,
 }
 
 /// One autopilot pass. `current_base_sha` returns the fix base's head (None when unknown);
@@ -67,6 +70,10 @@ pub fn run_autopilot(
 
     revive_blocked_builds(store, cfg, now, current_base_sha, &mut report)?;
     retry_blocked_diagnostics(store, cfg, now, &mut report)?;
+    for s in settle_plan(&store.list_units()?) {
+        kads_job::status::set(store, cfg, &s.unit, s.to, &s.reason, ACTOR, now)?;
+        report.settled.push(s.unit);
+    }
     if last_train_oom {
         adapt_bar_jobs(store, cfg, now, &mut report)?;
     }
@@ -77,9 +84,10 @@ pub fn run_autopilot(
     stall_alerts(store, now, &mut report)?;
 
     let summary = format!(
-        "autopilot: revived {}, diagnostics requeued {}, alerts {}, skipped {}",
+        "autopilot: revived {}, diagnostics requeued {}, settled {}, alerts {}, skipped {}",
         report.revived.len(),
         report.diagnostics_requeued.len(),
+        report.settled.len(),
         report.alerts.len(),
         report.skipped.len()
     );
@@ -96,6 +104,84 @@ pub fn run_autopilot(
         )?;
     }
     Ok(report)
+}
+
+/// One status move of [`settle_plan`].
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Settle {
+    pub unit: String,
+    pub from: UnitStatus,
+    pub to: UnitStatus,
+    /// `deps-met`, `split-done` or `ported`.
+    pub rule: &'static str,
+    pub reason: String,
+}
+
+/// The automatic exits of the waiting states (D-118), worked out from the units alone:
+/// - a `waiting` unit split into stages (`data.split_into`) becomes `integrated` when every stage is;
+/// - any other `waiting` unit with `depends_on` becomes `queued` when every dependency is met (the
+///   dispatcher's rule: the dependency is integrated, or it was split and every stage is);
+/// - a `port-pending` unit becomes `integrated` when its port unit (`data.port_unit`) is.
+///
+/// A waiting unit with neither dependencies nor stages has nothing to wait for and is not moved here;
+/// `kads doctor` reports it and `kads doctor migrate-stuck` decides it.
+pub fn settle_plan(units: &[Unit]) -> Vec<Settle> {
+    let by_id: std::collections::HashMap<&str, &Unit> = units.iter().map(|u| (u.id.as_str(), u)).collect();
+    let integrated = |id: &str| by_id.get(id).is_some_and(|u| u.status == UnitStatus::Integrated);
+    let stages = |u: &Unit| -> Vec<String> {
+        u.data
+            .get("split_into")
+            .and_then(Value::as_array)
+            .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
+            .unwrap_or_default()
+    };
+    let met = |id: &str| {
+        integrated(id)
+            || by_id.get(id).is_some_and(|d| {
+                let parts = stages(d);
+                !parts.is_empty() && parts.iter().all(|p| integrated(p))
+            })
+    };
+    let mut out = Vec::new();
+    for u in units {
+        match u.status {
+            UnitStatus::Waiting => {
+                let parts = stages(u);
+                if !parts.is_empty() {
+                    if parts.iter().all(|p| integrated(p)) {
+                        out.push(Settle {
+                            unit: u.id.clone(),
+                            from: u.status,
+                            to: UnitStatus::Integrated,
+                            rule: "split-done",
+                            reason: format!("every stage is integrated ({})", parts.join(", ")),
+                        });
+                    }
+                } else if !u.depends_on.is_empty() && u.depends_on.iter().all(|d| met(d)) {
+                    out.push(Settle {
+                        unit: u.id.clone(),
+                        from: u.status,
+                        to: UnitStatus::Queued,
+                        rule: "deps-met",
+                        reason: format!("dependencies met ({})", u.depends_on.join(", ")),
+                    });
+                }
+            }
+            UnitStatus::PortPending => {
+                if let Some(port) = u.data.get("port_unit").and_then(Value::as_str).filter(|p| integrated(p)) {
+                    out.push(Settle {
+                        unit: u.id.clone(),
+                        from: u.status,
+                        to: UnitStatus::Integrated,
+                        rule: "ported",
+                        reason: format!("integrated through its port unit {port}"),
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+    out
 }
 
 /// F-036: a build-blocked unit with no commits of its own goes back to the queue when its build
