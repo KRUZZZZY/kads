@@ -39,6 +39,10 @@ pub struct Unit {
     pub round_base: u32,
     #[serde(default)]
     pub escalation_level: u32,
+    /// Strength floor (D-106): set when the unit was promoted off a lane; only a lane whose
+    /// strength is strictly greater may take it. `None`: any lane its tier admits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_strength: Option<f64>,
     /// Packet verdict from preparation; only READY (or none) dispatches.
     #[serde(default)]
     pub packet_verdict: Option<PacketVerdict>,
@@ -85,6 +89,12 @@ fn default_priority() -> i64 {
 }
 
 impl Unit {
+    /// Rounds spent on the current rung (D-106): the lifetime `round` less `round_base`, which an
+    /// escalation or promotion sets to the round it happened at. The round caps compare this.
+    pub fn rung_round(&self) -> u32 {
+        self.round.saturating_sub(self.round_base)
+    }
+
     pub fn new(id: impl Into<String>, kind: UnitKind, title: impl Into<String>, now: DateTime<Utc>) -> Unit {
         Unit {
             id: id.into(),
@@ -103,6 +113,7 @@ impl Unit {
             round: 0,
             round_base: 0,
             escalation_level: 0,
+            min_strength: None,
             packet_verdict: None,
             file: None,
             account_pin: None,

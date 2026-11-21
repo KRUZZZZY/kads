@@ -570,7 +570,10 @@ fn attempt(store: &mut Store, ctx: &Ctx, prev: &Unit) -> Result<FixOutcome> {
         });
     }
 
-    // 10. A counted session. Record what it left behind.
+    // 10. A counted session. Record what it left behind. Everything from here on happens after the
+    // session ended, so its status changes and check events carry that time, not the start (the
+    // live gate events read 03:01 for a session that ended at 03:46).
+    let now = result.finished.max(now);
     let head1 = head(&wt)?;
     let commits = git(&wt, &["rev-list", &format!("{head0}..{head1}")])?
         .lines()
@@ -605,6 +608,21 @@ fn attempt(store: &mut Store, ctx: &Ctx, prev: &Unit) -> Result<FixOutcome> {
         });
     }
     set_data(&mut unit, "fixer_model", json!(ctx.model));
+    // D-107: every model that fixed this branch, every round, both duet sides; a reviewer of any of
+    // their families is not independent. A new branch starts the list again.
+    let same_branch = unit.branch.as_deref().is_none_or(|b| b == branch.as_str());
+    let mut fixers: Vec<String> = if same_branch {
+        unit.data.get("fix_models").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect()
+    } else {
+        Vec::new()
+    };
+    let lane_models = cfg.lane(&ctx.lane).map(|l| cfg.lane_models(l)).unwrap_or_default();
+    for m in std::iter::once(ctx.model.clone()).chain(lane_models.into_iter().map(|(_, m, _)| m)) {
+        if !m.is_empty() && !m.starts_with("pairing:") && !fixers.contains(&m) {
+            fixers.push(m);
+        }
+    }
+    set_data(&mut unit, "fix_models", json!(fixers));
     set_data(&mut unit, "head_before", json!(head0));
     set_data(&mut unit, "head_after", json!(head1));
     set_data(&mut unit, "fix_run_dir", json!(run_dir.display().to_string()));
@@ -623,7 +641,8 @@ fn attempt(store: &mut Store, ctx: &Ctx, prev: &Unit) -> Result<FixOutcome> {
         } else {
             cfg.policy.global.max_rounds_bug
         };
-        if unit.round + 1 < max {
+        // Per rung (D-106), as the review compares it.
+        if unit.rung_round() + 1 < max {
             unit.round += 1;
             set_data(&mut unit, "notes", json!(note));
             store.upsert_unit(&unit)?;
@@ -668,6 +687,7 @@ fn attempt(store: &mut Store, ctx: &Ctx, prev: &Unit) -> Result<FixOutcome> {
                 test_globs: &cfg.repo.negctl.test_globs,
                 product_globs: &cfg.repo.negctl.product_globs,
                 not_product_globs: &cfg.repo.negctl.not_product_globs,
+                port: port_proof(store, prev)?,
             });
             set_data(
                 &mut unit,
@@ -705,6 +725,37 @@ fn attempt(store: &mut Store, ctx: &Ctx, prev: &Unit) -> Result<FixOutcome> {
     store.upsert_unit(&unit)?;
     status::set(store, cfg, unit_id, UnitStatus::InQa, "implementation committed; awaiting review", "fix", now)?;
     Ok(FixOutcome::InQa)
+}
+
+/// D-108: what a port or rebase unit has already proven. A port (kind `port`, or a unit naming its
+/// `original`) rebases an accepted head: its own previously accepted head when it was accepted
+/// before (a rebase in place, `port.rs` records it), else the original's head; both are
+/// `data.source_head`, with the original's `head_after` as the fallback. Its accepted proof
+/// manifests (its own last passing one, and the original's) carry forward. `None` for any other unit.
+fn port_proof(store: &Store, prev: &Unit) -> Result<Option<proof::PortProof>> {
+    let original_id = prev.data.get("original").and_then(Value::as_str);
+    if prev.kind != UnitKind::Port && original_id.is_none() {
+        return Ok(None);
+    }
+    let original = match original_id {
+        Some(id) => store.get_unit(id)?,
+        None => None,
+    };
+    let str_of = |u: &Unit, k: &str| u.data.get(k).and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string);
+    let accepted_head = str_of(prev, "source_head")
+        .or_else(|| original.as_ref().and_then(|o| str_of(o, "head_after")))
+        .unwrap_or_default();
+    let mut carried = Vec::new();
+    for u in std::iter::once(prev).chain(original.as_ref()) {
+        let proof = u.data.get("proof");
+        let ok = proof.and_then(|p| p.get("ok")).and_then(Value::as_bool) == Some(true);
+        let path = proof.and_then(|p| p.get("path")).and_then(Value::as_str).map(PathBuf::from);
+        if let (true, Some(path)) = (ok, path) {
+            let run_dir = str_of(u, "fix_run_dir").map(PathBuf::from).unwrap_or_else(|| path.parent().map(Path::to_path_buf).unwrap_or_default());
+            carried.push((path, run_dir));
+        }
+    }
+    Ok(Some(proof::PortProof { accepted_head, carried }))
 }
 
 /// Run `[commands] prepare` in the worktree (D-74). `None` when there is no prepare command or it

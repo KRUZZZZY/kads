@@ -459,7 +459,8 @@ fn review(store: &mut Store, ctx: &Ctx, prev: &Unit) -> Result<ReviewOutcome> {
         moved_head,
         dirty,
         attempts,
-        round: prev.round,
+        // Per rung (D-106): an escalation or promotion starts the count again at 0.
+        round: prev.rung_round(),
         max_rounds,
         accept_fixed_enabled: cfg.policy.review.small_fix.enabled,
         two_stage_features: cfg.policy.review.two_stage_features,

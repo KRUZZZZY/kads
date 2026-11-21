@@ -58,8 +58,13 @@ resumable = false
 # Id as the lanes and profiles refer to it.
 id = "claude-opus-5-5"
 provider = "anthropic"
-# family groups models for diversity and cost reporting.
+# family: a reviewer is never of the family of a model that fixed the unit (D-107). Unset, it is
+# derived from the id (claude-* -> claude, gpt-* -> openai, route/deepseek-* -> deepseek).
 family = "anthropic"
+# strength: a score such as the Artificial Analysis Intelligence Index (D-106). A unit promoted off a
+# lane goes only to a strictly stronger lane. Per effort, with the plain value as the fallback:
+# strength = <AA index of claude-opus-5-5>
+# strength_by_effort = { medium = <AA at medium>, xhigh = <AA at xhigh> }
 
 [[model]]
 id = "claude-sonnet-5-5"

@@ -61,6 +61,11 @@ pub fn queue_port_with_map(
         // train). A second port of a port (`X-port-port`) is never created.
         set_field(&mut original.data, "target_base", json!(target_base));
         set_field(&mut original.data, "reason", json!(reason));
+        // D-108: the head this rebase starts from was accepted; the proof check compares the
+        // rebase's change against it and carries its proof forward.
+        if let Some(head) = original.data.get("head_after").cloned().filter(|h| h.as_str().is_some_and(|s| !s.is_empty())) {
+            set_field(&mut original.data, "source_head", head);
+        }
         original.updated_at = now;
         store.upsert_unit(&original)?;
         let why = format!("{reason}; rebase onto {target_base}");
@@ -104,7 +109,21 @@ pub fn queue_port_with_map(
             // and `round_base` marks where the port's own rounds begin.
             port.round = original.round;
             port.round_base = original.round;
+            // D-108: the port stands on the original's rung (an escalation never drops it to the
+            // bottom of the ladder) and keeps its strength floor.
+            port.tier = original.tier.clone();
+            port.min_strength = original.min_strength;
+            // D-107: the port's branch carries the original's fix, so its fixers' families stay
+            // excluded from reviewing it.
+            let mut fix_models: Vec<Value> =
+                original.data.get("fix_models").and_then(Value::as_array).cloned().unwrap_or_default();
+            if let Some(m) = original.data.get("fixer_model").filter(|m| m.as_str().is_some_and(|s| !s.is_empty())) {
+                if !fix_models.contains(m) {
+                    fix_models.push(m.clone());
+                }
+            }
             port.data = json!({
+                "fix_models": fix_models,
                 "original": unit_id,
                 "target_base": target_base,
                 "reason": reason,

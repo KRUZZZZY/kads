@@ -43,6 +43,21 @@ pub struct ProofInput<'a> {
     pub test_globs: &'a [String],
     pub product_globs: &'a [String],
     pub not_product_globs: &'a [String],
+    /// Set for a port or rebase unit (D-108): what it rebases, and the proof already accepted for it.
+    pub port: Option<PortProof>,
+}
+
+/// A port or rebase (D-108). It re-proves only what the rebase itself changed: the tests the fix
+/// added or changed still pass, and a GUI or state artifact only for a `ui_globs` / `state_globs`
+/// file whose change differs from the accepted head's (a diff of the two diffs). The accepted proof
+/// manifests carry forward: their test artifacts count when they name a test file this branch
+/// still changes.
+#[derive(Debug, Clone, Default)]
+pub struct PortProof {
+    /// The accepted head the port rebases (the original's head, or the port's own accepted head).
+    pub accepted_head: String,
+    /// Accepted proof manifests to carry forward, each with the run directory its paths are read against.
+    pub carried: Vec<(PathBuf, PathBuf)>,
 }
 
 /// What the check found, for the unit's data (the review brief shows it).
@@ -80,6 +95,84 @@ pub fn needed_kinds(cfg: &ProofCfg, verdict: Option<&str>, changed: &[String], p
     need
 }
 
+/// What a port or rebase must prove (D-108): nothing for an honest blocked exit; otherwise the
+/// fix's tests still pass, plus a GUI or state artifact only for the files the rebase itself changed.
+pub fn port_needed_kinds(cfg: &ProofCfg, verdict: Option<&str>, rebase_touched: &[String]) -> Vec<&'static str> {
+    if matches!(verdict, Some("BLOCKED") | Some("NEEDS-CONTEXT")) {
+        return Vec::new();
+    }
+    let mut need = vec!["test"];
+    if rebase_touched.iter().any(|f| any_match(&cfg.ui_globs, f)) {
+        need.push("screenshot-or-recording");
+    }
+    if rebase_touched.iter().any(|f| any_match(&cfg.state_globs, f)) {
+        need.push("state-sequence");
+    }
+    need
+}
+
+/// The changed `ui_globs` / `state_globs` files whose change on this branch differs from the
+/// accepted head's change to them: the added and removed lines of `base..HEAD` against those of
+/// `fork..accepted_head`, where `fork` is where the accepted head left the new base. A file whose
+/// change cannot be compared (git failed, accepted head unknown) counts as touched.
+fn rebase_touched(inp: &ProofInput, port: &PortProof, changed: &[String]) -> Vec<String> {
+    let watched: Vec<&String> = changed
+        .iter()
+        .filter(|f| any_match(&inp.cfg.ui_globs, f) || any_match(&inp.cfg.state_globs, f))
+        .collect();
+    if watched.is_empty() {
+        return Vec::new();
+    }
+    let fork = if port.accepted_head.is_empty() {
+        None
+    } else {
+        git(inp.wt, &["merge-base", &port.accepted_head, inp.base]).ok().map(|s| s.trim().to_string())
+    };
+    let Some(fork) = fork.filter(|f| !f.is_empty()) else {
+        return watched.into_iter().cloned().collect();
+    };
+    watched
+        .into_iter()
+        .filter(|f| {
+            let now = git(inp.wt, &["diff", "--no-renames", "-U0", &format!("{}..HEAD", inp.base), "--", f]);
+            let then = git(inp.wt, &["diff", "--no-renames", "-U0", &format!("{fork}..{}", port.accepted_head), "--", f]);
+            match (now, then) {
+                (Ok(a), Ok(b)) => changed_lines(&a) != changed_lines(&b),
+                _ => true,
+            }
+        })
+        .cloned()
+        .collect()
+}
+
+/// The added and removed lines of a diff, sorted: the change without its position.
+fn changed_lines(diff: &str) -> Vec<&str> {
+    let mut lines: Vec<&str> = diff
+        .lines()
+        .filter(|l| (l.starts_with('+') && !l.starts_with("+++")) || (l.starts_with('-') && !l.starts_with("---")))
+        .collect();
+    lines.sort_unstable();
+    lines
+}
+
+/// The artifacts of the accepted manifests, with relative paths made absolute against their run.
+fn carried_artifacts(port: &PortProof) -> Vec<Value> {
+    let mut out = Vec::new();
+    for (manifest, run_dir) in &port.carried {
+        let Some(m) = fs::read_to_string(manifest).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()) else {
+            continue;
+        };
+        for mut a in m.get("artifacts").and_then(Value::as_array).cloned().unwrap_or_default() {
+            if let Some(p) = a.get("path").and_then(Value::as_str).filter(|p| !Path::new(p).is_absolute()) {
+                let abs = run_dir.join(p).display().to_string();
+                a["path"] = Value::String(abs);
+            }
+            out.push(a);
+        }
+    }
+    out
+}
+
 /// Run the check. Never panics; an error reading git or the schema is a FAIL with the reason.
 pub fn check(inp: &ProofInput) -> ProofResult {
     let path = inp.run_dir.join(&inp.cfg.file);
@@ -90,10 +183,24 @@ pub fn check(inp: &ProofInput) -> ProofResult {
     let product_changed = changed
         .iter()
         .any(|f| any_match(inp.product_globs, f) && !any_match(inp.not_product_globs, f));
-    let needed = needed_kinds(inp.cfg, inp.verdict, &changed, product_changed);
+    let (needed, carried) = match &inp.port {
+        None => (needed_kinds(inp.cfg, inp.verdict, &changed, product_changed), Vec::new()),
+        Some(port) => {
+            let touched = rebase_touched(inp, port, &changed);
+            (port_needed_kinds(inp.cfg, inp.verdict, &touched), carried_artifacts(port))
+        }
+    };
     if needed.is_empty() {
         let exists = path.is_file().then(|| path.clone());
         return ProofResult { item: row(Level::Pass, "no proof needed for a blocked verdict"), path: exists, needed };
+    }
+    let carried_ok = |need: &str| carried.iter().any(|a| satisfies(inp, need, a, &changed));
+    if inp.port.is_some() && !path.is_file() && needed.iter().all(|n| carried_ok(n)) {
+        return ProofResult {
+            item: row(Level::Pass, format!("port: accepted proof carried forward ({})", needed.join(", "))),
+            path: None,
+            needed,
+        };
     }
     let Ok(text) = fs::read_to_string(&path) else {
         return fail(
@@ -115,7 +222,7 @@ pub fn check(inp: &ProofInput) -> ProofResult {
         problems.extend(artifact_problems(inp, i, a));
     }
     for need in &needed {
-        if !artifacts.iter().any(|a| satisfies(inp, need, a, &changed)) {
+        if !artifacts.iter().any(|a| satisfies(inp, need, a, &changed)) && !carried_ok(need) {
             problems.push(format!("no artifact shows `{need}` ({})", need_hint(need)));
         }
     }

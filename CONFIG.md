@@ -460,7 +460,9 @@ profiles and tiers refer to models by their `id`.
 | `[[model]]`.block | [[array]] | `[]` | Windows in which no new session starts on this model. See `[[model.block]]` below. |
 | `[[model]]`.lead_min | u32 | `0` | Minutes before a block window at which new starts stop (gate `schedule_block`). |
 | `[[model]]`.retired | bool | `false` | `true` refuses every lane that runs this model (gate `provider_resting`). |
-| `[[model]]`.family | string | `""` | Model family, for example `anthropic` or `openai`. Used by review diversity to keep a reviewer from the same family as the fixer (`engine.rs`, `same_family_excluded`). |
+| `[[model]]`.family | string | derived | Model family, for example `anthropic` or `openai`. A reviewer is never of the family of any model that fixed the unit (D-107, `kads-dispatch/src/strength.rs`). Empty: derived from the id (`providers.rs` `derive_family`): the route prefix up to the last `/` is dropped, then `gpt-*` is `openai`, anything else its first dash-separated token (`opencode-go/deepseek-v4.1-flash` and `opencode/deepseek-v4.1-flash-free` are `deepseek`, `claude-*` is `claude`, `glm-5.3` is `glm`). Set it when two ids of one vendor must count as one family under another name (the Zene instance writes `anthropic`). |
+| `[[model]]`.strength | f64 | unset | Strength score (D-106), for example the Artificial Analysis Intelligence Index. A unit promoted off a lane (its review rounds, retries or checks ran out there) is taken only by a lane whose strength is strictly greater. Unset: unknown; a lane with no known strength takes only un-promoted units, and `kads config check` warns about it. At least 0. |
+| `[[model]]`.strength_by_effort | table | `{}` | Per-effort strength, for example `{ medium = 61.0, xhigh = 66.0 }`. Keys are efforts (`low` `medium` `high` `xhigh` `max`). An effort not listed uses `strength`. |
 | `[[model.block]]`.days | string | `"*"` | Days of the block, for example `Mon-Fri`. |
 | `[[model.block]]`.from | string | **required** | Start of the block, `HH:MM`. |
 | `[[model.block]]`.to | string | **required** | End of the block, `HH:MM`. |
@@ -696,6 +698,7 @@ Duet limits, the lean tool sets, model profiles (`[profile.<name>]`) and lead/wo
 | `[pairing.<name>].worker` | string | **required** | Name of a `[profile.*]` for the worker (edits, builds, tests). Must exist. |
 | `[pairing.<name>].why` | string | `""` | Free text. |
 | `[pairing.<name>].max_cycles` | u32 | unset | Overrides `[limits].max_cycles` for this pairing. |
+| `[pairing.<name>].strength` | f64 | unset | Strength of a lane running this pairing (D-106). Unset: the greater of the lead's and the worker's profile strength (the model at the profile's effort), since the stronger model plans or checks the work. |
 | `[pairing.<name>].duet_prompts` | table | `{}` | Prompt files a duet of this pairing renders for its turns instead of the built-in text (D-65). Keys `plan`, `review`, `retry`, `final` (the lead) and `worker`, as for `[[agent]].duet_prompts`; each a path relative to the config directory, all optional. Used by every lane whose `runner.pairing` names this pairing. An agent whose runner names the pairing and sets its own `duet_prompts` uses that table instead, whole (not key by key). Set on the pairing only, not on `[profile.*]`: a profile is a model, used as lead in one pairing and as worker in others, so its turns would not be the same. |
 
 **Validation**
@@ -744,6 +747,19 @@ and `defer` as terminal rungs without defining them.
 | `[ladder].bug` | [string] | `[]` | Escalation order for bug units (`escalate.rs:35`). |
 | `[ladder].doctor` | [string] | `[]` | Escalation order for doctor units. **parsed only.** |
 
+**Moving up (D-106, D-108).** When a lane cannot finish a unit (review rounds exhausted, a check
+failing again, no commit with no retry left, the self-heal budget step), `escalate.rs` first
+promotes by strength: if the holding lane has a strength, the unit's `min_strength` floor becomes
+that strength, its rung round count restarts at 0, a `promote` decision is recorded (`kads task`
+lists it), and only a lane strictly stronger may take it; `any_tier`, bands, band lending and
+takeover do not bypass the floor (bands do not hold a promoted unit back at all: its floor picks
+the lanes). The tier still steps up while a non-terminal rung is left. If no lane in the config,
+enabled or not, is stronger, the unit goes to the ladder's terminal rung (`defer` for bugs,
+`human` for features) with the reason. If stronger lanes exist but are disabled or blocked, the
+unit waits ("waiting for a lane stronger than F (failed on L at S)"). A lane with no strength
+steps the ladder as before. A move never goes down the ladder: a unit whose tier is not on it (a
+port) stands on its original's rung, else the highest rung its history reached.
+
 **Validation**
 
 - Tier names are unique.
@@ -786,8 +802,8 @@ Levels (the Python `luna_pace.py` levels): 0 everything as the ceiling says; 1 s
 | `[global].max_concurrent` | u32 | `5` | Fix sessions running at once across all lanes (gate `global_cap`). |
 | `[global].max_reviews` | u32 | `3` | Review sessions running at once (gate `global_cap`). |
 | `[global].reserved` | map<LaneKind,u32> | `{}` | Fix slots held back for a lane kind, for example `{ feature = 1 }`. Keys: `feature`, `bug`, `ci`, `integration`, `any`. A lane of the reserved kind may use them (gate `global_cap`). |
-| `[global].max_rounds_bug` | u32 | `2` | Bug rework rounds before a bug is escalated (`kads-job/src/run.rs`). |
-| `[global].feature_max_rounds` | u32 | `2` | Feature rework rounds before a feature is escalated. |
+| `[global].max_rounds_bug` | u32 | `2` | Bug fix rounds per rung before a bug is moved up (`kads-job/src/run.rs`, `review_job.rs`). Per rung since D-106: a promotion or escalation starts the count at 0 (`Unit::rung_round`), so the count shown never exceeds this. |
+| `[global].feature_max_rounds` | u32 | `2` | Feature fix rounds per rung before a feature is moved up (per rung, as above). |
 | `[global].features_on` | bool | `true` | `false` stops all feature dispatch (gate `policy_hold`). |
 | `[global].tick` | duration | `"15s"` | How often dispatch runs. Must parse as a duration. |
 | `[ranking].terms` | array of `{ term, order }` | absent: the D-15 order | Lexicographic order over ready fix units, applied within each selection class (own, unowned, queued); the class order itself is unchanged (D-48). Each entry: `term` is one of `ci`, `urgent`, `terra`, `pinned`, `priority`, `pct`, `tier_rank`, `escalation`, `rework`, `age`, `kind`, `round`, `clef` (D-89: `data.clef_rank`, Clef's urgency 0..1 from intake; unranked reads `[intake].default_rank`); `order` is `asc` or `desc` (default `asc`). Absent `[ranking]` gives `urgent desc, priority asc, pct asc, age asc`, the D-15 order, through the same code. Meaning: `ci`, `urgent`, `terra`, `pinned`, `rework` are booleans (`unit.ci`, `unit.urgent`, `unit.data.terra`, `unit.data.pinned`, status `rework` or `retry`; `terra` is also true for a unit that the enabled `[sweep_gate].item_filter` selects, D-81, so the Terra preference holds in advisory mode too); `priority` is `unit.priority`; `pct` is `unit.pct` with unset read as 0.5; `tier_rank` is the index of `unit.tier` in the `[ladder]` of tiers.toml for the unit's kind (`feature`; `bug`, `claim`, `test-fix`; `doctor`), unknown or unset last; `escalation` is `unit.escalation_level`; `age` is `unit.created_at`; `kind` is the index of `unit.kind` in `kind_order`; `round` is `unit.round`. Explanations show the deciding terms only when `[ranking]` is written or `--explain-rank` is passed. `kads rank` prints the full list. |
@@ -866,9 +882,9 @@ Levels (the Python `luna_pace.py` levels): 0 everything as the ceiling says; 1 s
 | `[review.small_fix].test_lines` | u32 | `120` | Most test lines a small fix may change. |
 | `[review.small_fix].test_files` | u32 | `4` | Most test files a small fix may change. |
 | `[review.small_fix].commits` | u32 | `2` | Most commits a small fix may contain. |
-| `[review.diversity].enabled` | bool | `false` | Require a reviewer from a different model family than the fixer (`engine.rs`, `same_family_excluded`). |
-| `[review.diversity].mode` | enum | `"require"` | `require` always excludes a same-family reviewer. `prefer` excludes it only until the unit has waited `max_wait_h` in its current status. |
-| `[review.diversity].max_wait_h` | f64 | `6.0` | Hours a `prefer` mode waits for a diverse reviewer. |
+| `[review.diversity].enabled` | bool | `false` | **No effect since D-107.** A reviewer is now always of another family than every model that ran a fix session on the unit's branch (lead and worker, every round), with no fallback: with no independent review lane the unit waits in QA ("waiting for an independent reviewer (fixed by: ...)" in `kads why --unit` and `kads task`). Kept so existing files load. |
+| `[review.diversity].mode` | enum | `"require"` | **No effect since D-107** (as if always `require`). |
+| `[review.diversity].max_wait_h` | f64 | `6.0` | **No effect since D-107.** |
 | `[[policy]]`.name | string | **required** | Policy name. Unique. Used in `kads policy`, in `kads why`, and in `policy.<name>` expressions. |
 | `[[policy]]`.enabled | bool | `true` | `false` takes the policy out of force. |
 | `[[policy]]`.effect | enum | `"block"` | `block`: matching lanes take no work while the policy is in force. `prefer`: non-exempt lanes take only units that match `unit_filter` while it is in force (D-14). |

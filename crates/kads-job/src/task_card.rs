@@ -31,9 +31,15 @@ pub enum Format {
 /// One unit's card in the given format. Errors when the unit does not exist.
 pub fn task_card(store: &Store, cfg: &ConfigSet, unit_id: &str, format: Format) -> Result<String> {
     let data = load(store, unit_id)?;
-    Ok(match format {
+    let card = match format {
         Format::Text => text_view(&data),
         Format::Md => md_view(&data, &cfg.dir),
+    };
+    // D-106 / D-107: what the unit waits for, when a strength floor or the reviewer rule holds it.
+    Ok(match kads_dispatch::strength::unit_wait_text(cfg, &data.unit) {
+        Some(text) if format == Format::Text => format!("{card}\nwaiting: {text}\n"),
+        Some(text) => format!("{card}\n**Waiting:** {text}\n"),
+        None => card,
     })
 }
 

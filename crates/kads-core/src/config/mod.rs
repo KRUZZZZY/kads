@@ -22,7 +22,7 @@ pub mod tiers;
 pub mod validate;
 pub mod watch;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use serde::de::DeserializeOwned;
@@ -35,7 +35,7 @@ pub use lanes::{Lane, LanesFile, Needs, Runner};
 pub use pairings::{Pairing, PairingsFile, Profile};
 pub use pipeline::{PipelineFile, PipelineHead, StatusMap, Step, StepBudget, Trigger};
 pub use policy::{ActionsCfg, NotifyTarget, Policy, PolicyFile, Scope, NOTIFY_CATEGORIES};
-pub use providers::{BlockWindow, ModelCfg, Price, Provider, ProvidersFile};
+pub use providers::{derive_family, BlockWindow, ModelCfg, Price, Provider, ProvidersFile};
 pub use quotas::QuotasFile;
 pub use repo::{BuildPoolCfg, RepoFile};
 pub use roles::{OnInvalid, Role, RoleKind, RoleNeeds, RolesFile, Select, SuperviseCfg};
@@ -325,6 +325,55 @@ impl ConfigSet {
             }
         }
         out
+    }
+
+    /// The family of a model id (D-107): the model's configured or derived family; an id not in
+    /// providers.toml is derived from the id alone.
+    pub fn model_family(&self, id: &str) -> String {
+        self.model(id).map_or_else(|| providers::derive_family(id), ModelCfg::family_name)
+    }
+
+    /// The strength of a model at an effort (D-106), `None` when providers.toml gives none.
+    pub fn model_strength(&self, id: &str, effort: Option<Effort>) -> Option<f64> {
+        self.model(id).and_then(|m| m.strength_at(effort))
+    }
+
+    /// A lane's strength (D-106): a pairing lane's `strength` override when set, else the
+    /// strongest model the lane runs (a pairing's lead and worker profiles, a solo model, or the
+    /// agents of a runner-less lane). `None` when no model it runs has a strength: such a lane
+    /// takes only units with no strength floor.
+    pub fn lane_strength(&self, lane: &Lane) -> Option<f64> {
+        if let Some(s) = lane
+            .runner
+            .as_ref()
+            .and_then(|r| r.pairing.as_deref())
+            .and_then(|p| self.pairing(p))
+            .and_then(|p| p.strength)
+        {
+            return Some(s);
+        }
+        self.lane_models(lane)
+            .iter()
+            .filter_map(|(_, m, e)| self.model_strength(m, *e))
+            .fold(None, |acc: Option<f64>, s| Some(acc.map_or(s, |a| a.max(s))))
+    }
+
+    /// The families a lane's verdict comes from when it reviews (D-107). A pairing lane's review is
+    /// answered by its lead alone (duet.rs, ed98ca6), so only the lead counts; any other lane
+    /// counts every model it runs.
+    pub fn lane_review_families(&self, lane: &Lane) -> BTreeSet<String> {
+        let models = self.lane_models(lane);
+        let paired = lane.runner.as_ref().is_some_and(|r| r.pairing.is_some() && r.model.is_none());
+        models
+            .iter()
+            .filter(|(side, _, _)| !paired || side == "lead")
+            .map(|(_, m, _)| self.model_family(m))
+            .collect()
+    }
+
+    /// Every family a lane's fix sessions run (D-107): both sides of a pairing.
+    pub fn lane_families(&self, lane: &Lane) -> BTreeSet<String> {
+        self.lane_models(lane).iter().map(|(_, m, _)| self.model_family(m)).collect()
     }
 
     /// The models one runner block resolves to, under `side`. Same shape as [`ConfigSet::lane_models`]

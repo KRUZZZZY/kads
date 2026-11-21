@@ -9,6 +9,7 @@ pub mod position;
 pub mod queue;
 pub mod rank;
 pub mod select;
+pub mod strength;
 pub mod world;
 
 pub use engine::{any_tier_takes, evaluate, ranked_candidates, Candidate, Plan, Start, GATES};

@@ -114,6 +114,12 @@ env = {{ KADS_FAKE_SCRIPT = "{}" }}
 id = "fake-m"
 provider = "fakep"
 slots = 2
+
+# D-107: the reviewer is of another family than the fixer.
+[[model]]
+id = "fake-r"
+provider = "fakep"
+family = "reviewers"
 "#,
             fx.fake.display()
         ),
@@ -139,7 +145,7 @@ max_pct = 1.0
 [[lane]]
 name = "reviewer"
 role = "review"
-runner = { model = "fake-m" }
+runner = { model = "fake-r" }
 "#;
 
 fn kads(home: &Path, now: Option<&str>, args: &[&str]) -> Output {

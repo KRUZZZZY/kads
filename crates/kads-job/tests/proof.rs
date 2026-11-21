@@ -7,7 +7,7 @@ use std::process::Command;
 
 use kads_core::config::repo::ProofCfg;
 use kads_job::checks::Level;
-use kads_job::proof::{check, needed_kinds, ProofInput};
+use kads_job::proof::{check, needed_kinds, port_needed_kinds, PortProof, ProofInput};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use tempfile::TempDir;
@@ -100,6 +100,7 @@ fn run_check(fx: &Fx, verdict: Option<&str>) -> (Level, String) {
         test_globs: &tests,
         product_globs: &product,
         not_product_globs: &not_product,
+        port: None,
     });
     (r.item.level, r.item.detail)
 }
@@ -217,4 +218,72 @@ fn a_state_sequence_names_two_states_and_the_test_that_drove_them() {
     let seq = json!({"kind": "state-sequence", "states": ["stopped", "recording", "stopped"], "test": "RecordTest"});
     write(&fx, &manifest(&fx, vec![regression(&fx), seq]));
     assert_ne!(run_check(&fx, Some("FIXED")).0, Level::Fail);
+}
+
+fn run_port_check(fx: &Fx, port: PortProof) -> (Level, String) {
+    let tests = globs(&["tests/**"]);
+    let product = globs(&["src/**"]);
+    let not_product = globs(&["tests/**"]);
+    let r = check(&ProofInput {
+        cfg: &fx.cfg,
+        cfg_dir: &fx.cfg_dir,
+        wt: &fx.wt,
+        base: &fx.base,
+        unit_id: "U1",
+        verdict: Some("FIXED"),
+        run_dir: &fx.run,
+        test_globs: &tests,
+        product_globs: &product,
+        not_product_globs: &not_product,
+        port: Some(port),
+    });
+    (r.item.level, r.item.detail)
+}
+
+/// The original's accepted manifest, in its own run directory.
+fn accepted_manifest(fx: &Fx) -> (PathBuf, PathBuf) {
+    let run = fx._dir.path().join("orig-run");
+    fs::create_dir_all(run.join("logs")).unwrap();
+    let path = run.join("logs/proof.json");
+    fs::write(&path, serde_json::to_string(&manifest(fx, vec![regression(fx)])).unwrap()).unwrap();
+    (path, run)
+}
+
+/// D-108 (live: ports failing "no artifact shows `screenshot-or-recording`"): a rebase that did not
+/// change the GUI change re-proves nothing; the accepted proof carries forward.
+#[test]
+fn a_port_whose_rebase_left_the_gui_change_alone_carries_the_accepted_proof_forward() {
+    let fx = fixture(true);
+    // The GUI file changed on the branch, so a fresh fix would need a screenshot.
+    assert_eq!(run_check(&fx, Some("FIXED")).0, Level::Fail);
+    let port = PortProof { accepted_head: fx.commit.clone(), carried: vec![accepted_manifest(&fx)] };
+    let (level, detail) = run_port_check(&fx, port);
+    assert_eq!(level, Level::Pass, "{detail}");
+    assert!(detail.contains("carried forward"), "{detail}");
+}
+
+#[test]
+fn a_port_needs_its_tests_and_fresh_gui_proof_only_for_what_the_rebase_changed() {
+    let fx = fixture(true);
+    // No accepted proof to carry: the tests must be shown again.
+    let (level, detail) = run_port_check(&fx, PortProof { accepted_head: fx.commit.clone(), carried: vec![] });
+    assert_eq!(level, Level::Fail);
+    assert!(detail.contains("needs: test") && !detail.contains("screenshot"), "{detail}");
+
+    // The rebase changes the GUI line itself: now a screenshot is needed.
+    fs::write(fx.wt.join("src/gui/w.cpp"), "// ui, resolved differently\n").unwrap();
+    git(&fx.wt, &["commit", "-qam", "resolve conflict"]);
+    let port = PortProof { accepted_head: fx.commit.clone(), carried: vec![accepted_manifest(&fx)] };
+    let (level, detail) = run_port_check(&fx, port);
+    assert_eq!(level, Level::Fail);
+    assert!(detail.contains("screenshot-or-recording"), "{detail}");
+    assert!(!detail.contains("state-sequence"), "{detail}");
+}
+
+#[test]
+fn port_needed_kinds_are_tests_plus_rebase_touched_globs() {
+    let cfg = ProofCfg { ui_globs: globs(&["src/gui/**"]), state_globs: globs(&["src/core/Song*"]), ..ProofCfg::default() };
+    assert_eq!(port_needed_kinds(&cfg, Some("FIXED"), &[]), vec!["test"]);
+    assert_eq!(port_needed_kinds(&cfg, Some("FIXED"), &["src/gui/a.cpp".into()]), vec!["test", "screenshot-or-recording"]);
+    assert!(port_needed_kinds(&cfg, Some("BLOCKED"), &["src/gui/a.cpp".into()]).is_empty());
 }
