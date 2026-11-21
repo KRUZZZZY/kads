@@ -5,6 +5,7 @@
 pub mod accounts;
 pub mod agents;
 pub mod bands;
+pub mod deprecated;
 pub mod edit;
 pub mod intake_cfg;
 pub mod lanes;
@@ -75,6 +76,91 @@ pub const FLOW_FILE: &str = "flows.toml";
 
 fn all_files() -> impl Iterator<Item = &'static str> {
     FILES.iter().copied().chain(ROLE_FILES.iter().copied()).chain(std::iter::once(FLOW_FILE))
+}
+
+/// Directory of extra lane files (D-120). Every `*.toml` file under it (subdirectories included,
+/// hidden names skipped) holds only `[[lane]]` tables; its lanes follow the lanes of `lanes.toml`,
+/// files in path order. Typical use: `lanes.d/disabled.toml` for lanes kept for later.
+pub const LANES_DIR: &str = "lanes.d";
+
+/// True for a source name of a lane include file: `lanes.d/<path>.toml`.
+pub fn is_lane_include(name: &str) -> bool {
+    name.strip_prefix("lanes.d/").is_some_and(|rest| {
+        rest.ends_with(".toml") && !rest.split('/').any(|part| part.is_empty() || part.starts_with('.') || part == "..")
+    })
+}
+
+/// True for every name a config source may have: a fixed config file or a lane include.
+pub fn is_config_source(name: &str) -> bool {
+    all_files().any(|f| f == name) || is_lane_include(name)
+}
+
+/// The lane include files under `dir/lanes.d`, as source names (`lanes.d/a.toml`,
+/// `lanes.d/disabled/b.toml`), sorted. Empty when the directory is absent.
+pub fn lane_includes(dir: &Path) -> Vec<String> {
+    fn walk(root: &Path, rel: &str, out: &mut Vec<String>) {
+        let Ok(entries) = std::fs::read_dir(root.join(rel)) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with('.') {
+                continue;
+            }
+            let child = format!("{rel}/{name}");
+            match entry.file_type() {
+                Ok(t) if t.is_dir() => walk(root, &child, out),
+                Ok(_) if is_lane_include(&child) => out.push(child),
+                _ => {}
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(dir, LANES_DIR, &mut out);
+    out.sort();
+    out
+}
+
+/// Lane include files laid after `lanes.toml` in one text, so the lane checks (which find a lane's
+/// line in the `lanes.toml` source) see every lane. `segments` maps a line of the joined text back
+/// to its file: (source name, first line of the file in the joined text minus one, line count).
+struct JoinedLanes {
+    text: String,
+    segments: Vec<(String, usize, usize)>,
+}
+
+fn join_lanes(sources: &BTreeMap<String, String>) -> Option<JoinedLanes> {
+    let includes: Vec<(&String, &String)> = sources.iter().filter(|(k, _)| is_lane_include(k)).collect();
+    if includes.is_empty() {
+        return None;
+    }
+    let mut text = sources.get("lanes.toml").cloned().unwrap_or_default();
+    if !text.is_empty() && !text.ends_with('\n') {
+        text.push('\n');
+    }
+    let mut segments = Vec::new();
+    for (name, body) in includes {
+        let start = text.lines().count();
+        text.push_str(body);
+        if !body.ends_with('\n') {
+            text.push('\n');
+        }
+        segments.push((name.clone(), start, body.lines().count()));
+    }
+    Some(JoinedLanes { text, segments })
+}
+
+impl JoinedLanes {
+    /// An error the checks placed in `lanes.toml` past its own lines belongs to an include file.
+    fn remap(&self, e: &mut ConfigError) {
+        if e.file != "lanes.toml" {
+            return;
+        }
+        if let Some((name, start, _)) = self.segments.iter().find(|(_, start, n)| e.line > *start && e.line <= start + n) {
+            e.file = name.clone();
+            e.line -= start;
+        }
+    }
 }
 
 /// Shape of classic.toml: roles and pipeline sections in one file.
@@ -555,7 +641,9 @@ impl ConfigSet {
 pub(crate) fn read_sources(dir: &Path) -> Result<BTreeMap<String, String>, Vec<ConfigError>> {
     let mut sources = BTreeMap::new();
     let mut read_errors = Vec::new();
-    for name in all_files() {
+    let includes = lane_includes(dir);
+    for name in all_files().map(str::to_string).chain(includes) {
+        let name = name.as_str();
         match std::fs::read_to_string(dir.join(name)) {
             Ok(text) => {
                 sources.insert(name.to_string(), text);
@@ -581,7 +669,7 @@ pub(crate) fn read_sources(dir: &Path) -> Result<BTreeMap<String, String>, Vec<C
 pub fn from_sources(dir: &Path, sources: &BTreeMap<String, String>) -> Result<ConfigSet, Vec<ConfigError>> {
     let sources: BTreeMap<String, String> = sources
         .iter()
-        .filter(|(k, _)| all_files().any(|f| f == k.as_str()))
+        .filter(|(k, _)| is_config_source(k))
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect();
     let mut errs = Vec::new();
@@ -597,7 +685,13 @@ pub fn from_sources(dir: &Path, sources: &BTreeMap<String, String>) -> Result<Co
         });
         RepoFile::default()
     };
-    let lanes = take(&sources, "lanes.toml", &mut errs);
+    let mut lanes: LanesFile = take(&sources, "lanes.toml", &mut errs);
+    // D-120: each include parses on its own (its errors carry its own file and line), then its
+    // lanes follow those of lanes.toml.
+    for name in sources.keys().filter(|k| is_lane_include(k)) {
+        let more: LanesFile = take(&sources, name, &mut errs);
+        lanes.lane.extend(more.lane);
+    }
     let providers = take(&sources, "providers.toml", &mut errs);
     let accounts = take(&sources, "accounts.toml", &mut errs);
     let quotas = take(&sources, "quotas.toml", &mut errs);
@@ -653,7 +747,27 @@ pub fn from_sources(dir: &Path, sources: &BTreeMap<String, String>) -> Result<Co
         sources,
         warnings: Vec::new(),
     };
-    set.warnings = validate::validate(&set)?;
+    let joined = join_lanes(&set.sources);
+    let own_lanes = joined.as_ref().map(|j| set.sources.insert("lanes.toml".to_string(), j.text.clone()));
+    let checked = validate::validate(&set);
+    match own_lanes {
+        Some(Some(text)) => {
+            set.sources.insert("lanes.toml".to_string(), text);
+        }
+        Some(None) => {
+            set.sources.remove("lanes.toml");
+        }
+        None => {}
+    }
+    set.warnings = match (checked, &joined) {
+        (Ok(w), _) => w,
+        (Err(mut errs), Some(j)) => {
+            errs.iter_mut().for_each(|e| j.remap(e));
+            return Err(errs);
+        }
+        (Err(errs), None) => return Err(errs),
+    };
+    set.warnings.extend(deprecated::warnings(&set));
     Ok(set)
 }
 

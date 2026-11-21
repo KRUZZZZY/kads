@@ -12,7 +12,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use sha2::{Digest, Sha256};
 
-use super::{from_sources, read_sources, ConfigError, ConfigSet, FILES, ROLE_FILES};
+use super::{from_sources, lane_includes, read_sources, ConfigError, ConfigSet, FILES, ROLE_FILES};
 use crate::diff::sources_diff;
 
 /// What one [`ConfigWatcher::poll`] found.
@@ -96,16 +96,19 @@ impl ConfigWatcher {
     }
 }
 
-/// (length, mtime) of every config file, in [`FILES`] then [`ROLE_FILES`] order. `None` means absent.
+/// (length, mtime) of every config file, in [`FILES`] then [`ROLE_FILES`] order, then the lane
+/// include files (D-120). `None` means absent.
 fn stamps_of(dir: &Path) -> Vec<(String, Option<(u64, SystemTime)>)> {
     FILES
         .iter()
         .chain(ROLE_FILES.iter())
+        .map(|name| name.to_string())
+        .chain(lane_includes(dir))
         .map(|name| {
-            let stamp = std::fs::metadata(dir.join(name))
+            let stamp = std::fs::metadata(dir.join(&name))
                 .ok()
                 .map(|m| (m.len(), m.modified().unwrap_or(UNIX_EPOCH)));
-            (name.to_string(), stamp)
+            (name, stamp)
         })
         .collect()
 }

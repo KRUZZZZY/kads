@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use toml_edit::{Array, ArrayOfTables, Decor, DocumentMut, InlineTable, Item, Table, TableLike, Value};
 
 use super::pipeline::PipelineFile;
-use super::{from_sources, parse_file, read_sources, ConfigError, ConfigSet, CLASSIC, FILES, ROLE_FILES};
+use super::{from_sources, is_lane_include, parse_file, read_sources, ConfigError, ConfigSet, CLASSIC, FILES, ROLE_FILES};
 
 fn parse_doc(text: &str) -> Result<DocumentMut, String> {
     text.parse::<DocumentMut>().map_err(|e| format!("cannot parse TOML: {e}"))
@@ -479,7 +479,7 @@ pub fn route_errors(text: &str) -> Vec<String> {
 /// for `pipeline.toml`; on any error nothing is written. Each file is then written atomically.
 pub fn apply_edits(dir: &Path, edits: &[(String, String)]) -> Result<ConfigSet, Vec<ConfigError>> {
     for (file, _) in edits {
-        if !FILES.contains(&file.as_str()) && !ROLE_FILES.contains(&file.as_str()) {
+        if !editable(file) {
             return Err(vec![ConfigError {
                 file: file.clone(),
                 line: 0,
@@ -501,7 +501,7 @@ pub fn apply_edits(dir: &Path, edits: &[(String, String)]) -> Result<ConfigSet, 
     match from_sources(dir, &sources) {
         Ok(set) if errs.is_empty() => {
             for (file, text) in edits {
-                write_atomic(&dir.join(file), text).map_err(|e| {
+                write_config(dir, file, text).map_err(|e| {
                     vec![ConfigError { file: file.clone(), line: 0, col: 0, message: format!("cannot write: {e}") }]
                 })?;
             }
@@ -513,6 +513,20 @@ pub fn apply_edits(dir: &Path, edits: &[(String, String)]) -> Result<ConfigSet, 
             Err(errs)
         }
     }
+}
+
+/// A file the edit commands may write: a fixed config file or a lane include (D-120).
+fn editable(file: &str) -> bool {
+    FILES.contains(&file) || ROLE_FILES.contains(&file) || is_lane_include(file)
+}
+
+/// [`write_atomic`] for a config source name; a lane include's directory is created first.
+fn write_config(dir: &Path, file: &str, text: &str) -> std::io::Result<()> {
+    let path = dir.join(file);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    write_atomic(&path, text)
 }
 
 /// Write `text` to `path` through a temporary sibling file, fsynced, then renamed over `path`.
@@ -538,13 +552,13 @@ pub fn write_atomic(path: &Path, text: &str) -> std::io::Result<()> {
 /// nothing is written.
 pub fn apply_edit(dir: &Path, file: &str, new_text: &str) -> Result<ConfigSet, Vec<ConfigError>> {
     let error = |message: String| vec![ConfigError { file: file.to_string(), line: 0, col: 0, message }];
-    if !FILES.contains(&file) && !ROLE_FILES.contains(&file) {
+    if !editable(file) {
         return Err(error("not a config file".to_string()));
     }
     let mut sources: BTreeMap<String, String> = read_sources(dir)?;
     sources.insert(file.to_string(), new_text.to_string());
     let set = from_sources(dir, &sources)?;
-    write_atomic(&dir.join(file), new_text).map_err(|e| error(format!("cannot write: {e}")))?;
+    write_config(dir, file, new_text).map_err(|e| error(format!("cannot write: {e}")))?;
     Ok(set)
 }
 

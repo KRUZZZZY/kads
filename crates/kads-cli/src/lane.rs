@@ -1,4 +1,5 @@
-//! `kads lane ...`: list, show and edit lanes in lanes.toml.
+//! `kads lane ...`: list, show and edit lanes in lanes.toml and the lane include files under
+//! lanes.d/ (D-120). An edit goes to the file that holds the lane; a new lane goes to lanes.toml.
 
 use std::str::FromStr;
 
@@ -14,6 +15,24 @@ use crate::ctx::Ctx;
 use crate::render::table;
 
 const FILE: &str = "lanes.toml";
+
+/// The file that holds lane `name`: lanes.toml, else the first lane include that has it, else
+/// lanes.toml (where the edit then reports the lane as missing).
+fn lane_file(ctx: &Ctx, name: &str) -> String {
+    let holds = |file: &str| {
+        std::fs::read_to_string(ctx.path(file)).ok().is_some_and(|text| {
+            text.parse::<toml_edit::DocumentMut>().ok().is_some_and(|doc| {
+                doc.get("lane")
+                    .and_then(toml_edit::Item::as_array_of_tables)
+                    .is_some_and(|lanes| lanes.iter().any(|t| t.get("name").and_then(|v| v.as_str()) == Some(name)))
+            })
+        })
+    };
+    std::iter::once(FILE.to_string())
+        .chain(kads_core::config::lane_includes(&ctx.home))
+        .find(|f| holds(f))
+        .unwrap_or_else(|| FILE.to_string())
+}
 
 #[derive(Debug, Serialize)]
 struct LaneRow {
@@ -133,7 +152,7 @@ fn resolved_models(set: &ConfigSet, lane: &Lane) -> Vec<Value> {
 pub fn set_enabled(ctx: &Ctx, name: &str, enabled: bool) -> Result<i32> {
     let summary = format!("lane {name}: enabled = {enabled}");
     let value = if enabled { "true" } else { "false" };
-    commit(ctx, FILE, Some(name), &summary, |text| {
+    commit(ctx, &lane_file(ctx, name), Some(name), &summary, |text| {
         edit::set_lane_field(text, name, "enabled", value)
     })
 }
@@ -155,7 +174,7 @@ pub fn set(ctx: &Ctx, name: &str, assignments: &[String]) -> Result<i32> {
             .collect::<Vec<_>>()
             .join(", ")
     );
-    commit(ctx, FILE, Some(name), &summary, |text| {
+    commit(ctx, &lane_file(ctx, name), Some(name), &summary, |text| {
         let mut text = text.to_string();
         for (key, value) in &pairs {
             text = set_value(&text, name, key, value)?;
@@ -217,7 +236,7 @@ pub fn add(ctx: &Ctx, name: &str, runner: &Runner) -> Result<i32> {
 pub fn remove(ctx: &Ctx, name: &str) -> Result<i32> {
     commit(
         ctx,
-        FILE,
+        &lane_file(ctx, name),
         Some(name),
         &format!("lane {name} removed"),
         |text| edit::remove_lane(text, name),
@@ -226,7 +245,7 @@ pub fn remove(ctx: &Ctx, name: &str) -> Result<i32> {
 
 pub fn clone(ctx: &Ctx, src: &str, new: &str) -> Result<i32> {
     let summary = format!("lane {new} cloned from {src} (disabled)");
-    commit(ctx, FILE, Some(new), &summary, |text| {
+    commit(ctx, &lane_file(ctx, src), Some(new), &summary, |text| {
         edit::clone_lane(text, src, new)
     })
 }
