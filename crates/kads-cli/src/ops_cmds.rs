@@ -181,6 +181,25 @@ fn sample_line(s: &SampleView) -> String {
     }
 }
 
+/// The shortest session wall (`ConfigSet::lane_wall`, five hours when unknown) of the enabled lanes
+/// that can start a session on `account`: its own account, the failover target of its account, or
+/// an account its other models run on. Five hours when no enabled lane can.
+pub(crate) fn account_wall(set: &ConfigSet, account: &str) -> Duration {
+    set.lanes
+        .lane
+        .iter()
+        .filter(|l| l.enabled)
+        .filter(|l| {
+            let own = l.account.as_deref();
+            own == Some(account)
+                || own.is_some_and(|o| set.accounts.failover.iter().any(|e| e.from == o && e.to == account))
+                || kads_dispatch::engine::side_accounts(set, l, own).iter().any(|a| a == account)
+        })
+        .map(|l| set.lane_wall(l).unwrap_or_else(kads_quota::protect::default_wall))
+        .min()
+        .unwrap_or_else(kads_quota::protect::default_wall)
+}
+
 fn quota_show(set: &ConfigSet, store: &Store, now: DateTime<Utc>, json_out: bool) -> Result<i32> {
     let view = QuotaView::load(store)?;
     let accounts: Vec<AccountView> = set
@@ -188,7 +207,10 @@ fn quota_show(set: &ConfigSet, store: &Store, now: DateTime<Utc>, json_out: bool
         .account
         .iter()
         .map(|acct| {
-            let verdict = admit(set, &view, &acct.name, false, now);
+            // D-131: judged with the shortest wall of the enabled lanes that can start a session on
+            // the account, as the dispatcher would for that lane (five hours when none can).
+            let wall = account_wall(set, &acct.name);
+            let verdict = kads_quota::admit_session(set, &view, &acct.name, false, now, wall);
             let blocks = view
                 .blocks
                 .iter()
@@ -1096,4 +1118,46 @@ pub fn backup(ctx: &Ctx, now_arg: Option<&str>, out_dir: &Path) -> Result<i32> {
             .data(json!({ "dir": report.dir, "events": report.events, "accepted": report.accepted })),
     )?;
     Ok(0)
+}
+
+#[cfg(test)]
+mod account_wall_tests {
+    use std::collections::BTreeMap;
+    use std::path::Path;
+
+    use kads_core::config::from_sources;
+
+    use super::*;
+
+    fn config(lanes: &str) -> ConfigSet {
+        let mut sources = BTreeMap::new();
+        sources.insert("repo.toml".to_string(), "[repo]\nname = \"x\"\npath = \"x\"\n".to_string());
+        sources.insert(
+            "providers.toml".to_string(),
+            "[[provider]]\nname = \"anthropic\"\nadapter = \"claude\"\nsandbox = \"cs\"\n\n[[model]]\nid = \"claude-a\"\nprovider = \"anthropic\"\n".to_string(),
+        );
+        sources.insert("sandboxes.toml".to_string(), "[[sandbox]]\nname = \"cs\"\nbackend = \"bwrap\"\nlimits = { wall = \"3h\" }\n".to_string());
+        sources.insert(
+            "accounts.toml".to_string(),
+            "[[account]]\nname = \"personal\"\nprovider = \"anthropic\"\n\n[[account]]\nname = \"work\"\nprovider = \"anthropic\"\n\n\
+[[failover]]\nfrom = \"personal\"\nto = \"work\"\n"
+                .to_string(),
+        );
+        sources.insert("lanes.toml".to_string(), lanes.to_string());
+        from_sources(Path::new("."), &sources).unwrap_or_else(|e| panic!("config rejected: {e:?}"))
+    }
+
+    /// D-131 (workguard2): `kads quota show` judges an account with the real wall of the lanes that
+    /// can start on it (here a personal lane failing over to work: 3h), not an assumed 5h.
+    #[test]
+    fn the_wall_is_the_shortest_enabled_lane_wall_that_can_reach_the_account() {
+        let lane = |name: &str, enabled: bool| {
+            format!("[[lane]]\nname = \"{name}\"\nrole = \"fix\"\nkind = \"any\"\nenabled = {enabled}\nrunner = {{ model = \"claude-a\" }}\naccount = \"personal\"\n")
+        };
+        let set = config(&lane("L", true));
+        assert_eq!(account_wall(&set, "work"), Duration::hours(3));
+        assert_eq!(account_wall(&set, "personal"), Duration::hours(3));
+        let set = config(&lane("L", false));
+        assert_eq!(account_wall(&set, "work"), Duration::hours(5));
+    }
 }

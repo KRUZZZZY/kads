@@ -483,3 +483,65 @@ fn a_reserve_that_lifts_inside_protected_hours_names_their_end() {
         other => panic!("expected WeeklyReserve, got {other:?}"),
     }
 }
+
+// ---- the free horizon (workguard2) ---------------------------------------------------------
+
+#[test]
+fn sunday_1300_with_a_window_resetting_1600_is_admitted_even_with_a_5h_wall() {
+    let cfg = config();
+    let sun = mon(-1, 13, 0);
+    let mut v = work_view(sun, Some(mon(-1, 16, 0)), 10.0);
+    v.samples.retain(|s| s.account == "work");
+    // 13:00 + 5h wall + 5h = 23:00 Sunday, before Monday 09:00: no window it touches reaches it.
+    assert_eq!(admit_session(&cfg, &v, "work", false, sun, Duration::hours(5)), Admit::Ok);
+    assert_eq!(admit(&cfg, &v, "work", false, sun), Admit::Ok);
+}
+
+#[test]
+fn monday_0200_with_a_window_resetting_0600_and_a_3h_wall_applies_rule_b() {
+    let cfg = config();
+    let now = mon(0, 2, 0);
+    // 02:00 + 3h + 5h = 10:00 > 09:00, so rule (b) decides: 05:00 <= 06:00 and 06:00 <= 09:00.
+    assert_eq!(admit_session(&cfg, &work_view(now, Some(mon(0, 6, 0)), 10.0), "work", false, now, wall()), Admit::Ok);
+    // A window resetting 04:00 is outlasted (05:00 > 04:00): refused.
+    let v = admit_session(&cfg, &work_view(now, Some(mon(0, 4, 0)), 10.0), "work", false, now, wall());
+    assert!(protected(&v).0.contains("would outlast"), "{v:?}");
+    // A 4h wall ends exactly at the 06:00 reset: admitted.
+    assert_eq!(admit_session(&cfg, &work_view(now, Some(mon(0, 6, 0)), 10.0), "work", false, now, Duration::hours(4)), Admit::Ok);
+    // With a 5h wall it is outlasted.
+    let v = admit_session(&cfg, &work_view(now, Some(mon(0, 6, 0)), 10.0), "work", false, now, Duration::hours(5));
+    assert!(matches!(v, Admit::Protected { .. }), "{v:?}");
+}
+
+#[test]
+fn friday_1800_is_admitted_whatever_the_five_hour_sample_says() {
+    let cfg = config();
+    let fri = mon(4, 18, 0);
+    let mut v = work_view(fri, Some(mon(4, 19, 0)), 10.0);
+    v.samples.retain(|s| s.account == "work");
+    for s in &mut v.samples {
+        if s.window == WindowKind::SevenDay {
+            s.resets_at = Some(Utc.with_ymd_and_hms(2026, 12, 2, 0, 0, 0).unwrap());
+        }
+    }
+    assert_eq!(admit_session(&cfg, &v, "work", false, fri, Duration::hours(5)), Admit::Ok);
+    // Stale or missing samples too: Monday 09:00 is far beyond the horizon.
+    v.samples.retain(|s| s.window != WindowKind::FiveHour);
+    assert_eq!(admit_session(&cfg, &v, "work", false, fri, Duration::hours(5)), Admit::Ok);
+}
+
+#[test]
+fn the_backstop_deadline_is_never_inside_the_free_horizon() {
+    let cfg = config();
+    let rules = protect::rules(cfg.account("work").unwrap());
+    // Sunday 13:00, window resetting 16:00: the session may run until Monday 04:00.
+    let sun = mon(-1, 13, 0);
+    assert_eq!(running_deadline(&rules, FiveHour::Active(mon(-1, 16, 0)), sun), Some(mon(0, 4, 0)));
+    // Any start admitted through the horizon (now + wall + 5h <= start) has its deadline at or after now + wall.
+    for (now, five) in [(sun, FiveHour::Active(mon(-1, 16, 0))), (mon(-1, 20, 0), FiveHour::Unknown), (mon(0, 1, 0), FiveHour::Idle)] {
+        let w = Duration::hours(3);
+        assert!(now + w + Duration::hours(5) <= mon(0, 9, 0));
+        assert_eq!(admit_session(&cfg, &work_view(now, None, 10.0), "work", false, now, w), Admit::Ok);
+        assert!(running_deadline(&rules, five, now).unwrap() >= now + w, "{now}");
+    }
+}

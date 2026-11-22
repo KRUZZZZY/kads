@@ -164,7 +164,8 @@ pub fn read_five_hour(sample: Option<&QuotaSample>, stale_after_s: u64, now: Dat
 }
 
 /// The protect verdict for a new session of length up to `wall` at `now`. None: admitted (or no
-/// protect windows).
+/// protect windows). Rules (b)-(d) apply only when `now + wall + 5h` reaches the next protected
+/// start; before that horizon every start is admitted.
 pub fn protect_verdict(rules: &[ProtectRule], five: FiveHour, now: DateTime<Utc>, wall: Duration) -> Option<Admit> {
     if rules.is_empty() {
         return None;
@@ -179,6 +180,12 @@ pub fn protect_verdict(rules: &[ProtectRule], five: FiveHour, now: DateTime<Utc>
         return Some(verdict(&text, Some(end), "inside protected hours".to_string()));
     }
     let (start, end, text) = next_interval(rules, now)?;
+    // Outside the horizon: usage at any `t <= now + wall` counts in a window that resets by
+    // `t + 5h <= now + wall + 5h`, so with that before the next protected start no window this
+    // session touches (or rolls into) can reach it, whatever the five-hour sample says.
+    if now + wall + five_hours() <= start {
+        return None;
+    }
     let start_text = local_text(rules, start);
     let horizon = if wall <= five_hours() { now + five_hours() } else { now + wall + five_hours() };
     match five {
@@ -229,7 +236,8 @@ pub fn protect_verdict(rules: &[ProtectRule], five: FiveHour, now: DateTime<Utc>
 /// at `t` counts in the window in force: the active one (until it resets), or, with none active,
 /// the one the session opens at `now` (until `now + 5h`); either is safe when it ends by the next
 /// protected start. Past that, usage at `t` counts in a window that ends by `t + 5h`, so it is safe
-/// up to five hours before the protected start. A time at or before `now` means stop now. None: the
+/// up to five hours before the protected start: the deadline is never earlier than that, the same
+/// horizon as [`protect_verdict`]'s free starts. A time at or before `now` means stop now. None: the
 /// account has no protect windows ahead.
 pub fn running_deadline(rules: &[ProtectRule], five: FiveHour, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
     if rules.is_empty() {
