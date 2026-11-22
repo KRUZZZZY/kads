@@ -23,7 +23,7 @@ use kads_adapters::{CancelToken, Caps};
 use kads_core::buildpool::{build_env, fallback_jobs, token_target, TokenPool};
 use kads_core::config::policy::NOTIFY_CATEGORIES;
 use kads_core::config::watch::{ConfigWatcher, WatchOutcome};
-use kads_core::config::{active_pause, from_sources, parse_file, ConfigError, ConfigSet, JobCfg, PauseTarget, RepoFile, RoleKind};
+use kads_core::config::{active_pause, from_sources, parse_file_with, ConfigError, Strictness, ConfigSet, JobCfg, PauseTarget, RepoFile, RoleKind};
 use kads_core::diff::sources_diff;
 use kads_core::model::{EventKind, LaneRole};
 use kads_core::records::{EventRecord, SessionRecord};
@@ -49,6 +49,7 @@ use crate::dispatch_cmds::{parse_now, tick_with};
 use crate::doctor::{self, Severity};
 use crate::reliability;
 use crate::runners::{account_spec, build_agent_runner, build_runner, BuildEnvRunner};
+use crate::session_unit::{self, LaunchSpec, UnitCtl, UnitState};
 
 /// Pid file, inside the state directory.
 pub const PID_FILE: &str = "kads.pid";
@@ -247,10 +248,43 @@ impl Drop for PidFile {
     }
 }
 
-/// A thread the supervisor started, with what it is for.
+/// What a [`Running`] entry runs on: a thread of this process, or a session unit (D-115).
+enum Work {
+    Thread(JoinHandle<()>),
+    Unit(Box<UnitRun>),
+}
+
+/// A session unit this supervisor tracks (D-115).
+struct UnitRun {
+    spec: LaunchSpec,
+    dir: PathBuf,
+    /// The unit's state at the last refresh; `None` before the first.
+    state: Option<UnitState>,
+    /// No longer active at the last refresh: ready to collect.
+    finished: bool,
+}
+
+impl Work {
+    fn is_finished(&self) -> bool {
+        match self {
+            Work::Thread(h) => h.is_finished(),
+            Work::Unit(u) => u.finished,
+        }
+    }
+
+    /// Join a finished thread (`Err` when it panicked). A unit has nothing to join.
+    fn join(self) -> std::thread::Result<()> {
+        match self {
+            Work::Thread(h) => h.join(),
+            Work::Unit(_) => Ok(()),
+        }
+    }
+}
+
+/// A thread or session unit the supervisor started, with what it is for.
 struct Running {
     kind: &'static str,
-    handle: JoinHandle<()>,
+    handle: Work,
     /// Pool tokens this thread borrowed; returned when it is reaped (D-66).
     tokens: u32,
     /// True for a merge train or a session that builds: it counts against `max_builds` (D-66).
@@ -282,6 +316,33 @@ pub struct Supervisor {
     /// The newest event id when this supervisor started: on a home's first start, the notices up to it
     /// are history and are not sent; the first cycle's own are (stream/train).
     history_until: i64,
+    /// `kads stop --drain`: wait for the session units too before exiting (D-115).
+    drain: bool,
+    /// Launches started by this process, for unique ids (D-115).
+    launch_seq: u64,
+    /// The last reason sessions ran as threads instead of units, said once per change (D-115).
+    thread_reason: Option<String>,
+    /// The last failure to read the units' states, said once until it clears.
+    units_unreadable: Option<String>,
+}
+
+/// How long the config on disk may stay rejected before the owner gets a notice (D-117).
+pub const CONFIG_SKEW_NOTICE: chrono::Duration = chrono::Duration::minutes(10);
+
+/// kv: when the config on disk was first rejected in the current spell, and when its notice went.
+const REJECTED_SINCE_KEY: &str = "config.rejected.since";
+const REJECTED_NOTICED_KEY: &str = "config.rejected.noticed";
+
+/// The config on disk loads: no rejection, no spell.
+fn clear_rejected(store: &Store) {
+    let _ = store.kv_delete(kads_ui::health::CONFIG_REJECTED_KEY);
+    let _ = store.kv_delete(REJECTED_SINCE_KEY);
+    let _ = store.kv_delete(REJECTED_NOTICED_KEY);
+}
+
+/// Whether a rejection that began at `since` is due its notice at `now`.
+fn config_skew_due(since: DateTime<Utc>, now: DateTime<Utc>, noticed: bool) -> bool {
+    !noticed && now - since >= CONFIG_SKEW_NOTICE
 }
 
 /// Run the supervisor until `kads stop`, a signal, or (with `once`) one cycle and its sessions.
@@ -311,19 +372,32 @@ pub fn run(ctx: &Ctx, once: bool, now_override: Option<DateTime<Utc>>) -> Result
         build_pool: TokenPool::new(),
         machine_at: None,
         history_until: store.conn().query_row("SELECT COALESCE(MAX(id), 0) FROM events", [], |r| r.get(0)).unwrap_or(0),
+        drain: false,
+        launch_seq: 0,
+        thread_reason: None,
+        units_unreadable: None,
     };
     let started = clock(now_override);
     // The config on disk loaded: a rejection recorded by an earlier supervisor (for instance one
     // running an older binary that did not know a new key) no longer holds.
     if rejected.is_none() {
-        let _ = store.kv_delete(kads_ui::health::CONFIG_REJECTED_KEY);
+        clear_rejected(&store);
     }
     // A drain marker left by a supervisor that died while draining does not describe this one.
     let _ = store.kv_delete(kads_ui::health::DRAINING_KEY);
     // A supervisor that died mid-work left claims behind; this one owns nothing yet, so its
     // predecessor's in-flight sessions, train lock and running sweeps are released now, each with
     // an event (stream/observe).
-    if let Err(e) = reliability::recover_after_restart(&mut store, &live, started, &reliability::process_alive) {
+    // Session units a predecessor started keep running across its restart (D-115): adopt the ones
+    // still active and collect the ones that ended meanwhile, before the claims of lost sessions
+    // are released, so an adopted unit's claim is never taken for a lost one.
+    let adopted = sup.adopt_units(&mut store, &live, started);
+    let is_adopted = |rec: &SessionRecord| {
+        adopted.iter().any(|a| {
+            a.lane == rec.lane && a.unit == rec.unit && a.dispatched_at.timestamp_millis() == rec.started.timestamp_millis()
+        })
+    };
+    if let Err(e) = reliability::recover_after_restart(&mut store, &live, started, &reliability::process_alive, &is_adopted) {
         note(&store, started, format!("restart recovery failed: {e:#}"));
     }
     if let Err(e) = snapshot_store(&store, &state, started) {
@@ -350,14 +424,16 @@ pub fn run(ctx: &Ctx, once: bool, now_override: Option<DateTime<Utc>>) -> Result
             Ok(Err(e)) => note(&store, now, format!("cycle failed: {e:#}")),
             Err(panic) => note(&store, now, format!("cycle panicked: {}; the supervisor goes on", panic_text(&*panic))),
         }
-        sup.reap_into(&store, now);
+        sup.reap_into(&mut store, now);
         sd_notify("WATCHDOG=1");
         if once || sup.stop_requested {
+            // `--once` waits for the sessions its cycle started, units included (D-115).
+            sup.drain |= once;
             break;
         }
         pause(tick_of(&sup.live));
     }
-    sup.finish(&store, clock(now_override));
+    sup.finish(&mut store, clock(now_override));
     Ok(())
 }
 
@@ -503,7 +579,7 @@ fn load_startup(home: &Path) -> Result<Startup> {
 fn fallback_state_dir(home: &Path) -> PathBuf {
     let state = fs::read_to_string(home.join("repo.toml"))
         .ok()
-        .and_then(|text| parse_file::<RepoFile>("repo.toml", &text).ok())
+        .and_then(|text| parse_file_with::<RepoFile>("repo.toml", &text, Strictness::Lenient, &mut Vec::new()).ok())
         .map(|repo| repo.paths.state_dir)
         .unwrap_or_else(|| RepoFile::default().paths.state_dir);
     home.join(state)
@@ -525,14 +601,14 @@ pub(crate) fn load_last_good(home: &Path) -> Result<ConfigSet> {
     from_sources(home, &sources).map_err(|errors| anyhow!(format_errors(&errors)))
 }
 
-fn emit(store: &Store, rec: EventRecord) {
+pub(crate) fn emit(store: &Store, rec: EventRecord) {
     if let Err(e) = store.append_event(&rec) {
         eprintln!("kads: cannot record event: {e}");
     }
 }
 
 /// A supervisor event at `now`.
-fn note(store: &Store, now: DateTime<Utc>, summary: impl Into<String>) {
+pub(crate) fn note(store: &Store, now: DateTime<Utc>, summary: impl Into<String>) {
     emit(store, EventRecord::new(EventKind::Supervisor, "supervisor", summary).at(now));
 }
 
@@ -636,6 +712,7 @@ impl Supervisor {
     fn cycle_phases(&mut self, ctx: &Ctx, store: &mut Store, now: DateTime<Utc>, prof: &mut Profile) -> Result<()> {
         store.kv_set(kads_ui::heartbeat::TICK_KEY, &now.to_rfc3339(), now)?;
         self.poll_config(store, now);
+        self.config_skew_notice(store, now);
         prof.mark("config");
         self.control(store, now)?;
         if self.stop_requested {
@@ -844,7 +921,7 @@ impl Supervisor {
                 store.kv_set(&late_key(&job.name), &now.to_rfc3339(), now)?;
                 self.running.push(Running {
                     kind: "job",
-                    handle,
+                    handle: Work::Thread(handle),
                     tokens: 0,
                     builds: false,
                     dispatched: None,
@@ -891,7 +968,7 @@ impl Supervisor {
                     self.adopt(store, now, current, diff, Vec::new());
                 } else {
                     self.last_rejected = None;
-                    let _ = store.kv_delete(kads_ui::health::CONFIG_REJECTED_KEY);
+                    clear_rejected(store);
                 }
             }
             Err(errors) => self.reject(store, now, &errors),
@@ -912,7 +989,7 @@ impl Supervisor {
         }
         self.live = current;
         self.last_rejected = None;
-        let _ = store.kv_delete(kads_ui::health::CONFIG_REJECTED_KEY);
+        clear_rejected(store);
         emit(
             store,
             EventRecord::new(EventKind::ConfigChange, "supervisor", "config applied")
@@ -921,7 +998,45 @@ impl Supervisor {
         );
     }
 
+    /// A pipeline notice when the config on disk has been rejected (so differs from the live one)
+    /// for longer than [`CONFIG_SKEW_NOTICE`] (D-117): a newer config written before its binary, or
+    /// a typo nobody saw. Once per rejection spell.
+    fn config_skew_notice(&mut self, store: &Store, now: DateTime<Utc>) {
+        let since = store
+            .kv_get(REJECTED_SINCE_KEY)
+            .ok()
+            .flatten()
+            .and_then(|t| DateTime::parse_from_rfc3339(t.trim()).ok())
+            .map(|t| t.with_timezone(&Utc));
+        let Some(since) = since else { return };
+        let noticed = store.kv_get(REJECTED_NOTICED_KEY).ok().flatten().is_some();
+        if !config_skew_due(since, now, noticed) {
+            return;
+        }
+        let _ = store.kv_set(REJECTED_NOTICED_KEY, &now.to_rfc3339(), now);
+        let text = store.kv_get(kads_ui::health::CONFIG_REJECTED_KEY).ok().flatten().unwrap_or_default();
+        let first = text.lines().next().unwrap_or("").to_string();
+        let mins = (now - since).num_minutes();
+        emit(
+            store,
+            EventRecord::new(
+                EventKind::Notify,
+                "supervisor",
+                format!(
+                    "config on disk rejected for {mins} min; the supervisor runs on the last good config: {first} \
+                     (kads config check; a key from a newer kads needs that binary first)"
+                ),
+            )
+            .at(now)
+            .data(json!({ "severity": "pipeline", "category": "pipeline", "check": "config_rejected", "since": since.to_rfc3339() })),
+        );
+    }
+
     fn reject(&mut self, store: &Store, now: DateTime<Utc>, errors: &[ConfigError]) {
+        // The rejection spell's start survives a restart, so a crash-looping supervisor still tells.
+        if store.kv_get(REJECTED_SINCE_KEY).ok().flatten().is_none() {
+            let _ = store.kv_set(REJECTED_SINCE_KEY, &now.to_rfc3339(), now);
+        }
         let text = format_errors(errors);
         if self.last_rejected.as_deref() == Some(text.as_str()) {
             return;
@@ -962,7 +1077,12 @@ impl Supervisor {
             match request.as_str() {
                 "stop" => {
                     self.request_stop(store, now, "kads stop");
-                    note(store, now, "stop requested: no new work, running sessions finish");
+                    note(store, now, "stop requested: no new work; session units keep running for the next supervisor, threads finish");
+                }
+                "stop-drain" => {
+                    self.drain = true;
+                    self.request_stop(store, now, "kads stop --drain");
+                    note(store, now, "stop requested (drain): no new work, running sessions finish");
                 }
                 "reload" => {
                     note(store, now, "config reload requested");
@@ -1132,7 +1252,7 @@ impl Supervisor {
             };
             note(&store, Utc::now(), summary);
         });
-        self.running.push(Running { kind: "train", handle, tokens: 0, builds: true, dispatched: None, harness: String::new(), late: None });
+        self.running.push(Running { kind: "train", handle: Work::Thread(handle), tokens: 0, builds: true, dispatched: None, harness: String::new(), late: None });
         "started".to_string()
     }
 
@@ -1220,7 +1340,7 @@ impl Supervisor {
             }
             note(&store, Utc::now(), summary);
         });
-        self.running.push(Running { kind: "sweep", handle, tokens: 0, builds: false, dispatched: None, harness: String::new(), late: None });
+        self.running.push(Running { kind: "sweep", handle: Work::Thread(handle), tokens: 0, builds: false, dispatched: None, harness: String::new(), late: None });
         lines.push(started);
         Ok(lines.join("; "))
     }
@@ -1299,8 +1419,12 @@ impl Supervisor {
             store.note_dispatch(&start.lane, now)?;
             let dispatched = Some(placeholder(&start, &built.1, pick.as_ref(), now));
             let harness = kads_ui::agents::harness_for(set, &built.1);
+            if let Some(unit) = self.try_launch_unit(ctx, store, set, &start, &built.1, &harness, pick.as_ref(), builds.then_some(1 + tokens), now) {
+                self.running.push(Running { kind: "session", handle: Work::Unit(Box::new(unit)), tokens, builds, dispatched, harness, late: None });
+                continue;
+            }
             let handle = spawn_session(Arc::clone(set), db.clone(), runs_root.clone(), start, built, pick, now);
-            self.running.push(Running { kind: "session", handle, tokens, builds, dispatched, harness, late: None });
+            self.running.push(Running { kind: "session", handle: Work::Thread(handle), tokens, builds, dispatched, harness, late: None });
         }
         // Publish again with this tick's starts, so other processes see them before the next cycle.
         self.publish_in_flight(store, now);
@@ -1383,8 +1507,10 @@ impl Supervisor {
 
     /// [`Self::reap`], and record what the reaped threads left to say: the summary of a schedule
     /// job that finished after the loop stopped waiting for it (as the job's own event, so the
-    /// health reads it), and a thread that panicked (stream/observe).
-    fn reap_into(&mut self, store: &Store, now: DateTime<Utc>) {
+    /// health reads it), and a thread that panicked (stream/observe). A session unit that is no
+    /// longer active is collected (D-115).
+    fn reap_into(&mut self, store: &mut Store, now: DateTime<Utc>) {
+        self.refresh_units(store, now);
         let mut keep = Vec::with_capacity(self.running.len());
         for running in self.running.drain(..) {
             if !running.handle.is_finished() {
@@ -1401,6 +1527,9 @@ impl Supervisor {
                 }
                 let _ = store.kv_delete(&late_key(name));
             }
+            if let Work::Unit(unit) = &running.handle {
+                collect_unit(store, &self.live.clone(), unit, now);
+            }
             if running.handle.join().is_err() {
                 note(store, now, format!("a {kind} thread panicked; its slot is free again"));
             }
@@ -1408,11 +1537,12 @@ impl Supervisor {
         self.running = keep;
     }
 
-    /// Drop the handles of finished threads, and give their tokens back to the pool (D-66).
+    /// Drop the handles of finished threads, and give their tokens back to the pool (D-66). Session
+    /// units wait for [`Self::reap_into`], which collects them.
     fn reap(&mut self) {
         let mut keep = Vec::with_capacity(self.running.len());
         for running in self.running.drain(..) {
-            if running.handle.is_finished() {
+            if running.handle.is_finished() && matches!(running.handle, Work::Thread(_)) {
                 self.build_pool.give_back(running.tokens);
                 if running.handle.join().is_err() {
                     eprintln!("kads: a {} thread panicked", running.kind);
@@ -1424,15 +1554,181 @@ impl Supervisor {
         self.running = keep;
     }
 
-    /// Wait for every thread still running, then record the stop.
-    fn finish(&mut self, store: &Store, now: DateTime<Utc>) {
+    /// Read the state of every session unit not yet seen ended, with one `systemctl show` (D-115).
+    /// A failure to read keeps them all running (no slot is freed on a guess) and is said once.
+    fn refresh_units(&mut self, store: &Store, now: DateTime<Utc>) {
+        let names: Vec<String> = self
+            .running
+            .iter()
+            .filter_map(|r| match &r.handle {
+                Work::Unit(u) if !u.finished => Some(u.spec.unit_name.clone()),
+                _ => None,
+            })
+            .collect();
+        if names.is_empty() {
+            return;
+        }
+        let ctl = UnitCtl::new(&self.live.policy.sessions);
+        let states = match ctl.states(&names) {
+            Ok(states) => {
+                if self.units_unreadable.take().is_some() {
+                    note(store, now, "session units readable again");
+                }
+                states
+            }
+            Err(e) => {
+                let text = format!("{e:#}");
+                if self.units_unreadable.as_deref() != Some(text.as_str()) {
+                    note(store, now, format!("cannot read the session units' states (they count as running): {text}"));
+                    self.units_unreadable = Some(text);
+                }
+                return;
+            }
+        };
+        for r in &mut self.running {
+            if let Work::Unit(u) = &mut r.handle {
+                if let Some(st) = states.get(&u.spec.unit_name) {
+                    // An outcome on disk is the end even if systemd still shows the unit stopping.
+                    u.finished = !st.running() || (st.active == "deactivating" && u.dir.join(session_unit::OUTCOME_FILE).exists());
+                    u.state = Some(st.clone());
+                }
+            }
+        }
+    }
+
+    /// Start a session unit for `start` when unit mode is on (D-115). None: run it as a thread
+    /// (thread mode, or the unit could not be started; said as an event).
+    #[allow(clippy::too_many_arguments)]
+    fn try_launch_unit(
+        &mut self,
+        ctx: &Ctx,
+        store: &Store,
+        set: &ConfigSet,
+        start: &Start,
+        label: &str,
+        harness: &str,
+        pick: Option<&GenericPick>,
+        build_jobs: Option<u32>,
+        now: DateTime<Utc>,
+    ) -> Option<UnitRun> {
+        let cfg = &set.policy.sessions;
+        if let Err(reason) = session_unit::unit_mode(cfg) {
+            if self.thread_reason.as_deref() != Some(reason.as_str()) {
+                note(store, now, format!("sessions run as supervisor threads: {reason}"));
+                self.thread_reason = Some(reason);
+            }
+            return None;
+        }
+        self.thread_reason = None;
+        self.launch_seq += 1;
+        let id = session_unit::new_id(self.launch_seq);
+        let (memory_high, memory_max) = session_unit::memory_limits(set, &start.lane, pick.map(|p| p.agent.as_str()));
+        let spec = LaunchSpec {
+            format: session_unit::LAUNCH_FORMAT,
+            unit_name: format!("{}{id}", cfg.unit_prefix),
+            id,
+            lane: start.lane.clone(),
+            unit: start.unit.clone(),
+            role: start.role,
+            step: start.step.clone(),
+            account: start.account.clone(),
+            via_failover: start.via_failover,
+            models: start.models.clone(),
+            agent: pick.map(|p| p.agent.clone()),
+            agent_account: pick.and_then(|p| p.account.clone()),
+            build_jobs,
+            label: label.to_string(),
+            harness: harness.to_string(),
+            dispatched_at: now,
+            memory_high,
+            memory_max,
+        };
+        match session_unit::launch(&UnitCtl::new(cfg), set, &ctx.home, &spec) {
+            Ok(dir) => Some(UnitRun { spec, dir, state: None, finished: false }),
+            Err(e) => {
+                note(
+                    store,
+                    now,
+                    format!("{} on {}: session unit {} not started ({e:#}); running it as a thread", start.lane, start.unit, spec.unit_name),
+                );
+                None
+            }
+        }
+    }
+
+    /// At start (D-115): every launch not yet collected is adopted when its unit still runs, and
+    /// collected when it ended while no supervisor watched. Returns the adopted launches.
+    fn adopt_units(&mut self, store: &mut Store, set: &ConfigSet, now: DateTime<Utc>) -> Vec<LaunchSpec> {
+        let root = session_unit::launches_root(&self.home, set);
+        let pending = session_unit::pending(&root, now);
+        if pending.is_empty() {
+            return Vec::new();
+        }
+        let names: Vec<String> = pending.iter().map(|(_, s)| s.unit_name.clone()).collect();
+        let states = match UnitCtl::new(&set.policy.sessions).states(&names) {
+            Ok(states) => states,
+            Err(e) => {
+                // Unknown: treat every pending launch as running, so none is released on a guess; the
+                // next refresh reads them again.
+                note(store, now, format!("cannot read the session units' states at start (all {} adopted): {e:#}", names.len()));
+                names.iter().map(|n| (n.clone(), UnitState { active: "active".into(), ..UnitState::default() })).collect()
+            }
+        };
+        let mut adopted = Vec::new();
+        for (dir, spec) in pending {
+            let st = states.get(&spec.unit_name).cloned().unwrap_or_default();
+            let mut unit = UnitRun { spec: spec.clone(), dir, state: Some(st.clone()), finished: !st.running() };
+            if unit.finished {
+                collect_unit(store, set, &unit, now);
+                continue;
+            }
+            unit.finished = false;
+            let tokens = if spec.build_jobs.is_some() { self.build_pool.borrow(spec.tokens()) } else { 0 };
+            let dispatched = Some(placeholder(&spec.start(), &spec.label, spec.pick().as_ref(), spec.dispatched_at));
+            note(store, now, format!("{} on {}: adopted running session unit {}", spec.lane, spec.unit, spec.unit_name));
+            self.running.push(Running {
+                kind: "session",
+                handle: Work::Unit(Box::new(unit)),
+                tokens,
+                builds: spec.build_jobs.is_some(),
+                dispatched,
+                harness: spec.harness.clone(),
+                late: None,
+            });
+            adopted.push(spec);
+        }
+        adopted
+    }
+
+    /// Wait for every thread still running, then record the stop. Session units keep running for
+    /// the next supervisor to adopt (D-115), unless this is `--once` or `kads stop --drain`.
+    fn finish(&mut self, store: &mut Store, now: DateTime<Utc>) {
         sd_notify("STOPPING=1");
         // Waiting for sessions can take hours: keep the systemd watchdog fed while it does.
-        while self.running.iter().any(|r| !r.handle.is_finished()) {
+        loop {
+            let waiting = self.running.iter().any(|r| match &r.handle {
+                Work::Thread(h) => !h.is_finished(),
+                Work::Unit(u) => self.drain && !u.finished,
+            });
+            if !waiting {
+                break;
+            }
             sd_notify("WATCHDOG=1");
             thread::sleep(Duration::from_millis(500));
+            if self.drain {
+                self.refresh_units(store, now);
+            }
         }
+        let mut left = Vec::new();
         for running in self.running.drain(..) {
+            if let Work::Unit(unit) = &running.handle {
+                if unit.finished {
+                    collect_unit(store, &self.live, unit, now);
+                } else {
+                    left.push(unit.spec.unit_name.clone());
+                }
+                continue;
+            }
             let panicked = running.handle.join().is_err();
             if let Some((name, rx)) = &running.late {
                 match rx.try_recv() {
@@ -1446,20 +1742,57 @@ impl Supervisor {
                 note(store, now, format!("a {} thread panicked", running.kind));
             }
         }
+        // The stop is stamped when it happens, not when it was asked for: a drain can take hours
+        // (live 2026-11-21: asked 23:15, exited 23:53, both stamped 23:15). A fixed `--now` ahead
+        // of the clock is kept.
+        let now = now.max(Utc::now());
+        if !left.is_empty() {
+            note(store, now, format!("{} session unit(s) keep running for the next supervisor: {}", left.len(), left.join(", ")));
+        }
         let _ = store.publish_in_flight(std::process::id(), &[], now);
         let _ = store.kv_delete(kads_ui::health::DRAINING_KEY);
         note(store, now, "supervisor stopped");
     }
 }
 
+/// Collect a session unit that ended (D-115): its outcome was recorded by `kads session-run`; a unit
+/// with none (killed, out of memory, crashed) is a lost session: its claims are released as a
+/// panicked thread's are, with an event naming the unit and its result.
+fn collect_unit(store: &mut Store, set: &ConfigSet, unit: &UnitRun, now: DateTime<Utc>) {
+    let spec = &unit.spec;
+    if let Some(outcome) = session_unit::read_outcome(&unit.dir) {
+        session_unit::mark_collected(&unit.dir, &format!("outcome: {}", outcome.summary));
+        return;
+    }
+    let result = unit.state.as_ref().map(|s| format!("{}/{} result {}", s.active, s.sub, s.result)).unwrap_or_default();
+    let released = reliability::release_after_panic(store, set, &spec.lane, &spec.unit, spec.dispatched_at, now)
+        .unwrap_or_else(|e| format!("release failed: {e:#}"));
+    emit(
+        store,
+        EventRecord::new(
+            EventKind::Supervisor,
+            "supervisor",
+            format!(
+                "{} on {} failed: session unit {} ended without an outcome ({result}; journalctl --user -u {}); {released}",
+                spec.lane, spec.unit, spec.unit_name, spec.unit_name
+            ),
+        )
+        .at(now)
+        .lane(spec.lane.as_str())
+        .unit(spec.unit.as_str())
+        .data(json!({ "unit_name": spec.unit_name, "launch": spec.id, "result": result, "lost": true })),
+    );
+    session_unit::mark_collected(&unit.dir, &format!("lost: {result}"));
+}
+
 /// A runner as [`build_runner`] returns it: the runner, its label (model id or `pairing:<name>`),
 /// and the lane's caps.
-type Built = (Box<dyn SessionRunner>, String, Caps);
+pub(crate) type Built = (Box<dyn SessionRunner>, String, Caps);
 
 /// The stand-in for the session record a dispatched start will write: its lane, unit, role,
 /// account and model label as the job records them, started at the dispatch time. It counts in
 /// the dispatch world until the real record exists (see [`Supervisor::in_flight`]).
-fn placeholder(start: &Start, label: &str, pick: Option<&GenericPick>, now: DateTime<Utc>) -> SessionRecord {
+pub(crate) fn placeholder(start: &Start, label: &str, pick: Option<&GenericPick>, now: DateTime<Utc>) -> SessionRecord {
     let account = pick.and_then(|p| p.account.clone()).or_else(|| start.account.clone());
     SessionRecord {
         id: 0,
@@ -1506,9 +1839,9 @@ fn cannot_start(
 
 /// The agent a generic-engine start runs as, with the account it runs under.
 #[derive(Debug, Clone, PartialEq)]
-struct GenericPick {
-    agent: String,
-    account: Option<String>,
+pub struct GenericPick {
+    pub agent: String,
+    pub account: Option<String>,
 }
 
 /// The kind of a step's role when that kind never runs as a session (human, check). A supervise
@@ -1598,34 +1931,64 @@ fn spawn_session(
                 return;
             }
         };
-        let summary_prefix = format!("{} on {}", start.lane, start.unit);
-        // A panic inside the session is caught here, so the thread ends normally, its slot is
-        // freed at the next reap, and whatever it had claimed is released (stream/observe).
-        let outcome = catch_unwind(AssertUnwindSafe(|| run_session(&set, &mut store, &runs_root, &start, built, pick, now)));
-        let rec = match outcome {
-            Ok(Ok((label, data))) => {
-                EventRecord::new(EventKind::Supervisor, "supervisor", format!("{summary_prefix}: {label}")).data(data)
-            }
-            Ok(Err(e)) => EventRecord::new(EventKind::Supervisor, "supervisor", format!("{summary_prefix} failed: {e:#}"))
+        run_and_report(&set, &mut store, &runs_root, &start, built, pick, now);
+    })
+}
+
+/// How one session ended, as [`run_and_report`] recorded it.
+#[derive(Debug, Clone)]
+pub(crate) struct SessionEnd {
+    /// The Supervisor event's summary.
+    pub summary: String,
+    /// The job returned an outcome (not an error, not a panic).
+    pub ok: bool,
+    pub panicked: bool,
+}
+
+/// Run one session and record its end as a Supervisor event: the body of a session thread, and of
+/// `kads session-run` in a session unit (D-115). A panic inside the session is caught here, so the
+/// caller ends normally, and whatever it had claimed is released (stream/observe).
+pub(crate) fn run_and_report(
+    set: &ConfigSet,
+    store: &mut Store,
+    runs_root: &Path,
+    start: &Start,
+    built: Built,
+    pick: Option<GenericPick>,
+    now: DateTime<Utc>,
+) -> SessionEnd {
+    let summary_prefix = format!("{} on {}", start.lane, start.unit);
+    let outcome = catch_unwind(AssertUnwindSafe(|| run_session(set, store, runs_root, start, built, pick, now)));
+    let (rec, ok, panicked) = match outcome {
+        Ok(Ok((label, data))) => {
+            (EventRecord::new(EventKind::Supervisor, "supervisor", format!("{summary_prefix}: {label}")).data(data), true, false)
+        }
+        Ok(Err(e)) => (
+            EventRecord::new(EventKind::Supervisor, "supervisor", format!("{summary_prefix} failed: {e:#}"))
                 .data(json!({ "error": format!("{e:#}") })),
-            Err(panic) => {
-                let text = panic_text(&*panic);
-                let released = reliability::release_after_panic(&mut store, &set, &start.lane, &start.unit, now, Utc::now())
-                    .unwrap_or_else(|e| format!("release failed: {e:#}"));
+            false,
+            false,
+        ),
+        Err(panic) => {
+            let text = panic_text(&*panic);
+            let released = reliability::release_after_panic(store, set, &start.lane, &start.unit, now, Utc::now())
+                .unwrap_or_else(|e| format!("release failed: {e:#}"));
+            (
                 EventRecord::new(
                     EventKind::Supervisor,
                     "supervisor",
                     format!("{summary_prefix} failed: the session thread panicked ({text}); {released}"),
                 )
-                .data(json!({ "error": text, "panicked": true }))
-            }
-        };
-        let rec = rec
-            .at(Utc::now())
-            .lane(start.lane.as_str())
-            .unit(start.unit.as_str());
-        emit(&store, rec);
-    })
+                .data(json!({ "error": text, "panicked": true })),
+                false,
+                true,
+            )
+        }
+    };
+    let rec = rec.at(Utc::now()).lane(start.lane.as_str()).unit(start.unit.as_str());
+    let end = SessionEnd { summary: rec.summary.clone(), ok, panicked };
+    emit(store, rec);
+    end
 }
 
 /// Run the session a start asks for, with the runner `dispatch` built for it. Returns the outcome
@@ -2099,7 +2462,7 @@ pub fn request(ctx: &Ctx, now_arg: Option<&str>, request: &str) -> Result<i32> {
 /// file, or a stale one), it prints why, queues nothing and exits 1, so a stop cannot sit in the
 /// queue and end a later `kads run` by surprise. `queue` keeps the old behaviour: the request
 /// waits for the next `kads run`.
-pub fn stop(ctx: &Ctx, now_arg: Option<&str>, queue: bool) -> Result<i32> {
+pub fn stop(ctx: &Ctx, now_arg: Option<&str>, queue: bool, drain: bool) -> Result<i32> {
     if !queue {
         match status_line(ctx) {
             Some(line) if line.starts_with("supervisor: running") => {}
@@ -2109,7 +2472,7 @@ pub fn stop(ctx: &Ctx, now_arg: Option<&str>, queue: bool) -> Result<i32> {
             }
         }
     }
-    request(ctx, now_arg, "stop")
+    request(ctx, now_arg, if drain { "stop-drain" } else { "stop" })
 }
 
 /// One line for `kads status` when a pid file exists.
@@ -2127,7 +2490,7 @@ pub fn supervisor_state(state_dir: &Path) -> kads_ui::panel::Supervisor {
 }
 
 pub fn status_line(ctx: &Ctx) -> Option<String> {
-    let set = ctx.load_set().ok()?;
+    let set = ConfigSet::load_lenient(&ctx.home).ok()?;
     let text = fs::read_to_string(ctx.home.join(&set.repo.paths.state_dir).join(PID_FILE)).ok()?;
     let pid: u32 = text.trim().parse().ok()?;
     Some(if is_kads_run(pid) {

@@ -398,6 +398,12 @@ pub struct TrainCfg {
     /// build does not make (tests) is then pinned or bisected to its merge like any build break.
     /// Empty: the build step runs `[commands] build` as before.
     pub full_build_command: String,
+    /// The command that reruns one new bar failure alone before the train blames anyone (D-114).
+    /// `{test}` is the test name, `{test_re}` the name as an anchored regex (`^name$`, regex
+    /// metacharacters escaped), so `ctest -R '{test_re}' -j1` runs exactly that test and nothing
+    /// else. A pass alone records the test as flaky (load, not the change). Empty: the rerun uses
+    /// `[commands] test_focused` with `{tests}` as before.
+    pub alone_command: String,
     pub bar_jobs: u32,
     pub bar_jobs_floor: u32,
     /// File of test names that already fail on the base line (one per line, `#` comments).
@@ -631,6 +637,7 @@ impl Default for TrainCfg {
             bisect_per_run: 2,
             bar_command: String::new(),
             full_build_command: String::new(),
+            alone_command: String::new(),
             bar_jobs: 8,
             bar_jobs_floor: 2,
             baseline_file: String::new(),

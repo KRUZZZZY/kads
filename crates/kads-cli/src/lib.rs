@@ -5,6 +5,7 @@ pub mod change;
 pub mod check;
 pub mod cli;
 pub mod ctx;
+pub mod session_unit;
 pub mod dispatch_cmds;
 pub mod doctor;
 pub mod flow_cmd;
@@ -281,7 +282,8 @@ pub fn run(cli: cli::Cli) -> anyhow::Result<i32> {
             supervisor::run(&ctx, once, at)?;
             Ok(0)
         }
-        Cmd::Stop { queue } => supervisor::stop(&ctx, now.as_deref(), queue),
+        Cmd::Stop { queue, drain } => supervisor::stop(&ctx, now.as_deref(), queue, drain),
+        Cmd::SessionRun { id } => session_unit::session_run(&ctx, &id),
         Cmd::Reload => supervisor::request(&ctx, now.as_deref(), "reload"),
         Cmd::Mcp(args) => mcp_cmds::run(&ctx, args, now.as_deref()),
         Cmd::Sandbox { command } => sandbox_cmds::run(&ctx, command),

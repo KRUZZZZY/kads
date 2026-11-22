@@ -49,6 +49,8 @@ pub struct PolicyFile {
     /// `[self_heal]` (STRUCTURE.md item e): stops that a bounded retry resolves instead of the owner.
     /// Off by default.
     pub self_heal: SelfHealCfg,
+    /// `[sessions]` (D-115): sessions as transient systemd units (the default) or supervisor threads.
+    pub sessions: super::sessions::SessionsCfg,
 }
 
 /// `[checks]`: a unit whose submit check or negative control fails is bounced back to its fixer. The

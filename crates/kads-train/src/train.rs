@@ -336,7 +336,7 @@ fn run_locked(repo: &RepoFile, store: &mut Store, o: Opts<'_>, w: &mut Work) -> 
         for (row, files) in &conflicts {
             let reason = format!("train dry-run conflict: {}", summarize(files));
             let outcome = route_conflict(store, repo, w.map.as_ref(), &row.unit, &reason, &base, o.now, &mut w.notes)?;
-            store.kv_set(&excluded_key(&row.branch), &base, o.now)?;
+            store.kv_set(&excluded_key(&row.branch), &base, wall(o.now))?;
             w.settled.push(Settled {
                 unit: row.unit.clone(),
                 branch: row.branch.clone(),
@@ -407,7 +407,7 @@ fn run_locked(repo: &RepoFile, store: &mut Store, o: Opts<'_>, w: &mut Work) -> 
         started: ts(o.now),
         logs: w.logs.display().to_string(),
     };
-    store.kv_set(ATTEMPT_KEY, &serde_json::to_string(&record)?, o.now)?;
+    store.kv_set(ATTEMPT_KEY, &serde_json::to_string(&record)?, wall(o.now))?;
 
     // 8. Merge loop. A merge that fails is aborted and its unit is sent back for a rebase.
     for p in plan {
@@ -511,7 +511,7 @@ fn run_locked(repo: &RepoFile, store: &mut Store, o: Opts<'_>, w: &mut Work) -> 
     if let Err(e) = compare(&cmp_cfg, &run, &last) {
         return finish_failed(store, o.now, w, format!("gate regression: {e}"));
     }
-    store.kv_set(GATES_KEY, &serde_json::to_string(&rows)?, o.now)?;
+    store.kv_set(GATES_KEY, &serde_json::to_string(&rows)?, wall(o.now))?;
 
     // 12. Promote. The fix base is written last; everything before it can be redone.
     if let Some(reason) = sweep_hold(&gate, &w.merged, &mut w.notes) {
@@ -555,8 +555,8 @@ fn run_locked(repo: &RepoFile, store: &mut Store, o: Opts<'_>, w: &mut Work) -> 
     }
     let merged: Vec<String> = w.merged.iter().map(|m| m.unit.clone()).collect();
     record_train(store, w, o.now, "promoted", "", &sha)?;
-    store.kv_set(FIX_BASE_KEY, &name, o.now)?;
-    store.kv_set("fix_base.source", "kads", o.now)?;
+    store.kv_set(FIX_BASE_KEY, &name, wall(o.now))?;
+    store.kv_set("fix_base.source", "kads", wall(o.now))?;
     // After the fix base write (the commit point): a crash before this leaves the repairs pending.
     repair::mark_promoted(store, &base_commit, &name, &applied_repairs, o.now)?;
     if let Some(cfg) = o.sweep.filter(|c| c.enabled) {
@@ -776,10 +776,16 @@ fn bar_phase(
     let mut dropped = false;
     for name in failing.difference(&baseline) {
         w.seq += 1;
-        // Passing alone means the failure was load, not the change.
-        if focused_passes(repo, &w.wt, &w.logs, name, w.seq) == Some(true) {
-            w.flaky.push(name.clone());
-            continue;
+        // Passing alone means the failure was load, not the change (D-114): the test is recorded as
+        // flaky and the train goes on. Failing alone too, it is a real failure and is blamed below.
+        match focused_passes(repo, &w.wt, &w.logs, name, w.seq) {
+            Some((true, log)) => {
+                w.notes.push(format!("{name} failed in the bar and passed alone ({}): flaky, not a failure", log.display()));
+                w.flaky.push(name.clone());
+                continue;
+            }
+            Some((false, log)) => w.notes.push(format!("{name} failed alone too ({})", log.display())),
+            None => w.notes.push(format!("{name} not rerun alone: no [train] alone_command or [commands] test_focused")),
         }
         if try_pin(store, repo, o, w, name, pending)? {
             dropped = true;
@@ -1484,14 +1490,35 @@ fn rss_limit_mb(repo: &RepoFile) -> u64 {
 
 /// Runs the focused test command for `name`. `None` when no command is configured, so the
 /// test cannot be judged alone.
-fn focused_passes(repo: &RepoFile, wt: &Path, logs: &Path, name: &str, tag: usize) -> Option<bool> {
-    let tmpl = repo.commands.test_focused.trim();
-    if tmpl.is_empty() {
-        return None;
+fn focused_passes(repo: &RepoFile, wt: &Path, logs: &Path, name: &str, tag: usize) -> Option<(bool, PathBuf)> {
+    let cmd = alone_command(repo, name)?;
+    let log = logs.join(format!("focused-{tag}.log"));
+    let c = run_fresh(&cmd, wt, FOCUSED_TIMEOUT, &log, rss_limit_mb(repo)).cmd;
+    Some((c.rc == 0 && !c.timed_out, log))
+}
+
+/// The command that reruns `name` alone (D-114): `[train] alone_command` with `{test}` and
+/// `{test_re}` filled when set, else `[commands] test_focused` with `{tests}`. None when neither is set.
+pub(crate) fn alone_command(repo: &RepoFile, name: &str) -> Option<String> {
+    let alone = repo.train.alone_command.trim();
+    if !alone.is_empty() {
+        return Some(alone.replace("{test_re}", &anchored_re(name)).replace("{test}", name));
     }
-    let cmd = tmpl.replace("{tests}", name);
-    let c = run_fresh(&cmd, wt, FOCUSED_TIMEOUT, &logs.join(format!("focused-{tag}.log")), rss_limit_mb(repo)).cmd;
-    Some(c.rc == 0 && !c.timed_out)
+    let tmpl = repo.commands.test_focused.trim();
+    (!tmpl.is_empty()).then(|| tmpl.replace("{tests}", name))
+}
+
+/// `^name$` with the regex metacharacters of `name` escaped, for `ctest -R`.
+pub(crate) fn anchored_re(name: &str) -> String {
+    let mut out = String::from("^");
+    for ch in name.chars() {
+        if "\\.+*?()|[]{}^$".contains(ch) {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out.push('$');
+    out
 }
 
 /// Confirms by reversal that the merge touching a file named after `name` is the cause:
@@ -1532,7 +1559,7 @@ fn try_pin(store: &mut Store, repo: &RepoFile, o: Opts, w: &mut Work, name: &str
         let r = run_fresh(&repo.commands.build, &w.wt, BUILD_TIMEOUT, &log, rss_limit_mb(repo));
         r.cmd.rc == 0 && !r.cmd.timed_out
     };
-    let cleared = built && focused_passes(repo, &w.wt, &w.logs, name, w.seq) == Some(true);
+    let cleared = built && matches!(focused_passes(repo, &w.wt, &w.logs, name, w.seq), Some((true, _)));
     git(&w.wt, &["reset", "-q", "--hard", pre.as_str()])?;
     if !cleared {
         w.notes.push(format!("reverting {} did not clear {name}; undone", victim.branch));
@@ -1919,6 +1946,12 @@ pub fn last_train_oom(store: &Store) -> Result<bool> {
     })
 }
 
+/// The time a write in the train is stamped with (D-113): the wall clock, never earlier than the
+/// train's own `now` (its start; a test or `--now` may set it ahead of the clock).
+fn wall(now: DateTime<Utc>) -> DateTime<Utc> {
+    now.max(Utc::now())
+}
+
 /// Writes the trains row and its member rows for the current attempt.
 fn record_train(
     store: &Store,
@@ -1929,8 +1962,12 @@ fn record_train(
     sha: &str,
 ) -> Result<()> {
     let name = w.name.clone().unwrap_or_default();
-    let started = ts(w.started.unwrap_or(now));
-    let finished = ts(now);
+    // The row's end is the time of this write, not the train's start (D-113): a train that ran
+    // for an hour reads so. `now` is the start the caller carries; a clock behind it still never
+    // makes `finished` earlier than `started`.
+    let start = w.started.unwrap_or(now);
+    let started = ts(start);
+    let finished = ts(wall(now).max(start));
     // `logs` names this attempt's run directory, so the backup can find the train's bar log.
     let details = serde_json::to_string(
         &json!({ "notes": w.notes, "flaky": w.flaky, "logs": w.logs.display().to_string() }),
@@ -2004,7 +2041,7 @@ fn remove_merged_worktrees(store: &Store, repo: &RepoFile, train_wt: &Path, merg
 }
 
 fn record_event(store: &Store, now: DateTime<Utc>, summary: &str, data: serde_json::Value) -> Result<()> {
-    store.append_event(&EventRecord::new(EventKind::Train, "train", summary).at(now).data(data))?;
+    store.append_event(&EventRecord::new(EventKind::Train, "train", summary).at(wall(now)).data(data))?;
     Ok(())
 }
 
@@ -2019,6 +2056,7 @@ fn set_unit_status(
     if store.get_unit(id)?.is_none() {
         return Ok(false);
     }
+    let now = wall(now);
     match map {
         Some(map) => store.set_status_synced(id, status, reason, "train", now, map)?,
         None => store.set_status(id, status, reason, "train", now)?,

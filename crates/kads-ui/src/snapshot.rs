@@ -132,7 +132,7 @@ pub fn live_resources(cfg: &ConfigSet) -> Resources {
 /// problems are returned as errors, never panics.
 pub fn snapshot(home: &Path, now: Option<DateTime<Utc>>) -> Result<Snapshot> {
     let started = Instant::now();
-    let cfg = ConfigSet::load(home).map_err(|errs| {
+    let cfg = ConfigSet::load_lenient(home).map_err(|errs| {
         anyhow!(errs.iter().map(ToString::to_string).collect::<Vec<_>>().join("\n"))
     })?;
     let db = home.join(&cfg.repo.paths.state_dir).join("kads.db");

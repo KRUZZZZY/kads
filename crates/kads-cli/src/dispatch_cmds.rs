@@ -54,6 +54,13 @@ fn open(ctx: &Ctx) -> Result<(ConfigSet, Store)> {
     Ok((set, store))
 }
 
+/// [`open`] for the read-only views (`why`, `slots`, `rank`): unknown keys are warnings (D-117).
+fn open_for_reading(ctx: &Ctx) -> Result<(ConfigSet, Store)> {
+    let set = ctx.load_for_reading().map_err(|errs| anyhow::anyhow!(crate::ctx::format_errors(&errs)))?;
+    let store = ctx.open_store(&set)?;
+    Ok((set, store))
+}
+
 /// The world at `now`, and the plan a tick would make on it. Reads only.
 pub(crate) fn tick(set: &ConfigSet, store: &Store, now: DateTime<Utc>) -> Result<(World, Plan)> {
     tick_with(set, store, now, 0, Vec::new())
@@ -88,7 +95,7 @@ pub fn why(ctx: &Ctx, now_arg: Option<&str>, opts: &WhyOpts) -> Result<i32> {
     if opts.train {
         return crate::ops_cmds::why_train(ctx, now_arg);
     }
-    let (set, store) = open(ctx)?;
+    let (set, store) = open_for_reading(ctx)?;
     if let Some(lane) = &opts.lane {
         if set.lane(lane).is_none() {
             eprintln!("no lane named '{lane}' in lanes.toml");
@@ -118,7 +125,7 @@ pub fn why(ctx: &Ctx, now_arg: Option<&str>, opts: &WhyOpts) -> Result<i32> {
 }
 
 pub fn slots(ctx: &Ctx, now_arg: Option<&str>, json: bool, explain_rank: bool) -> Result<i32> {
-    let (set, store) = open(ctx)?;
+    let (set, store) = open_for_reading(ctx)?;
     let now = parse_now(now_arg)?;
     let (w, plan) = tick(&set, &store, now)?;
     if json {
@@ -132,7 +139,7 @@ pub fn slots(ctx: &Ctx, now_arg: Option<&str>, json: bool, explain_rank: bool) -
 /// `kads rank`: the ranked fix candidates of each enabled lane (or of `lane`), in the order the lane
 /// takes them: class first, then the ranking's terms (D-48). Read-only.
 pub fn rank(ctx: &Ctx, now_arg: Option<&str>, lane: Option<&str>, limit: usize) -> Result<i32> {
-    let (set, store) = open(ctx)?;
+    let (set, store) = open_for_reading(ctx)?;
     let now = parse_now(now_arg)?;
     let w = kads_train::sweep::dispatch_world(&set, &store, now, kads_ui::live_resources(&set))?;
     if let Some(name) = lane {

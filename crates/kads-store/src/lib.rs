@@ -134,6 +134,7 @@ impl Store {
         let mut store = Store::wrap(conn);
         store.migrate()?;
         store.ensure_read_aids()?;
+        store.ensure_session_columns()?;
         Ok(store)
     }
 
@@ -144,6 +145,7 @@ impl Store {
         let mut store = Store::wrap(conn);
         store.migrate()?;
         store.ensure_read_aids()?;
+        store.ensure_session_columns()?;
         Ok(store)
     }
 
@@ -610,6 +612,44 @@ impl Store {
             return Err(StoreError::Other(format!("no session {id}")));
         }
         Ok(())
+    }
+
+    /// Add `sessions.memory_peak` (bytes; D-115) when the store lacks it. Like the read aids, an
+    /// idempotent change at open rather than a numbered migration, so an older binary still opens
+    /// the store (it never names the column).
+    fn ensure_session_columns(&self) -> Result<()> {
+        let has: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM pragma_table_info('sessions') WHERE name = 'memory_peak'",
+            [],
+            |r| r.get(0),
+        )?;
+        if has == 0 {
+            // Two processes opening a store at once may both try; the second finds the column there.
+            if let Err(e) = self.conn.execute_batch("ALTER TABLE sessions ADD COLUMN memory_peak INTEGER") {
+                if !e.to_string().contains("duplicate column") {
+                    return Err(e.into());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Record the peak memory (bytes) of the cgroup a session ran in (D-115: its systemd unit).
+    pub fn set_session_memory_peak(&self, id: i64, bytes: u64) -> Result<()> {
+        let n = self.conn.execute(
+            "UPDATE sessions SET memory_peak = ?1 WHERE id = ?2",
+            params![i64::try_from(bytes).unwrap_or(i64::MAX), id],
+        )?;
+        if n == 0 {
+            return Err(StoreError::Other(format!("no session {id}")));
+        }
+        Ok(())
+    }
+
+    /// The recorded peak memory of a session, when one was recorded.
+    pub fn session_memory_peak(&self, id: i64) -> Result<Option<u64>> {
+        let v: Option<i64> = self.conn.query_row("SELECT memory_peak FROM sessions WHERE id = ?1", [id], |r| r.get(0))?;
+        Ok(v.and_then(|v| u64::try_from(v).ok()))
     }
 
     pub fn running_sessions(&self) -> Result<Vec<SessionRecord>> {

@@ -660,3 +660,95 @@ fn an_absolute_baseline_file_outside_the_repo_is_read() {
     let (_train, merged) = promoted_parts(run(&repo, &mut store, now, true, false));
     assert_eq!(merged, vec!["u-c".to_string()]);
 }
+
+// D-113: the trains row's `finished` is the time the row is written, not the train's start.
+#[test]
+fn a_train_row_finishes_after_it_starts() {
+    let f = fixture();
+    let mut repo = repo_cfg(&f);
+    // A bar that takes a moment, so the end is measurably after the start.
+    repo.train.bar_command = "sleep 1; echo '100% tests passed, 0 tests failed out of 2'".into();
+    let a = feature(&f.repo_dir, "feat-a", &[("a.txt", "a\n")]);
+    let now = Utc::now();
+    let mut store = Store::open_in_memory().unwrap();
+    accept(&store, "u-a", "feat-a", &a, now - Duration::hours(1));
+    promoted_parts(run(&repo, &mut store, now, true, false));
+    let (started, finished): (String, String) = store
+        .conn()
+        .query_row("SELECT started, finished FROM trains", [], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap();
+    let parse = |t: &str| DateTime::parse_from_rfc3339(t).unwrap().with_timezone(&Utc);
+    assert!(parse(&finished) > parse(&started), "finished {finished} must be after started {started}");
+    assert!(parse(&finished) - parse(&started) >= Duration::milliseconds(900));
+    // The unit's integration is stamped when it is written too, not at the train's start.
+    let u = store.get_unit("u-a").unwrap().unwrap();
+    assert!(u.updated_at > now, "status write stamped {} is not after the start {now}", u.updated_at);
+}
+
+// D-113: a clock behind the train's `now` (a test or `--now` ahead of it) never makes the row end
+// before it starts.
+#[test]
+fn a_train_started_in_the_future_still_finishes_after_it_starts() {
+    let f = fixture();
+    let repo = repo_cfg(&f);
+    let a = feature(&f.repo_dir, "feat-a", &[("a.txt", "a\n")]);
+    let now = Utc::now() + Duration::days(3);
+    let mut store = Store::open_in_memory().unwrap();
+    accept(&store, "u-a", "feat-a", &a, now - Duration::hours(1));
+    promoted_parts(run(&repo, &mut store, now, true, false));
+    let (started, finished): (String, String) = store
+        .conn()
+        .query_row("SELECT started, finished FROM trains", [], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap();
+    assert!(finished >= started, "finished {finished} before started {started}");
+}
+
+/// A bar that fails `name` while `marker` is absent in the worktree; the train's alone rerun is
+/// `alone`.
+fn alone_repo(f: &Fixture, alone: &str) -> RepoFile {
+    let mut repo = repo_cfg(f);
+    repo.train.bar_command = r#"echo '  1/2 Test #1: Load_Gate ..........***Failed    0.01 sec'; echo '50% tests passed, 1 tests failed out of 2'; exit 1"#.into();
+    repo.train.alone_command = alone.into();
+    repo
+}
+
+// D-114: an unpinned new failure that passes when rerun alone is recorded as flaky, and the train
+// promotes; the rerun gets the anchored name.
+#[test]
+fn a_new_failure_that_passes_alone_is_flaky_not_a_failure() {
+    let f = fixture();
+    let seen = f.runs.join("alone-arg");
+    fs::create_dir_all(&f.runs).unwrap();
+    let repo = alone_repo(&f, &format!("printf '%s|%s' '{{test_re}}' '{{test}}' > {}; true", seen.display()));
+    let c = feature(&f.repo_dir, "feat-c", &[("c.txt", "c\n")]);
+    let now = Utc::now();
+    let mut store = Store::open_in_memory().unwrap();
+    accept(&store, "u-c", "feat-c", &c, now - Duration::hours(1));
+    let (_train, merged) = promoted_parts(run(&repo, &mut store, now, true, false));
+    assert_eq!(merged, vec!["u-c".to_string()]);
+    assert_eq!(fs::read_to_string(&seen).unwrap(), "^Load_Gate$|Load_Gate");
+    let json: String = store.conn().query_row("SELECT json FROM trains", [], |r| r.get(0)).unwrap();
+    let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(v["flaky"], serde_json::json!(["Load_Gate"]));
+    assert!(v["notes"].as_array().unwrap().iter().any(|n| n.as_str().unwrap().contains("passed alone")));
+    assert!(store.list_units().unwrap().iter().all(|u| u.kind != UnitKind::TestFix), "no test-fix unit for a flake");
+}
+
+// D-114: failing alone too, the failure stands (and the note says it was rerun alone).
+#[test]
+fn a_new_failure_that_also_fails_alone_fails_the_train() {
+    let f = fixture();
+    let repo = alone_repo(&f, "false");
+    let c = feature(&f.repo_dir, "feat-c", &[("c.txt", "c\n")]);
+    let now = Utc::now();
+    let mut store = Store::open_in_memory().unwrap();
+    accept(&store, "u-c", "feat-c", &c, now - Duration::hours(1));
+    match run(&repo, &mut store, now, true, false) {
+        TrainVerdict::Failed { reason } => assert_eq!(reason, "unpinned new failure Load_Gate"),
+        other => panic!("expected Failed, got {other:?}"),
+    }
+    let json: String = store.conn().query_row("SELECT json FROM trains", [], |r| r.get(0)).unwrap();
+    let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(v["flaky"], serde_json::json!([]));
+    assert!(v["notes"].as_array().unwrap().iter().any(|n| n.as_str().unwrap().contains("failed alone too")));
+}

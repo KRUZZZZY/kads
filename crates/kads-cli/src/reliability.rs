@@ -351,6 +351,7 @@ pub fn recover_after_restart(
     cfg: &ConfigSet,
     now: DateTime<Utc>,
     live: &dyn Fn(u32) -> bool,
+    adopted: &dyn Fn(&SessionRecord) -> bool,
 ) -> anyhow::Result<usize> {
     let me = std::process::id();
     let mut released = 0;
@@ -366,7 +367,8 @@ pub fn recover_after_restart(
                 .sessions_for_unit(&unit.id)?
                 .iter()
                 .any(|s| s.lane == e.record.lane && s.started >= e.record.started);
-            if !claimed || has_row {
+            // A session unit the new supervisor adopted is still claiming or preparing (D-115).
+            if !claimed || has_row || adopted(&e.record) {
                 continue;
             }
             // Claimed after the dispatch: the thread was past its claim, preparing the tree.

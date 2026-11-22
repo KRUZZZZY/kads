@@ -47,6 +47,17 @@ impl Ctx {
         ConfigSet::load(&self.home)
     }
 
+    /// Load the config set for a read-only command (`status`, `why`, `agents`, ...; D-117): a key
+    /// this binary does not know is dropped and said once on stderr, instead of failing the set.
+    /// The supervisor and every command that writes keep [`Ctx::load_set`].
+    pub fn load_for_reading(&self) -> std::result::Result<ConfigSet, Vec<ConfigError>> {
+        let set = ConfigSet::load_lenient(&self.home)?;
+        for w in set.warnings.iter().filter(|w| w.contains("(this reader is lenient")) {
+            eprintln!("kads: warning: {w}");
+        }
+        Ok(set)
+    }
+
     /// Load the config set, or fail with an error whose message holds every error line.
     pub fn load_config(&self) -> Result<ConfigSet> {
         self.load_set()

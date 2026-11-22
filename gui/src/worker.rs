@@ -120,7 +120,7 @@ fn run(home: &Path, commands: &Receiver<Command>, updates: &Sender<Update>, wake
 
 /// The task card of one unit, as text. A failure is returned as one line that says why.
 fn card_text(home: &Path, unit: &str) -> String {
-    let built = ConfigSet::load(home)
+    let built = ConfigSet::load_lenient(home)
         .map_err(|errs| errs.iter().map(ToString::to_string).collect::<Vec<_>>().join("; "))
         .and_then(|cfg| {
             let db = home.join(&cfg.repo.paths.state_dir).join("kads.db");
@@ -135,7 +135,7 @@ fn card_text(home: &Path, unit: &str) -> String {
 
 /// A read-only store handle for the probe and the log. Fails while the home has no store yet.
 fn open_probe(home: &Path) -> Result<Store, String> {
-    let cfg = ConfigSet::load(home).map_err(|errs| {
+    let cfg = ConfigSet::load_lenient(home).map_err(|errs| {
         errs.iter().map(ToString::to_string).collect::<Vec<_>>().join("; ")
     })?;
     let db = home.join(&cfg.repo.paths.state_dir).join("kads.db");
