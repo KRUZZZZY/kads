@@ -356,6 +356,17 @@ const POLICY_KEYS: &[Key] = &[
     kt("sweep_gate", "object", SWEEP_GATE),
     kt("bands", "object", &[k("default", "string"), k("lend", "bool"), k("takeover_after", "string")]),
     kt("band", "object[]", BAND),
+    kt("sessions", "object", SESSIONS),
+];
+/// `[sessions]` (D-115).
+const SESSIONS: &[Key] = &[
+    k("mode", "enum:unit|thread"),
+    k("slice", "string"),
+    k("unit_prefix", "string"),
+    k("memory_max_gb", "number"),
+    k("memory_high_fraction", "number"),
+    k("systemd_run", "string"),
+    k("systemctl", "string"),
 ];
 const STAGES_KEYS: &[Key] = &[k("stage", "object[]")];
 const SCHEDULE_KEYS: &[Key] = &[k("job", "object[]"), k("quiet_hours", "object"), k("pause_window", "object[]")];
@@ -434,6 +445,8 @@ pub fn schema_for(file: &str) -> Option<Value> {
     for key in keys {
         props.insert(key.name.to_string(), type_schema(key));
     }
+    // Every file may name the oldest binary that reads it (D-117).
+    props.insert(kads_core::config::MIN_VERSION_KEY.to_string(), json!({ "type": "string" }));
     let role_note = if ROLE_FILES.contains(&file) {
         " Optional: without roles.toml and pipeline.toml the classic pipeline applies."
     } else {

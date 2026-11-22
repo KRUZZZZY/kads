@@ -1654,7 +1654,7 @@ dependencies = [
 
 [[package]]
 name = "kads-adapters"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "chrono",
  "kads-core",
@@ -1663,11 +1663,12 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror 1.0.69",
+ "toml",
 ]
 
 [[package]]
 name = "kads-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "chrono",
  "minijinja",
@@ -1682,7 +1683,7 @@ dependencies = [
 
 [[package]]
 name = "kads-dispatch"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "chrono",
  "kads-core",
@@ -1707,7 +1708,7 @@ dependencies = [
 
 [[package]]
 name = "kads-job"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -1728,7 +1729,7 @@ dependencies = [
 
 [[package]]
 name = "kads-quota"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "chrono",
  "kads-core",
@@ -1741,7 +1742,7 @@ dependencies = [
 
 [[package]]
 name = "kads-stages"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -1754,7 +1755,7 @@ dependencies = [
 
 [[package]]
 name = "kads-store"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -1768,7 +1769,7 @@ dependencies = [
 
 [[package]]
 name = "kads-train"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -1786,7 +1787,7 @@ dependencies = [
 
 [[package]]
 name = "kads-ui"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "chrono",

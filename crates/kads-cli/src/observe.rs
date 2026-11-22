@@ -16,7 +16,7 @@ use crate::supervisor::{is_kads_run, PID_FILE};
 /// The config to read with: the files on disk, or (when they are rejected) the supervisor's last
 /// good copy, with the rejection as text. Fails only when neither loads.
 pub fn config_for_reading(ctx: &Ctx) -> Result<(ConfigSet, Option<String>)> {
-    match ctx.load_set() {
+    match ctx.load_for_reading() {
         Ok(set) => Ok((set, None)),
         Err(errors) => {
             let text = crate::ctx::format_errors(&errors);

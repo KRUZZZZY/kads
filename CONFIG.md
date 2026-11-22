@@ -36,6 +36,21 @@ end of this file.
   lists tiers while no `[[tier]]` is defined; a `[[policy]]` whose `expires` date has passed; a
   `[[job]]` with `task = "ci"` while `[ci].enabled` is false.
 - `kads config check` loads and validates every file and prints the result.
+- **Version gate (D-117).** Any file may start (before its first `[table]`) with
+  `kads_min_version = "X.Y.Z"`. A binary older than that refuses the file with one line,
+  `<file>:<line>:1: this file needs kads X.Y.Z or newer (kads_min_version); this binary is A.B.C`, instead
+  of a list of unknown-field errors. Set it whenever a file uses a key only a newer binary knows (the
+  binary's version is the workspace version; it is bumped with such keys). Binaries before 0.2.0 do not
+  know the key itself and refuse it as an unknown field, which is the same outcome.
+- **Strict and lenient readers (D-117).** The supervisor, `kads config check` and every command that
+  writes refuse unknown keys. The read-only views (`kads status`, `why`, `slots`, `rank`, `agents`,
+  `health`, `tui`, the status line, the GUI) drop a key they do not know and print
+  `kads: warning: <file>:<line>: unknown field `x` ignored ...` on stderr, so a config written for a
+  newer binary never blinds them. A version gate still refuses in both modes.
+- **Rejected for long (D-117).** While the files on disk are rejected the supervisor runs on its last good
+  copy; after 10 minutes of that it sends one pipeline notice ("config on disk rejected for N min ...",
+  data `check = "config_rejected"`), once per rejection spell (kv `config.rejected.since`,
+  `config.rejected.noticed`; cleared when the files load).
 
 ## Hot reload and control
 
@@ -155,6 +170,7 @@ train must pass, the train's bar and settings, resource floors, and where report
 | `[train].scan_factor` | u32 | `3` | Candidates the train's dry run looks at, as a multiple of `max_merges`, so a train fills its slots with branches that merge cleanly. The rest wait for a later train (stream/train). |
 | `[train].bar_command` | string | `""` | Full bar run. `{jobs}` is replaced by `bar_jobs` (`train.rs:369`). Empty skips the bar. |
 | `[train].full_build_command` | string | `""` | Whole-tree build the train's build step runs in place of `[commands].build` (D-103). `{jobs}` is replaced by the bar's job count (`bar_jobs`, or the lower value the autopilot set after an out-of-memory train). Use it when `[commands].build` makes only part of the tree and the bar compiles the rest: a compile break in a test target is then caught before the bar and handled like any build break. A build failure is first pinned by reversal: the merges (newest first, at most 3) that changed a file a GCC/Clang `path:line[:col]: error:` line names are reverted one at a time and the build rerun; the first whose reversal builds is taken off with "build broke after merge (pinned by reversal: <file>)". Paths in the log are made relative to the worktree; build-directory paths (`build*/`, `cmake-build*/`, `CMakeFiles`, `*_autogen`) are ignored. Otherwise the merges are bisected with this command (`bisect_per_run`, `max_reverts`, infrastructure faults blame nobody). Empty: the build step runs `[commands].build` as before (`kads-train/src/train.rs` `train_build_command`, `try_pin_build`). Without it, a bar whose own build breaks fails naming the first compile error: "bar build failed: <file>:<line>: <message>; set [train] full_build_command so the train can blame the merge". |
+| `[train].alone_command` | string | `""` | The rerun of one new bar failure alone, before the train blames a merge (D-114). `{test}` is the test name, `{test_re}` the anchored, escaped regex `^name$`, so `ctest -R '{test_re}' -j1` runs exactly that test. A pass alone records the test in the train's `flaky` list with a note "passed alone (<log>): flaky, not a failure", and the train goes on; a failure alone is noted "failed alone too (<log>)" and is pinned, bisected or blamed as before. The pin's reversal check uses it too. Empty: the rerun is `[commands].test_focused` with `{tests}` (unanchored), as before. zene: `. scripts/train-env.sh && cd build/tests && ctest -R '{test_re}' -j1 --no-tests=error --timeout 600 --output-on-failure`. |
 | `[train].bar_jobs` | u32 | `8` | Parallel jobs for the bar. Lowered toward `bar_jobs_floor` after an out-of-memory train (`kads-train/src/autopilot.rs:186`). |
 | `[train].bar_jobs_floor` | u32 | `2` | Lowest value the bar job count may fall to (`autopilot.rs:186`). |
 | `[train].baseline_file` | string | `""` | File of test names that already fail on the base line. These are known failures, not regressions (`train.rs` `bar_phase`). Resolution (all three list files, D-99): empty means no list; an absolute path is used as is; a relative path is joined onto `[repo] path` (the product checkout, not the config directory). A set path whose file does not exist is an error for `kads config check`, and the train refuses to start (verdict `aborted`, "train list file missing: ..."); it is never read as an empty list (`TrainCfg::list_files`). |
@@ -903,6 +919,24 @@ Levels (the Python `luna_pace.py` levels): 0 everything as the ceiling says; 1 s
 | `[ci].remote` | string | `""` | The git remote a push must go to. Set: a `git push` must name it (any other argv must contain it). Empty: the remote is only checked not to be `origin` and not to be a URL. `origin` is refused in every case. Zene's instance sets `product`. |
 | `[ci]` push guard | rule | (D-82) | A push is refused unless its destination is `ci/...` (short or `refs/heads/ci/...`) or `refs/tags/v...-test...` (no `/` in the tag name), and never `main` or `master`. The argv may not contain `--force*`, `--mirror`, `--delete`, `--prune`, `--receive-pack`, `--exec`, `--repo`, a short-option cluster with `f` or `d`, a `+` or `:` refspec, or `origin`; every refspec destination must be allowed and one must be the reference. A `git push` is recognised by program `git` and first argument `push`. Refusal is status `refused`, with an event and a notice, before the scan or any command runs. `kads config check` applies the same rules to `ref_template` and `command` with sample values (`kads-core config/policy.rs` `ci_push_refusal`, `ci_argv_refusal`). |
 
+### `[sessions]` (D-115, D-116)
+
+How the supervisor runs a session. In unit mode each session is a transient systemd user unit, so a
+supervisor restart, update or crash neither drains nor loses the sessions that are running.
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `[sessions].mode` | `"unit"` \| `"thread"` | `"unit"` | `unit`: each dispatch writes `<state>/sessions/<id>/launch.json` and runs `systemd-run --user --unit=<unit_prefix><id> --slice=<slice> --collect -p Type=exec [-p MemoryHigh= -p MemoryMax=] -- kads --home <home> session-run <id>` with the supervisor's environment (systemd's per-service variables left out) and working directory; output goes to `session-run.log` beside the spec. `kads session-run` does what the session thread did, records the unit cgroup's `memory.peak` on its `sessions` rows (`memory_peak`, bytes) and writes `outcome.json` atomically. The supervisor reads all its units' states with one `systemctl --user show` per cycle; an ended unit is collected (`collected` written), and one with no outcome (killed, out of memory) is a lost session: its claims are released and an event names the unit. On start the supervisor adopts units still active and collects the ones that ended meanwhile. `kads stop` and SIGTERM leave units running; `kads stop --drain` and `kads run --once` wait for them. Units run only when the supervisor is the process a systemd service started (`SYSTEMD_EXEC_PID` equals its pid; systemd 248+): a `kads run` in a terminal or a test runs threads and says so once (`INVOCATION_ID` alone is inherited by every process under a terminal scope, so it is not used). A unit that cannot be started runs as a thread, with an event. `thread`: sessions are supervisor threads (the rollback). The environment variable `KADS_SESSIONS_MODE=unit\|thread` overrides both. |
+| `[sessions].slice` | string | `"kads-sessions.slice"` | Slice the session units go in. |
+| `[sessions].unit_prefix` | string | `"kads-s-"` | Unit name prefix. |
+| `[sessions].memory_max_gb` | number | `0` | `MemoryMax` of a session whose sandbox profiles set no `limits.mem_gb`. 0: no limit. |
+| `[sessions].memory_high_fraction` | number | `0.85` | `MemoryHigh` as a fraction of the unit's `MemoryMax` (0 < f <= 1). |
+| `[sessions].systemd_run`, `.systemctl` | string | `"systemd-run"`, `"systemctl"` | Programs used (tests point them at stubs). Without `DBUS_SESSION_BUS_ADDRESS` / `XDG_RUNTIME_DIR` in its environment the supervisor gives them `/run/user/<uid>` and its `bus`. |
+
+`sandboxes.toml` `limits.mem_gb` is enforced through the unit (D-116): `MemoryMax` is the largest
+`mem_gb` of the sandbox profiles of the models the session runs (both sides of a duet), else
+`memory_max_gb`. `cpu_s`, `procs` and `disk_gb` are still not enforced (only `wall`).
+
 ## Hosted CI command contracts
 
 Hosted CI (D-62, `kads-train/src/ci.rs`, `ci_watch.rs`, `ci_repair.rs`) has three steps, each with
@@ -1379,6 +1413,7 @@ These are plain text replacements. They do not use the rules above.
 | `[commands].test_focused` | `{tests}` | a test name (`train.rs:645`) |
 | `[train].bar_command` | `{jobs}` | the bar job count (`train.rs:369`) |
 | `[train].full_build_command` | `{jobs}` | the bar job count (D-103) |
+| `[train].alone_command` | `{test}`, `{test_re}` | the test name, and `^name$` with regex metacharacters escaped (D-114) |
 | `[negctl].build_command` | `{targets}` | an empty string (`checks.rs:207`), so no targets are passed |
 | `[negctl].test_command` | `{regex}`, `{junit}` | the test selector and the JUnit report path (`checks.rs:210-212`) |
 

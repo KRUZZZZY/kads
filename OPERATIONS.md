@@ -107,11 +107,22 @@ Do not set it for a live queue: `plan --record` stores gate results computed fro
 | Command | What it does |
 | --- | --- |
 | `kads run [--once]` | Run the supervisor: apply config edits, handle control requests, run due schedule jobs, dispatch sessions, send pipeline notices. `--once` runs one cycle, waits for the sessions it started, then exits. |
-| `kads stop [--queue]` | Ask the running supervisor to stop. It starts nothing new and exits when its sessions finish. With no running supervisor it prints why, queues nothing and exits 1. `--queue` queues the stop for the next `kads run`. |
+| `kads stop [--queue] [--drain]` | Ask the running supervisor to stop. It starts nothing new and exits when its threads (trains, jobs, thread-mode sessions) finish. Session units keep running and the next `kads run` adopts them (D-115); `--drain` waits for them too. With no running supervisor it prints why, queues nothing and exits 1. `--queue` queues the stop for the next `kads run`. |
 | `kads reload` | Ask the running supervisor to reload config at its next cycle. |
 
-The supervisor also stops on SIGINT or SIGTERM, with the same "finish running sessions, then exit"
-behaviour. There is no command that kills sessions immediately.
+The supervisor also stops on SIGINT or SIGTERM, with the same "finish running threads, then exit"
+behaviour; session units are left running for the next supervisor. There is no command that kills
+sessions immediately.
+
+**Session units (D-115).** Under systemd with `[sessions] mode = "unit"` (the default) every session is
+its own unit `kads-s-<id>.service` in `kads-sessions.slice`: `systemctl --user list-units 'kads-s-*'`
+lists them, `journalctl --user -u kads-s-<id>` and `<state>/sessions/<id>/session-run.log` hold their
+output, `<state>/sessions/<id>/outcome.json` how they ended. A supervisor restart or binary update does
+not wait for them (its own train and job threads still finish first), a crash does not lose them, and the
+next supervisor adopts them ("adopted running session unit ..."). To stop one session: `systemctl --user
+stop kads-s-<id>`; the supervisor collects it as lost and releases its unit. Rollback: `[sessions] mode =
+"thread"` (or `KADS_SESSIONS_MODE=thread` in the unit) and restart; units already running are still
+adopted and collected.
 
 **Draining.** A restart (`systemctl --user restart kads-zene.service` sends SIGTERM) or `kads stop` drains:
 the supervisor writes kv `supervisor.draining` (its pid, when, `signal` or `kads stop`) once, and while

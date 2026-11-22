@@ -937,3 +937,47 @@ fn disk_pressure_runs_worktree_gc_before_its_interval_rate_limited() {
     assert_eq!(gc_last_run(&fx).unwrap(), ran);
     assert!(wt.join("build/obj.o").exists());
 }
+
+// D-117: a key from a newer kads makes the supervisor run on its last good config; after ten
+// minutes of that the owner gets one pipeline notice. Read-only views keep working with a warning;
+// `kads config check` still refuses the file.
+#[test]
+fn a_rejected_config_is_noticed_after_ten_minutes_and_readers_still_read() {
+    let fx = fixture();
+    let out = run_once(&fx, T0);
+    assert_eq!(code(&out), 0, "run 1: {}{}", text(&out.stdout), text(&out.stderr));
+    write(&fx.home.join("lanes.toml"), &format!("{LANES}future_knob = 3\n"));
+
+    let notices = |fx: &Fixture| -> Vec<String> {
+        store_events_of(&fx.home, EventKind::Notify)
+            .iter()
+            .map(|e| e["summary"].as_str().unwrap().to_string())
+            .filter(|s| s.contains("config on disk rejected for"))
+            .collect()
+    };
+    let out = run_once(&fx, "2026-11-16T12:01:00Z");
+    assert_eq!(code(&out), 0, "{}", text(&out.stderr));
+    assert!(notices(&fx).is_empty(), "not yet: under ten minutes");
+    let out = run_once(&fx, "2026-11-16T12:12:00Z");
+    assert_eq!(code(&out), 0, "{}", text(&out.stderr));
+    let n = notices(&fx);
+    assert_eq!(n.len(), 1, "{n:?}");
+    assert!(n[0].contains("rejected for 11 min") && n[0].contains("lanes.toml"), "{}", n[0]);
+    let out = run_once(&fx, "2026-11-16T12:30:00Z");
+    assert_eq!(code(&out), 0, "{}", text(&out.stderr));
+    assert_eq!(notices(&fx).len(), 1, "once per rejection spell");
+
+    let status = kads(&fx.home, Some(T2), &["status"]);
+    assert_eq!(code(&status), 0, "status reads leniently: {}", text(&status.stderr));
+    assert!(text(&status.stderr).contains("unknown field `future_knob`"), "{}", text(&status.stderr));
+    let why = kads(&fx.home, Some(T2), &["why"]);
+    assert_eq!(code(&why), 0, "why reads leniently: {}", text(&why.stderr));
+    let check = kads(&fx.home, Some(T2), &["config", "check"]);
+    assert_ne!(code(&check), 0, "config check stays strict");
+
+    // Fixed: the spell ends; a later rejection starts a new one.
+    write(&fx.home.join("lanes.toml"), LANES);
+    let out = run_once(&fx, "2026-11-16T12:31:00Z");
+    assert_eq!(code(&out), 0, "{}", text(&out.stderr));
+    assert_eq!(store(&fx.home).kv_get("config.rejected.since").unwrap(), None);
+}

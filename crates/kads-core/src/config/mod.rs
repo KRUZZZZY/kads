@@ -5,6 +5,7 @@
 pub mod accounts;
 pub mod agents;
 pub mod bands;
+pub mod compat;
 pub mod edit;
 pub mod intake_cfg;
 pub mod lanes;
@@ -17,6 +18,7 @@ pub mod repo;
 pub mod roles;
 pub mod sandboxes;
 pub mod schedule;
+pub mod sessions;
 pub mod stages;
 pub mod tiers;
 pub mod validate;
@@ -29,6 +31,7 @@ use serde::de::DeserializeOwned;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
+pub use compat::{Strictness, KADS_VERSION, MIN_VERSION_KEY};
 pub use accounts::{Account, AccountsFile, BrakePeriod, FailoverEdge};
 pub use agents::{Agent, AgentsFile, Budget, OneOrMany, Subagent, SubagentMode};
 pub use lanes::{Lane, LanesFile, Needs, Runner};
@@ -172,16 +175,54 @@ pub struct ConfigSet {
     pub warnings: Vec<String>,
 }
 
-/// Parse one TOML file into `T`. On failure the error carries the position of the offending
-/// byte in `text` (when toml reports one) and toml's own message.
+/// Parse one TOML file into `T`, strictly: an unknown key is an error. On failure the error carries
+/// the position of the offending byte in `text` (when toml reports one) and toml's own message. A
+/// top-level `kads_min_version` is checked against this binary and taken out first (D-117).
 pub fn parse_file<T: DeserializeOwned>(file: &str, text: &str) -> Result<T, ConfigError> {
-    toml::from_str::<T>(text).map_err(|e| {
-        let (line, col) = match e.span() {
-            Some(span) => line_col(text, span.start),
-            None => (0, 0),
+    parse_file_with(file, text, Strictness::Strict, &mut Vec::new())
+}
+
+/// [`parse_file`] with a strictness. Lenient: each key the file's struct does not know is cut from
+/// the text and named in `warnings` (`file:line: unknown field ... ignored`), and the parse is
+/// retried; any other error is returned as strict parsing returns it (D-117).
+pub fn parse_file_with<T: DeserializeOwned>(
+    file: &str,
+    text: &str,
+    mode: Strictness,
+    warnings: &mut Vec<String>,
+) -> Result<T, ConfigError> {
+    let mut text = compat::take_min_version(file, text, compat::KADS_VERSION)?;
+    // Each pass drops one unknown key; a file with more than this many is not worth reading.
+    for _ in 0..64 {
+        let e = match toml::from_str::<T>(&text) {
+            Ok(v) => return Ok(v),
+            Err(e) => e,
         };
-        ConfigError { file: file.to_string(), line, col, message: e.message().to_string() }
-    })
+        let cut = match (mode, e.span()) {
+            (Strictness::Lenient, Some(span)) if e.message().starts_with("unknown field") => {
+                compat::key_value_range(&text, span.start)
+            }
+            _ => None,
+        };
+        let Some(range) = cut else {
+            return Err(toml_error(file, &text, &e));
+        };
+        let (line, _) = line_col(&text, range.start);
+        let what = e.message().split(", expected").next().unwrap_or("unknown field");
+        warnings.push(format!(
+            "{file}:{line}: {what} ignored (this reader is lenient; the supervisor and `kads config check` refuse it)"
+        ));
+        text.replace_range(range, "");
+    }
+    toml::from_str::<T>(&text).map_err(|e| toml_error(file, &text, &e))
+}
+
+fn toml_error(file: &str, text: &str, e: &toml::de::Error) -> ConfigError {
+    let (line, col) = match e.span() {
+        Some(span) => line_col(text, span.start),
+        None => (0, 0),
+    };
+    ConfigError { file: file.to_string(), line, col, message: e.message().to_string() }
 }
 
 /// 1-based (line, column) of a byte offset. Columns count characters.
@@ -207,6 +248,13 @@ impl ConfigSet {
     pub fn load(dir: &Path) -> Result<ConfigSet, Vec<ConfigError>> {
         let sources = read_sources(dir)?;
         from_sources(dir, &sources)
+    }
+
+    /// [`ConfigSet::load`] for a read-only reader (D-117): unknown keys are dropped and listed in
+    /// `warnings` instead of failing the set. Never for the supervisor or a command that writes.
+    pub fn load_lenient(dir: &Path) -> Result<ConfigSet, Vec<ConfigError>> {
+        let sources = read_sources(dir)?;
+        from_sources_with(dir, &sources, Strictness::Lenient)
     }
 
     /// SHA-256 (hex) over `name\0text\0` for each source, in file-name order. Changes whenever
@@ -329,7 +377,7 @@ impl ConfigSet {
 
     /// The models one runner block resolves to, under `side`. Same shape as [`ConfigSet::lane_models`]
     /// for a lane runner, with the pairing sides named `<side>:lead` and `<side>:worker`.
-    fn runner_sides(&self, side: &str, runner: &Runner) -> Vec<(String, String, Option<Effort>)> {
+    pub fn runner_sides(&self, side: &str, runner: &Runner) -> Vec<(String, String, Option<Effort>)> {
         let mut out = Vec::new();
         if let Some(model) = &runner.model {
             out.push((side.to_string(), model.clone(), runner.effort));
@@ -579,6 +627,16 @@ pub(crate) fn read_sources(dir: &Path) -> Result<BTreeMap<String, String>, Vec<C
 /// Parse and validate a config set from in-memory text. Keys of `sources` that are not in
 /// [`FILES`] are ignored. Every parse error in every file is returned, not just the first.
 pub fn from_sources(dir: &Path, sources: &BTreeMap<String, String>) -> Result<ConfigSet, Vec<ConfigError>> {
+    from_sources_with(dir, sources, Strictness::Strict)
+}
+
+/// [`from_sources`] with a strictness (D-117). Lenient findings are added to `warnings`.
+pub fn from_sources_with(
+    dir: &Path,
+    sources: &BTreeMap<String, String>,
+    mode: Strictness,
+) -> Result<ConfigSet, Vec<ConfigError>> {
+    let mut lenient = Vec::new();
     let sources: BTreeMap<String, String> = sources
         .iter()
         .filter(|(k, _)| all_files().any(|f| f == k.as_str()))
@@ -587,7 +645,7 @@ pub fn from_sources(dir: &Path, sources: &BTreeMap<String, String>) -> Result<Co
     let mut errs = Vec::new();
 
     let repo: RepoFile = if sources.contains_key("repo.toml") {
-        take(&sources, "repo.toml", &mut errs)
+        take(&sources, "repo.toml", mode, &mut lenient, &mut errs)
     } else {
         errs.push(ConfigError {
             file: "repo.toml".to_string(),
@@ -597,18 +655,18 @@ pub fn from_sources(dir: &Path, sources: &BTreeMap<String, String>) -> Result<Co
         });
         RepoFile::default()
     };
-    let lanes = take(&sources, "lanes.toml", &mut errs);
-    let providers = take(&sources, "providers.toml", &mut errs);
-    let accounts = take(&sources, "accounts.toml", &mut errs);
-    let quotas = take(&sources, "quotas.toml", &mut errs);
-    let pairings = take(&sources, "pairings.toml", &mut errs);
-    let tiers = take(&sources, "tiers.toml", &mut errs);
-    let policy = take(&sources, "policy.toml", &mut errs);
-    let stages = take(&sources, "stages.toml", &mut errs);
-    let schedule = take(&sources, "schedule.toml", &mut errs);
-    let agents = take(&sources, "agents.toml", &mut errs);
-    let sandboxes = take(&sources, "sandboxes.toml", &mut errs);
-    let flows = take(&sources, FLOW_FILE, &mut errs);
+    let lanes = take(&sources, "lanes.toml", mode, &mut lenient, &mut errs);
+    let providers = take(&sources, "providers.toml", mode, &mut lenient, &mut errs);
+    let accounts = take(&sources, "accounts.toml", mode, &mut lenient, &mut errs);
+    let quotas = take(&sources, "quotas.toml", mode, &mut lenient, &mut errs);
+    let pairings = take(&sources, "pairings.toml", mode, &mut lenient, &mut errs);
+    let tiers = take(&sources, "tiers.toml", mode, &mut lenient, &mut errs);
+    let policy = take(&sources, "policy.toml", mode, &mut lenient, &mut errs);
+    let stages = take(&sources, "stages.toml", mode, &mut lenient, &mut errs);
+    let schedule = take(&sources, "schedule.toml", mode, &mut lenient, &mut errs);
+    let agents = take(&sources, "agents.toml", mode, &mut lenient, &mut errs);
+    let sandboxes = take(&sources, "sandboxes.toml", mode, &mut lenient, &mut errs);
+    let flows = take(&sources, FLOW_FILE, mode, &mut lenient, &mut errs);
 
     // roles.toml and pipeline.toml are a pair. Neither present means the classic pipeline.
     let has_roles = sources.contains_key("roles.toml");
@@ -626,7 +684,7 @@ pub fn from_sources(dir: &Path, sources: &BTreeMap<String, String>) -> Result<Co
     let (roles, pipeline) = if classic_default {
         classic_roles_and_pipeline()
     } else {
-        (take(&sources, "roles.toml", &mut errs), take(&sources, "pipeline.toml", &mut errs))
+        (take(&sources, "roles.toml", mode, &mut lenient, &mut errs), take(&sources, "pipeline.toml", mode, &mut lenient, &mut errs))
     };
     if !errs.is_empty() {
         return Err(errs);
@@ -654,6 +712,7 @@ pub fn from_sources(dir: &Path, sources: &BTreeMap<String, String>) -> Result<Co
         warnings: Vec::new(),
     };
     set.warnings = validate::validate(&set)?;
+    set.warnings.extend(lenient);
     Ok(set)
 }
 
@@ -662,11 +721,13 @@ pub fn from_sources(dir: &Path, sources: &BTreeMap<String, String>) -> Result<Co
 fn take<T: DeserializeOwned + Default>(
     sources: &BTreeMap<String, String>,
     file: &str,
+    mode: Strictness,
+    warnings: &mut Vec<String>,
     errs: &mut Vec<ConfigError>,
 ) -> T {
     match sources.get(file) {
         None => T::default(),
-        Some(text) => parse_file(file, text).unwrap_or_else(|e| {
+        Some(text) => parse_file_with(file, text, mode, warnings).unwrap_or_else(|e| {
             errs.push(e);
             T::default()
         }),
@@ -1108,4 +1169,33 @@ next = { pass = \"complete\", fail = \"complete\", escalate = \"complete\", hold
         assert!(set.agent_view("lane:nope").is_none());
         assert!(set.agent_view("nobody").is_none());
     }
+
+    // D-117: an unknown key fails the strict load and is a warning for a lenient reader.
+    #[test]
+    fn unknown_keys_fail_strict_loads_and_warn_lenient_ones() {
+        let lanes = "[[lane]]\nname = \"a\"\nrunner = { model = \"m\", future_knob = 1 }\nfuture_key = true\n";
+        let files = src(&[("repo.toml", REPO), ("providers.toml", FAKE_PROVIDERS), ("lanes.toml", lanes)]);
+        let errs = from_sources(dir(), &files).unwrap_err();
+        assert!(errs[0].message.contains("unknown field"), "{errs:?}");
+        let set = from_sources_with(dir(), &files, Strictness::Lenient).unwrap();
+        assert_eq!(set.lanes.lane[0].name, "a");
+        let w: Vec<&String> = set.warnings.iter().filter(|w| w.contains("ignored")).collect();
+        assert_eq!(w.len(), 2, "{:?}", set.warnings);
+        assert!(w.iter().any(|w| w.starts_with("lanes.toml:3: unknown field `future_knob`")), "{w:?}");
+        assert!(w.iter().any(|w| w.starts_with("lanes.toml:4: unknown field `future_key`")), "{w:?}");
+    }
+
+    // D-117: a file that needs a newer binary is refused, strict or lenient, with one clear line.
+    #[test]
+    fn a_newer_min_version_refuses_the_set_in_every_mode() {
+        let repo = format!("kads_min_version = \"99.0.0\"\n{REPO}");
+        for mode in [Strictness::Strict, Strictness::Lenient] {
+            let errs = from_sources_with(dir(), &src(&[("repo.toml", &repo)]), mode).unwrap_err();
+            assert_eq!(errs.len(), 1, "{errs:?}");
+            assert!(errs[0].to_string().starts_with("repo.toml:1:1: this file needs kads 99.0.0 or newer"), "{}", errs[0]);
+        }
+        let ok = format!("kads_min_version = \"{KADS_VERSION}\"\n{REPO}");
+        from_sources(dir(), &src(&[("repo.toml", &ok)])).unwrap();
+    }
+
 }

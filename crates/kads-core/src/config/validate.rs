@@ -211,6 +211,7 @@ pub fn validate(set: &ConfigSet) -> Result<Vec<String>, Vec<ConfigError>> {
     c.policy();
     c.pace();
     c.sweep_gate();
+    c.sessions();
     c.intake_keys();
     c.ranking();
     c.notices();
@@ -971,6 +972,13 @@ impl Checker<'_> {
     /// `[sweep_gate]` (D-57): when enabled, the item filter must parse and name known roots, the
     /// exemption must parse when given, the kinds must be non-empty plain words (they are kv key
     /// parts), and the activation number must not be negative. A kind is listed once.
+    /// `[sessions]` (D-115).
+    fn sessions(&mut self) {
+        for (key, msg) in self.set.policy.sessions.problems() {
+            self.err(POLICY, &[lit("[sessions]"), kv(key, "")].concat(), msg);
+        }
+    }
+
     fn sweep_gate(&mut self) {
         let set = self.set;
         let g = &set.policy.sweep_gate;

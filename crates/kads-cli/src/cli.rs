@@ -404,14 +404,22 @@ pub enum Cmd {
         #[arg(long)]
         once: bool,
     },
-    /// Ask the running supervisor to stop: it starts nothing new and exits when its sessions
-    /// finish. With no running supervisor this exits 1 and queues nothing; `--queue` queues the
-    /// request for the next `kads run` instead.
+    /// Ask the running supervisor to stop: it starts nothing new and exits when its own threads
+    /// (trains, jobs, thread-mode sessions) finish. Session units keep running and the next
+    /// `kads run` adopts them (D-115); `--drain` waits for them too. With no running supervisor this
+    /// exits 1 and queues nothing; `--queue` queues the request for the next `kads run` instead.
     Stop {
         /// Queue the stop for the next `kads run` when no supervisor is running.
         #[arg(long)]
         queue: bool,
+        /// Also wait for every session unit to finish before the supervisor exits.
+        #[arg(long)]
+        drain: bool,
     },
+    /// Run one dispatched session (D-115). The supervisor starts this inside a transient systemd
+    /// unit; `ID` names the launch directory under `<state>/sessions/`. Not for hand use.
+    #[command(hide = true)]
+    SessionRun { id: String },
     /// Ask the running supervisor to reload the config at its next cycle.
     Reload,
     /// The MCP server agent sessions talk to: `--stdio` serves one session (token in KADS_SESSION),
