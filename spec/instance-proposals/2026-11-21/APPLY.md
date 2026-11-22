@@ -17,3 +17,6 @@ watcher would keep the old config and log a `config_rejected` event.
    live store (2026-11-21): batched 352, claimed 2, legacy-outcome 16 (5 imported ledger rows reset),
    import-budget 29 (193 rows reset), deps-met 5, ported 1 = 405 units. A second run moves nothing.
    About 400 units become queued at once; the ranking and band shares decide what runs first.
+   Re-run 2026-11-22 on a fresh copy (fix base 050/m0-train-41, ebf644847a1b) adds class
+   already-integrated: 1,887 accepted units -> integrated (177 stay open; Q050-096 and new-p12-221 have
+   heads missing from the repo: reported, not moved). Total 2,292.

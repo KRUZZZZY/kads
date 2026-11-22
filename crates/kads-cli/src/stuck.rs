@@ -118,7 +118,7 @@ pub struct Move {
 }
 
 /// Every class in report order, with the decision it carries.
-pub const CLASSES: [(&str, &str); 7] = [
+pub const CLASSES: [(&str, &str); 8] = [
     ("batched", "waiting since the import as a companion of another unit's batch; nothing waits on it -> queued"),
     ("claimed", "waiting since the import as claimed by a Python lane that no longer exists -> queued"),
     ("legacy-outcome", "a legacy Python outcome (driver-error, no-result, escalated) KADS never produced -> queued, imported budget rows reset"),
@@ -126,6 +126,7 @@ pub const CLASSES: [(&str, &str); 7] = [
     ("deps-met", "waiting on dependencies that are all met -> queued (autopilot does this every tick)"),
     ("split-done", "split parent whose stages are all integrated -> integrated (autopilot)"),
     ("ported", "port-pending original whose port unit is integrated -> integrated (autopilot)"),
+    ("already-integrated", "accepted, and its latest accepted head is already in the fix base -> integrated (D-118)"),
 ];
 
 /// Counted ledger rows of an issue: (imported from the legacy ledger, written by KADS). An imported
@@ -205,6 +206,73 @@ pub fn plan(store: &Store) -> Result<Vec<Move>> {
     Ok(out)
 }
 
+/// [`plan`] plus the `already-integrated` class (D-118): accepted units whose latest accepted head
+/// is an ancestor of the current fix base (kv `fix_base`, else `[repo] fix_base`, in the train's
+/// directory). Returns the scan too, for the heads it could not find (reported, never moved).
+pub fn plan_with_base(store: &Store, cfg: &ConfigSet) -> Result<(Vec<Move>, Option<kads_train::integrated::BaseScan>)> {
+    let mut moves = plan(store)?;
+    let base = kads_train::train::current_fix_base(store, &cfg.repo)?;
+    let dir = kads_train::integrated::train_dir(&cfg.repo);
+    if base.is_empty() || !dir.exists() {
+        return Ok((moves, None));
+    }
+    let scan = kads_train::integrated::scan(store, &dir, &base, &base)?;
+    for item in &scan.in_base {
+        moves.push(Move {
+            unit: item.unit.clone(),
+            class: "already-integrated",
+            from: UnitStatus::Accepted,
+            to: UnitStatus::Integrated,
+            reason: format!("migrate-stuck {}", kads_train::integrated::reason(&scan, item)),
+            ledger_rows: 0,
+        });
+    }
+    Ok((moves, Some(scan)))
+}
+
+/// Rule `accepted-in-base` (D-118): accepted units the fix base already holds. Silent when the
+/// train's directory or the base is not there (a test home).
+pub fn in_base_rule(store: &Store, cfg: &ConfigSet) -> Vec<Finding> {
+    let base = match kads_train::train::current_fix_base(store, &cfg.repo) {
+        Ok(b) if !b.is_empty() => b,
+        _ => return Vec::new(),
+    };
+    let dir = kads_train::integrated::train_dir(&cfg.repo);
+    if !dir.exists() {
+        return Vec::new();
+    }
+    match kads_train::integrated::scan(store, &dir, &base, &base) {
+        Ok(scan) if scan.in_base.is_empty() && scan.missing.is_empty() => Vec::new(),
+        Ok(scan) => {
+            let sample: Vec<&str> = scan.in_base.iter().take(5).map(|i| i.unit.as_str()).collect();
+            let missing: Vec<String> = scan.missing.iter().map(|i| format!("{} ({})", i.unit, i.head)).collect();
+            let mut msg = format!(
+                "{} accepted unit(s) are already in {} ({}) but not marked integrated (e.g. {}); {} still open",
+                scan.in_base.len(),
+                scan.base,
+                scan.tip.chars().take(12).collect::<String>(),
+                sample.join(", "),
+                scan.open.len()
+            );
+            if !missing.is_empty() {
+                msg.push_str(&format!("; accepted heads missing from the repo: {}", missing.join(", ")));
+            }
+            vec![finding(
+                Severity::Warn,
+                "accepted-in-base",
+                msg,
+                "`kads doctor migrate-stuck --dry-run`, then `--apply` (class already-integrated); a promoted train marks them itself from D-118 on",
+            )]
+        }
+        Err(e) => vec![finding(
+            Severity::Info,
+            "accepted-in-base",
+            format!("could not compare accepted heads with {base}: {e:#}"),
+            "check [train] worktree in repo.toml",
+        )],
+    }
+}
+
 const ACTOR: &str = "migrate-stuck";
 
 /// Apply the moves: per unit, imported ledger rows go historical (a `ledger` event), the self-heal
@@ -248,6 +316,7 @@ struct Report<'a> {
     applied: bool,
     counts: Vec<(&'a str, usize)>,
     moves: &'a [Move],
+    base: Option<&'a kads_train::integrated::BaseScan>,
 }
 
 /// `kads doctor migrate-stuck [--dry-run | --apply] [--json]`. Dry run is the default.
@@ -258,14 +327,14 @@ pub fn run(ctx: &Ctx, now_arg: Option<&str>, dry_run: bool, apply_it: bool, json
     let set = ctx.load_config()?;
     let mut store = ctx.open_store(&set)?;
     let now = crate::dispatch_cmds::parse_now(now_arg)?;
-    let moves = plan(&store)?;
+    let (moves, scan) = plan_with_base(&store, &set)?;
     if apply_it {
         apply(&mut store, &set, &moves, now)?;
     }
     let counts: Vec<(&str, usize)> =
         CLASSES.iter().map(|(c, _)| (*c, moves.iter().filter(|m| m.class == *c).count())).collect();
     if json_out {
-        println!("{}", serde_json::to_string_pretty(&Report { applied: apply_it, counts, moves: &moves })?);
+        println!("{}", serde_json::to_string_pretty(&Report { applied: apply_it, counts, moves: &moves, base: scan.as_ref() })?);
         return Ok(0);
     }
     println!(
@@ -283,6 +352,19 @@ pub fn run(ctx: &Ctx, now_arg: Option<&str>, dry_run: bool, apply_it: bool, json
         let rows = if rows > 0 { format!(", {rows} imported ledger row(s) reset") } else { String::new() };
         println!("  {class:<15} {n:>4}{rows}: {what}");
         println!("                  e.g. {}{}", sample.join(", "), if of.len() > sample.len() { ", ..." } else { "" });
+    }
+    if let Some(scan) = &scan {
+        println!(
+            "  fix base {} ({}): {} accepted unit(s) in it, {} still open, {} with no accepted row",
+            scan.base,
+            scan.tip.chars().take(12).collect::<String>(),
+            scan.in_base.len(),
+            scan.open.len(),
+            scan.no_row.len()
+        );
+        for m in &scan.missing {
+            println!("  report only: {} accepted head {} (branch {}) is not in the repo", m.unit, m.head, m.branch);
+        }
     }
     Ok(0)
 }

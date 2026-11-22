@@ -173,6 +173,7 @@ pub fn collect(
     // D-118 / D-119: every unit has a way out, and every review has an eligible reviewer.
     out.extend(crate::stuck::no_exit_rule(store)?);
     out.extend(crate::stuck::stuck_rule(store, now)?);
+    out.extend(crate::stuck::in_base_rule(store, set));
     out.extend(crate::review_cover::rule(set, &store.list_units()?));
     out.extend(lane_ready_rule(set, store, now)?);
     out.extend(slot_group_rule(set));
