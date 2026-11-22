@@ -19,7 +19,7 @@ use super::quotas::Probe;
 use super::{ConfigError, ConfigSet, FailoverEdge, Lane, Provider, Runner, Scope};
 use crate::expr::{Expr, KNOWN_ROOTS};
 use crate::jsonschema;
-use crate::model::{LaneKind, UnitKind, WindowKind};
+use crate::model::{Effort, LaneKind, UnitKind, WindowKind};
 use crate::prompt::PromptContext;
 use crate::timeutil::{parse_days, parse_duration, parse_hhmm, parse_zone, TimeWindow};
 
@@ -222,6 +222,7 @@ pub fn validate(set: &ConfigSet) -> Result<Vec<String>, Vec<ConfigError>> {
     c.pipeline();
     c.sandboxes();
     c.cross_warnings();
+    c.strength_and_family_warnings();
     c.sandbox_warnings();
     c.flows();
     // The embedded classic (DESIGN-ROLES D-26) is not checked here: a unit test runs the same
@@ -456,6 +457,15 @@ impl Checker<'_> {
                 if let Err(e) = UnitKind::from_str(kind) {
                     self.err(PROVIDERS, &n, format!("model '{}': slots_by_kind: {e}", m.id));
                 }
+            }
+            for effort in m.strength_by_effort.keys() {
+                if let Err(e) = Effort::from_str(effort) {
+                    self.err(PROVIDERS, &n, format!("model '{}': strength_by_effort: {e}", m.id));
+                }
+            }
+            let scores = m.strength.iter().chain(m.strength_by_effort.values());
+            if scores.into_iter().any(|s| !s.is_finite() || *s < 0.0) {
+                self.err(PROVIDERS, &n, format!("model '{}': strength must be a number of 0 or more", m.id));
             }
         }
     }
@@ -2124,6 +2134,52 @@ impl Checker<'_> {
 
     /// Warnings that need the whole set: tiers no enabled lane uses, lanes naming tiers when
     /// none are defined, and CI jobs while CI is off.
+    /// D-106 and D-107 warnings. An enabled work lane with no strength takes only un-promoted units;
+    /// an enabled work lane whose model families every enabled review lane shares could never get an
+    /// independent review.
+    fn strength_and_family_warnings(&mut self) {
+        let set = self.set;
+        let serves = |lane: &Lane, kind: RoleKind| {
+            set.lane_roles(lane).iter().filter_map(|r| set.role(r)).any(|r| r.kind == kind)
+        };
+        let work: Vec<&Lane> = set.lanes.lane.iter().filter(|l| l.enabled && serves(l, RoleKind::Work)).collect();
+        let review: Vec<&Lane> = set
+            .lanes
+            .lane
+            .iter()
+            .filter(|l| l.enabled && serves(l, RoleKind::Review) && !serves(l, RoleKind::Work))
+            .collect();
+        for lane in &work {
+            if set.lane_strength(lane).is_none() {
+                self.warn(format!(
+                    "lane {} has no strength (set `strength` on its models in providers.toml, or on its pairing): \
+                     it takes only units that were never promoted (D-106)",
+                    lane.name
+                ));
+            }
+        }
+        if review.is_empty() {
+            return;
+        }
+        for lane in &work {
+            let fams = set.lane_families(lane);
+            if fams.is_empty() {
+                continue;
+            }
+            if review.iter().all(|r| !set.lane_review_families(r).is_disjoint(&fams)) {
+                let names: Vec<&str> = review.iter().map(|r| r.name.as_str()).collect();
+                let fams: Vec<String> = fams.into_iter().collect();
+                self.warn(format!(
+                    "lane {}'s work could never be reviewed: every enabled review lane ({}) shares a model family \
+                     with it ({}); a reviewer is never the fixer's family (D-107)",
+                    lane.name,
+                    names.join(", "),
+                    fams.join(", ")
+                ));
+            }
+        }
+    }
+
     fn cross_warnings(&mut self) {
         let set = self.set;
         // A supervise role's sessions are gated by the max_open of the lanes that serve it (D-47).
@@ -2187,10 +2243,12 @@ adapter = \"opencode\"
 [[model]]
 id = \"opus\"
 provider = \"claude\"
+strength = 60.0
 
 [[model]]
 id = \"kimi\"
 provider = \"opencode\"
+strength = 40.0
 slots_by_kind = { feature = 2, bug = 1 }
 
 [[model.block]]

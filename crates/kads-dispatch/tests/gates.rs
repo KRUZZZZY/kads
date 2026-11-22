@@ -549,19 +549,16 @@ fn review_diversity_excludes_same_family_fixer() {
 
     let plan = evaluate(&cfg, &base_world(vec![same.clone()]));
     let r = refused(&plan, "R", "queue_has_work_for_tiers");
-    assert!(r.reason.contains("same model family"), "{}", r.reason);
+    assert!(r.reason.contains("fixed by this lane's model family"), "{}", r.reason);
     assert_eq!(r.evidence["same_family"], json!(1));
 
+    // D-107: `prefer` no longer lets a same-family reviewer through after a wait; nothing does.
     let prefer = "[review.diversity]\nenabled = true\nmode = \"prefer\"\nmax_wait_h = 6.0\n";
     let cfg = config(&lane("R", "review", "any", ""), prefer);
-    let mut fresh = same.clone();
-    fresh.status_since = now() - Duration::hours(1);
-    let plan = evaluate(&cfg, &base_world(vec![fresh]));
-    assert!(plan.starts.is_empty());
     let mut waited = same;
     waited.status_since = now() - Duration::hours(7);
     let plan = evaluate(&cfg, &base_world(vec![waited]));
-    assert_eq!(started(&plan), vec![("R".to_string(), "U1".to_string())]);
+    assert!(plan.starts.is_empty(), "a same-family review must never start: {:?}", started(&plan));
 }
 
 // (14) class A: a queued unit held by this lane is taken by it, and not by another lane.
@@ -671,16 +668,17 @@ fn model_slots_by_kind_counts_running_sessions_of_that_kind_only() {
     assert!(r.reason.contains("model claude-a allows 1 bug sessions (running 1)"), "{}", r.reason);
 }
 
-/// Python test_review_diversity.py::test_off_by_default: without `[review.diversity]` enabled, a
-/// reviewer may take a unit its own family fixed.
+/// Python test_review_diversity.py::test_off_by_default, reversed by D-107: without
+/// `[review.diversity]` a reviewer still never takes a unit its own family fixed.
 #[test]
-fn py_test_off_by_default() {
+fn same_family_review_is_excluded_with_diversity_off() {
+    // The Python default (diversity off) let a model review its own family's fix. D-107: never.
     let cfg = config(&lane("R", "review", "any", ""), "");
     let mut same = unit("U1", UnitStatus::InQa);
     same.data = json!({ "fixer_model": "claude-a" });
 
     let plan = evaluate(&cfg, &base_world(vec![same]));
-    assert_eq!(started(&plan), vec![("R".to_string(), "U1".to_string())]);
+    assert!(plan.starts.is_empty(), "{:?}", started(&plan));
 }
 
 /// Python test_review_diversity.py::test_unknown_is_never_the_same_family, in KADS terms: a model

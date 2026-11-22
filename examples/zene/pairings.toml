@@ -89,6 +89,7 @@ effort = "high"
 # ---- pairings --------------------------------------------------------------
 
 [pairing.opus-haiku]
+# strength = <score>  (D-106; unset: the stronger of the lead and worker profiles)
 # Lead profile first, then worker profile.
 lead = "opus-medium"
 worker = "haiku-high"

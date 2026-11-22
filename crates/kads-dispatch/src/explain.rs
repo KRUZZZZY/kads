@@ -297,6 +297,16 @@ pub fn render_unit_opts(cfg: &ConfigSet, w: &World, plan: &Plan, unit_id: &str, 
         None => "-".to_string(),
     };
     row(&mut out, "holding lane", &holder);
+    if let Some(floor) = u.min_strength {
+        let failed = crate::strength::last_promotion(u)
+            .map(|(l, s)| format!(" (failed on {l} at {})", crate::strength::score(s)))
+            .unwrap_or_default();
+        row(&mut out, "strength floor", &format!("{}{failed}: only a stronger lane may take it", crate::strength::score(floor)));
+    }
+    let fixed_by = crate::strength::fix_families(cfg, u);
+    if !fixed_by.is_empty() {
+        row(&mut out, "fixed by", &fixed_by.into_iter().collect::<Vec<_>>().join(", "));
+    }
     match &u.account_pin {
         Some(a) => row(&mut out, "account_pin", &format!("{a} (advisory only, not used for routing)")),
         None => row(&mut out, "account_pin", "-"),
@@ -333,6 +343,9 @@ pub fn render_unit_opts(cfg: &ConfigSet, w: &World, plan: &Plan, unit_id: &str, 
         out.push_str("  (none)\n");
         out.push_str(&no_taker_reasons(cfg, u));
     }
+    if let Some(text) = waiting_text(cfg, plan, u) {
+        out.push_str(&format!("  {text}\n"));
+    }
     if let Some(t) = u.tier.as_deref() {
         let fix_serves = cfg.lanes.lane.iter().any(|l| l.enabled && serves_step(cfg, l, &step) && serves_tier(l, t));
         let fix_style = state == StepState::Waiting
@@ -343,6 +356,16 @@ pub fn render_unit_opts(cfg: &ConfigSet, w: &World, plan: &Plan, unit_id: &str, 
         }
     }
     out
+}
+
+/// D-106 / D-107: what a promoted or freshly fixed unit waits for, when no start this tick takes
+/// it. A promoted unit waits for a lane stronger than its floor (disabled or quota-blocked ones do
+/// not count); a unit in QA with no independent enabled review lane waits for one.
+pub fn waiting_text(cfg: &ConfigSet, plan: &Plan, u: &Unit) -> Option<String> {
+    if plan.starts.iter().any(|s| s.unit == u.id) {
+        return None;
+    }
+    crate::strength::unit_wait_text(cfg, u)
 }
 
 fn row(out: &mut String, label: &str, value: &str) {
@@ -401,6 +424,10 @@ fn take_refusal(cfg: &ConfigSet, lane: &Lane, u: &Unit) -> Option<Refusal> {
         if !crate::queue::lane_takes_kind(cfg, lane, u) {
             return refuse(true, kind_text(u, lane));
         }
+        if !crate::strength::reviewer_independent(cfg, lane, u) {
+            let fams: Vec<String> = cfg.lane_review_families(lane).into_iter().collect();
+            return refuse(false, format!("not independent: its family ({}) fixed this unit (D-107)", fams.join(", ")));
+        }
         return None;
     }
     let held_here = u.lane.as_deref() == Some(lane.name.as_str());
@@ -411,6 +438,11 @@ fn take_refusal(cfg: &ConfigSet, lane: &Lane, u: &Unit) -> Option<Refusal> {
     }
     if !crate::queue::lane_takes_kind(cfg, lane, u) {
         return refuse(true, kind_text(u, lane));
+    }
+    if !crate::strength::floor_admits(cfg, lane, u) {
+        let s = cfg.lane_strength(lane).map_or_else(|| "unknown".to_string(), crate::strength::score);
+        let floor = u.min_strength.map_or_else(|| "-".to_string(), crate::strength::score);
+        return refuse(false, format!("lane strength {s} is not above the unit's floor {floor} (D-106)"));
     }
     let single = crate::queue::single(cfg);
     let untiered_ok = single && u.tier.is_none();

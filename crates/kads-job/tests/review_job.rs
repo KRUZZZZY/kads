@@ -15,6 +15,7 @@ use kads_job::ledger;
 use kads_job::review_job::{run_review, ReviewJob, ReviewOutcome};
 use kads_job::run::{run_fix, FixJob, FixOutcome};
 use kads_store::{EventFilter, Store};
+use regex::Regex;
 use serde_json::{json, Value};
 use tempfile::TempDir;
 
@@ -740,4 +741,42 @@ fn pipeline_child_follows_fix_to_review_and_accept_to_integrate() {
     let u = store.get_unit("608").unwrap().unwrap();
     assert_eq!(u.status, UnitStatus::Accepted);
     assert_eq!((u.step.as_deref(), u.state), (Some("integrate"), Some(StepState::Waiting)));
+}
+
+/// D-106 regression (live `rounds exhausted (4/2)`, `(8/2)`): a unit that was already escalated
+/// once carried its lifetime round into the new rung, so its first REWORK there escalated again at
+/// once with a count above the cap. Rounds are per rung: the new rung starts at 0 and the count
+/// shown never exceeds the cap.
+#[test]
+fn rounds_are_per_rung_and_never_shown_above_the_cap() {
+    let fx = fixture();
+    // Escalated once already: two lifetime rounds, all spent on the previous rung.
+    let mut u = unit_of("608", UnitKind::Bug, 2);
+    u.round_base = 2;
+    u.tier = Some("bug".to_string());
+    let mut store = store_with(&[u]);
+
+    let fixer = FakeAdapter::new(vec![next_step("608", 1)]);
+    assert_eq!(fix(&fx, &mut store, &fixer, "608"), FixOutcome::InQa);
+    let first = review(&fx, &mut store, &FakeAdapter::new(vec![rework_answer()]), "608");
+    assert!(matches!(first, ReviewOutcome::Rework { .. }), "first rework on a new rung escalated: {first:?}");
+
+    let fixer = FakeAdapter::new(vec![next_step("608", 2)]);
+    assert_eq!(fix(&fx, &mut store, &fixer, "608"), FixOutcome::InQa);
+    let second = review(&fx, &mut store, &FakeAdapter::new(vec![rework_answer()]), "608");
+    assert_eq!(second, ReviewOutcome::Escalated { to: "bug-hard".to_string() });
+
+    let shown = Regex::new(r"rounds exhausted \((\d+)/(\d+)\)").unwrap();
+    let events = store.events(&EventFilter { unit: Some("608".into()), ..Default::default() }).unwrap();
+    let mut seen = 0;
+    for e in &events {
+        for c in shown.captures_iter(&e.summary) {
+            let (n, max): (u32, u32) = (c[1].parse().unwrap(), c[2].parse().unwrap());
+            assert!(n <= max, "round shown above the cap: {}", e.summary);
+            seen += 1;
+        }
+    }
+    assert!(seen > 0, "the escalation names its round count");
+    let u = store.get_unit("608").unwrap().unwrap();
+    assert_eq!(u.round_base, u.round, "the new rung starts at round 0");
 }

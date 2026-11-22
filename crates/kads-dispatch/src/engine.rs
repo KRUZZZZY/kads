@@ -160,8 +160,10 @@ struct Funnel {
     filtered_by_policy: usize,
     /// Names of the prefer policies that removed candidates.
     filtered_policies: BTreeSet<String>,
-    /// Review candidates excluded because the fixer shares the reviewer's model family.
+    /// Review candidates excluded because a model of the reviewer's family fixed them (D-107).
     same_family: usize,
+    /// Fix candidates whose strength floor this lane does not clear (D-106).
+    below_floor: usize,
     /// Units of another band that this banded lane may not take (D-95).
     other_band: usize,
     claimed: usize,
@@ -182,6 +184,7 @@ impl Funnel {
         self.filtered_by_policy += other.filtered_by_policy;
         self.filtered_policies.extend(other.filtered_policies);
         self.same_family += other.same_family;
+        self.below_floor += other.below_floor;
         self.other_band += other.other_band;
         self.claimed += other.claimed;
     }
@@ -1364,7 +1367,7 @@ fn gate_queue_has_work(ctx: &Ctx<'_>) -> GateOutcome {
     let policy_note = policy_removals(f);
     if is_review_kind_lane(ctx.cfg, ctx.lane) {
         let family_note =
-            if f.same_family > 0 { format!(", {} excluded as same model family", f.same_family) } else { String::new() };
+            if f.same_family > 0 { format!(", {} excluded: fixed by this lane's model family (D-107)", f.same_family) } else { String::new() };
         return Err(block(
             format!(
                 "review queue has {} units awaiting review, {} match kind {}{family_note}{policy_note}",
@@ -1380,7 +1383,11 @@ fn gate_queue_has_work(ctx: &Ctx<'_>) -> GateOutcome {
             format!("lanes.toml: lane '{lane}' kind"),
         ));
     }
-    let band_note = if f.other_band > 0 { format!(", other band {}", f.other_band) } else { String::new() };
+    let mut band_note = if f.other_band > 0 { format!(", other band {}", f.other_band) } else { String::new() };
+    if f.below_floor > 0 {
+        let strength = ctx.cfg.lane_strength(ctx.lane).map_or_else(|| "unknown".to_string(), crate::strength::score);
+        band_note.push_str(&format!(", promoted past this lane's strength {strength}: {}", f.below_floor));
+    }
     Err(block(
         format!(
             "queue has {} ready units, {} match tiers [{}] (kind ok {}, tier {}, urgent {}, pct {}, deps blocked {}, packet not ready {}, held by other lanes {}, filtered by policy {}{band_note}){policy_note}",
@@ -1407,6 +1414,7 @@ fn gate_queue_has_work(ctx: &Ctx<'_>) -> GateOutcome {
             "held_by_other_lanes": f.held_by_other_lanes,
             "filtered_by_policy": f.filtered_by_policy,
             "other_band": f.other_band,
+            "below_floor": f.below_floor,
             "claimed": f.claimed,
         }),
         format!("lanes.toml: lane '{lane}' tiers, kind, urgent_only or max_pct"),
@@ -1664,13 +1672,21 @@ fn fix_survivors<'a>(
             continue;
         }
         f.kind_ok += 1;
+        // D-106: a promoted unit goes only to a strictly stronger lane. Before the tier, any_tier
+        // and band filters, so none of them (lending and takeover included) can take it past this.
+        if !crate::strength::floor_admits(cfg, lane, u) {
+            f.below_floor += 1;
+            continue;
+        }
         let single = crate::queue::single(cfg);
         // Single-queue mode (D-88): a unit with no tier has no difficulty to refuse it by.
         let untiered_ok = single && u.tier.is_none();
         if class != Class::Own && !untiered_ok && !tier_admits(lane, u.tier.as_deref()) && !takes_past_tiers(lane, &any_set, u) {
             continue;
         }
-        if class != Class::Own && !band_takes(cfg, lane, u, takeover) {
+        // A promoted unit's floor picks its lanes (checked above); its band would hold it to the
+        // band it failed in, so the band filter does not apply to it (D-106).
+        if class != Class::Own && u.min_strength.is_none() && !band_takes(cfg, lane, u, takeover) {
             f.other_band += 1;
             continue;
         }
@@ -1807,7 +1823,7 @@ fn select_review(cfg: &ConfigSet, w: &World, lane: &Lane, tick: &Tick) -> Select
             continue;
         }
         f.kind_ok += 1;
-        if same_family_excluded(cfg, w, lane, u) {
+        if !crate::strength::reviewer_independent(cfg, lane, u) {
             f.same_family += 1;
             continue;
         }
@@ -1839,28 +1855,6 @@ fn select_review(cfg: &ConfigSet, w: &World, lane: &Lane, tick: &Tick) -> Select
     });
     let outcome = pick_first_unclaimed(w, &survivors, tick, "awaiting-review");
     Selection { outcome, funnel: f }
-}
-
-/// Review diversity (policy.toml `[review.diversity]`): true when the unit's fixer shares the
-/// reviewing lane's model family and this review must not run. `require` always excludes such a
-/// unit. `prefer` excludes it only until it has waited `max_wait_h` in its current status.
-fn same_family_excluded(cfg: &ConfigSet, w: &World, lane: &Lane, u: &Unit) -> bool {
-    let div = &cfg.policy.review.diversity;
-    if !div.enabled {
-        return false;
-    }
-    let reviewer_model = cfg.lane_models(lane).into_iter().next().map(|(_, m, _)| m).unwrap_or_default();
-    let reviewer = cfg.model(&reviewer_model).map_or("", |m| m.family.as_str());
-    let fixer_model = u.data.get("fixer_model").and_then(Value::as_str).unwrap_or("");
-    let fixer = cfg.model(fixer_model).map_or("", |m| m.family.as_str());
-    if reviewer.is_empty() || fixer.is_empty() || !reviewer.eq_ignore_ascii_case(fixer) {
-        return false;
-    }
-    if div.mode == "prefer" {
-        let max_wait = Duration::milliseconds((div.max_wait_h * 3_600_000.0) as i64);
-        return w.now - u.status_since < max_wait;
-    }
-    true
 }
 
 /// The first unit not claimed this tick or through its alias. If every candidate is claimed, report

@@ -119,7 +119,7 @@ Each item lists the Python files under it, with the current class counts (COV / 
 
 - [ ] **Review diversity**
   - File: `review_diversity.py` (9: 5/0/3/0/1).
-  - Done 2026-11-17 (owner-area): a family-less fixer is never excluded; diversity is off by default (`kads-dispatch/tests/gates.rs` py_test_unknown_is_never_the_same_family, py_test_off_by_default).
+  - Done 2026-11-17 (owner-area): a family-less fixer is never excluded (`kads-dispatch/tests/gates.rs` py_test_unknown_is_never_the_same_family). The Python default (diversity off) is reversed by D-107: same-family review never runs (`same_family_review_is_excluded_with_diversity_off`).
   - GAP (1): the diversity audit report (same vs cross family accept and rework counts) is not in KADS. Owner decision: whether it belongs in `kads stats`.
 
 - [ ] **Stuck detector**

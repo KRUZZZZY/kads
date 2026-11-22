@@ -88,6 +88,9 @@ pub struct Pairing {
     pub why: String,
     #[serde(default)]
     pub max_cycles: Option<u32>,
+    /// Strength override (D-106). Unset: the stronger of the lead's and the worker's profile.
+    #[serde(default)]
+    pub strength: Option<f64>,
     /// Prompt files a duet of this pairing renders for its turns instead of the built-in text (D-65).
     /// The agent that runs the pairing overrides this table when it names one of its own (D-61).
     #[serde(default)]

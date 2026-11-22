@@ -214,8 +214,71 @@ pub struct ModelCfg {
     pub lead_min: u32,
     #[serde(default)]
     pub retired: bool,
+    /// Model family (D-107): a reviewer never shares a family with a model that fixed the unit.
+    /// Empty: derived from the id by [`derive_family`].
     #[serde(default)]
     pub family: String,
+    /// Strength score (D-106), e.g. the Artificial Analysis Intelligence Index. A unit promoted
+    /// off a lane is only taken by a strictly stronger lane. `None`: unknown.
+    #[serde(default)]
+    pub strength: Option<f64>,
+    /// Per-effort strength (`{ medium = 61.0, xhigh = 66.0 }`); an effort not listed uses `strength`.
+    #[serde(default)]
+    pub strength_by_effort: BTreeMap<String, f64>,
+}
+
+impl ModelCfg {
+    /// The model's family: the configured `family`, else [`derive_family`] of its id.
+    pub fn family_name(&self) -> String {
+        if self.family.trim().is_empty() {
+            derive_family(&self.id)
+        } else {
+            self.family.trim().to_ascii_lowercase()
+        }
+    }
+
+    /// The strength at `effort`: the per-effort value when listed, else the plain one.
+    pub fn strength_at(&self, effort: Option<crate::model::Effort>) -> Option<f64> {
+        effort
+            .and_then(|e| self.strength_by_effort.get(e.as_str()).copied())
+            .or(self.strength)
+    }
+}
+
+/// The family of a model id (D-107), when providers.toml gives none: the route prefix (anything up
+/// to the last `/`) is dropped, then `claude-*` is `claude`, `gpt-*` (and `o1`..`o9` ids) `openai`,
+/// and anything else the first dash-separated token (`deepseek-v4.1-flash-free` -> `deepseek`,
+/// `glm-5.3` -> `glm`). Lower case.
+pub fn derive_family(id: &str) -> String {
+    let bare = id.rsplit('/').next().unwrap_or(id).trim().to_ascii_lowercase();
+    let first = bare.split(['-', '_', ':', '.']).next().unwrap_or("").to_string();
+    match first.as_str() {
+        "gpt" | "chatgpt" | "codex" => "openai".to_string(),
+        f if f.len() == 2 && f.starts_with('o') && f[1..].chars().all(|c| c.is_ascii_digit()) => "openai".to_string(),
+        _ if first.is_empty() => bare,
+        _ => first,
+    }
+}
+
+#[cfg(test)]
+mod family_tests {
+    use super::derive_family;
+
+    #[test]
+    fn family_is_derived_from_the_id_without_its_route() {
+        assert_eq!(derive_family("opencode-go/deepseek-v4.1-flash"), "deepseek");
+        assert_eq!(derive_family("opencode/deepseek-v4.1-flash-free"), "deepseek");
+        assert_eq!(derive_family("deepseek-v4.1-flash"), "deepseek");
+        assert_eq!(derive_family("claude-opus-5-5"), "claude");
+        assert_eq!(derive_family("claude-haiku-5-5"), "claude");
+        assert_eq!(derive_family("gpt-6-luna"), "openai");
+        assert_eq!(derive_family("gpt-6.1-sol"), "openai");
+        assert_eq!(derive_family("opencode-go/glm-5.3"), "glm");
+        assert_eq!(derive_family("longcat-2.5-free"), "longcat");
+        assert_eq!(derive_family("clef-flash"), "clef");
+        assert_eq!(derive_family("Qwen3"), "qwen3");
+        assert_eq!(derive_family("m"), "m");
+    }
 }
 
 /// USD per million tokens.

@@ -320,8 +320,8 @@ fn no_commit_retries_once_then_climbs_the_ladder_to_defer_and_human() {
         unit_of("608", UnitKind::Bug, "bug-easy", 0),
         unit_of("700", UnitKind::Feature, "defer", 1),
     ]);
-    // Four bug sessions and one feature session, none of which commits.
-    let runner = FakeAdapter::new((0..5).map(|_| FakeStep::default()).collect());
+    // Six bug sessions and one feature session, none of which commits.
+    let runner = FakeAdapter::new((0..7).map(|_| FakeStep::default()).collect());
 
     let out = fix(&fx, &mut store, &runner, "608", Some(work_account(&fx, "")));
     assert_eq!(out, FixOutcome::Retry { round: 1 });
@@ -335,11 +335,18 @@ fn no_commit_retries_once_then_climbs_the_ladder_to_defer_and_human() {
     assert_eq!(u.escalation_level, 1);
     assert_eq!(u.round, 1, "escalation carries the round count over");
 
+    // Rounds are per rung (D-106): the new rung gets its own retry before it escalates again.
     // Two implementation sessions so far: the diagnostic checkpoint resets the trigger.
     ledger::approve(&store, "608", &diagnostic_plan(), t0()).unwrap().unwrap();
     let out = fix(&fx, &mut store, &runner, "608", Some(work_account(&fx, "")));
+    assert_eq!(out, FixOutcome::Retry { round: 2 });
+    let out = fix(&fx, &mut store, &runner, "608", Some(work_account(&fx, "")));
     assert_eq!(out, FixOutcome::Escalated { to: "bug-hard".to_string() });
 
+    let second_plan = DiagnosticPlan { changed_plan: "edit src/lib.txt by hand, then run the test".to_string(), ..diagnostic_plan() };
+    ledger::approve(&store, "608", &second_plan, t0()).unwrap().unwrap();
+    let out = fix(&fx, &mut store, &runner, "608", Some(work_account(&fx, "")));
+    assert_eq!(out, FixOutcome::Retry { round: 3 });
     let out = fix(&fx, &mut store, &runner, "608", Some(work_account(&fx, "")));
     assert_eq!(out, FixOutcome::Escalated { to: "defer".to_string() });
     let u = store.get_unit("608").unwrap().unwrap();
