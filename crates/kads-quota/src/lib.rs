@@ -10,7 +10,7 @@ pub mod rate_limit;
 pub mod resources;
 
 pub use admit::{admit, choose_account, AccountChoice, Admit, ExternalUsage, QuotaView};
-pub use limits::{apply_sample, clear_limits};
+pub use limits::{apply_sample, clear_limits, notice_dead_probes};
 pub use probe::{
     build_probes, parse_probe_json, should_poll, CommandProbe, FileProbe, JsonFileProbe, QuotaProbe, SessionLogProbe,
 };

@@ -407,6 +407,10 @@ impl DuetRunner {
                 )
             }
         };
+        let retryable = matches!(outcome, Outcome::Limit { .. } | Outcome::Transient { .. } | Outcome::Refused { .. });
+        if !retryable || !st.commit_lines.is_empty() {
+            PlanCache::remove(&duet_dir);
+        }
         let completed = matches!(outcome, Outcome::Completed { .. });
         // A stop after committed work still leaves a report, so the work is not lost.
         let keep = completed || !st.commit_lines.is_empty();
@@ -466,17 +470,37 @@ impl DuetRunner {
         );
         let plan_duet = self.duet_object(req, Side::Lead, req.resume.is_some(), vec![("max", max_text.clone())]);
         let plan_prompt = self.prompt_text(req, Phase::Plan, plan_builtin, plan_duet)?;
-        let plan = self.lead_json(
-            st,
-            req,
-            cancel,
-            LeadAsk {
-                kind: "lead-plan",
-                prompt: &plan_prompt,
-                resume: req.resume.clone(),
-                verdicts: &["plan", "blocked"],
-            },
-        )?;
+        // D-110: a run that stopped on a limit before any commit left its plan; the retry reuses it
+        // (same brief, same HEAD, under a day old) instead of paying for the lead's plan again.
+        let head = head_of(&req.cwd)?;
+        let plan = match PlanCache::load(&st.duet_dir, &plan_prompt, &head, Utc::now()) {
+            Some(cached) => {
+                if cached.lead_session.is_some() {
+                    st.lead_session = cached.lead_session.clone();
+                }
+                append_line(
+                    &st.duet_dir.join("calls.jsonl"),
+                    &json!({"n": st.n, "role": "lead-plan", "outcome": "reused", "planned_at": cached.at, "session": cached.lead_session}),
+                )?;
+                cached.plan
+            }
+            None => {
+                let plan = self.lead_json(
+                    st,
+                    req,
+                    cancel,
+                    LeadAsk {
+                        kind: "lead-plan",
+                        prompt: &plan_prompt,
+                        resume: req.resume.clone(),
+                        verdicts: &["plan", "blocked"],
+                    },
+                )?;
+                PlanCache { prompt: plan_prompt.clone(), head, plan: plan.clone(), lead_session: st.lead_session.clone(), at: Utc::now() }
+                    .save(&st.duet_dir);
+                plan
+            }
+        };
         st.plan_summary = text_of(&plan, "summary");
         if text_of(&plan, "verdict") == "blocked" {
             st.reason = format!(
@@ -935,7 +959,10 @@ impl DuetRunner {
             Some(guard) => guard.end(&req.cwd, &dir)?,
             None => None,
         };
-        let result = ran?;
+        let mut result = ran?;
+        // D-110: a limit, transient or refusal names the side's model, so the settle step rests the
+        // model that stopped (a worker's Haiku limit must not rest the lead's DeepSeek, or the account).
+        result.outcome = kads_adapters::tag_model(result.outcome, model);
 
         let minutes = (result.finished - result.started).num_milliseconds() as f64 / 60_000.0;
         match spec.side {
@@ -1276,6 +1303,44 @@ fn pause(total: Duration, cancel: &CancelToken) {
             break;
         }
         thread::sleep((until - now).min(Duration::from_millis(50)));
+    }
+}
+
+/// The lead's plan kept across a run that stopped on a limit (D-110): `duet/plan-cache.json`.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct PlanCache {
+    prompt: String,
+    head: String,
+    plan: Value,
+    lead_session: Option<String>,
+    at: DateTime<Utc>,
+}
+
+/// How long a kept plan stays usable.
+const PLAN_CACHE_MAX_AGE_H: i64 = 24;
+
+impl PlanCache {
+    fn path(dir: &Path) -> PathBuf {
+        dir.join("plan-cache.json")
+    }
+
+    /// The kept plan when it was made from the same prompt on the same HEAD, under a day ago.
+    fn load(dir: &Path, prompt: &str, head: &str, now: DateTime<Utc>) -> Option<PlanCache> {
+        let text = fs::read_to_string(Self::path(dir)).ok()?;
+        let c: PlanCache = serde_json::from_str(&text).ok()?;
+        let fresh = now - c.at <= chrono::Duration::hours(PLAN_CACHE_MAX_AGE_H) && c.at <= now;
+        (fresh && c.prompt == prompt && c.head == head).then_some(c)
+    }
+
+    /// Best effort: a plan that cannot be kept is simply made again next time.
+    fn save(&self, dir: &Path) {
+        if let Ok(text) = serde_json::to_string(self) {
+            let _ = fs::write(Self::path(dir), text);
+        }
+    }
+
+    fn remove(dir: &Path) {
+        let _ = fs::remove_file(Self::path(dir));
     }
 }
 

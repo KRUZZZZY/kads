@@ -633,6 +633,10 @@ impl Checker<'_> {
                 }
             }
         }
+        let margin = f.defaults.model_limit_margin_pct;
+        if !margin.is_finite() || !(0.0..=100.0).contains(&margin) {
+            self.err(QUOTAS, &lit("model_limit_margin_pct"), "[defaults] model_limit_margin_pct must be within 0..=100".to_string());
+        }
     }
 
     fn pairings(&mut self) {

@@ -8,11 +8,21 @@ resets_at as epoch seconds). This prints the newest observation in the KADS prob
 {"account":"codex","windows":[{"window":"five_hour","used_pct":..,"resets_at":..,"observed_at":..}]}
 observed_at is the event's own timestamp, so KADS's staleness rules see how old it really is.
 Exit 1 (no JSON) when no rollout carries rate limits.
+
+2026-11-21 (WP-B): a session refused at the plan limit still writes a rollout, but its token_count
+event carries "rate_limits": {"primary": null, "secondary": null, "limit_id": "premium", ...}. Once
+the limit was hit every new codex session added such a rollout, and the newest 40 files (the old
+search depth) held no windows at all: "no codex rollout with rate_limits found" from 2026-11-21
+18:34 on. The probe now searches every rollout of the last 8 days (a weekly window plus a day),
+newest first, and skips rate_limits without windows. The sample keeps its own observed_at, so KADS
+sees how old it is.
 """
-import glob, json, os, sys
+import glob, json, os, sys, time
 from datetime import datetime, timezone
 
 WINDOWS = {300: "five_hour", 10080: "seven_day"}
+# How far back rollouts are searched: a weekly window plus a day.
+MAX_AGE_S = 8 * 86400
 
 
 def rfc3339(epoch):
@@ -43,7 +53,16 @@ def newest_observation(files):
 
 def main():
     root = os.path.expanduser(os.environ.get("CODEX_HOME", "~/.codex"))
-    files = sorted(glob.glob(f"{root}/sessions/*/*/*/rollout-*.jsonl"), key=os.path.getmtime, reverse=True)[:40]
+    cutoff = time.time() - MAX_AGE_S
+    files = []
+    for path in glob.glob(f"{root}/sessions/*/*/*/rollout-*.jsonl"):
+        try:
+            mtime = os.path.getmtime(path)
+        except OSError:
+            continue
+        if mtime >= cutoff:
+            files.append((mtime, path))
+    files = [p for _, p in sorted(files, reverse=True)]
     ts, rl = newest_observation(files)
     if not rl:
         print("no codex rollout with rate_limits found", file=sys.stderr)

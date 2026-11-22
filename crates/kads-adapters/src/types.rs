@@ -204,3 +204,41 @@ impl CancelToken {
         self.0.load(Ordering::SeqCst)
     }
 }
+
+/// The marker a duet puts before the reason of a side's stopping outcome, naming the model that
+/// stopped (D-110): `"[model=<id>] <reason>"`. The settle step rests that model, not the lane's.
+const MODEL_TAG: &str = "[model=";
+
+/// `outcome` with its reason tagged with `model` (limits, transients and refusals; others unchanged).
+/// An already tagged reason is kept.
+pub fn tag_model(outcome: Outcome, model: &str) -> Outcome {
+    let tag = |reason: String| if reason.starts_with(MODEL_TAG) { reason } else { format!("{MODEL_TAG}{model}] {reason}") };
+    match outcome {
+        Outcome::Limit { reason, until, window } => Outcome::Limit { reason: tag(reason), until, window },
+        Outcome::Transient { reason } => Outcome::Transient { reason: tag(reason) },
+        Outcome::Refused { reason, until } => Outcome::Refused { reason: tag(reason), until },
+        other => other,
+    }
+}
+
+/// The model a tagged reason names and the reason without the tag; `None` when it has no tag.
+pub fn model_tag(reason: &str) -> Option<(&str, &str)> {
+    let rest = reason.strip_prefix(MODEL_TAG)?;
+    let (model, after) = rest.split_once(']')?;
+    (!model.is_empty()).then(|| (model, after.trim_start()))
+}
+
+#[cfg(test)]
+mod tag_tests {
+    use super::*;
+
+    #[test]
+    fn a_tag_names_the_model_and_round_trips() {
+        let o = tag_model(Outcome::Limit { reason: "You've hit your weekly limit".into(), until: None, window: None }, "claude-haiku-5-5");
+        let Outcome::Limit { reason, .. } = &o else { panic!("{o:?}") };
+        assert_eq!(model_tag(reason), Some(("claude-haiku-5-5", "You've hit your weekly limit")));
+        assert_eq!(tag_model(o.clone(), "other"), o, "kept");
+        assert_eq!(model_tag("plain reason"), None);
+        assert_eq!(tag_model(Outcome::Completed { rc: 0 }, "m"), Outcome::Completed { rc: 0 });
+    }
+}

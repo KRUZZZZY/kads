@@ -966,3 +966,37 @@ fn a_writable_review_on_a_duet_lane_is_answered_by_the_lead_alone() {
     assert_eq!(lead_calls[0].purpose, "review");
     assert!(built.worker.calls().is_empty(), "no worker turn for a review");
 }
+
+/// D-110: a worker that hits a limit names its own model in the outcome (so the settle step rests the
+/// worker's model, not the lead's or the account), and the retry reuses the lead's plan instead of
+/// paying for it again. The kept plan is dropped once the run gets past the limit.
+#[test]
+fn a_worker_limit_names_the_worker_model_and_the_retry_reuses_the_plan() {
+    let fx = fixture();
+    let built = build(
+        vec![
+            step(PLAN_FENCED, 100, 20, Some("lead-s1")),
+            step(REVIEW_DONE, 10, 2, None),
+            step("# Final\n\nDone.", 30, 5, None),
+        ],
+        vec![
+            FakeStep { outcome: Some("limit".to_string()), ..FakeStep::default() },
+            commit("a.txt", "a\n", "packet P1", "STATUS: done"),
+        ],
+        DuetLimits::default(),
+        false,
+    );
+
+    let first = run(&built, &fx, "Add a.txt and b.txt.");
+    let Outcome::Limit { reason, .. } = &first.outcome else { panic!("{:?}", first.outcome) };
+    assert_eq!(kads_adapters::model_tag(reason).map(|(m, _)| m), Some("worker-model"), "{reason}");
+    assert!(fx.run.join("duet/plan-cache.json").exists(), "the plan is kept for the retry");
+
+    // The retry: the lead is not asked for a plan again (its next scripted reply is the review).
+    let second = run(&built, &fx, "Add a.txt and b.txt.");
+    assert_eq!(second.outcome, Outcome::Completed { rc: 0 }, "{}", second.text);
+    let lines = call_lines(&fx.run);
+    assert!(lines.iter().any(|l| l["role"] == "lead-plan" && l["outcome"] == "reused"), "{lines:?}");
+    assert_eq!(lines.iter().filter(|l| l["role"] == "lead-plan" && l["outcome"] == "completed").count(), 1, "{lines:?}");
+    assert!(!fx.run.join("duet/plan-cache.json").exists(), "dropped after the run got past the limit");
+}
