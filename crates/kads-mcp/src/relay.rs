@@ -113,9 +113,15 @@ mod tests {
     use super::*;
     use std::os::unix::net::UnixListener;
 
+    /// A socket directory short enough for SUN_LEN (108 bytes): the repo forces TMPDIR into
+    /// target/tmp, which is too deep in a long worktree path (the maint loop's), so use /tmp.
+    fn sock_dir() -> tempfile::TempDir {
+        tempfile::Builder::new().prefix("kr").tempdir_in("/tmp").unwrap()
+    }
+
     #[test]
     fn relays_list_and_call_and_answers_initialize_itself() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = sock_dir();
         let sock = dir.path().join("d.sock");
         let listener = UnixListener::bind(&sock).unwrap();
         let broker = std::thread::spawn(move || {
@@ -155,7 +161,7 @@ mod tests {
 
     #[test]
     fn a_missing_broker_is_a_tool_error_the_driver_can_act_on() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = sock_dir();
         let msg = json!({"jsonrpc": "2.0", "id": 9, "method": "tools/call", "params": {"name": "delegate_haiku", "arguments": {"task": "x"}}});
         let reply = relay_message(&dir.path().join("none.sock"), &msg).unwrap();
         assert_eq!(reply["result"]["isError"], true);
@@ -166,7 +172,7 @@ mod tests {
     /// "one at a time" refusal is what the driver sees, not a wait behind the first call.
     #[test]
     fn a_second_call_reaches_the_broker_while_the_first_one_runs() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = sock_dir();
         let sock = dir.path().join("d.sock");
         let listener = UnixListener::bind(&sock).unwrap();
         let busy = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
