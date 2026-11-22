@@ -221,8 +221,14 @@ pub fn fits(headroom: f64, each: f64) -> usize {
     (headroom / each + 1e-9).floor() as usize
 }
 
+/// `1.5 GB`; two decimals for a value set in hundredths (`0.25 GB`, `1.75 GB`), one for a measured one.
 pub fn gb(v: f64) -> String {
-    format!("{v:.1} GB")
+    let exact = |x: f64| ((x).round() - x).abs() < 1e-6;
+    if !exact(v * 10.0) && exact(v * 100.0) {
+        format!("{v:.2} GB")
+    } else {
+        format!("{v:.1} GB")
+    }
 }
 
 fn fmt_pct(p: f64) -> String {
@@ -244,6 +250,14 @@ mod tests {
         assert_eq!(percentile(&v, 50.0), 5.0);
         assert_eq!(percentile(&[2.3, 1.5, 1.7], 95.0), 2.3);
         assert_eq!(percentile(&[4.0], 1.0), 4.0);
+    }
+
+    #[test]
+    fn sizes_keep_a_second_decimal_only_when_needed() {
+        assert_eq!(gb(1.5), "1.5 GB");
+        assert_eq!(gb(0.25), "0.25 GB");
+        assert_eq!(gb(7.0), "7.0 GB");
+        assert_eq!(gb(17.6034), "17.6 GB");
     }
 
     #[test]
