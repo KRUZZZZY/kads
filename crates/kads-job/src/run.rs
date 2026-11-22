@@ -1371,6 +1371,20 @@ pub(crate) fn porcelain(wt: &Path) -> Result<String> {
     git(wt, &["status", "--porcelain"])
 }
 
+/// Untracked top-level directories that a session may leave behind without its tree counting as
+/// dirty (D-138): `Testing/` is what `ctest` writes when it is run from the worktree root.
+pub(crate) const IGNORABLE_UNTRACKED: &[&str] = &["Testing/"];
+
+/// Whether `git status --porcelain` output shows real leftovers: any tracked change, or an untracked
+/// path that is not under one of [`IGNORABLE_UNTRACKED`]. Blank output is clean.
+pub(crate) fn dirty_beyond_ignorable(porcelain: &str) -> bool {
+    porcelain.lines().filter(|l| !l.trim().is_empty()).any(|line| {
+        let Some(path) = line.strip_prefix("?? ") else { return true };
+        let path = path.trim_matches('"');
+        !IGNORABLE_UNTRACKED.iter().any(|dir| path.starts_with(dir))
+    })
+}
+
 pub(crate) fn minutes_between(from: DateTime<Utc>, to: DateTime<Utc>) -> f64 {
     (to - from).num_milliseconds() as f64 / 60_000.0
 }
@@ -1395,5 +1409,35 @@ pub(crate) fn detail_of(outcome: &Outcome) -> String {
         | Outcome::Transient { reason }
         | Outcome::DriverError { reason } => reason.clone(),
         Outcome::Killed { reason } | Outcome::Stalled { reason } => format!("{reason:?}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::dirty_beyond_ignorable;
+
+    #[test]
+    fn blank_status_is_clean() {
+        assert!(!dirty_beyond_ignorable(""));
+        assert!(!dirty_beyond_ignorable("\n"));
+    }
+
+    #[test]
+    fn untracked_ctest_output_is_not_dirty() {
+        assert!(!dirty_beyond_ignorable("?? Testing/\n"));
+        assert!(!dirty_beyond_ignorable("?? Testing/Temporary/LastTest.log\n?? Testing/CTestCostData.txt\n"));
+    }
+
+    #[test]
+    fn tracked_changes_and_other_untracked_paths_stay_dirty() {
+        assert!(dirty_beyond_ignorable(" M src/lib.rs\n"));
+        assert!(dirty_beyond_ignorable("?? Testing/\n M src/lib.rs\n"));
+        assert!(dirty_beyond_ignorable("?? notes.txt\n"));
+        assert!(dirty_beyond_ignorable("?? Testing/\n?? notes.txt\n"));
+        // Only the top-level directory is ignorable, and only when untracked.
+        assert!(dirty_beyond_ignorable("?? Testingfoo.txt\n"));
+        assert!(dirty_beyond_ignorable("?? sub/Testing/\n"));
+        assert!(dirty_beyond_ignorable("A  Testing/kept.txt\n"));
+        assert!(dirty_beyond_ignorable(" M Testing/tracked.txt\n"));
     }
 }

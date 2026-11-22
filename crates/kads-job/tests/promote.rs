@@ -158,7 +158,7 @@ fn promotion_sets_the_floor_resets_the_rung_and_records_a_decision() {
 fn the_floor_survives_a_restart() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("kads.db");
-    let cfg = two_lanes("enabled = false");
+    let cfg = two_lanes("when = \"false\"");
     {
         let mut store = Store::open(&path).unwrap();
         store.upsert_unit(&held("U1", "duet-ds", "bug-easy")).unwrap();
@@ -167,7 +167,7 @@ fn the_floor_survives_a_restart() {
     let store = Store::open(&path).unwrap();
     let u = store.get_unit("U1").unwrap().unwrap();
     assert_eq!(u.min_strength, Some(50.0), "the floor is part of the stored unit");
-    // The stronger lane is disabled: the unit waits rather than dropping to duet-ds.
+    // The stronger lane is enabled but blocked: the unit waits rather than dropping to duet-ds.
     let plan = evaluate(&cfg, &world(store.list_units().unwrap()));
     assert!(plan.starts.is_empty(), "{:?}", plan.starts);
     let ro = Store::open_read_only(&path).unwrap();
@@ -178,13 +178,13 @@ fn the_floor_survives_a_restart() {
 fn nothing_stronger_in_the_config_goes_to_the_terminal_rung() {
     let cfg = two_lanes("");
     let mut store = Store::open_in_memory().unwrap();
-    // Failed on the strongest lane: no lane, enabled or not, is above 60.
+    // Failed on the strongest lane: no enabled lane is above 60.
     store.upsert_unit(&held("U1", "duet-sd", "bug-easy")).unwrap();
     let to = escalate(&cfg, &mut store, "U1", "rounds exhausted (2/2)", t0()).unwrap();
     assert_eq!(to, "defer");
     let u = store.get_unit("U1").unwrap().unwrap();
     assert_eq!(u.status, UnitStatus::Deferred);
-    assert!(u.status_reason.contains("no lane in the config is stronger than 60"), "{}", u.status_reason);
+    assert!(u.status_reason.contains("no enabled lane is stronger than 60"), "{}", u.status_reason);
 
     // A feature goes to the human queue.
     let mut f = held("F1", "duet-sd", "bug-easy");
@@ -194,17 +194,47 @@ fn nothing_stronger_in_the_config_goes_to_the_terminal_rung() {
     assert_eq!(store.get_unit("F1").unwrap().unwrap().status, UnitStatus::HumanQueue);
 }
 
+/// D-139 (live 2026-11-22: two units failed on the strongest enabled lane and were promoted to wait
+/// for three `enabled = false` lanes, for ever). A disabled stronger lane does not count: the unit
+/// takes the terminal rung, with no floor.
 #[test]
-fn a_disabled_stronger_lane_still_counts_so_the_unit_waits_instead_of_ending() {
+fn a_disabled_stronger_lane_does_not_count_so_the_unit_takes_the_terminal_rung() {
     let cfg = two_lanes("enabled = false");
     let mut store = Store::open_in_memory().unwrap();
+    store.upsert_unit(&held("U1", "duet-ds", "bug-easy")).unwrap();
+    let to = escalate(&cfg, &mut store, "U1", "rounds exhausted (2/2)", t0()).unwrap();
+    assert_eq!(to, "defer");
+    let u = store.get_unit("U1").unwrap().unwrap();
+    assert_eq!(u.status, UnitStatus::Deferred);
+    assert_eq!(u.min_strength, None, "no floor that only a disabled lane could clear");
+    assert!(u.status_reason.contains("no enabled lane is stronger than 50 (failed on duet-ds at 50)"), "{}", u.status_reason);
+    let d = store.decisions(&DecisionFilter { unit: Some("U1".into()), ..Default::default() }).unwrap();
+    assert!(d.iter().all(|d| d.role != "promote"), "no promotion recorded: {d:?}");
+}
+
+/// A quota-blocked (here: `when` false) but enabled stronger lane still counts: promote, keep the
+/// tier even when the next rung is terminal, and name only enabled lanes in the decision.
+#[test]
+fn a_blocked_but_enabled_stronger_lane_still_counts_so_the_unit_waits_instead_of_ending() {
+    let cfg = config(
+        &[
+            lane("duet-ds", "{ pairing = \"deepseek-deepseek\" }", ""),
+            lane("duet-sd", "{ pairing = \"sonnet-deepseek\" }", "when = \"false\""),
+            lane("duet-sd-off", "{ pairing = \"sonnet-deepseek\" }", "enabled = false"),
+        ]
+        .concat(),
+    );
+    let mut store = Store::open_in_memory().unwrap();
     store.upsert_unit(&held("U1", "duet-ds", "bug-hard")).unwrap();
-    // bug-hard's next rung is the terminal `defer`, but a stronger lane exists: promote, keep the tier.
+    // bug-hard's next rung is the terminal `defer`, but an enabled stronger lane exists: promote, keep the tier.
     escalate(&cfg, &mut store, "U1", "rounds exhausted (2/2)", t0()).unwrap();
     let u = store.get_unit("U1").unwrap().unwrap();
     assert_eq!(u.status, UnitStatus::Queued);
     assert_eq!(u.tier.as_deref(), Some("bug-hard"));
     assert_eq!(u.min_strength, Some(50.0));
+    let d = store.decisions(&DecisionFilter { unit: Some("U1".into()), ..Default::default() }).unwrap();
+    assert_eq!(d.len(), 1);
+    assert_eq!(d[0].applied["stronger_lanes"], json!(["duet-sd"]));
 }
 
 #[test]

@@ -26,12 +26,15 @@ pub fn floor_admits(cfg: &ConfigSet, lane: &Lane, u: &Unit) -> bool {
     }
 }
 
-/// Work lanes in the config, enabled or not, whose kind takes this unit and whose strength is
-/// strictly above `floor`. Empty: nothing in the config could ever take the promoted unit.
+/// Enabled work lanes whose kind takes this unit and whose strength is strictly above `floor`
+/// (D-139). A disabled lane does not count (it would leave the unit waiting for ever); an enabled
+/// lane that is quota-blocked, outside its `when` or full does count, since it will run again.
+/// Empty: no enabled lane could take the promoted unit.
 pub fn stronger_lanes<'a>(cfg: &'a ConfigSet, u: &Unit, floor: f64) -> Vec<&'a Lane> {
     cfg.lanes
         .lane
         .iter()
+        .filter(|l| l.enabled)
         .filter(|l| is_work_kind_lane(cfg, l))
         .filter(|l| crate::queue::lane_takes_kind(cfg, l, u))
         .filter(|l| cfg.lane_strength(l).is_some_and(|s| s > floor))

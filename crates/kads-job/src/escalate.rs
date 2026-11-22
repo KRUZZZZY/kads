@@ -77,7 +77,8 @@ fn original_tier(store: &Store, unit: &Unit) -> Result<Option<String>> {
 ///
 /// Strength first (D-106): when the lane that holds the unit has a strength, the unit is promoted:
 /// its floor becomes that strength (or stays higher), and only a strictly stronger lane may take it.
-/// If no lane in the config (enabled or not) is stronger, it goes to the ladder's terminal rung.
+/// If no enabled lane is stronger (D-139: a disabled one does not count; a quota-blocked enabled one
+/// does), it goes to the ladder's terminal rung.
 /// Its tier still steps up the ladder while a non-terminal rung is left, for placement and bands.
 /// A lane with no strength falls back to the plain ladder step below.
 ///
@@ -112,7 +113,7 @@ pub fn escalate(
         if stronger.is_empty() {
             to = terminal_rung(cfg, &unit);
             reason = format!(
-                "{reason}; no lane in the config is stronger than {} (failed on {lane} at {})",
+                "{reason}; no enabled lane is stronger than {} (failed on {lane} at {})",
                 strength::score(floor),
                 strength::score(s)
             );

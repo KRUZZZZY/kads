@@ -240,6 +240,28 @@ fn a_promoted_unit_waits_when_the_stronger_lane_is_quota_blocked() {
     assert!(text.contains("waiting for a lane stronger than 50"), "{text}");
 }
 
+/// D-139: promotion counts only enabled work lanes above the floor. A quota-blocked (`when` false)
+/// enabled lane counts; a disabled one, an equal one and a review lane do not.
+#[test]
+fn stronger_lanes_are_enabled_work_lanes_above_the_floor_blocked_or_not() {
+    let lanes = [
+        fix_lane("ds", "{ pairing = \"deepseek-deepseek\" }", ""),
+        fix_lane("sd-off", "{ pairing = \"sonnet-deepseek\" }", "enabled = false"),
+        fix_lane("od-blocked", "{ pairing = \"opus-deepseek\" }", "when = \"false\""),
+        fix_lane("opus-x", "{ model = \"claude-opus-5-5\", effort = \"xhigh\" }", ""),
+        review_lane("rev", "claude-opus-5-5", ""),
+    ]
+    .concat();
+    let cfg = config(&lanes, POLICY);
+    let u = plain("U1");
+    let names = |floor: f64| -> Vec<String> {
+        kads_dispatch::strength::stronger_lanes(&cfg, &u, floor).iter().map(|l| l.name.clone()).collect()
+    };
+    assert_eq!(names(50.0), vec!["od-blocked", "opus-x"], "the disabled sd-off does not count");
+    assert_eq!(names(65.0), vec!["opus-x"]);
+    assert!(names(70.0).is_empty(), "nothing enabled is above the strongest lane");
+}
+
 fn in_qa(id: &str, fix_models: &[&str]) -> Unit {
     let mut u = Unit::new(id, UnitKind::Bug, format!("title {id}"), now() - Duration::hours(1));
     u.status = UnitStatus::InQa;

@@ -409,8 +409,11 @@ fn review(store: &mut Store, ctx: &Ctx, prev: &Unit) -> Result<ReviewOutcome> {
     // 7. Counted. Look at what the reviewer left in the worktree.
     let answer = parse_answer(&result.text);
     let verdict_reported = answer.as_ref().map(|a| a.verdict);
-    let dirty = !run::porcelain(&wt)?.trim().is_empty();
-    if dirty {
+    // Untracked ctest output (`Testing/`) is not a leftover that voids the verdict (D-138), but it
+    // is still saved and cleaned with everything else.
+    let status = run::porcelain(&wt)?;
+    let dirty = run::dirty_beyond_ignorable(&status);
+    if !status.trim().is_empty() {
         save_leftover(&wt, &run_dir)?;
     }
     let mut small_fix_verified: Option<Result<(), String>> = None;

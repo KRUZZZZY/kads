@@ -630,6 +630,52 @@ fn a_commit_without_accept_fixed_is_dropped_and_the_answer_is_unusable() {
     assert_eq!(store.get_unit("608").unwrap().unwrap().status, UnitStatus::InQa);
 }
 
+// ---- 6b: what a reviewer leaves in the worktree (D-138) ----
+
+/// Live 2026-11-22: 14 of 18 retried reviews were only the reviewer running ctest from the worktree
+/// root, which leaves an untracked `Testing/`. That alone keeps the verdict, and the tree is cleaned.
+#[test]
+fn untracked_ctest_output_does_not_void_the_verdict_and_is_cleaned() {
+    let fx = fixture();
+    let mut store = store_with(&[unit_of("608", UnitKind::Bug, 0)]);
+    let fixer = FakeAdapter::new(vec![good_step("608")]);
+    assert_eq!(fix(&fx, &mut store, &fixer, "608"), FixOutcome::InQa);
+
+    let reviewer = FakeAdapter::new(vec![FakeStep {
+        files: vec![("Testing/Temporary/LastTest.log".to_string(), "ctest ran\n".to_string())],
+        report: Some(answer("ACCEPT", json!([]), json!({}))),
+        ..Default::default()
+    }]);
+    let out = review(&fx, &mut store, &reviewer, "608");
+    assert_eq!(out, ReviewOutcome::Accepted { verdict: Verdict::Accept });
+    let wt = fx.worktree("608");
+    assert!(!wt.join("Testing").exists(), "the ctest output is cleaned");
+    assert_eq!(git(&wt, &["status", "--porcelain"]), "");
+}
+
+/// Any other untracked file still makes the tree dirty: the review is retried.
+#[test]
+fn another_untracked_file_still_makes_the_review_a_retry() {
+    let fx = fixture();
+    let mut store = store_with(&[unit_of("608", UnitKind::Bug, 0)]);
+    let fixer = FakeAdapter::new(vec![good_step("608")]);
+    assert_eq!(fix(&fx, &mut store, &fixer, "608"), FixOutcome::InQa);
+
+    let reviewer = FakeAdapter::new(vec![FakeStep {
+        files: vec![
+            ("Testing/Temporary/LastTest.log".to_string(), "ctest ran\n".to_string()),
+            ("scratch.txt".to_string(), "notes\n".to_string()),
+        ],
+        report: Some(answer("ACCEPT", json!([]), json!({}))),
+        ..Default::default()
+    }]);
+    match review(&fx, &mut store, &reviewer, "608") {
+        ReviewOutcome::Retry { reason } => assert!(reason.contains("dirty"), "{reason}"),
+        other => panic!("expected a retry, got {other:?}"),
+    }
+    assert_eq!(store.get_unit("608").unwrap().unwrap().status, UnitStatus::InQa);
+}
+
 // ---- 7: features: code stage, then feature stage ----
 
 #[test]

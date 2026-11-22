@@ -978,10 +978,12 @@ promotes by strength: if the holding lane has a strength, the unit's `min_streng
 that strength, its rung round count restarts at 0, a `promote` decision is recorded (`kads task`
 lists it), and only a lane strictly stronger may take it; `any_tier`, bands, band lending and
 takeover do not bypass the floor (bands do not hold a promoted unit back at all: its floor picks
-the lanes). The tier still steps up while a non-terminal rung is left. If no lane in the config,
-enabled or not, is stronger, the unit goes to the ladder's terminal rung (`defer` for bugs,
-`human` for features) with the reason. If stronger lanes exist but are disabled or blocked, the
-unit waits ("waiting for a lane stronger than F (failed on L at S)"). A lane with no strength
+the lanes). The tier still steps up while a non-terminal rung is left. If no enabled lane is
+stronger (a disabled lane does not count, D-139), the unit goes to the ladder's terminal rung
+(`defer` for bugs, `human` for features) with the reason ("no enabled lane is stronger than F").
+If an enabled stronger lane exists but is quota-blocked, outside its `when` or full, the unit
+waits ("waiting for a lane stronger than F (failed on L at S)"); a unit already promoted whose
+stronger lane is disabled later also waits, until the floor is cleared or a lane is enabled. A lane with no strength
 steps the ladder as before. A move never goes down the ladder: a unit whose tier is not on it (a
 port) stands on its original's rung, else the highest rung its history reached.
 
