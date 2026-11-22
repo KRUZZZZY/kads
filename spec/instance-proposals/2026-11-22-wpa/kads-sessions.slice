@@ -1,0 +1,10 @@
+# ~/.config/systemd/user/kads-sessions.slice (proposal 2026-11-22-wpa; was MemoryHigh=16G MemoryMax=20G, D-115)
+[Unit]
+Description=KADS fix/review sessions (D-115)
+
+[Slice]
+# Admission (D-135) budgets session reserves against MemoryHigh − build pool (9 GB) − train (6 GB
+# while one runs): 20G gives 11 GB idle, 5 GB during a train. MemoryMax leaves 4 GB over the
+# throttle point before the kernel kills inside the slice.
+MemoryHigh=20G
+MemoryMax=24G

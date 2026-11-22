@@ -1,0 +1,40 @@
+# ---- admission (WP-A, D-135..D-137) ------------------------------------------------
+# Memory-budget admission replaces the fixed [global] max_concurrent. A fix or review session starts
+# only when the reserves of the running sessions plus its own fit in
+#   min(kads-sessions.slice MemoryHigh - build pool - train (while one runs), MemAvailable - floor + resident),
+# memory PSI some avg60 is under 5%, and the disk keeps its 40 GB floor after 3 GB per fix session.
+[admission]
+enabled = true
+# Safety ceiling on fix sessions (replaces max_concurrent = 5 while admission is on; review ARCH-REVIEW
+# 2026-11-21: "initial ceiling 8 fix sessions; raise from measured p95").
+ceiling = 8
+# Floors: repo.toml [resources] (6 GB, 12 GB while gaming, 40 GB disk) are used as they are.
+# Default reserves (the design's numbers). Observed anonymous memory of live sessions 2026-11-22
+# 13:55: 0.15-1.35 GB per session (memory.stat anon), under these.
+fix_gb = 1.5
+review_gb = 0.7
+# Claude subagents run inside the driver process and an OpenCode driver runs one delegate at a time
+# (D-124), so the per-subagent adder is a quarter GB, not the default half.
+subagent_gb = 0.25
+# Learning stays OFF for now: sessions.memory_peak is the unit's memory.peak, which counts page cache
+# (live units: peak 2.6-7.0 GB against anon 0.15-1.35 GB), so a p95 of it would reserve 2-5x what a
+# session holds and admit about half the sessions the box can carry. Turn on once a cache-free peak is
+# recorded (or after checking `kads slots` reserves against memory.stat anon).
+learn = false
+percentile = 95
+min_samples = 5
+learn_days = 14
+# zene-jobserver: 2 builds x 6 jobs (bunny/jobserver.py:25,41-43); a merge train about 6 GB (the
+# service cgroup peaked at 5.1 GB during the 13:50 train, 2026-11-22).
+build_pool_gb = 9.0
+train_gb = 6.0
+# 0: read MemoryHigh from the slice's cgroup.
+slice_high_gb = 0
+psi_some_avg60_pct = 5.0
+disk_fix_gb = 3.0
+disk_review_gb = 1.0
+# Owner 2026-11-21 (review): Claude personal 4, work 3 sessions at once, any role.
+account_caps = { personal = 4, work = 3 }
+band_floor = 1
+review_floor = 1
+outside_ceiling = 1
