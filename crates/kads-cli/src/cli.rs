@@ -379,6 +379,8 @@ pub enum Cmd {
     Doctor {
         #[arg(long)]
         json: bool,
+        #[command(subcommand)]
+        command: Option<DoctorCmd>,
     },
     /// Simulate a pipeline on the fake adapter (DESIGN-ROLES §10.2): copy INSTANCE_DIR into a
     /// temporary home, submit the scenario's unit, run dispatch cycles, print the trace and check
@@ -939,5 +941,24 @@ pub enum PromptCmd {
         /// Run ids, as `kads task` shows them.
         run_a: i64,
         run_b: i64,
+    },
+}
+
+/// `kads doctor <command>`.
+#[derive(Debug, Subcommand)]
+pub enum DoctorCmd {
+    /// Move units the legacy import left with no automatic way out (D-118): batched and claimed
+    /// waits -> queued; legacy driver-error/no-result/escalated -> queued with the imported budget
+    /// rows reset; budgets spent only by imported sessions -> reset and queued; plus the autopilot's
+    /// settle moves. One audit event per unit; running it again moves nothing. Dry run by default.
+    MigrateStuck {
+        /// Show what would move and write nothing (the default).
+        #[arg(long)]
+        dry_run: bool,
+        /// Write the moves.
+        #[arg(long)]
+        apply: bool,
+        #[arg(long)]
+        json: bool,
     },
 }

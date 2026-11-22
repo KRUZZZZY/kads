@@ -58,6 +58,16 @@ pub struct StallState {
     pub key: String,
     pub reasons: Vec<String>,
     pub notified: Vec<String>,
+    /// When the last `stall` event of this stall was written (D-121 event noise): inside one open
+    /// stall a changed reason set writes a new event at most once per `stall_after`. Absent in a
+    /// state saved before this field: the stall's start stands in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_event: Option<DateTime<Utc>>,
+}
+
+/// Whether a changed reason set inside the open stall `state` may write a new event at `now`.
+fn event_due(state: &StallState, now: DateTime<Utc>, every: chrono::Duration) -> bool {
+    now - state.last_event.unwrap_or(state.since) >= every
 }
 
 /// Run the detector for one cycle at `now`. Called after dispatch, before the notice hook.
@@ -102,10 +112,16 @@ pub fn check_stalls(store: &Store, set: &ConfigSet, now: DateTime<Utc>) -> anyho
     let key = reason_key(&reasons);
     // A new stall, or a changed reason set inside the open stall (which keeps its start time).
     let mut state = match open {
-        None => StallState { since, key: key.clone(), reasons: reasons.clone(), notified: Vec::new() },
+        None => StallState { since, key: key.clone(), reasons: reasons.clone(), notified: Vec::new(), last_event: None },
         Some(s) if s.key == key => return Ok(()),
+        // A changed reason set soon after the last event: remembered, not written (the 180 stall
+        // events a day of 2026-11-20 were mostly this churn).
+        Some(s) if !event_due(&s, now, cfg.stall_after()) => {
+            return save_state(store, &StallState { key, reasons, ..s }, now);
+        }
         Some(s) => StallState { key: key.clone(), reasons: reasons.clone(), ..s },
     };
+    state.last_event = Some(now);
 
     let summary = stall_summary(now - state.since, ready, free.len(), &reasons);
     let why = render_why(set, &world, &plan, None, false);
@@ -182,9 +198,25 @@ fn reason_set(store: &Store, plan: &Plan, free: &[String]) -> anyhow::Result<Vec
     Ok(out)
 }
 
+/// The identity of a reason set. Counts inside the reasons ("3 fix sessions running", "2476
+/// ready") change every few minutes without the cause changing, so every run of digits reads as
+/// one `#`: only a different gate or wording is a different reason set.
 fn reason_key(reasons: &[String]) -> String {
     let mut hasher = Sha256::new();
-    hasher.update(reasons.join("\n").as_bytes());
+    let mut text = String::new();
+    let mut in_digits = false;
+    for c in reasons.join("\n").chars() {
+        if c.is_ascii_digit() {
+            if !in_digits {
+                text.push('#');
+            }
+            in_digits = true;
+        } else {
+            text.push(c);
+            in_digits = false;
+        }
+    }
+    hasher.update(text.as_bytes());
     hasher.finalize().iter().map(|b| format!("{b:02x}")).collect()
 }
 
@@ -920,6 +952,30 @@ mod tests {
         assert_eq!(reasons, vec![UNEXPLAINED.to_string()]);
         assert_eq!(reason_key(&reasons), reason_key(&reasons.clone()));
         assert_ne!(reason_key(&reasons), reason_key(&["x".to_string()]));
+    }
+
+    #[test]
+    fn counts_inside_reasons_do_not_make_a_new_reason_set() {
+        let a = vec!["global_cap: global max_concurrent 3 reached: 3 fix sessions running".to_string()];
+        let b = vec!["global_cap: global max_concurrent 3 reached: 12 fix sessions running".to_string()];
+        let c = vec!["band_capacity: band 'medium' is at its slots".to_string()];
+        assert_eq!(reason_key(&a), reason_key(&b));
+        assert_ne!(reason_key(&a), reason_key(&c));
+    }
+
+    #[test]
+    fn a_changed_reason_set_writes_at_most_one_event_per_stall_after() {
+        let t0 = chrono::Utc::now();
+        let every = chrono::Duration::minutes(20);
+        let mut s = StallState { since: t0, key: "k".into(), reasons: vec![], notified: vec![], last_event: None };
+        assert!(!event_due(&s, t0 + chrono::Duration::minutes(5), every), "too soon after the stall opened");
+        assert!(event_due(&s, t0 + every, every));
+        s.last_event = Some(t0 + every);
+        assert!(!event_due(&s, t0 + every + chrono::Duration::minutes(19), every));
+        assert!(event_due(&s, t0 + every * 2, every));
+        // An old saved state (no last_event) still reads.
+        let old: StallState = serde_json::from_str(r#"{"since":"2026-11-20T10:00:00Z","key":"k","reasons":[],"notified":[]}"#).unwrap();
+        assert!(old.last_event.is_none());
     }
 
     #[test]

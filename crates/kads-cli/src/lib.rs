@@ -21,6 +21,7 @@ pub mod policy;
 pub mod prove_cmd;
 pub mod reliability;
 pub mod render;
+pub mod review_cover;
 pub mod roles_cmds;
 pub mod runners;
 pub mod sandbox_cmds;
@@ -28,6 +29,7 @@ pub mod schema;
 pub mod sim;
 pub mod stats;
 pub mod status;
+pub mod stuck;
 pub mod supervisor;
 pub mod task_cmds;
 pub mod templates;
@@ -35,7 +37,7 @@ pub mod ui_cmds;
 pub mod usage;
 pub mod observe;
 
-use cli::{AgentCmd, Cmd, ConfigCmd, FlowCmd, LaneCmd, PipelineCmd, PolicyCmd, PromptCmd, RoleCmd, StepCmd};
+use cli::{AgentCmd, Cmd, ConfigCmd, DoctorCmd, FlowCmd, LaneCmd, PipelineCmd, PolicyCmd, PromptCmd, RoleCmd, StepCmd};
 use ctx::Ctx;
 
 /// Run one parsed command line. Returns the process exit code: 0 on success, 1 when the command
@@ -260,7 +262,10 @@ pub fn run(cli: cli::Cli) -> anyhow::Result<i32> {
         Cmd::Stats { since, by, json, usage: false } => stats::run(&ctx, now.as_deref(), &stats::StatsOpts { since, by, json }),
         Cmd::Digest { since, weekly } => ops_cmds::digest(&ctx, now.as_deref(), since.as_deref(), weekly),
         Cmd::Backup { out_dir } => ops_cmds::backup(&ctx, now.as_deref(), &out_dir),
-        Cmd::Doctor { json } => doctor::run(&ctx, now.as_deref(), json),
+        Cmd::Doctor { json, command: None } => doctor::run(&ctx, now.as_deref(), json),
+        Cmd::Doctor { json, command: Some(DoctorCmd::MigrateStuck { dry_run, apply, json: sub_json }) } => {
+            stuck::run(&ctx, now.as_deref(), dry_run, apply, json || sub_json)
+        }
         Cmd::Flow { command } => match command {
             FlowCmd::Status { db, json } => flow_cmd::status(&ctx, db.as_deref(), json),
         },

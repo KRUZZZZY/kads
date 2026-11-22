@@ -536,6 +536,10 @@ fn run_locked(repo: &RepoFile, store: &mut Store, o: Opts<'_>, w: &mut Work) -> 
     for m in &w.merged {
         set_unit_status(store, w.map.as_ref(), &m.unit, UnitStatus::Integrated, &format!("merged into {name}"), o.now)?;
     }
+    // D-118: accepted units the new base already holds (skipped as "already in", or sharing a merged branch).
+    if let Err(e) = crate::integrated::after_promote(store, w.map.as_ref(), &wt, &name, &sha, o.now) {
+        w.notes.push(format!("already-integrated scan failed: {e:#}"));
+    }
     for u in store.units_with_status(&[UnitStatus::Deferred])? {
         let mut reset = u.clone();
         reset.escalation_level = 0;

@@ -16,6 +16,7 @@ pub mod doctor;
 pub mod forecast;
 pub mod gate;
 pub mod handoff;
+pub mod integrated;
 pub mod port;
 pub mod repair;
 pub mod review;

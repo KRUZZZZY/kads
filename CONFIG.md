@@ -351,6 +351,20 @@ The worker lanes. Each `[[lane]]` is one slot that takes units (fix work or revi
 a session for each one. A lane's `when` expression, its gates and its account decide whether it
 starts. See the **Gates** section.
 
+**`lanes.d/` (D-120).** Every `*.toml` file under `lanes.d/` in the home (subdirectories included,
+hidden names skipped) holds more `[[lane]]` tables and nothing else. They load after `lanes.toml`, files
+in path order, and count as one lane list: names are unique across all of them, and an error in an
+include is reported at its own file and line. They are hot-reloaded like the other files. `kads lane
+enable|disable|set|remove <name>` edits the file that holds the lane; `kads lane add` writes lanes.toml.
+The usual split is `lanes.toml` for the lanes that run and `lanes.d/disabled.toml` for lanes kept for later.
+
+**Keys with no effect (D-120).** In single-queue mode (`[queue] mode = "single"`) `max_pct` and
+`[global].reserved` are not read, and `urgent_only` no longer filters units (it still lets the lane start
+past an account brake). `any_tier = true` on a lane with no `tiers` list does nothing in any mode. The
+loader warns about each of these on enabled lanes (`kads config check`, doctor rule `config`). `kind`,
+`tiers` and `[any_tier]` are still read: banded lanes filter by `kind`, the CI watch finds CI lanes by it,
+`when` reads `lane.kind`; `tiers` filters tiered units in either mode.
+
 | Key | Type | Default | Meaning |
 |---|---|---|---|
 | `[[lane]]`.name | string | **required** | Lane name. Unique across the file. Used in every reference to the lane. |
@@ -374,7 +388,7 @@ starts. See the **Gates** section.
 | `[[lane]]`.needs.ram_gb | f64 | `3.0` | RAM, in GB, a session on this lane needs (gate `ram_floor`). |
 | `[[lane]]`.needs.disk_gb | f64 | `0.0` | Disk, in GB, a session on this lane needs (gate `disk_floor`). |
 | `[[lane]]`.when | expression | `""` | Condition that must be true for the lane to run. Empty is always true. Grammar in **Condition expressions**. |
-| `[[lane]]`.flags | [string] | `[]` | Free labels. Read in expressions as `lane.<flag>` and matched by policy scopes (D-13). The example uses `difficulty_ladder` and `terra_downtime`. A review lane flagged `build` counts against `[build_pool].max_builds` (D-66). |
+| `[[lane]]`.flags | [string] | `[]` | Free labels. Read in expressions as `lane.<flag>` and matched by policy scopes (D-13). The example uses `difficulty_ladder` and `terra_downtime`. A review lane flagged `build` counts against `[build_pool].max_builds` (D-66). `overflow` (D-121) marks a `when` fallback lane as the overflow band: it runs only while its `when` holds, after every banded lane, outside every band's share; with bands on, an enabled unbanded lane with a `when` and without this flag is a load warning. The admission redesign (WP-A) gives the flag its ordering and cap effect; until then it is the declaration. |
 | `[[lane]]`.max_pct | f64 | unset | Takes only units whose difficulty `pct` is at or below this value. Unit `pct` defaults to 0.5. Must be within 0..=1. Also admits untiered units (D-17). |
 | `[[lane]]`.urgent_only | bool | `false` | Takes only units marked urgent. |
 | `[[lane]]`.max_new_units | u32 | unset | Most new units this lane may start. Once reached, the lane takes no new unit, but rework it already holds is still allowed (gate `max_open`, D-13). |

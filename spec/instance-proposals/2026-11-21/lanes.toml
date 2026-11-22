@@ -1,0 +1,209 @@
+# Zene instance lanes.toml, split on 2026-11-21 (WP-D, D-120): the enabled lanes stay here; every lane
+# that was disabled moved, unchanged, to lanes.d/disabled.toml (loaded after this file; edit either with
+# `kads lane enable|disable|set <name>`, which writes the file that holds the lane).
+# Originally translated from the live Python knobs on 2026-11-17 (qwen/LANES.json, duet/duet.json).
+#
+# Changes against the 2026-11-21 live file:
+#  - any_tier = true removed from port-deepseek and the five band lanes: they have no tiers list, so it
+#    did nothing (D-120 deprecation warning).
+#  - duet-deepseek-deepseek: flags = ["overflow"] (D-121): the `when` fallback lane is the overflow band.
+#  - glm-qa added (D-119): GLM 5.3 review lane, a second independent family next to luna-qa for units
+#    fixed by DeepSeek and Claude (deepseek-qa may not review DeepSeek-fixed units under D-107).
+#  - Decisions in the old header (D-52 Z4/Z6, holds_slot_in_review = false on every lane) still hold.
+
+# ---- review, patrol, triage and supervision lanes -------------------------------------
+
+[[lane]]
+name = "luna-qa"
+# Luna (GPT 6 Luna, Codex) reviews units waiting in review (LUNA-CAP qa=3). Replaces the Python QA loop.
+# No cost_rank or any_tier: review selection is not tier-filtered and is not ranked.
+role = "review"
+kind = "any"
+enabled = true
+runner = { model = "gpt-6-luna", effort = "max" }
+account = "codex"
+max_open = 0
+holds_slot_in_review = false
+needs = { ram_gb = 1.5 }
+
+[[lane]]
+name = "train-sol"
+# Serves the train-supervise role (the persistent Sol train supervisor). No runner: agent from the role.
+kind = "any"
+enabled = true
+roles = ["train-supervise"]
+max_open = 0
+holds_slot_in_review = false
+note = "Sol train supervisor. Not reachable by submit yet: pipeline.toml declares no train-watch trigger, and submit enters at entry[0] (patrol)."
+
+[[lane]]
+name = "duet-deepseek-deepseek"
+# DeepSeek lead and DeepSeek worker (pairing deepseek-deepseek). Features only, as deepseek-1.
+kind = "feature"
+enabled = true
+runner = { pairing = "deepseek-deepseek" }
+account = "opencode-go"
+tiers = ["haiku-max", "sonnet-high", "opus-medium"]
+cost_rank = 1
+any_tier = true
+max_open = 0
+holds_slot_in_review = false
+needs = { ram_gb = 3.0 }
+# Overflow band (D-121): a fallback that runs only while personal is limited, after every banded lane.
+flags = ["overflow"]
+when = "account.personal.limited"
+
+[[lane]]
+name = "deepseek-qa"
+# DeepSeek reviews units waiting in review while luna-qa is off.
+role = "review"
+kind = "any"
+enabled = true
+runner = { model = "opencode-go/deepseek-v4.1-flash" }
+account = "opencode-go"
+max_open = 0
+holds_slot_in_review = false
+needs = { ram_gb = 1.5 }
+
+[[lane]]
+name = "glm-qa"
+# GLM 5.3 (OpenCode Go, the deepseek-qa harness and account) reviews units waiting in review. Under the
+# family rule (D-107) deepseek-qa cannot review DeepSeek-fixed units and every enabled fix lane but
+# duet-top-opus-haiku and duet-mid-sonnet-haiku runs DeepSeek, so without this lane luna-qa (capped) was
+# the only reviewer for them (D-119). Same shape as deepseek-qa.
+role = "review"
+kind = "any"
+enabled = true
+runner = { model = "opencode-go/glm-5.3" }
+account = "opencode-go"
+max_open = 0
+holds_slot_in_review = false
+needs = { ram_gb = 1.5 }
+
+# ---- stream/train ----
+[[lane]]
+name = "ci-triage"
+# Serves the ci-triage role: the agent comes from the role.
+role = "review"
+kind = "ci"
+enabled = true
+roles = ["ci-triage"]
+max_open = 1
+holds_slot_in_review = false
+note = "Hosted CI failure triage (stream/train)."
+
+[[lane]]
+name = "repair-review"
+# Serves the repair-review role: the agent comes from the role.
+role = "review"
+kind = "any"
+enabled = true
+roles = ["repair-review"]
+max_open = 1
+holds_slot_in_review = false
+note = "Review of Sol's repairs (stream/train)."
+
+[[lane]]
+name = "ci-deepseek"
+# Now a duet (D-95): Opus leads, DeepSeek works; top band, outside the band slots (band_exempt) so a running band session never holds up a CI fix. Fixes hosted CI failures once triage says they are product failures. Kind ci and tier ci-urgent, so it
+# takes CI units and nothing else (bug work stays held for everything else).
+kind = "ci"
+enabled = true
+runner = { pairing = "opus-deepseek" }
+account = "personal"
+tiers = ["ci-urgent"]
+cost_rank = 3
+max_open = 1
+band = "top"
+flags = ["band_exempt"]
+holds_slot_in_review = false
+needs = { ram_gb = 3.0 }
+note = "CI failure fixes (stream/train)."
+
+[[lane]]
+name = "port-deepseek"
+# Now a duet (D-95): Sonnet leads, DeepSeek works; medium band, outside the band slots (band_exempt). Rebases a branch the train found conflicting (its port unit, kads-train port.rs) onto the current fix
+# base. Port units have no tier. One at a time; each issue is bounded by [train] max_port_attempts.
+kind = "integration"
+enabled = true
+runner = { pairing = "sonnet-deepseek" }
+account = "personal"
+cost_rank = 2
+max_open = 1
+band = "medium"
+flags = ["band_exempt"]
+holds_slot_in_review = false
+needs = { ram_gb = 3.0 }
+note = "Port (rebase) jobs from train conflicts (stream/train)."
+
+# ---- stream/bands (D-95): the five fix lanes, one band each ---------------------------------------
+# Owner 2026-11-18: no solo DeepSeek fix lanes; an Anthropic model leads every fix duet except the bottom
+# band, where DeepSeek leads on purpose (Haiku cannot hold more than 100K context and that band is about
+# cost; the lead carries the long context). Bands and their shares are in policy.toml [[band]]. Account:
+# personal first, failing over one-way to work (accounts.toml [[failover]]; work carries its 40% brake).
+# Kind any: bugs and features, every tier; the unit's band, not its tier, decides which lane takes it.
+
+[[lane]]
+name = "duet-top-opus-haiku"
+# Top band: Opus medium leads, Haiku (xhigh, 100K cap) works.
+kind = "any"
+enabled = true
+runner = { pairing = "opus-haiku" }
+account = "personal"
+band = "top"
+cost_rank = 3
+max_open = 1
+holds_slot_in_review = false
+needs = { ram_gb = 3.0 }
+
+[[lane]]
+name = "duet-top-opus-deepseek"
+# Top band: Opus medium leads, DeepSeek works.
+kind = "any"
+enabled = true
+runner = { pairing = "opus-deepseek" }
+account = "personal"
+band = "top"
+cost_rank = 3
+max_open = 1
+holds_slot_in_review = false
+needs = { ram_gb = 3.0 }
+
+[[lane]]
+name = "duet-mid-sonnet-haiku"
+# Medium band: Sonnet high leads, Haiku (xhigh, 100K cap) works.
+kind = "any"
+enabled = true
+runner = { pairing = "sonnet-haiku" }
+account = "personal"
+band = "medium"
+cost_rank = 2
+max_open = 1
+holds_slot_in_review = false
+needs = { ram_gb = 3.0 }
+
+[[lane]]
+name = "duet-mid-sonnet-deepseek"
+# Medium band: Sonnet high leads, DeepSeek works.
+kind = "any"
+enabled = true
+runner = { pairing = "sonnet-deepseek" }
+account = "personal"
+band = "medium"
+cost_rank = 2
+max_open = 1
+holds_slot_in_review = false
+needs = { ram_gb = 3.0 }
+
+[[lane]]
+name = "duet-low-deepseek-haiku"
+# Bottom band: DeepSeek leads, Haiku (high, 100K cap) works.
+kind = "any"
+enabled = true
+runner = { pairing = "deepseek-haiku" }
+account = "personal"
+band = "bottom"
+cost_rank = 1
+max_open = 1
+holds_slot_in_review = false
+needs = { ram_gb = 3.0 }
