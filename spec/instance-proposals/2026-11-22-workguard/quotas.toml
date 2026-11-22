@@ -1,0 +1,158 @@
+# Zene instance, translated from the live Python knobs on 2026-11-17; source: qwen/CLAUDE-ACCOUNT-LIMITS.json, qwen/AUTOSCALE.json and examples/zene/quotas.toml
+# quotas.toml: how the queue learns each account's usage. The probes read the usage files that the
+# existing poller keeps current; the windows say which numbers gate which account; and what a
+# stale number means. The autoscale block is the fix-slot autoscaler (D-09).
+
+[defaults]
+# A usage sample older than this is stale.
+stale_after_s = 900
+# What a stale sample means when the window does not set its own. assume_limited blocks the account.
+on_stale = "assume_limited"
+# Usage percentage at which a window counts as limited.
+limit_pct = 100.0
+# Parsed only (the runtime does not read these yet).
+poll_s = 300
+max_age_s = 600
+
+[[probe]]
+# Work usage. Feeds the work account's protect rule and weekly reserve (D-131, D-132).
+name = "work-usage"
+kind = "file"
+path = "/home/kruzzzzy/.local/share/zene-bunny-fix/qwen/CLAUDE-USAGE.work.json"
+account = "work"
+every = "10m"
+
+# No codex weekly probe: Luna pacing was removed (owner 2026-11-17), and nothing else reads it.
+
+# Windows. Each braked account needs a window carrying its brake (the doctor rule). Personal has
+# no brake (100), so its windows only record usage; on_stale is assume_ok for parity with the
+# Python, which never checked personal freshness.
+[[window]]
+account = "personal"
+window = "five_hour"
+probe = "personal-usage"
+on_stale = "assume_ok"
+
+[[window]]
+account = "personal"
+window = "seven_day"
+probe = "personal-usage"
+on_stale = "assume_ok"
+
+[[window]]
+# Proposal 2026-11-22-workguard: the window's own brake_pct (40) took precedence over the account's
+# brake_five_hour_pct, so it is removed with it. The account's [[account.protect]] windows guard the
+# owner's working hours instead (D-131). OWNER TO CONFIRM (see APPLY.md).
+account = "work"
+window = "five_hour"
+probe = "work-usage"
+# Owner 2026-11-17: a stale work sample must not hard-block. use_last (D-81) reads the last known sample
+# as if fresh, so staleness alone never blocks; a sample over the limit or brake still decides. The
+# sample is the file the Python usage monitor (qwen/usage_monitor.py, zene-usage-monitor.timer) keeps
+# current, so that timer stays running after cutover (spec/USAGE-TRACKERS.md).
+on_stale = "use_last"
+
+[[window]]
+account = "work"
+window = "seven_day"
+probe = "work-usage"
+# Owner 2026-11-17: as above.
+on_stale = "use_last"
+
+[reserve]
+# Reserve gate. Off, as in the Python (parsed only).
+enabled = false
+cutoff_pct = 96.0
+horizon_h = 24.0
+
+[autoscale]
+# AUTOSCALE.json enabled. When false the fix factor is always 1.0.
+enabled = true
+# Units awaiting review at which fix starts are halved (AUTOSCALE.json backlog_slow).
+backlog_slow = 12
+# Units awaiting review at which no new fix starts (AUTOSCALE.json backlog_hold).
+backlog_hold = 24
+
+# Personal Claude observations come from the shared monitor cache. The file probe
+# preserves their checked_at timestamps and accepts windows without a reset time.
+[[probe]]
+name = "personal-usage"
+kind = "file"
+path = "/home/kruzzzzy/.local/share/zene-bunny-fix/qwen/CLAUDE-USAGE.personal.json"
+account = "personal"
+every = "10m"
+
+# OpenCode Go (DeepSeek lanes): the monitor's reading of opencode.ai/zen/go/v1/usage, same file.
+# Go stops serving a window at 100%; with these windows KADS stops starting Go sessions at 100%
+# too (a limit block, cleared by the next sample under it) and `kads stats --usage` shows how fast
+# each window is used. A stale reading never blocks (use_last).
+[[probe]]
+name = "go-rolling"
+kind = "json-file"
+path = "/home/kruzzzzy/.local/share/zene-bunny-fix/qwen/USAGE.json"
+account = "opencode-go"
+window = "rolling"
+used_pointer = "/opencode_go/rolling/percent"
+resets_at_pointer = "/opencode_go/rolling/resetsAt"
+every = "10m"
+
+[[probe]]
+name = "go-weekly"
+kind = "json-file"
+path = "/home/kruzzzzy/.local/share/zene-bunny-fix/qwen/USAGE.json"
+account = "opencode-go"
+window = "weekly"
+used_pointer = "/opencode_go/weekly/percent"
+resets_at_pointer = "/opencode_go/weekly/resetsAt"
+every = "10m"
+
+[[probe]]
+name = "go-monthly"
+kind = "json-file"
+path = "/home/kruzzzzy/.local/share/zene-bunny-fix/qwen/USAGE.json"
+account = "opencode-go"
+window = "monthly"
+used_pointer = "/opencode_go/monthly/percent"
+resets_at_pointer = "/opencode_go/monthly/resetsAt"
+every = "10m"
+
+[[window]]
+account = "opencode-go"
+window = "rolling"
+probe = "go-rolling"
+on_stale = "use_last"
+
+[[window]]
+account = "opencode-go"
+window = "weekly"
+probe = "go-weekly"
+on_stale = "use_last"
+
+[[window]]
+account = "opencode-go"
+window = "monthly"
+probe = "go-monthly"
+on_stale = "use_last"
+
+# Codex (ChatGPT plan: Luna, Sol). The Codex CLI writes the plan's rate limits into every session
+# rollout; the probe reads the newest one (scripts/codex_usage_probe.py, added 2026-11-19 — before
+# this KADS had no codex reading at all, D-54 "no Codex weekly probe exists"). A reading only moves
+# when codex runs, so an old one stays valid: use_last, never assume_limited.
+[[probe]]
+name = "codex-usage"
+kind = "command"
+command = ["python3", "/home/kruzzzzy/.config/kads/zene/scripts/codex_usage_probe.py"]
+account = "codex"
+every = "10m"
+
+[[window]]
+account = "codex"
+window = "five_hour"
+probe = "codex-usage"
+on_stale = "use_last"
+
+[[window]]
+account = "codex"
+window = "seven_day"
+probe = "codex-usage"
+on_stale = "use_last"

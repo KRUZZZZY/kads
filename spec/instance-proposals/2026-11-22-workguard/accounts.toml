@@ -1,0 +1,96 @@
+# Zene instance, translated from the live Python knobs on 2026-11-17; source: qwen/CLAUDE-ACCOUNT-LIMITS.json and qwen/LANES.json (work_after_personal_limit)
+# accounts.toml: the logins lanes run under, their brake periods and the one-way failover edges.
+# An account name is 1-32 characters of a-z, 0-9, _ or -.
+
+[[account]]
+name = "personal"
+provider = "anthropic"
+# Dedicated ccam profile for KADS (owner 2026-11-21), so the owner's interactive ~/.claude login and
+# login swaps no longer affect KADS. Same Claude account as ~/.claude: they share usage limits.
+config_dir = "~/.local/share/ccam/profiles/kads-personal"
+# Personal has no five-hour brake (CLAUDE-ACCOUNT-LIMITS.json: 100). Only real usage limits stop it.
+brake_five_hour_pct = 100.0
+
+[[account]]
+name = "work"
+provider = "anthropic"
+# Separate profile directory, created by the account manager (ccam).
+config_dir = "~/.local/share/ccam/profiles/work"
+# Owner 2026-11-22 (proposal 2026-11-22-workguard, D-131): the protect windows below replace the
+# standing 40% brake (owner 2026-11-15). The brake kept KADS under 40% of every five-hour window, all
+# day, to leave the owner room in working hours; the protect rule keeps KADS out of any five-hour
+# window that overlaps the owner's working hours instead, and lets KADS use the whole window outside
+# them. OWNER TO CONFIRM: 100 removes the brake; keep 40.0 to have both.
+brake_five_hour_pct = 100.0
+
+# The owner's working hours on the work account: no KADS usage may count in a five-hour window that
+# overlaps them (D-131). Europe/London follows BST/GMT.
+[[account.protect]]
+days = "Mon-Fri"
+from = "09:00"
+to = "17:00"
+tz = "Europe/London"
+why = "owner's working hours"
+
+# Keep the weekly window from running out before the last protected hour ahead of its reset (work
+# resets Wednesday 00:00 UTC, so the last protected hour is Tuesday 16:00-17:00). Reserve = margin +
+# rate x protected hours left before the reset (D-132). The rate is learned from protected days with
+# no KADS session on work; 2.4 is the measured floor until three such days exist (Wed 2026-11-18:
+# 3% -> 22% over 7.9 h = 2.39 %/h; Fri 2026-11-20, partial: 34% -> 43% over 5.8 h = 1.56 %/h).
+[account.weekly_reserve]
+enabled = true
+per_protected_hour_pct = 2.4
+margin_pct = 5.0
+learn = true
+
+# Dated override, kept from the live file. It ended 2026-11-10 and has no effect now.
+[[account.period]]
+start = "2026-11-10T09:00:00+00:00"
+end = "2026-11-10T17:00:00+00:00"
+brake_five_hour_pct = 40.0
+allow_full_window_ending_at_end = true
+
+[[account]]
+# Codex login used by the Luna reviewer and Sol and Terra sessions. Its directory is the Codex home
+# (CODEX_HOME: auth.json and the CLI's state); the codex-session jail mounts it read-write.
+name = "codex"
+provider = "openai-codex"
+config_dir = "~/.codex"
+check_config_dir = false
+
+[[account]]
+# OpenCode Go login (DeepSeek and the duet workers). No CLI config directory to check.
+name = "opencode-go"
+provider = "opencode-go"
+check_config_dir = false
+
+[[account]]
+# Local model server login for Clef. No config directory to check.
+name = "ollama-local"
+provider = "ollama-local"
+check_config_dir = false
+
+[[failover]]
+# Work runs only while personal is quota-blocked. The account is chosen at every session start
+# (D-130): when personal is available again (for example after its weekly reset), new sessions go
+# back to personal. Running sessions are never moved.
+from = "personal"
+to = "work"
+note = "work only while personal is quota-blocked; chosen per session start (D-130)"
+
+# ---- stream/observe ----
+# Prepaid budget for the OpenCode Go account (DeepSeek lanes). Spend counts from `since`; OpenCode
+# reports $0 per session, so each session is priced from its tokens at price_input/price_output
+# (USD per million tokens). At `usd` the supervisor blocks the account: every Go lane stops starting
+# work with "prepaid budget reached: $X of $Y ..." in `kads why`; running sessions finish. A notice
+# goes out at warn_pct and at 100%. Raise `usd` (or move `since`) after a top-up and the block lifts
+# at the next cycle. `kads stats --usage` shows spend, burn per day and days left.
+# OFF until the owner fills in the real balance and the DeepSeek V4.1 Flash prices on Go: a guessed
+# price would stop the lanes early or late. Uncomment and set the three numbers.
+# [[budget]]
+# account = "opencode-go"
+# usd = 20.0
+# since = "2026-11-18"
+# price_input = 0.0
+# price_output = 0.0
+# warn_pct = 80.0
