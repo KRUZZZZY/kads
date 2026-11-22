@@ -177,7 +177,7 @@ const CONFIG_FIELDS: &[&str] = &[
     "to",
     "tz",
     "why",
-    // accounts.rs: AccountsFile, Account, BrakePeriod, FailoverEdge
+    // accounts.rs: AccountsFile, Account, BrakePeriod, FailoverEdge, WeeklyReserve
     "account",
     "failover",
     "config_dir",
@@ -190,6 +190,11 @@ const CONFIG_FIELDS: &[&str] = &[
     "start",
     "end",
     "allow_full_window_ending_at_end",
+    "protect",
+    "weekly_reserve",
+    "per_protected_hour_pct",
+    "margin_pct",
+    "learn",
     // quotas.rs: QuotasFile, QuotaDefaults, Probe, WindowCfg, ReserveCfg, AutoscaleCfg
     "defaults",
     "probe",

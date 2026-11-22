@@ -289,10 +289,8 @@ fn choose_account_follows_d02() {
     ok.extend(fresh("work", t, 10.0, 10.0));
     let healthy = view(ok.clone(), vec![]);
 
-    // Stale pin: the unit was once on personal; the lane is on work.
-    let mut pinned = Unit::new("Q-1", UnitKind::Bug, "t", t);
-    pinned.account_pin = Some("personal".to_string());
-    let c = choose_account(&cfg, &healthy, "work", Some(&pinned), false, t);
+    // The lane is on work: work is used (unit pins are never consulted).
+    let c = choose_account(&cfg, &healthy, "work", false, t);
     assert_eq!(c.account, "work");
     assert!(!c.via_failover);
     assert!(c.admit.is_ok());
@@ -302,25 +300,25 @@ fn choose_account_follows_d02() {
     limited.retain(|s| !(s.account == "personal" && s.window == WindowKind::FiveHour));
     limited.push(sample("personal", WindowKind::FiveHour, 100.0, t, Some(plus(t, 3600))));
     let limited_view = view(limited.clone(), vec![]);
-    let c = choose_account(&cfg, &limited_view, "personal", None, false, t);
+    let c = choose_account(&cfg, &limited_view, "personal", false, t);
     assert_eq!(c.account, "work");
     assert!(c.via_failover);
     assert!(c.admit.is_ok());
     assert_eq!(c.primary, "personal");
     assert!(matches!(c.primary_admit, Admit::Limit { .. }));
 
-    // Unit started through the personal->work edge stays on work even when personal is ok.
-    let mut rerouted = Unit::new("Q-2", UnitKind::Bug, "t", t);
-    rerouted.failover_account = Some("work".to_string());
-    let c = choose_account(&cfg, &healthy, "personal", Some(&rerouted), false, t);
-    assert_eq!(c.account, "work");
-    assert!(c.via_failover);
+    // D-130: the choice is made at every start. Once personal is ok again, the next start (a rework
+    // of a unit that ran on work included) goes back to personal.
+    let c = choose_account(&cfg, &healthy, "personal", false, t);
+    assert_eq!(c.account, "personal");
+    assert!(!c.via_failover);
     assert!(c.primary_admit.is_ok());
+    assert!(c.failover_refusals.is_empty());
 
-    // Lane on spare, which has no edge to work: the failover pin is ignored.
+    // Lane on spare, which has no edge to work.
     let mut spare_ok = ok.clone();
     spare_ok.retain(|s| s.account != "spare");
-    let c = choose_account(&cfg, &view(spare_ok, vec![]), "spare", Some(&rerouted), false, t);
+    let c = choose_account(&cfg, &view(spare_ok, vec![]), "spare", false, t);
     assert_eq!(c.account, "spare");
     assert!(!c.via_failover);
     assert!(c.admit.is_ok());
@@ -699,10 +697,12 @@ fn py_test_unavailable_work_does_not_mutate_or_rotate_a_job() {
         vec![],
     );
     let job = Unit::new("Q-9", UnitKind::Bug, "t", t);
-    let c = choose_account(&cfg, &both_limited, "personal", Some(&job), false, t);
+    let c = choose_account(&cfg, &both_limited, "personal", false, t);
     assert_eq!(c.account, "personal");
     assert!(!c.via_failover);
     assert!(matches!(c.admit, Admit::Limit { .. }), "{:?}", c.admit);
+    assert_eq!(c.failover_refusals.len(), 1, "the refused target is named");
+    assert_eq!(c.failover_refusals[0].0, "work");
     assert_eq!(job.failover_account, None, "no pin is made");
     assert_eq!(job.account_pin, None);
 }
@@ -865,7 +865,7 @@ fn a_plan_limit_under_a_low_fresh_sample_rests_the_model_not_the_account() {
     assert!(store.blocks().unwrap().is_empty(), "no account block");
     let view = QuotaView::load(&store).unwrap();
     assert_eq!(admit(&cfg, &view, "personal", false, plus(t, 60)), Admit::Ok);
-    let c = choose_account(&cfg, &view, "personal", None, false, plus(t, 60));
+    let c = choose_account(&cfg, &view, "personal", false, plus(t, 60));
     assert!(!c.via_failover && c.account == "personal", "{c:?}");
     // The rest event says why.
     let ev = store.events(&EventFilter { kind: Some(EventKind::Rest), ..Default::default() }).unwrap();
@@ -937,10 +937,10 @@ fn failover_ignores_a_transient_block() {
     let mut samples = fresh("personal", t, 5.0, 5.0);
     samples.extend(fresh("work", t, 5.0, 5.0));
     let v = view(samples.clone(), vec![transient]);
-    let c = choose_account(&cfg, &v, "personal", None, false, plus(t, 10));
+    let c = choose_account(&cfg, &v, "personal", false, plus(t, 10));
     assert!(!c.via_failover && c.account == "personal", "{c:?}");
     let real = block("personal", BlockKind::Limit, Some(WindowKind::SevenDay), Some(plus(t, 86400)), t);
-    let c = choose_account(&cfg, &view(samples, vec![real]), "personal", None, false, plus(t, 10));
+    let c = choose_account(&cfg, &view(samples, vec![real]), "personal", false, plus(t, 10));
     assert!(c.via_failover && c.account == "work", "{c:?}");
 }
 

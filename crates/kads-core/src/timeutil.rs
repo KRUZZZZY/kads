@@ -212,6 +212,53 @@ impl TimeWindow {
         None
     }
 
+    /// The occurrence that starts on local date `day`, as UTC `[start, end)`; None when the window
+    /// does not run that day. The zone offset is taken at each end separately, so an occurrence on
+    /// a clock-change day is still placed at its local wall times.
+    pub fn occurrence_on(&self, day: NaiveDate) -> Option<(DateTime<Utc>, DateTime<Utc>)> {
+        if self.days & (1 << day.weekday().num_days_from_monday()) == 0 || self.on.is_some_and(|on| on != day) {
+            return None;
+        }
+        let local = |d: NaiveDate, t: NaiveTime| -> Option<DateTime<Utc>> {
+            let naive = d.and_time(t);
+            // First guess with the offset at the naive time read as UTC, then settle on the offset
+            // in force at that instant.
+            let guess = naive.and_utc();
+            let off = self.zone.offset_at(guess);
+            let first = off.from_local_datetime(&naive).single()?.with_timezone(&Utc);
+            let off2 = self.zone.offset_at(first);
+            Some(off2.from_local_datetime(&naive).single()?.with_timezone(&Utc))
+        };
+        let end_day = if self.to <= self.from { day + Duration::days(1) } else { day };
+        Some((local(day, self.from)?, local(end_day, self.to)?))
+    }
+
+    /// Every occurrence that overlaps `[from, to)`, oldest first, unclipped.
+    pub fn occurrences(&self, from: DateTime<Utc>, to: DateTime<Utc>) -> Vec<(DateTime<Utc>, DateTime<Utc>)> {
+        let mut out = Vec::new();
+        if to <= from {
+            return out;
+        }
+        let first = from.with_timezone(&self.zone.offset_at(from)).date_naive() - Duration::days(1);
+        let last = to.with_timezone(&self.zone.offset_at(to)).date_naive();
+        let mut day = first;
+        while day <= last {
+            if let Some((s, e)) = self.occurrence_on(day) {
+                if s < to && e > from {
+                    out.push((s, e));
+                }
+            }
+            day += Duration::days(1);
+        }
+        out
+    }
+
+    /// The first occurrence that starts at or after `t` (looked for up to 8 days ahead).
+    pub fn next_start(&self, t: DateTime<Utc>) -> Option<(DateTime<Utc>, DateTime<Utc>)> {
+        let today = t.with_timezone(&self.zone.offset_at(t)).date_naive();
+        (-1..=8).filter_map(|d| self.occurrence_on(today + Duration::days(d))).find(|(s, _)| *s >= t)
+    }
+
     /// Blocked if inside the window, or if the window starts within `lead`.
     pub fn blocks(&self, t: DateTime<Utc>, lead: Duration) -> Option<DateTime<Utc>> {
         if let Some(end) = self.active_until(t) {
@@ -255,5 +302,29 @@ mod tests {
         let night = TimeWindow::parse("*", "22:00", "06:00", "+01:00").unwrap();
         let t2 = Utc.with_ymd_and_hms(2026, 11, 16, 23, 30, 0).unwrap(); // 00:30 local next day
         assert!(night.active_until(t2).is_some());
+    }
+
+    #[test]
+    fn occurrences_and_next_start_follow_the_london_clock() {
+        let w = TimeWindow::parse("Mon-Fri", "09:00", "17:00", "Europe/London").unwrap();
+        // November: GMT, 09:00 local = 09:00 UTC. 2026-11-23 is a Monday.
+        let mon = Utc.with_ymd_and_hms(2026, 11, 23, 8, 0, 0).unwrap();
+        let (s, e) = w.next_start(mon).unwrap();
+        assert_eq!(s, Utc.with_ymd_and_hms(2026, 11, 23, 9, 0, 0).unwrap());
+        assert_eq!(e, Utc.with_ymd_and_hms(2026, 11, 23, 17, 0, 0).unwrap());
+        // From Friday evening the next start is Monday.
+        let fri = Utc.with_ymd_and_hms(2026, 11, 27, 18, 0, 0).unwrap();
+        assert_eq!(w.next_start(fri).unwrap().0, Utc.with_ymd_and_hms(2026, 11, 30, 9, 0, 0).unwrap());
+        // A week holds five occurrences.
+        let all = w.occurrences(mon, mon + Duration::days(7));
+        assert_eq!(all.len(), 5);
+        // Summer time: 09:00 BST = 08:00 UTC (2026-03-30 is the Monday after the change).
+        let bst = Utc.with_ymd_and_hms(2026, 3, 30, 6, 0, 0).unwrap();
+        assert_eq!(w.next_start(bst).unwrap().0, Utc.with_ymd_and_hms(2026, 3, 30, 8, 0, 0).unwrap());
+        // On the change day itself (Friday before the October change is still BST).
+        let oct = Utc.with_ymd_and_hms(2026, 10, 23, 6, 0, 0).unwrap();
+        assert_eq!(w.next_start(oct).unwrap().0, Utc.with_ymd_and_hms(2026, 10, 23, 8, 0, 0).unwrap());
+        let after = Utc.with_ymd_and_hms(2026, 10, 26, 6, 0, 0).unwrap();
+        assert_eq!(w.next_start(after).unwrap().0, Utc.with_ymd_and_hms(2026, 10, 26, 9, 0, 0).unwrap());
     }
 }

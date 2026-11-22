@@ -381,7 +381,12 @@ fn sessions_section(cfg: &ConfigSet, world: &World, now: DateTime<Utc>, agents: 
 fn admit_level(a: &Admit) -> &'static str {
     match a {
         Admit::Ok => "ok",
-        Admit::Brake { .. } | Admit::Stale { .. } | Admit::Reserve { .. } | Admit::Infra { .. } => "warn",
+        Admit::Brake { .. }
+        | Admit::Stale { .. }
+        | Admit::Reserve { .. }
+        | Admit::Infra { .. }
+        | Admit::Protected { .. }
+        | Admit::WeeklyReserve { .. } => "warn",
         Admit::Unknown | Admit::Disabled => "off",
         Admit::Identity { .. } | Admit::Limit { .. } | Admit::Manual { .. } => "bad",
     }

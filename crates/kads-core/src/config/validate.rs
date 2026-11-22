@@ -519,6 +519,30 @@ impl Checker<'_> {
                     }
                 }
             }
+            for b in &a.protect {
+                match TimeWindow::parse(&b.days, &b.from, &b.to, &b.tz) {
+                    Err(e) => self.err(ACCOUNTS, &n, format!("{who}: protect window: {e}")),
+                    Ok(w) if w.from == w.to => {
+                        self.err(ACCOUNTS, &n, format!("{who}: protect window {}-{} is empty (from equals to)", b.from, b.to))
+                    }
+                    Ok(_) => {}
+                }
+            }
+            if let Some(r) = &a.weekly_reserve {
+                if !(r.per_protected_hour_pct.is_finite() && (0.0..=100.0).contains(&r.per_protected_hour_pct)) {
+                    self.err(ACCOUNTS, &n, format!("{who}: weekly_reserve.per_protected_hour_pct must be within 0..=100"));
+                }
+                if !(r.margin_pct.is_finite() && (0.0..=100.0).contains(&r.margin_pct)) {
+                    self.err(ACCOUNTS, &n, format!("{who}: weekly_reserve.margin_pct must be within 0..=100"));
+                }
+                if r.enabled && a.protect.is_empty() {
+                    self.err(
+                        ACCOUNTS,
+                        &n,
+                        format!("{who}: weekly_reserve needs at least one [[account.protect]] window (its hours are the reserve)"),
+                    );
+                }
+            }
         }
         for e in &f.failover {
             let n = [kv("from", &e.from), kv("to", &e.to)].concat();

@@ -108,6 +108,12 @@ struct AccountView {
     explain: String,
     samples: Vec<SampleView>,
     blocks: Vec<BlockView>,
+    /// D-131: the account's protected hours, and the next one ahead.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    protect: Vec<String>,
+    /// D-132: the weekly reserve line (rate, protected hours left, reserve).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    weekly_reserve: Option<String>,
 }
 
 /// The windows of an account: every configured window in config order, then any sampled window
@@ -195,6 +201,28 @@ fn quota_show(set: &ConfigSet, store: &Store, now: DateTime<Utc>, json_out: bool
                     source: b.source.clone(),
                 })
                 .collect();
+            let rules = kads_quota::protect::rules(acct);
+            let mut protect: Vec<String> = rules.iter().map(|r| format!("protected {}", r.text)).collect();
+            if let Some((start, end, _)) = kads_quota::protect::inside(&rules, now) {
+                protect.push(format!(
+                    "inside protected hours {} - {}",
+                    kads_quota::protect::local_text(&rules, start),
+                    kads_quota::protect::local_text(&rules, end)
+                ));
+            } else if let Some((start, end, _)) = kads_quota::protect::next_interval(&rules, now) {
+                protect.push(format!(
+                    "next protected hours {} - {}",
+                    kads_quota::protect::local_text(&rules, start),
+                    kads_quota::protect::local_text(&rules, end)
+                ));
+            }
+            let seven_day = view
+                .samples
+                .iter()
+                .filter(|s| s.account == acct.name && s.window == WindowKind::SevenDay)
+                .max_by_key(|s| s.observed_at);
+            let weekly_reserve = kads_quota::protect::rate_for(acct, &view.weekly_rates, now)
+                .and_then(|rate| kads_quota::protect::reserve_line(acct, &rate, seven_day, now));
             AccountView {
                 account: acct.name.clone(),
                 enabled: acct.enabled,
@@ -202,6 +230,8 @@ fn quota_show(set: &ConfigSet, store: &Store, now: DateTime<Utc>, json_out: bool
                 verdict,
                 samples: sample_views(set, &view.samples, &acct.name, now),
                 blocks,
+                protect,
+                weekly_reserve,
             }
         })
         .collect();
@@ -218,6 +248,12 @@ fn quota_show(set: &ConfigSet, store: &Store, now: DateTime<Utc>, json_out: bool
         println!("{}{disabled}: {}", a.account, a.explain);
         for s in &a.samples {
             println!("  {}", sample_line(s));
+        }
+        for p in &a.protect {
+            println!("  {p}");
+        }
+        if let Some(r) = &a.weekly_reserve {
+            println!("  {r}");
         }
         if a.blocks.is_empty() {
             println!("  blocks: none");

@@ -648,11 +648,11 @@ fn account(name: &str, fx: &Fixture) -> AccountSpec {
     }
 }
 
-/// D-02: a start through the personal->work edge pins the claimed unit to work. Its rework stays
-/// on work while personal (the lane's account, the edge's `from`) is healthy. A start on the
-/// lane's own account pins nothing.
+/// D-02 / D-130: a start through the personal->work edge records work on the unit
+/// (`failover_account`, history). The rework's account is chosen afresh: with personal healthy
+/// again it goes back to personal. A start on the lane's own account records nothing.
 #[test]
-fn a_start_through_a_failover_edge_pins_the_unit_to_the_target() {
+fn a_start_through_a_failover_edge_records_the_target_and_the_rework_returns_to_the_lane_account() {
     let fx = fixture_with(&[("providers.toml", FAILOVER_PROVIDERS), ("accounts.toml", FAILOVER_ACCOUNTS), ("lanes.toml", FAILOVER_LANES)]);
     let mut store = store_with(&[
         unit_of("608", UnitKind::Bug, "bug-easy", 0),
@@ -660,13 +660,13 @@ fn a_start_through_a_failover_edge_pins_the_unit_to_the_target() {
     ]);
     let runner = FakeAdapter::new(vec![FakeStep::default(), good_step("608"), good_step("700")]);
 
-    // No commit: a counted retry, the unit goes back to the queue, pinned to work.
+    // No commit: a counted retry, the unit goes back to the queue, with work recorded.
     let out = fix(&fx, &mut store, &runner, "608", Some(account("work", &fx)));
     assert_eq!(out, FixOutcome::Retry { round: 1 });
     let u = store.get_unit("608").unwrap().unwrap();
     assert_eq!(u.failover_account.as_deref(), Some("work"));
 
-    // Personal is healthy, so the lane's own account would be chosen without the pin.
+    // Personal is healthy again, so the rework starts on personal (D-130), not on work.
     for name in ["personal", "work"] {
         store
             .insert_sample(&QuotaSample {
@@ -680,16 +680,17 @@ fn a_start_through_a_failover_edge_pins_the_unit_to_the_target() {
             .unwrap();
     }
     let view = QuotaView::load(&store).unwrap();
-    let choice = choose_account(&fx.cfg, &view, "personal", Some(&u), false, t0());
-    assert_eq!(choice.account, "work", "the rework stays on the failover account");
-    assert!(choice.via_failover);
+    let choice = choose_account(&fx.cfg, &view, "personal", false, t0());
+    assert_eq!(choice.account, "personal", "the rework goes back to the lane's account");
+    assert!(!choice.via_failover);
     assert!(choice.primary_admit.is_ok(), "the lane's account is healthy");
 
-    let out = fix(&fx, &mut store, &runner, "608", Some(account("work", &fx)));
+    let out = fix(&fx, &mut store, &runner, "608", Some(account("personal", &fx)));
     assert_eq!(out, FixOutcome::InQa);
+    // The record stays as history; nothing consults it.
     assert_eq!(store.get_unit("608").unwrap().unwrap().failover_account.as_deref(), Some("work"));
 
-    // A start on the lane's own account is not a failover: nothing is pinned.
+    // A start on the lane's own account is not a failover: nothing is recorded.
     let out = fix(&fx, &mut store, &runner, "700", Some(account("personal", &fx)));
     assert_eq!(out, FixOutcome::InQa);
     assert_eq!(store.get_unit("700").unwrap().unwrap().failover_account, None);

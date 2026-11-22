@@ -183,6 +183,17 @@ const ACCOUNT: &[Key] = &[
     k("allow_default_dir", "bool"),
     k("identity_command", "string[]"),
     k("expect_identity", "string"),
+    k("period", "object[]"),
+    kt(
+        "protect",
+        "object[]",
+        &[k("days", "string"), k("from", "string"), k("to", "string"), k("tz", "string"), k("why", "string")],
+    ),
+    kt(
+        "weekly_reserve",
+        "object",
+        &[k("enabled", "bool"), k("per_protected_hour_pct", "number"), k("margin_pct", "number"), k("learn", "bool")],
+    ),
     k("note", "string"),
 ];
 
@@ -312,7 +323,7 @@ const PROVIDERS_KEYS: &[Key] = &[
     kt("model", "object[]", MODEL),
     kt("subagent_exception", "object[]", SUBAGENT_EXCEPTION),
 ];
-const ACCOUNTS_KEYS: &[Key] = &[kt("account", "object[]", ACCOUNT), k("failover", "object[]")];
+const ACCOUNTS_KEYS: &[Key] = &[kt("account", "object[]", ACCOUNT), k("failover", "object[]"), k("budget", "object[]")];
 const QUOTAS_KEYS: &[Key] = &[
     k("defaults", "object"),
     k("probe", "object[]"),

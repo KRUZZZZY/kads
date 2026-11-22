@@ -234,26 +234,20 @@ fn failover_starts_on_work_and_explains_why() {
     assert!(r.evidence["primary"].as_str().is_some_and(|p| p.contains("personal five_hour limit")), "{}", r.evidence);
 }
 
-// (4) a unit pinned to a failover account is held to that account: a limit there blocks the lane,
-// and the same lane with no pin starts on its own account.
+// (4) D-130: a unit that once ran on a failover account is not held to it. The account is chosen
+// at every start: with personal healthy, the unit starts on personal even when work is limited.
 #[test]
-fn failover_pin_blocks_when_pinned_account_is_limited() {
+fn a_unit_that_ran_on_the_failover_account_starts_on_the_lane_account_again() {
     let cfg = config(&lane("L", "fix", "any", "account = \"personal\"\n"), "");
-    let mut pinned = unit("U1", UnitStatus::Queued);
-    pinned.failover_account = Some("work".to_string());
-    let mut w = base_world(vec![pinned]);
+    let mut was_on_work = unit("U1", UnitStatus::Queued);
+    was_on_work.failover_account = Some("work".to_string());
+    let mut w = base_world(vec![was_on_work]);
     w.quota = quota(vec![sample("personal", 10.0, now()), sample("work", 100.0, now())], vec![]);
 
     let plan = evaluate(&cfg, &w);
-    let r = refused(&plan, "L", "quota_window");
-    assert!(r.reason.contains("unit U1 is on failover account work"), "{}", r.reason);
-    assert!(plan.starts.is_empty());
-
-    let mut free = w.clone();
-    free.units = vec![unit("U1", UnitStatus::Queued)].into();
-    let plan = evaluate(&cfg, &free);
     assert_eq!(started(&plan), vec![("L".to_string(), "U1".to_string())]);
     assert_eq!(plan.starts[0].account.as_deref(), Some("personal"));
+    assert!(!plan.starts[0].via_failover);
 }
 
 // (5) the brake holds a non-urgent lane; an urgent lane passes it.

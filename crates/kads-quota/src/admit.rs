@@ -8,11 +8,12 @@ use chrono::{DateTime, Duration, Utc};
 use kads_core::config::quotas::WindowCfg;
 use kads_core::config::{Account, BrakePeriod, ConfigSet};
 use kads_core::model::{BlockKind, OnStale, WindowKind};
-use kads_core::records::{AccountBlock, QuotaSample, Unit};
+use kads_core::records::{AccountBlock, QuotaSample};
 use kads_store::Store;
 use serde::{Deserialize, Serialize};
 
 use crate::pace::{load_paces, Pace};
+use crate::protect::{self, load_weekly_rates, WeeklyRate};
 use crate::Result;
 
 /// kv prefix of the latest external-usage record per (account, window) (D-46).
@@ -53,6 +54,8 @@ pub struct QuotaView {
     pub external: Vec<ExternalUsage>,
     /// The latest pace per paced account (D-54). Read by the dispatch `pace` gate.
     pub paces: BTreeMap<String, Pace>,
+    /// The learned weekly rate per account with a learning `[account.weekly_reserve]` (D-132).
+    pub weekly_rates: BTreeMap<String, WeeklyRate>,
 }
 
 impl QuotaView {
@@ -67,6 +70,7 @@ impl QuotaView {
             blocks: store.blocks()?,
             external,
             paces: load_paces(store)?,
+            weekly_rates: load_weekly_rates(store)?,
         })
     }
 
@@ -102,6 +106,28 @@ pub enum Admit {
     Manual { reason: String },
     Stale { window: WindowKind, age_s: i64 },
     Brake { window: WindowKind, used_pct: f64, brake_pct: f64, until: Option<DateTime<Utc>> },
+    /// D-131: a new session now could put usage in a five-hour window that overlaps protected hours.
+    Protected {
+        /// The protect window, "09:00-17:00 Mon-Fri Europe/London".
+        rule: String,
+        /// The earliest time a start may be admitted again (the end of the protected interval, or
+        /// the current window's reset).
+        next_allowed: Option<DateTime<Utc>>,
+        /// `next_allowed` in the rule's zone, "Mon 11-23 17:00".
+        next_allowed_local: Option<String>,
+        reason: String,
+    },
+    /// D-132: the weekly window is inside the reserve kept for the owner's protected hours.
+    WeeklyReserve {
+        used_pct: f64,
+        reserve_pct: f64,
+        rate_pct_h: f64,
+        /// `configured`, `floor` or `learned`.
+        rate_source: String,
+        protected_hours_left: f64,
+        resets_at: DateTime<Utc>,
+        until: Option<DateTime<Utc>>,
+    },
 }
 
 impl Admit {
@@ -115,7 +141,9 @@ impl Admit {
             Admit::Limit { until, .. }
             | Admit::Infra { until }
             | Admit::Reserve { until }
-            | Admit::Brake { until, .. } => *until,
+            | Admit::Brake { until, .. }
+            | Admit::WeeklyReserve { until, .. } => *until,
+            Admit::Protected { next_allowed, .. } => *next_allowed,
             _ => None,
         }
     }
@@ -147,6 +175,20 @@ impl Admit {
                 "account {account} {window} at {used_pct}% >= brake {brake_pct}%{}",
                 until_text(until)
             ),
+            Admit::Protected { rule, next_allowed_local, reason, .. } => {
+                let next = next_allowed_local
+                    .as_ref()
+                    .map_or(String::new(), |t| format!("; next start allowed after {t}"));
+                format!("{account} protected {rule}: {reason}{next}")
+            }
+            Admit::WeeklyReserve { used_pct, reserve_pct, rate_pct_h, rate_source, protected_hours_left, resets_at, until } => {
+                format!(
+                    "{account} weekly reserve: seven_day at {used_pct}% >= {:.1}% (reserve {reserve_pct}% = margin + {rate_pct_h:.2}%/h ({rate_source}) x {protected_hours_left} protected h left before the reset {}){}",
+                    100.0 - reserve_pct,
+                    resets_at.format("%m-%d %H:%M UTC"),
+                    until.map_or(String::new(), |u| format!("; next start allowed after {}", u.format("%m-%d %H:%M UTC")))
+                )
+            }
         }
     }
 }
@@ -238,7 +280,9 @@ fn guarded(acct: &Account, w: &WindowCfg, now: DateTime<Utc>) -> bool {
     let below = |v: Option<f64>| v.is_some_and(|v| v < 100.0);
     below(w.brake_pct)
         || below(w.limit_pct)
-        || (w.window == WindowKind::FiveHour && (acct.brake_five_hour_pct < 100.0 || active_period(acct, now).is_some()))
+        || (w.window == WindowKind::FiveHour
+            && (acct.brake_five_hour_pct < 100.0 || active_period(acct, now).is_some() || !acct.protect.is_empty()))
+        || (w.window == WindowKind::SevenDay && acct.weekly_reserve.as_ref().is_some_and(|r| r.enabled))
 }
 
 /// D-112: a guarded window (a brake or its own limit below 100) whose newest sample is older than
@@ -328,7 +372,14 @@ fn window_brake(
 }
 
 /// Admission for one account. `urgent` lifts the brake but not a limit, a stale sample or a block.
+/// A session's wall is not known here, so the protect rule (D-131) assumes a full five hours; the
+/// dispatcher calls [`admit_session`] with the lane's wall.
 pub fn admit(cfg: &ConfigSet, view: &QuotaView, account: &str, urgent: bool, now: DateTime<Utc>) -> Admit {
+    admit_session(cfg, view, account, urgent, now, protect::default_wall())
+}
+
+/// [`admit`] for a session whose hard wall-clock limit is `wall` (D-131).
+pub fn admit_session(cfg: &ConfigSet, view: &QuotaView, account: &str, urgent: bool, now: DateTime<Utc>, wall: Duration) -> Admit {
     let Some(acct) = cfg.account(account) else {
         return Admit::Unknown;
     };
@@ -402,10 +453,40 @@ pub fn admit(cfg: &ConfigSet, view: &QuotaView, account: &str, urgent: bool, now
             }
         }
     }
+    // D-131 / D-132: protected hours and the weekly reserve. Neither is lifted by urgency.
+    if let Some(v) = protect_and_reserve(cfg, view, acct, now, wall) {
+        return v;
+    }
     brake.unwrap_or(Admit::Ok)
 }
 
-/// The account a lane's unit runs on, and why.
+/// The protect verdict (D-131), else the weekly-reserve verdict (D-132), for a session of `wall`.
+fn protect_and_reserve(cfg: &ConfigSet, view: &QuotaView, acct: &Account, now: DateTime<Utc>, wall: Duration) -> Option<Admit> {
+    let newest = |window: WindowKind| {
+        view.samples
+            .iter()
+            .filter(|s| s.account == acct.name && s.window == window)
+            .max_by_key(|s| s.observed_at)
+    };
+    let rules = protect::rules(acct);
+    if !rules.is_empty() {
+        let stale_after_s = cfg
+            .quotas
+            .window
+            .iter()
+            .find(|w| w.account == acct.name && w.window == WindowKind::FiveHour)
+            .and_then(|w| w.stale_after_s)
+            .unwrap_or(cfg.quotas.defaults.stale_after_s);
+        let five = protect::read_five_hour(newest(WindowKind::FiveHour), stale_after_s, now);
+        if let Some(v) = protect::protect_verdict(&rules, five, now, wall) {
+            return Some(v);
+        }
+    }
+    let rate = protect::rate_for(acct, &view.weekly_rates, now)?;
+    protect::reserve_verdict(acct, rate.rate, &rate.source, newest(WindowKind::SevenDay), now)
+}
+
+/// The account a lane's session starts on, and why.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct AccountChoice {
     pub account: String,
@@ -413,57 +494,69 @@ pub struct AccountChoice {
     pub admit: Admit,
     pub primary: String,
     pub primary_admit: Admit,
-}
-
-fn has_edge(cfg: &ConfigSet, from: &str, to: &str) -> bool {
-    cfg.accounts.failover.iter().any(|e| e.from == from && e.to == to)
+    /// When the primary is quota-blocked: every failover target that was tried and refused, with
+    /// its verdict (D-130). `kads why` names them, so a lane held by a protected target says so.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failover_refusals: Vec<(String, Admit)>,
 }
 
 /// Verdicts a failover can route around. Unknown, disabled, identity and manual are not quota.
-/// A transient rate-limit block (no window, D-98) is not either (D-110): it lifts in minutes, and a
-/// failover would pin the unit to the other account for good.
-fn is_quota_block(a: &Admit) -> bool {
+/// A transient rate-limit block (no window, D-98) is not either (D-110): it lifts in minutes.
+pub fn is_quota_block(a: &Admit) -> bool {
     match a {
         Admit::Limit { window: None, reason, .. } => !crate::rate_limit::is_transient(reason),
-        Admit::Limit { .. } | Admit::Brake { .. } | Admit::Stale { .. } | Admit::Infra { .. } | Admit::Reserve { .. } => true,
+        Admit::Limit { .. }
+        | Admit::Brake { .. }
+        | Admit::Stale { .. }
+        | Admit::Infra { .. }
+        | Admit::Reserve { .. }
+        | Admit::Protected { .. }
+        | Admit::WeeklyReserve { .. } => true,
         _ => false,
     }
 }
 
-/// DESIGN 4.3 / D-02. `unit.account_pin` is advisory history and is never consulted. A unit that
-/// was started through a failover edge stays on that edge's target; otherwise the lane's account
-/// is used, and a quota block on it moves the unit to the first failover target that is admitted.
-pub fn choose_account(
+/// DESIGN 4.3 / D-02, as changed by D-130: the account is chosen afresh at every session start.
+/// The lane's account is used whenever it is admitted; only while it is quota-blocked does a start
+/// go to the first failover target that is admitted. `unit.account_pin` and `unit.failover_account`
+/// are history and are never consulted, so a unit that once ran on the failover account goes back
+/// to the lane's account as soon as that account is available again. A running session is never
+/// moved. Assumes a five-hour session wall (see [`choose_account_session`]).
+pub fn choose_account(cfg: &ConfigSet, view: &QuotaView, lane_account: &str, urgent: bool, now: DateTime<Utc>) -> AccountChoice {
+    choose_account_session(cfg, view, lane_account, urgent, now, protect::default_wall())
+}
+
+/// [`choose_account`] for a session whose hard wall-clock limit is `wall` (D-131).
+pub fn choose_account_session(
     cfg: &ConfigSet,
     view: &QuotaView,
     lane_account: &str,
-    unit: Option<&Unit>,
     urgent: bool,
     now: DateTime<Utc>,
+    wall: Duration,
 ) -> AccountChoice {
-    let primary_admit = admit(cfg, view, lane_account, urgent, now);
-    let choose = |account: &str, via_failover: bool| AccountChoice {
-        account: account.to_string(),
-        via_failover,
-        admit: admit(cfg, view, account, urgent, now),
+    let primary_admit = admit_session(cfg, view, lane_account, urgent, now, wall);
+    let mut choice = AccountChoice {
+        account: lane_account.to_string(),
+        via_failover: false,
+        admit: primary_admit.clone(),
         primary: lane_account.to_string(),
         primary_admit: primary_admit.clone(),
+        failover_refusals: Vec::new(),
     };
-
-    if let Some(pinned) = unit.and_then(|u| u.failover_account.as_deref()) {
-        if has_edge(cfg, lane_account, pinned) {
-            return choose(pinned, true);
+    if primary_admit.is_ok() || !is_quota_block(&primary_admit) {
+        return choice;
+    }
+    for edge in cfg.accounts.failover.iter().filter(|e| e.from == lane_account) {
+        let verdict = admit_session(cfg, view, &edge.to, urgent, now, wall);
+        if verdict.is_ok() {
+            choice.account = edge.to.clone();
+            choice.via_failover = true;
+            choice.admit = verdict;
+            choice.failover_refusals.clear();
+            return choice;
         }
+        choice.failover_refusals.push((edge.to.clone(), verdict));
     }
-    if primary_admit.is_ok() {
-        return choose(lane_account, false);
-    }
-    if is_quota_block(&primary_admit) {
-        for edge in cfg.accounts.failover.iter().filter(|e| e.from == lane_account) {
-            if admit(cfg, view, &edge.to, urgent, now).is_ok() {
-                return choose(&edge.to, true);
-            }
-        }
-    }
-    choose(lane_account, false)
+    choice
 }

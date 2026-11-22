@@ -18,7 +18,7 @@ use kads_core::timeutil::{fmt_local, TimeWindow};
 use kads_quota::autoscale::{fixer_factor, scale};
 use kads_quota::pace::{self, PaceParams};
 use kads_quota::admit::stale_used_note;
-use kads_quota::{admit, choose_account, AccountChoice, Admit};
+use kads_quota::{admit_session, choose_account_session, AccountChoice, Admit};
 use crate::select::select_agent;
 use serde::Serialize;
 use serde_json::{json, Map, Value};
@@ -45,6 +45,8 @@ pub const GATES: &[&str] = &[
     "build_pool",
     "review_backlog",
     "account_available",
+    "account_protect",
+    "weekly_reserve",
     "account_brake",
     "quota_window",
     "pace",
@@ -422,6 +424,8 @@ fn run_gate(gate: &str, ctx: &Ctx<'_>) -> GateOutcome {
         "build_pool" => gate_build_pool(ctx),
         "review_backlog" => gate_review_backlog(ctx),
         "account_available" => gate_account_available(ctx),
+        "account_protect" => gate_account_protect(ctx),
+        "weekly_reserve" => gate_weekly_reserve(ctx),
         "account_brake" => gate_account_brake(ctx),
         "quota_window" => gate_quota_window(ctx),
         "pace" => gate_pace(ctx),
@@ -870,7 +874,7 @@ fn account_verdicts(ctx: &Ctx<'_>) -> Vec<(String, Admit)> {
                 continue;
             };
             if !out.iter().any(|(a, _)| *a == account) {
-                let verdict = admit(ctx.cfg, &ctx.w.quota, &account, ctx.lane.urgent_only, ctx.w.now);
+                let verdict = admit_session(ctx.cfg, &ctx.w.quota, &account, ctx.lane.urgent_only, ctx.w.now, lane_wall(ctx));
                 out.push((account, verdict));
             }
         }
@@ -880,10 +884,15 @@ fn account_verdicts(ctx: &Ctx<'_>) -> Vec<(String, Admit)> {
         if out.iter().any(|(a, _)| *a == account) {
             continue;
         }
-        let verdict = admit(ctx.cfg, &ctx.w.quota, &account, ctx.lane.urgent_only, ctx.w.now);
+        let verdict = admit_session(ctx.cfg, &ctx.w.quota, &account, ctx.lane.urgent_only, ctx.w.now, lane_wall(ctx));
         out.push((account, verdict));
     }
     out
+}
+
+/// The hard wall of one session of the lane (D-131), else a full five hours.
+fn lane_wall(ctx: &Ctx<'_>) -> Duration {
+    ctx.cfg.lane_wall(ctx.lane).unwrap_or_else(kads_quota::protect::default_wall)
 }
 
 /// The account a session of the lane runs under for `unit` (D-56), with its source. The lane's own
@@ -913,12 +922,12 @@ fn picked_agent(cfg: &ConfigSet, w: &World, lane: &Lane, unit: &Unit) -> Option<
     select_agent(cfg, role, unit, Some(lane), w)
 }
 
-/// The account a session of the lane starts on for `unit`, with the failover choice (D-02).
-/// None when the lane has no account for the unit (no account at all, or no unit to resolve it
-/// for).
+/// The account a session of the lane starts on for `unit`, with the failover choice (D-02, D-130:
+/// chosen afresh at every start). None when the lane has no account for the unit (no account at
+/// all, or no unit to resolve it for).
 fn lane_choice(ctx: &Ctx<'_>, unit: Option<&Unit>) -> Option<AccountChoice> {
     let primary = lane_primary(ctx, unit)?;
-    Some(choose_account(ctx.cfg, &ctx.w.quota, &primary.account, unit, ctx.lane.urgent_only, ctx.w.now))
+    Some(choose_account_session(ctx.cfg, &ctx.w.quota, &primary.account, ctx.lane.urgent_only, ctx.w.now, lane_wall(ctx)))
 }
 
 /// The note a refusal carries when the lane has no account of its own: which account was judged,
@@ -937,7 +946,7 @@ fn account_source_note(ctx: &Ctx<'_>, account: &str) -> String {
 /// The accounts the lane's models run on, other than `primary`: the lane's own account when it is
 /// on the model's provider, else the provider's default account. These are the accounts of the
 /// subagents and workers a lane runs (D-02, D-54).
-fn side_accounts(cfg: &ConfigSet, lane: &Lane, primary: Option<&str>) -> Vec<String> {
+pub fn side_accounts(cfg: &ConfigSet, lane: &Lane, primary: Option<&str>) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for (_, model, _) in cfg.lane_models(lane) {
         let Some(provider) = cfg.model_provider(&model) else {
@@ -976,6 +985,53 @@ fn gate_account_available(ctx: &Ctx<'_>) -> GateOutcome {
     Ok(())
 }
 
+/// D-131 / D-132: a protect or weekly-reserve verdict on an account the lane would start on, or on
+/// the failover target its quota-blocked account would move to. `pick` says which verdicts the gate
+/// owns.
+fn protect_gate(ctx: &Ctx<'_>, pick: fn(&Admit) -> bool, hint: &str) -> GateOutcome {
+    for (account, verdict) in account_verdicts(ctx) {
+        if pick(&verdict) {
+            return Err(verdict_block(
+                format!("{}{}", verdict_text(ctx, &account, &verdict), account_source_note(ctx, &account)),
+                &verdict,
+                json!({ "account": account, "admit": verdict }),
+                hint,
+            ));
+        }
+    }
+    // The lane's own account is quota-blocked and its failover target refuses under this gate: the
+    // lane waits for whichever lifts first, and the reason names both.
+    let unit = if ctx.lane.account.is_none() { picked_unit(ctx) } else { None };
+    let Some(choice) = lane_choice(ctx, unit).filter(|c| !c.via_failover && !c.primary_admit.is_ok()) else {
+        return Ok(());
+    };
+    let Some((target, verdict)) = choice.failover_refusals.iter().find(|(_, v)| pick(v)) else {
+        return Ok(());
+    };
+    let until = match (choice.primary_admit.until(), verdict.until()) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        _ => None,
+    };
+    Err(Box::new(Block {
+        reason: format!(
+            "{}; failover to {target} refused: {}",
+            verdict_text(ctx, &choice.primary, &choice.primary_admit),
+            verdict_text(ctx, target, verdict)
+        ),
+        until,
+        evidence: json!({ "account": choice.primary, "admit": choice.primary_admit, "failover": target, "failover_admit": verdict }),
+        fix_hint: hint.to_string(),
+    }))
+}
+
+fn gate_account_protect(ctx: &Ctx<'_>) -> GateOutcome {
+    protect_gate(ctx, |v| matches!(v, Admit::Protected { .. }), "accounts.toml [[account.protect]]")
+}
+
+fn gate_weekly_reserve(ctx: &Ctx<'_>) -> GateOutcome {
+    protect_gate(ctx, |v| matches!(v, Admit::WeeklyReserve { .. }), "accounts.toml [account.weekly_reserve]")
+}
+
 fn gate_account_brake(ctx: &Ctx<'_>) -> GateOutcome {
     for (account, verdict) in account_verdicts(ctx) {
         if matches!(verdict, Admit::Brake { .. }) {
@@ -998,22 +1054,6 @@ fn gate_quota_window(ctx: &Ctx<'_>) -> GateOutcome {
                 format!("{}{}", verdict_text(ctx, &account, &verdict), account_source_note(ctx, &account)),
                 &verdict,
                 json!({ "account": account, "admit": verdict }),
-                hint,
-            ));
-        }
-    }
-    // A unit pinned to a failover account is held to that account's verdict, even when the
-    // lane's own account is fine. `unit.account_pin` is never consulted.
-    if let Some(u) = picked_unit(ctx) {
-        let pinned = lane_choice(ctx, Some(u))
-            .filter(|c| c.via_failover && u.failover_account.as_deref() == Some(c.account.as_str()));
-        if let Some(c) = pinned.filter(|c| !c.admit.is_ok()) {
-            let reason = format!("unit {} is on failover account {}: {}", u.id, c.account, c.admit.explain(&c.account));
-            let hint = quota_hint(&c.account, &c.admit);
-            return Err(verdict_block(
-                reason,
-                &c.admit,
-                json!({ "unit": u.id, "failover_account": c.account, "admit": c.admit }),
                 hint,
             ));
         }

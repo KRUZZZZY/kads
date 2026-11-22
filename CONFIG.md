@@ -716,8 +716,19 @@ Provider logins (`[[account]]`), their brake periods, and the one-way failover e
 | `[[account.period]]`.end | RFC 3339 | **required** | End of the period. Must be after `start`. |
 | `[[account.period]]`.brake_five_hour_pct | f64 | **required** | Five-hour brake inside the period. Takes precedence over the window's `brake_pct` and the account's `brake_five_hour_pct` (`kads-quota/src/admit.rs`, `window_brake`). |
 | `[[account.period]]`.allow_full_window_ending_at_end | bool | `false` | When true, a five-hour window that ends at or before `end` may run to 100%. |
+| `[[account]]`.protect | [[array]] | `[]` | D-131. Recurring protected hours. See `[[account.protect]]` below. |
+| `[[account.protect]]`.days | string | `"*"` | Days the window runs: `Mon-Fri`, `Sat,Sun`, `*` (every day). Same as `[[model.block]]`. |
+| `[[account.protect]]`.from | HH:MM | **required** | Start, local time in `tz`. |
+| `[[account.protect]]`.to | HH:MM | **required** | End, local time in `tz`; at or before `from` crosses midnight. Must differ from `from`. |
+| `[[account.protect]]`.tz | string | `"UTC"` | `UTC`, `local`, `Europe/London` (the UK clock, D-66) or `+HH:MM`. |
+| `[[account.protect]]`.why | string | `""` | Free text, shown in the gate reason. |
+| `[[account]]`.weekly_reserve | table | unset | D-132. See `[account.weekly_reserve]` below. Needs at least one `[[account.protect]]` window. |
+| `[account.weekly_reserve]`.enabled | bool | `true` | `false` keeps the table but turns the reserve off. |
+| `[account.weekly_reserve]`.per_protected_hour_pct | f64 | `2.4` | Weekly % the owner uses per protected hour. The default is the work account's measured rate (D-132). With `learn`, the floor until three clean protected days are seen. Must be within 0..=100. |
+| `[account.weekly_reserve]`.margin_pct | f64 | `5.0` | Kept at all times, also after the last protected hour before the reset. Must be within 0..=100. |
+| `[account.weekly_reserve]`.learn | bool | `true` | Learn the rate: the p75 of the `seven_day` increase per protected hour over the last 14 days, counting only protected intervals in which no KADS session ran on the account (`sessions.account`), with a sample within 30 min of the start and one within 30 min of the end (or the last one inside, if it covers half the interval), and no weekly reset inside. Fewer than three such days: the larger of the configured value and their p75. Learned by the quota-probe job into kv `weekly_rate.<account>`; a stored rate older than two days is ignored. |
 | `[[failover]]`.from | string | **required** | Account that is quota-blocked. Must exist. |
-| `[[failover]]`.to | string | **required** | Account lanes move to. Must exist. The move is one-way. |
+| `[[failover]]`.to | string | **required** | Account a session starts on while `from` is quota-blocked. Must exist. Chosen per session start (D-130). |
 | `[[failover]]`.note | string | `""` | Free text. |
 
 **Validation**
@@ -728,9 +739,30 @@ Provider logins (`[[account]]`), their brake periods, and the one-way failover e
 - A failover edge needs both accounts to exist, `from` and `to` must differ, and both must be on the
   same provider. Edges may not form a cycle.
 
-**Failover rule.** A lane moves to a failover target only when its account is blocked by a quota
-verdict: limit, brake, stale sample, infrastructure or reserve. Identity, disabled and manual blocks
-do not fail over (`admit.rs`, `is_quota_block`). Failover is never reversed automatically (D-02).
+**Failover rule.** A session starts on a failover target only when the lane's account is blocked by
+a quota verdict: limit, brake, stale sample, infrastructure, reserve, protected hours or weekly
+reserve. Identity, disabled and manual blocks do not fail over (`admit.rs`, `is_quota_block`). The
+choice is made at every session start (D-130): the lane's own account is used whenever it is
+admitted, so once it is available again (for example after its weekly reset) new sessions go back to
+it. A running session is never moved. `unit.failover_account` records that a unit once ran on the
+target; it is history and is not consulted. A rework resumes its previous session only on the
+account that session ran on.
+
+**Protected hours (D-131).** With `[[account.protect]]`, no KADS usage on the account may count in a
+five-hour window that overlaps a protected interval, so the owner's own five-hour allowance there is
+untouched. New sessions are held by gate `account_protect` (above). As a backstop, a running session
+on the account (its own account, or an account its duet side runs on) is cancelled when it reaches
+its protect deadline: the active five-hour window's reset (or, with none active, five hours after its
+start) if that is before the next protected start, else five hours before that start. The cancel is
+clean and not counted (`Killed { Cancelled }`), and a `supervisor` event names the account and rule.
+Outside protected hours the account's five-hour window may be used to its limit; the account's
+`brake_five_hour_pct` still applies if set below 100.
+
+**Weekly reserve (D-132).** Reserve(now) = `margin_pct` + rate x protected hours between now and the
+`seven_day` sample's `resets_at`. New sessions are held by gate `weekly_reserve` once the week's
+used % reaches `100 - reserve`. After the last protected hour before the reset only the margin is
+kept. `kads quota show` prints the rate (and its source: `configured`, `floor` or `learned`, with the
+clean days), the protected hours left and the reserve.
 
 **Example**
 
@@ -747,6 +779,17 @@ end = "2026-11-10T17:00:00+00:00"
 brake_five_hour_pct = 40.0
 allow_full_window_ending_at_end = true
 
+[[account.protect]]
+days = "Mon-Fri"
+from = "09:00"
+to = "17:00"
+tz = "Europe/London"
+
+[account.weekly_reserve]
+per_protected_hour_pct = 2.4
+margin_pct = 5.0
+learn = true
+
 [[account]]
 name = "opencode-go"
 provider = "opencode-go"
@@ -755,7 +798,7 @@ check_config_dir = false
 [[failover]]
 from = "personal"
 to = "work"
-note = "one-way; never rotates back"
+note = "used only while personal is quota-blocked"
 ```
 
 ---
@@ -1509,8 +1552,10 @@ gets a `start` result naming the unit it would take. The order is `GATES` in
 | 6b | `band_capacity` | D-95, banded lane without `band_exempt`: its band already runs as many fix sessions as its slots (share, less what it lent, plus what other bands lent it). The reason names what was lent and borrowed. Not a numbered gate: it runs right after `global_cap`, and the numbers below are unchanged | `[[band]].share`, `[bands].lend` |
 | 7 | `review_backlog` | for a fix lane: running fix sessions reach the cap set by the backlog of units awaiting review | `[autoscale].enabled`, `backlog_slow`, `backlog_hold`; `[global].max_concurrent` (D-09) |
 | 8 | `account_available` | the lane's account, or another account its models run on, is unknown, disabled, under an identity block, or under a manual block | `[[account]].enabled`; `expect_identity` (a mismatch at session start sets the identity block); `kads account block` / `unblock` |
+| 8a | `account_protect` | D-131: a new session on the account (or on the failover target of the lane's quota-blocked account) could put usage in a five-hour window that overlaps an `[[account.protect]]` interval: (a) it is inside one; (b) the active window ends after the next protected start, or the session (its lane's sandbox `limits.wall`, five hours when none) would outlast the window; (c) no window is active and one opened now would end after the next protected start; (d) no fresh five-hour sample (within `stale_after_s`, whatever `on_stale`) and the next protected start is less than 5 h + wall away. The reason names the rule and the next allowed time; urgency does not lift it. For a failover target the reason reads `<lane account verdict>; failover to <target> refused: <target> protected ...`. Not a numbered gate: the numbers below are unchanged | `[[account.protect]]`; `[[sandbox]].limits.wall` |
+| 8b | `weekly_reserve` | D-132: the account's (or the failover target's) `seven_day` used % is at or above `100 - reserve`, reserve = `margin_pct` + rate x protected hours left before the sample's `resets_at`. Not a numbered gate | `[account.weekly_reserve]` |
 | 9 | `account_brake` | the account's five-hour window is at or above its brake, and the lane is not urgent | `[[account]].brake_five_hour_pct`; `[[account.period]]`; `[[quotas.window]].brake_pct` |
-| 10 | `quota_window` | the account is limited (usage at `limit_pct` or a limit block), stale with `on_stale = assume_limited` (`use_last` never refuses on age, D-81), under an infrastructure block, or under a reserve block. Also refused when a unit pinned to a failover account is not admitted on it | `[defaults].stale_after_s`, `on_stale`, `limit_pct`; `[[window]]` `limit_pct`, `stale_after_s`, `on_stale`, `probe`; `[[probe]]` |
+| 10 | `quota_window` | the account is limited (usage at `limit_pct` or a limit block), stale with `on_stale = assume_limited` (`use_last` never refuses on age, D-81), under an infrastructure block, or under a reserve block | `[defaults].stale_after_s`, `on_stale`, `limit_pct`; `[[window]]` `limit_pct`, `stale_after_s`, `on_stale`, `probe`; `[[probe]]` |
 | 11 | `lane_resting` | the lane itself is resting (rest target `lane:<name>`): a session on it could not start for a reason local to the lane (its jail or sandbox profile, a missing prompt or program, a bad command line, a tool or MCP config error, a runner that cannot be built, a KADS driver error), or refused with no recognisable cause. The reason names the cause. Other lanes on the same models are not held (stream/rest, `crates/kads-job/src/rest_scope.rs`) | `[reliability.refusal]` `lane_rest_s`, `lane_rest_max_s` (the back-off), `escalate_lanes`, `escalate_window` |
 | 12 | `provider_resting` | a model of the lane is `retired`, or the model or its provider is resting (a refusal about the provider or model, provider trouble, a limit with no account, or an ambiguous refusal that `escalate_lanes` lanes on the model share) | `[[model]].retired`; `[[provider]].rest_s`, `limited_rest_s` set the rest after trouble or a limit |
 | 13 | `model_slots` | a model of the lane has `slots` sessions in use (running sessions that record the model, plus starts planned this tick on a lane that runs it). Or the unit picked for the lane has a `slots_by_kind` limit for its kind on a model of the lane, and that limit is 0 or is reached | `[[model]].slots`, `[[model]].slots_by_kind` |
@@ -1520,7 +1565,7 @@ gets a `start` result naming the unit it would take. The order is `GATES` in
 | 17 | `queue_has_work_for_tiers` | no unit is selected. A fix unit must be in a fix-dispatchable state, not held by another existing lane, accepted by the lane's `kind`, in one of the lane's `tiers` (a unit with no tier needs `max_pct` or `urgent_only` on the lane), urgent if `urgent_only`, at or below `max_pct`, with dependencies integrated, a ready packet, and not removed by a `prefer` policy. A review unit must be awaiting review, accepted by `kind`, not excluded by review diversity, and not removed by a `prefer` policy | `[[lane]].kind`, `tiers`, `urgent_only`, `max_pct`; the unit's status; `[review.diversity]`; `[[policy]]` with `effect = "prefer"` |
 | 18 | `claim_conflict` | every candidate for this lane was already claimed by an earlier lane this tick | `[[lane]].priority`, `kind`, `tiers`. Units go to the first lane in evaluation order |
 
-If all 18 pass, the lane gets a `start` result. It records the unit, the account, whether failover
+If every gate passes, the lane gets a `start` result. It records the unit, the account, whether failover
 was used, and the models.
 
 **Notes.** The `repo.toml` `[[gate]]` entries are a different mechanism: they are the train's bar

@@ -430,10 +430,13 @@ fn attempt(store: &mut Store, ctx: &Ctx, prev: &Unit) -> Result<FixOutcome> {
     store.append_event(&start_event)?;
 
     // 7. Run the session. The identity check happens before anything is spawned.
+    // D-130: the account is chosen per start, so a rework may run on another account than the
+    // session it would resume; a session is resumed only on the account it ran on.
     let resume = prev
         .resume
         .as_ref()
         .filter(|r| r.model == ctx.model)
+        .filter(|r| r.account.is_none() || r.account == account_name)
         .map(|r| r.session.clone());
     let req = SessionRequest {
         unit: unit_id.to_string(),
@@ -899,9 +902,9 @@ fn bounce(
     Ok(())
 }
 
-/// D-02: a claimed unit whose session runs on a failover edge's target is pinned to that target,
-/// so its reworks stay there while the lane's account is still the edge's `from`. A start on the
-/// lane's own account changes nothing, and the pin is never cleared here (one-way).
+/// D-02: a claimed unit whose session runs on a failover edge's target records that target in
+/// `failover_account`. Since D-130 this is history only: the account is chosen afresh at every
+/// start, so a rework goes back to the lane's account once that account is admitted again.
 fn pin_failover_account(
     store: &mut Store,
     cfg: &ConfigSet,

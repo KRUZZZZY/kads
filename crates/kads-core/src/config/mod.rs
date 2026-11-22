@@ -33,7 +33,7 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
 pub use compat::{Strictness, KADS_VERSION, MIN_VERSION_KEY};
-pub use accounts::{Account, AccountsFile, BrakePeriod, FailoverEdge};
+pub use accounts::{Account, AccountsFile, BrakePeriod, FailoverEdge, WeeklyReserve, DEFAULT_PER_PROTECTED_HOUR_PCT};
 pub use agents::{Agent, AgentsFile, Budget, OneOrMany, Subagent, SubagentMode};
 pub use lanes::{Lane, LaneSubagent, LanesFile, Needs, Runner};
 pub use pairings::{Pairing, PairingsFile, Profile};
@@ -459,6 +459,28 @@ impl ConfigSet {
             }
         }
         out
+    }
+
+    /// The hard wall-clock limit of one session of the lane (D-131): the longest `limits.wall` of
+    /// the sandboxes its sessions run in (each model's provider sandbox, and each agent's own
+    /// sandbox). None when a model's provider sets no wall (the session is unbounded) or the lane
+    /// has no models.
+    pub fn lane_wall(&self, lane: &Lane) -> Option<chrono::Duration> {
+        let wall_of = |name: Option<&str>| {
+            let text = name.and_then(|n| self.sandbox(n))?.limits.wall.clone()?;
+            crate::timeutil::parse_duration(&text).ok().filter(|d| *d > chrono::Duration::zero())
+        };
+        let mut max: Option<chrono::Duration> = None;
+        for (_, model, _) in self.lane_models(lane) {
+            let wall = wall_of(self.model_provider(&model).and_then(|p| p.sandbox.as_deref()))?;
+            max = max.max(Some(wall));
+        }
+        for name in self.lane_agents(lane) {
+            if let Some(wall) = self.agent_view(&name).and_then(|a| wall_of(a.sandbox.as_deref())) {
+                max = max.max(Some(wall));
+            }
+        }
+        max
     }
 
     /// The family of a model id (D-107): the model's configured or derived family; an id not in

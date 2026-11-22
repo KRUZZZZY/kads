@@ -1145,7 +1145,9 @@ fn run_inline_job(
             "quota-probe" => {
                 let probed = quota_probe(store, set, now)?;
                 // D-54: step each [[pace]] table once per tick. No tables: nothing is added.
-                let paced = kads_quota::pace::step_paces(store, set, now)?;
+                let mut paced = kads_quota::pace::step_paces(store, set, now)?;
+                // D-132: learn each weekly-reserve rate. No learning reserve: nothing is added.
+                paced.extend(kads_quota::protect::step_weekly_rates(store, set, now)?);
                 Ok(if paced.is_empty() { probed } else { format!("{probed}; {}", paced.join("; ")) })
             }
             "train-watch" => Ok(kads_train::watch::tick(store, set, now)?),
@@ -2002,6 +2004,132 @@ fn run_session(
     pick: Option<GenericPick>,
     now: DateTime<Utc>,
 ) -> Result<(String, Value)> {
+    let session_account = pick.as_ref().map_or(start.account.clone(), |p| p.account.clone());
+    let cancel = CancelToken::default();
+    let guard = ProtectGuard::start(set, store, start, session_account.as_deref(), now, cancel.clone());
+    let result = run_session_inner(set, store, runs_root, start, built, pick, now, cancel);
+    guard.finish(store, start);
+    result
+}
+
+/// The D-131 backstop: a session on an account with protected hours is cancelled (cleanly, not
+/// counted) once its usage could count in a five-hour window that overlaps protected hours. The
+/// deadline is fixed at the start from the newest five-hour sample: usage before the active
+/// window's reset counts in that window, and usage at `t` otherwise counts in a window that ends by
+/// `t + 5h` (`kads_quota::protect::running_deadline`). Admission (D-131 rules b and c) normally
+/// ends the session first; this catches a run longer than its wall, such as a duet of many calls.
+struct ProtectGuard {
+    stop: Option<mpsc::Sender<()>>,
+    handle: Option<JoinHandle<()>>,
+    fired: Arc<AtomicBool>,
+    account: String,
+    rule: String,
+    deadline: Option<DateTime<Utc>>,
+}
+
+impl ProtectGuard {
+    fn start(
+        set: &ConfigSet,
+        store: &Store,
+        start: &Start,
+        account: Option<&str>,
+        now: DateTime<Utc>,
+        cancel: CancelToken,
+    ) -> ProtectGuard {
+        let fired = Arc::new(AtomicBool::new(false));
+        let mut guard = ProtectGuard { stop: None, handle: None, fired: Arc::clone(&fired), account: String::new(), rule: String::new(), deadline: None };
+        // The session's own account and the accounts its other models run on (a duet's side).
+        let mut accounts: Vec<String> = account.map(str::to_string).into_iter().collect();
+        if let Some(lane) = set.lane(&start.lane) {
+            for a in kads_dispatch::engine::side_accounts(set, lane, account) {
+                if !accounts.contains(&a) {
+                    accounts.push(a);
+                }
+            }
+        }
+        let view = QuotaView::load(store).unwrap_or_default();
+        for name in &accounts {
+            let Some(acct) = set.account(name) else { continue };
+            let rules = kads_quota::protect::rules(acct);
+            if rules.is_empty() {
+                continue;
+            }
+            let stale_after_s = set
+                .quotas
+                .window
+                .iter()
+                .find(|w| w.account == *name && w.window == kads_core::model::WindowKind::FiveHour)
+                .and_then(|w| w.stale_after_s)
+                .unwrap_or(set.quotas.defaults.stale_after_s);
+            let newest = view
+                .samples
+                .iter()
+                .filter(|s| s.account == *name && s.window == kads_core::model::WindowKind::FiveHour)
+                .max_by_key(|s| s.observed_at);
+            let five = kads_quota::protect::read_five_hour(newest, stale_after_s, now);
+            let Some(deadline) = kads_quota::protect::running_deadline(&rules, five, now) else { continue };
+            if guard.deadline.is_none_or(|d| deadline < d) {
+                guard.deadline = Some(deadline);
+                guard.account = name.clone();
+                guard.rule = rules[0].text.clone();
+            }
+        }
+        let Some(deadline) = guard.deadline else {
+            return guard;
+        };
+        // The session started at about `now` (the dispatch time); the wait runs on the monotonic
+        // clock from here, less the time already gone since dispatch.
+        let gone = (Utc::now() - now).clamp(chrono::Duration::zero(), chrono::Duration::hours(1));
+        let wait = (deadline - now - gone).to_std().unwrap_or(Duration::ZERO);
+        let (tx, rx) = mpsc::channel::<()>();
+        guard.stop = Some(tx);
+        guard.handle = Some(thread::spawn(move || {
+            if let Err(RecvTimeoutError::Timeout) = rx.recv_timeout(wait) {
+                fired.store(true, Ordering::SeqCst);
+                cancel.cancel();
+            }
+        }));
+        guard
+    }
+
+    /// Stops the guard thread, and records an event when it cancelled the session.
+    fn finish(mut self, store: &Store, start: &Start) {
+        drop(self.stop.take());
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+        if !self.fired.load(Ordering::SeqCst) {
+            return;
+        }
+        let deadline = self.deadline.map(|d| d.to_rfc3339()).unwrap_or_default();
+        let rec = EventRecord::new(
+            EventKind::Supervisor,
+            "supervisor",
+            format!(
+                "{} on {}: cancelled at the protect deadline {deadline}: account {} protected {} (D-131; not counted)",
+                start.lane, start.unit, self.account, self.rule
+            ),
+        )
+        .at(Utc::now())
+        .lane(start.lane.as_str())
+        .unit(start.unit.as_str())
+        .account(self.account.as_str())
+        .data(json!({ "protect": true, "account": self.account, "rule": self.rule, "deadline": self.deadline }));
+        emit(store, rec);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_session_inner(
+    set: &ConfigSet,
+    store: &mut Store,
+    runs_root: &Path,
+    start: &Start,
+    built: Built,
+    pick: Option<GenericPick>,
+    now: DateTime<Utc>,
+    cancel: CancelToken,
+) -> Result<(String, Value)> {
     if let Some(pick) = pick {
         let (runner, model, caps) = built;
         let account = match &pick.account {
@@ -2021,7 +2149,7 @@ fn run_session(
             account,
             caps,
             now,
-            cancel: CancelToken::default(),
+            cancel: cancel.clone(),
         })?;
         return Ok((format!("{outcome:?}"), serde_json::to_value(&outcome)?));
     }
@@ -2045,7 +2173,7 @@ fn run_session(
             account,
             caps,
             now,
-            cancel: CancelToken::default(),
+            cancel: cancel.clone(),
         })?;
         return Ok((format!("{outcome:?}"), serde_json::to_value(&outcome)?));
     }
@@ -2065,7 +2193,7 @@ fn run_session(
             account,
             caps,
             now,
-            cancel: CancelToken::default(),
+            cancel: cancel.clone(),
         })?;
         return Ok((format!("diagnostic {outcome:?}"), serde_json::to_value(&outcome)?));
     }
@@ -2080,7 +2208,7 @@ fn run_session(
         account,
         caps,
         now,
-        cancel: CancelToken::default(),
+        cancel: cancel.clone(),
     })?;
     Ok((format!("{outcome:?}"), serde_json::to_value(&outcome)?))
 }
@@ -2814,4 +2942,103 @@ fn ci_job(ctx: &Ctx, store: &mut Store, set: &Arc<ConfigSet>, now: DateTime<Utc>
     // stream/train: the watch routes CI failures through triage, reruns infrastructure failures and
     // reports a CI unit no lane can take.
     Ok(ci::job_summary_cfg(store, set, &active, &state_dir, now))
+}
+
+#[cfg(test)]
+mod protect_guard_tests {
+    use std::collections::BTreeMap;
+    use std::path::Path;
+
+    use chrono::TimeZone;
+    use kads_core::config::from_sources;
+    use kads_core::model::WindowKind;
+    use kads_core::records::QuotaSample;
+    use kads_store::EventFilter;
+
+    use super::*;
+
+    const ACCOUNTS: &str = "[[account]]\nname = \"work\"\nprovider = \"anthropic\"\n\n\
+[[account.protect]]\ndays = \"Mon-Fri\"\nfrom = \"09:00\"\nto = \"17:00\"\ntz = \"Europe/London\"\n\n\
+[[account]]\nname = \"other\"\nprovider = \"anthropic\"\n";
+
+    fn config() -> ConfigSet {
+        let mut sources = BTreeMap::new();
+        sources.insert("repo.toml".to_string(), "[repo]\nname = \"x\"\npath = \"x\"\n".to_string());
+        sources.insert("providers.toml".to_string(), "[[provider]]\nname = \"anthropic\"\nadapter = \"claude\"\n".to_string());
+        sources.insert("accounts.toml".to_string(), ACCOUNTS.to_string());
+        from_sources(Path::new("."), &sources).unwrap_or_else(|e| panic!("config rejected: {e:?}"))
+    }
+
+    fn start(account: &str) -> Start {
+        Start {
+            lane: "lane-1".into(),
+            unit: "u".into(),
+            role: LaneRole::Fix,
+            step: String::new(),
+            account: Some(account.into()),
+            via_failover: false,
+            models: vec![],
+        }
+    }
+
+    fn wait_cancelled(cancel: &CancelToken) -> bool {
+        for _ in 0..100 {
+            if cancel.is_cancelled() {
+                return true;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        false
+    }
+
+    /// D-131 backstop: a session on a protected account whose deadline has passed is cancelled, and
+    /// the end records one event naming the account and the rule.
+    #[test]
+    fn a_session_past_its_protect_deadline_is_cancelled_and_recorded() {
+        let set = config();
+        let store = Store::open_in_memory().unwrap();
+        // Monday 2026-11-23 06:00 UTC, no window, no sample: the deadline is 04:00, already gone.
+        let now = Utc.with_ymd_and_hms(2026, 11, 23, 6, 0, 0).unwrap();
+        let cancel = CancelToken::default();
+        let guard = ProtectGuard::start(&set, &store, &start("work"), Some("work"), now, cancel.clone());
+        assert_eq!(guard.deadline, Some(Utc.with_ymd_and_hms(2026, 11, 23, 4, 0, 0).unwrap()));
+        assert!(wait_cancelled(&cancel), "the guard cancels the session");
+        guard.finish(&store, &start("work"));
+        let events = store.events(&EventFilter::default()).unwrap();
+        let hit: Vec<_> = events.iter().filter(|e| e.summary.contains("protect deadline")).collect();
+        assert_eq!(hit.len(), 1, "{events:?}");
+        assert!(hit[0].summary.contains("account work protected 09:00-17:00 Mon-Fri Europe/London"), "{}", hit[0].summary);
+    }
+
+    /// A session that ends before its deadline is left alone and records nothing; an account
+    /// without protect windows gets no guard.
+    #[test]
+    fn a_session_inside_its_deadline_or_on_an_unprotected_account_is_left_alone() {
+        let set = config();
+        let store = Store::open_in_memory().unwrap();
+        let now = Utc.with_ymd_and_hms(2026, 11, 23, 2, 0, 0).unwrap();
+        store
+            .insert_sample(&QuotaSample {
+                account: "work".into(),
+                window: WindowKind::FiveHour,
+                used_pct: 0.0,
+                resets_at: None,
+                observed_at: now,
+                source: "test".into(),
+            })
+            .unwrap();
+        let cancel = CancelToken::default();
+        let guard = ProtectGuard::start(&set, &store, &start("work"), Some("work"), now, cancel.clone());
+        // Idle at 02:00: its own window ends 07:00, before 09:00.
+        assert_eq!(guard.deadline, Some(Utc.with_ymd_and_hms(2026, 11, 23, 7, 0, 0).unwrap()));
+        guard.finish(&store, &start("work"));
+        assert!(!cancel.is_cancelled());
+
+        let guard = ProtectGuard::start(&set, &store, &start("other"), Some("other"), now, CancelToken::default());
+        assert_eq!(guard.deadline, None);
+        assert!(guard.handle.is_none());
+        guard.finish(&store, &start("other"));
+        let events = store.events(&EventFilter::default()).unwrap();
+        assert!(events.iter().all(|e| !e.summary.contains("protect deadline")), "{events:?}");
+    }
 }

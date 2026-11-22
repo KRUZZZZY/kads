@@ -2,6 +2,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use super::providers::BlockWindow;
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields, default)]
 pub struct AccountsFile {
@@ -73,8 +75,42 @@ pub struct Account {
     pub expect_identity: String,
     #[serde(default)]
     pub period: Vec<BrakePeriod>,
+    /// Recurring protected hours (D-131): no KADS usage on this account may count in a five-hour
+    /// window that overlaps one of them. Same shape as `[[model.block]]`.
+    #[serde(default)]
+    pub protect: Vec<BlockWindow>,
+    /// Weekly reserve to the `seven_day` reset (D-132). Absent: no reserve.
+    #[serde(default)]
+    pub weekly_reserve: Option<WeeklyReserve>,
     #[serde(default)]
     pub note: String,
+}
+
+/// `[account.weekly_reserve]` (D-132): keep enough of the weekly (`seven_day`) window for the owner's
+/// own protected hours up to the reset. Reserve(now) = `margin_pct` + rate x protected hours left
+/// before the reset; a new session is refused once `used_pct >= 100 - reserve`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields, default)]
+pub struct WeeklyReserve {
+    pub enabled: bool,
+    /// Weekly percent the owner uses per protected hour. With `learn`, the floor until three
+    /// clean protected days have been observed.
+    pub per_protected_hour_pct: f64,
+    pub margin_pct: f64,
+    /// Learn the rate (p75 of the weekly increase per protected hour over 14 days, counting only
+    /// protected intervals in which no KADS session ran on the account).
+    pub learn: bool,
+}
+
+/// Default `per_protected_hour_pct` (D-132): the work account's weekly increase per protected hour on
+/// the one full clean protected day in the live store (Wed 2026-11-18, 3% -> 22% over 7.94 h =
+/// 2.39 %/h; the partial Fri 2026-11-20 gave 1.56 %/h; Thu 2026-11-19 had KADS sessions on work).
+pub const DEFAULT_PER_PROTECTED_HOUR_PCT: f64 = 2.4;
+
+impl Default for WeeklyReserve {
+    fn default() -> Self {
+        WeeklyReserve { enabled: true, per_protected_hour_pct: DEFAULT_PER_PROTECTED_HOUR_PCT, margin_pct: 5.0, learn: true }
+    }
 }
 
 impl Default for Account {
@@ -90,6 +126,8 @@ impl Default for Account {
             identity_command: Vec::new(),
             expect_identity: String::new(),
             period: Vec::new(),
+            protect: Vec::new(),
+            weekly_reserve: None,
             note: String::new(),
         }
     }
