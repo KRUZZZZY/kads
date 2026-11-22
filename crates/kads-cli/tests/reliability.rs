@@ -115,6 +115,13 @@ env = {{ KADS_FAKE_SCRIPT = "{}" }}
 id = "fake-m"
 provider = "fakep"
 slots = 2
+
+# The reviewer runs another family than the fixer: a reviewer never shares a fixer's family (D-107).
+[[model]]
+id = "fake-r"
+provider = "fakep"
+family = "fake-review"
+slots = 2
 "#,
             fx.fake.display()
         ),
@@ -154,7 +161,7 @@ account = "work"
 [[lane]]
 name = "reviewer"
 role = "review"
-runner = { model = "fake-m" }
+runner = { model = "fake-r" }
 "#;
 
 fn kads(home: &Path, now: Option<&str>, args: &[&str]) -> Output {

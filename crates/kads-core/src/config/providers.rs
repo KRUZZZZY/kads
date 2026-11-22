@@ -278,6 +278,7 @@ mod family_tests {
         assert_eq!(derive_family("clef-flash"), "clef");
         assert_eq!(derive_family("Qwen3"), "qwen3");
         assert_eq!(derive_family("m"), "m");
+        assert_eq!(derive_family("o3"), "openai");
     }
 }
 
