@@ -62,9 +62,10 @@ fn world_at(at: DateTime<Utc>, units: Vec<Unit>, running: Vec<SessionRecord>, bu
         quota: QuotaView { samples: vec![sample], ..Default::default() },
         rests: Vec::new(),
         signals: BTreeMap::new(),
-        resources: Resources { ram_avail_gb: Some(64.0), disk_free_gb: Some(500.0), gaming: false },
+        resources: Resources { ram_avail_gb: Some(64.0), disk_free_gb: Some(500.0), gaming: false, ..Default::default() },
         lane_runtime: BTreeMap::new(),
         build_trains,
+        mem_peaks: Vec::new(),
     }
 }
 

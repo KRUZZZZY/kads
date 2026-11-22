@@ -1024,7 +1024,7 @@ Levels (the Python `luna_pace.py` levels): 0 everything as the ceiling says; 1 s
 
 | Key | Type | Default | Meaning |
 |---|---|---|---|
-| `[global].max_concurrent` | u32 | `5` | Fix sessions running at once across all lanes (gate `global_cap`). |
+| `[global].max_concurrent` | u32 | `5` | Fix sessions running at once across all lanes (gate `global_cap`). With `[admission] enabled` only a safety ceiling (`[admission].ceiling` replaces it when set). |
 | `[global].max_reviews` | u32 | `3` | Review sessions running at once (gate `global_cap`). |
 | `[global].reserved` | map<LaneKind,u32> | `{}` | Fix slots held back for a lane kind, for example `{ feature = 1 }`. Keys: `feature`, `bug`, `ci`, `integration`, `any`. A lane of the reserved kind may use them (gate `global_cap`). |
 | `[global].max_rounds_bug` | u32 | `2` | Bug fix rounds per rung before a bug is moved up (`kads-job/src/run.rs`, `review_job.rs`). Per rung since D-106: a promotion or escalation starts the count at 0 (`Unit::rung_round`), so the count shown never exceeds this. |
@@ -1053,7 +1053,7 @@ Levels (the Python `luna_pace.py` levels): 0 everything as the ceiling says; 1 s
 | `[[band]].below` | f64 | required except on the last | D-95. A unit whose difficulty `pct` (0 = easiest) is below this falls here, unless a `kinds` or `tiers` entry claimed it. Must rise from band to band; the last band takes the rest. |
 | `[[band]].tiers` | [string] | `[]` | D-95. Unit tiers that put a unit here whatever its `pct` (a tier is the stronger signal). |
 | `[[band]].kinds` | [string] | `[]` | D-95. A unit kind (`port`) or `ci` (a CI regression) that puts a unit here. Checked first. |
-| `[[band]].share` | u32 | `1` | D-95. Fix sessions the band runs at once when every band has work. The global cap `[global].max_concurrent` still bounds the total. |
+| `[[band]].share` | u32 | `1` | D-95. Fix sessions the band runs at once when every band has work. The global cap `[global].max_concurrent` still bounds the total. With `[admission] enabled` it is the band's weight in the deficit order instead (D-136). |
 | `[[band]].lend_to` | [string] | nearest first | D-95. Bands this one lends its spare share to, in order. Default: the nearest band first, a tie going to the harder band (bottom: medium, top; medium: top, bottom; top: medium, bottom). |
 | `[intake].enabled` | bool | `true` | D-89. Every incoming item (a `kads submit` work unit, `kads unit add`, a scan's finding, a sweep finding, a CI failure, a unit `import-new` adds) passes intake: `known` (same id or source key: nothing written), `duplicate` (kept as a dropped unit, `merged_into` the original, the original's `data.duplicates` lists it), `rejected` (kept dropped with the reason) or `queued` (ranked). Each decision is `data.intake` on the unit and an event with actor `intake`. Off: items are queued and recorded with `by = "off"`. |
 | `[intake].clef_provider` | provider name | `""` | D-89. A providers.toml provider with `adapter = "clef"`. Empty: the rule decides and every queued item is flagged `data.intake.clef_pending`. |
@@ -1161,6 +1161,82 @@ supervisor restart, update or crash neither drains nor loses the sessions that a
 `sandboxes.toml` `limits.mem_gb` is enforced through the unit (D-116): `MemoryMax` is the largest
 `mem_gb` of the sandbox profiles of the models the session runs (both sides of a duet), else
 `memory_max_gb`. `cpu_s`, `procs` and `disk_gb` are still not enforced (only `wall`).
+
+### `[admission]` (WP-A, D-135..D-137)
+
+Memory-budget admission: replaces the fixed session count with what the box can hold. Off by
+default; with the table absent or `enabled = false`, dispatch is unchanged (the fixed caps, the
+`ram_floor` / `disk_floor` gates and `band_capacity` shares).
+
+With `enabled = true` a session starts only when (gates `account_cap`, `outside_ceiling`,
+`band_floor`, `memory_pressure`, `memory_budget`, `disk_budget`):
+
+- `Σ reserve(running) + Σ reserve(planned this tick) + reserve(new) <= budget`, with
+  `budget = min(slice MemoryHigh − build_pool_gb − train_gb (while a train runs), MemAvailable − ram floor + resident)`.
+  `resident` is what the running sessions already hold of their reserves (the slice's anonymous
+  memory, `memory.stat` `anon`, at most their summed reserves; page cache is left out because
+  `MemAvailable` already counts it as available): `MemAvailable` already excludes it, so it is
+  added back once instead of being counted twice. Unreadable slice use counts as 0 (stricter). The
+  slice is `[sessions].slice`; its `MemoryHigh` (else `MemoryMax`) and `memory.stat` `anon` are read from
+  its cgroup under the user manager (`kads-sessions.slice` is `.../user@<uid>.service/kads.slice/kads-sessions.slice`),
+  or, before the slice exists, `MemoryHigh` from `systemctl --user show`. An unlimited or unreadable
+  slice leaves the host bound alone. A train runs while the store's `train.lock` is held by a live
+  process (read-only views) or the supervisor runs one.
+- `/proc/pressure/memory` `some avg60` is below `psi_some_avg60_pct` (unreadable: not checked).
+- `free disk − Σ disk reserve(running + planned) − disk reserve(new) >= disk floor`.
+- the account runs fewer than `account_caps.<account>` sessions (any role); a band-exempt fix lane's
+  kind runs fewer than `outside_ceiling`; and a fix start leaves room for the floors not yet met
+  (`band_floor`, `review_floor`, below).
+
+`reserve(lane)`: with `learn`, the `percentile` (nearest rank) of the lane's `sessions.memory_peak`
+values from the last `learn_days` days once there are `min_samples`; else of every session of its
+driver model in the same role; else `fix_gb` (fix) or `review_gb` (review) plus `subagent_gb` per
+`[[lane.subagent]]`. Subagent rows (purpose `subagent:*`) carry no peak and are not read; a learned
+peak already holds the subagents (they run in the session's unit). A running session whose lane was
+removed is reserved by its recorded model and role.
+
+`[global].max_concurrent` (or `ceiling` when set) is then only a safety ceiling on fix sessions.
+
+Fairness (D-136): lanes are evaluated band-exempt fix lanes (CI fixes, ports: outside the bands)
+first, then banded fix lanes by band deficit (a band under `band_floor` first, then the fewest
+running per unit of `[[band]].share`, re-judged after every start), other fix lanes, other lanes, and
+`overflow` lanes last. `band_capacity` never refuses; instead a fix lane whose band is at or above
+its floor must leave room (memory headroom after its own reserve) for one session of every other
+band that has startable work and runs below its floor, at the largest reserve of that band's
+startable lanes, and for `review_floor` reviews while a review lane could start. Weights act through
+the order: freed room goes to the band furthest below its share.
+
+`kads slots` prints the budget's arithmetic, the reserves running and planned, the headroom (and how
+many default fix / review sessions it holds), PSI, disk, the ceiling, the account caps and each
+enabled lane's reserve with its source. `kads why` prints the first three of those lines.
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `[admission].enabled` | bool | `false` | Admit by the budget above. |
+| `[admission].ceiling` | u32 | `0` | Safety ceiling on fix sessions while on; 0: `[global].max_concurrent`. |
+| `[admission].ram_floor_gb` | number | unset | RAM `MemAvailable` keeps. Unset: repo.toml `[resources].ram_floor_gb`. |
+| `[admission].ram_floor_gaming_gb` | number | unset | The same while gaming. Unset: `[resources].ram_floor_gaming_gb`. |
+| `[admission].disk_floor_gb` | number | unset | Disk kept free. Unset: `[resources].disk_floor_gb`. |
+| `[admission].fix_gb` | number | `1.5` | Default reserve of a fix session (> 0). |
+| `[admission].review_gb` | number | `0.7` | Default reserve of a review session (> 0). |
+| `[admission].subagent_gb` | number | `0.5` | Added to a default reserve per `[[lane.subagent]]`. |
+| `[admission].learn` | bool | `true` | Learn reserves from `sessions.memory_peak`. |
+| `[admission].percentile` | number | `95` | Percentile of the peaks, in (0, 100]. |
+| `[admission].min_samples` | u32 | `3` | Peaks needed before a learned reserve is used (>= 1). |
+| `[admission].learn_days` | u32 | `14` | Peaks older than this are not read (>= 1; the world loads at most 60 days). |
+| `[admission].build_pool_gb` | number | `9.0` | Held back in the slice for the machine build pool (zene-jobserver: 2 builds x 6 jobs). |
+| `[admission].train_gb` | number | `6.0` | Held back while a merge train runs. |
+| `[admission].slice_high_gb` | number | `0` | The slice's `MemoryHigh` in GB; 0 reads it from the cgroup or systemd. |
+| `[admission].psi_some_avg60_pct` | number | `5.0` | Refuse while memory PSI `some avg60` is at or above this; 0: off. |
+| `[admission].disk_fix_gb` | number | `3.0` | Disk reserve of a fix session (a lane's `needs.disk_gb` above 0 wins). |
+| `[admission].disk_review_gb` | number | `1.0` | Disk reserve of a review session. |
+| `[admission].account_caps` | map<account,u32> | `{}` | Sessions at once per account, any role, e.g. `{ personal = 4, work = 3 }`. Each name must be an `[[account]]`. Unlisted: no cap. |
+| `[admission].band_floor` | u32 | `1` | Slots each band with startable work keeps (0: none). |
+| `[admission].review_floor` | u32 | `1` | Reviews kept room for while a review lane could start (0: none). |
+| `[admission].outside_ceiling` | u32 | `1` | Sessions at once of the `band_exempt` fix lanes of one lane kind (0: no ceiling). |
+
+`KADS_RESOURCES` also takes `psi=<percent>`, `slice_high=<GB>` and `slice_anon=<GB>` to pin the
+admission readings.
 
 ## Hosted CI command contracts
 
@@ -1535,35 +1611,51 @@ queue.review > 20
 
 ## Gates
 
-The dispatcher evaluates the lanes in ascending `priority`. For each lane it runs the gates below in
-this order. The first gate that refuses is recorded for the lane, with its reason, its numbers and
-the key that would change the outcome. `kads why` prints that record. If every gate passes, the lane
-gets a `start` result naming the unit it would take. The order is `GATES` in
-`crates/kads-dispatch/src/engine.rs:25`.
+The dispatcher evaluates the lanes in order: ascending `cost_rank` (lanes without one last), then
+`priority`, then the lane dispatched longest ago. With `[admission] enabled` (D-136) the next lane is
+chosen afresh after every start: band-exempt fix lanes (CI fixes, ports) first, then the banded fix
+lanes, the band furthest below its fair share first (under its `band_floor` before at it, then the
+fewest running sessions per unit of `[[band]].share`), then other fix lanes, then the other lanes
+(reviews, ...), and `overflow` lanes last; ties keep the order above. For each lane it runs the gates
+below in this order. The first gate that refuses is recorded for the lane, with its reason, its
+numbers and the key that would change the outcome. `kads why` prints that record. If every gate
+passes, the lane gets a `start` result naming the unit it would take. The order is `GATES` in
+`crates/kads-dispatch/src/engine.rs`: the lane's own conditions first and the shared capacity gates
+(`CAPACITY_GATES`, from `global_cap` on) last, so a lane is explained by its real cause and a full cap
+is named only when nothing else holds it (P0-2, D-137).
 
 | # | Gate | Refuses when | Keys that change the outcome |
 |---|---|---|---|
 | 1 | `enabled` | the lane is disabled | `[[lane]].enabled` |
-| 2 | `policy_hold` | (a) the lane is a feature lane and `features_on` is false; (b) the lane's `when` is false or does not parse; (c) an in-force `block` policy's `blocks` scope matches the lane and its `exempt` scope does not | `[global].features_on`; `[[lane]].kind`, `[[lane]].when`; `[[policy]]` `enabled`, `effect`, `when`, `blocks`, `exempt`, `expires` |
-| 3 | `sweep_gate` | while the Terra gate is exclusive (its snapshot says Terra findings or sweeps are open), the lane has no Terra unit or exempt unit to take. Terra units, and exempt units when no Terra unit is available, pass. Off, not exclusive, or `mode = "advisory"` (D-81: never refuses, the advisory line says what enforce would hold), it always passes | `[sweep_gate].enabled`, `item_filter`, `exclusive_exempt`, `kinds`, `activate_after_train`; `kads train sweep` and `kads train sweep-run` record the sweeps |
-| 4 | `slot_group` | another lane in the same `slot_group` holds a slot: it has a running session, or it holds a unit in review and sets `holds_slot_in_review` | `[[lane]].slot_group`, `[[lane]].holds_slot_in_review` (D-01) |
-| 5 | `max_open` | the lane already holds `max_open` units (running sessions, starts planned this tick, and review holds when `holds_slot_in_review` is true), or it has reached `max_new_units` and holds no rework | `[[lane]].max_open`, `[[lane]].holds_slot_in_review`, `[[lane]].max_new_units` |
-| 6 | `global_cap` | for a fix lane: running fix sessions reach `max_concurrent`, or the slots left after reserves for other kinds are used up. For a review lane: running reviews reach `max_reviews` | `[global].max_concurrent`, `[global].max_reviews`, `[global].reserved` |
-| 6b | `band_capacity` | D-95, banded lane without `band_exempt`: its band already runs as many fix sessions as its slots (share, less what it lent, plus what other bands lent it). The reason names what was lent and borrowed. Not a numbered gate: it runs right after `global_cap`, and the numbers below are unchanged | `[[band]].share`, `[bands].lend` |
-| 7 | `review_backlog` | for a fix lane: running fix sessions reach the cap set by the backlog of units awaiting review | `[autoscale].enabled`, `backlog_slow`, `backlog_hold`; `[global].max_concurrent` (D-09) |
-| 8 | `account_available` | the lane's account, or another account its models run on, is unknown, disabled, under an identity block, or under a manual block | `[[account]].enabled`; `expect_identity` (a mismatch at session start sets the identity block); `kads account block` / `unblock` |
-| 8a | `account_protect` | D-131: a new session on the account (or on the failover target of the lane's quota-blocked account) could put usage in a five-hour window that overlaps an `[[account.protect]]` interval: (a) it is inside one; (b) the active window ends after the next protected start, or the session (its lane's sandbox `limits.wall`, five hours when none) would outlast the window; (c) no window is active and one opened now would end after the next protected start; (d) no fresh five-hour sample (within `stale_after_s`, whatever `on_stale`) and the next protected start is less than 5 h + wall away. (b)-(d) apply only when `now + wall + 5h` reaches the next protected start (D-134): before that horizon every start is admitted, since any window the session touches or rolls into resets by then. `kads quota show` judges the account with the shortest wall of the enabled lanes that can start on it (own account, failover target or side account), five hours when none can. The reason names the rule and the next allowed time; urgency does not lift it. For a failover target the reason reads `<lane account verdict>; failover to <target> refused: <target> protected ...`. Not a numbered gate: the numbers below are unchanged | `[[account.protect]]`; `[[sandbox]].limits.wall` |
-| 8b | `weekly_reserve` | D-132: the account's (or the failover target's) `seven_day` used % is at or above `100 - reserve`, reserve = `margin_pct` + rate x protected hours left before the sample's `resets_at`. Not a numbered gate | `[account.weekly_reserve]` |
-| 9 | `account_brake` | the account's five-hour window is at or above its brake, and the lane is not urgent | `[[account]].brake_five_hour_pct`; `[[account.period]]`; `[[quotas.window]].brake_pct` |
-| 10 | `quota_window` | the account is limited (usage at `limit_pct` or a limit block), stale with `on_stale = assume_limited` (`use_last` never refuses on age, D-81), under an infrastructure block, or under a reserve block | `[defaults].stale_after_s`, `on_stale`, `limit_pct`; `[[window]]` `limit_pct`, `stale_after_s`, `on_stale`, `probe`; `[[probe]]` |
-| 11 | `lane_resting` | the lane itself is resting (rest target `lane:<name>`): a session on it could not start for a reason local to the lane (its jail or sandbox profile, a missing prompt or program, a bad command line, a tool or MCP config error, a runner that cannot be built, a KADS driver error), or refused with no recognisable cause. The reason names the cause. Other lanes on the same models are not held (stream/rest, `crates/kads-job/src/rest_scope.rs`) | `[reliability.refusal]` `lane_rest_s`, `lane_rest_max_s` (the back-off), `escalate_lanes`, `escalate_window` |
-| 12 | `provider_resting` | a model of the lane is `retired`, or the model or its provider is resting (a refusal about the provider or model, provider trouble, a limit with no account, or an ambiguous refusal that `escalate_lanes` lanes on the model share) | `[[model]].retired`; `[[provider]].rest_s`, `limited_rest_s` set the rest after trouble or a limit |
-| 13 | `model_slots` | a model of the lane has `slots` sessions in use (running sessions that record the model, plus starts planned this tick on a lane that runs it). Or the unit picked for the lane has a `slots_by_kind` limit for its kind on a model of the lane, and that limit is 0 or is reached | `[[model]].slots`, `[[model]].slots_by_kind` |
-| 14 | `schedule_block` | a model of the lane is inside a `[[model.block]]` window, counting `lead_min` minutes before it | `[[model]].lead_min`; `[[model.block]]` `days`, `from`, `to`, `tz` |
-| 15 | `ram_floor` | available RAM minus the floor minus RAM planned this tick is less than the lane's need. Unreadable RAM fails closed | `[resources].ram_floor_gb`, `ram_floor_gaming_gb`, `gaming_command`; `[[lane]].needs.ram_gb` |
-| 16 | `disk_floor` | the lane needs disk, or the floor is set, and free disk minus the floor is less than the need. Unreadable disk fails closed. With the floor at its default of 40 GB, a lane is refused whenever free disk is below 40 GB | `[resources].disk_floor_gb`, `disk_path`; `[[lane]].needs.disk_gb` |
+| 2 | `pause_window` | an active `[[pause_window]]` stops dispatch (D-66) | `schedule.toml` `[[pause_window]]` |
+| 3 | `policy_hold` | (a) the lane is a feature lane and `features_on` is false; (b) the lane's `when` is false or does not parse; (c) an in-force `block` policy's `blocks` scope matches the lane and its `exempt` scope does not | `[global].features_on`; `[[lane]].kind`, `[[lane]].when`; `[[policy]]` `enabled`, `effect`, `when`, `blocks`, `exempt`, `expires` |
+| 4 | `sweep_gate` | while the Terra gate is exclusive (its snapshot says Terra findings or sweeps are open), the lane has no Terra unit or exempt unit to take. Terra units, and exempt units when no Terra unit is available, pass. Off, not exclusive, or `mode = "advisory"` (D-81: never refuses, the advisory line says what enforce would hold), it always passes | `[sweep_gate].enabled`, `item_filter`, `exclusive_exempt`, `kinds`, `activate_after_train`; `kads train sweep` and `kads train sweep-run` record the sweeps |
+| 5 | `slot_group` | another lane in the same `slot_group` holds a slot: it has a running session, or it holds a unit in review and sets `holds_slot_in_review` | `[[lane]].slot_group`, `[[lane]].holds_slot_in_review` (D-01) |
+| 6 | `max_open` | the lane already holds `max_open` units (running sessions, starts planned this tick, and review holds when `holds_slot_in_review` is true), or it has reached `max_new_units` and holds no rework | `[[lane]].max_open`, `[[lane]].holds_slot_in_review`, `[[lane]].max_new_units` |
+| 7 | `account_available` | the lane's account, or another account its models run on, is unknown, disabled, under an identity block, or under a manual block | `[[account]].enabled`; `expect_identity` (a mismatch at session start sets the identity block); `kads account block` / `unblock` |
+| 8 | `account_protect` | D-131: a new session on the account (or on the failover target of the lane's quota-blocked account) could put usage in a five-hour window that overlaps an `[[account.protect]]` interval: (a) it is inside one; (b) the active window ends after the next protected start, or the session (its lane's sandbox `limits.wall`, five hours when none) would outlast the window; (c) no window is active and one opened now would end after the next protected start; (d) no fresh five-hour sample (within `stale_after_s`, whatever `on_stale`) and the next protected start is less than 5 h + wall away. (b)-(d) apply only when `now + wall + 5h` reaches the next protected start (D-134): before that horizon every start is admitted, since any window the session touches or rolls into resets by then. `kads quota show` judges the account with the shortest wall of the enabled lanes that can start on it (own account, failover target or side account), five hours when none can. The reason names the rule and the next allowed time; urgency does not lift it. For a failover target the reason reads `<lane account verdict>; failover to <target> refused: <target> protected ...` | `[[account.protect]]`; `[[sandbox]].limits.wall` |
+| 9 | `weekly_reserve` | D-132: the account's (or the failover target's) `seven_day` used % is at or above `100 - reserve`, reserve = `margin_pct` + rate x protected hours left before the sample's `resets_at` | `[account.weekly_reserve]` |
+| 10 | `account_brake` | the account's five-hour window is at or above its brake, and the lane is not urgent | `[[account]].brake_five_hour_pct`; `[[account.period]]`; `[[quotas.window]].brake_pct` |
+| 11 | `quota_window` | the account is limited (usage at `limit_pct` or a limit block), stale with `on_stale = assume_limited` (`use_last` never refuses on age, D-81), under an infrastructure block, or under a reserve block | `[defaults].stale_after_s`, `on_stale`, `limit_pct`; `[[window]]` `limit_pct`, `stale_after_s`, `on_stale`, `probe`; `[[probe]]` |
+| 12 | `pace` | D-54: the `[[pace]]` level of the lane's account caps this kind of start (see `[[pace]]`) | `[[pace]]` |
+| 13 | `lane_resting` | the lane itself is resting (rest target `lane:<name>`): a session on it could not start for a reason local to the lane (its jail or sandbox profile, a missing prompt or program, a bad command line, a tool or MCP config error, a runner that cannot be built, a KADS driver error), or refused with no recognisable cause. The reason names the cause. Other lanes on the same models are not held (stream/rest, `crates/kads-job/src/rest_scope.rs`) | `[reliability.refusal]` `lane_rest_s`, `lane_rest_max_s` (the back-off), `escalate_lanes`, `escalate_window` |
+| 14 | `provider_resting` | a model of the lane is `retired`, or the model or its provider is resting (a refusal about the provider or model, provider trouble, a limit with no account, or an ambiguous refusal that `escalate_lanes` lanes on the model share) | `[[model]].retired`; `[[provider]].rest_s`, `limited_rest_s` set the rest after trouble or a limit |
+| 15 | `model_slots` | a model of the lane has `slots` sessions in use (running sessions that record the model, plus starts planned this tick on a lane that runs it). Or the unit picked for the lane has a `slots_by_kind` limit for its kind on a model of the lane, and that limit is 0 or is reached | `[[model]].slots`, `[[model]].slots_by_kind` |
+| 16 | `schedule_block` | a model of the lane is inside a `[[model.block]]` window, counting `lead_min` minutes before it | `[[model]].lead_min`; `[[model.block]]` `days`, `from`, `to`, `tz` |
 | 17 | `queue_has_work_for_tiers` | no unit is selected. A fix unit must be in a fix-dispatchable state, not held by another existing lane, accepted by the lane's `kind`, in one of the lane's `tiers` (a unit with no tier needs `max_pct` or `urgent_only` on the lane), urgent if `urgent_only`, at or below `max_pct`, with dependencies integrated, a ready packet, and not removed by a `prefer` policy. A review unit must be awaiting review, accepted by `kind`, not excluded by review diversity, and not removed by a `prefer` policy | `[[lane]].kind`, `tiers`, `urgent_only`, `max_pct`; the unit's status; `[review.diversity]`; `[[policy]]` with `effect = "prefer"` |
 | 18 | `claim_conflict` | every candidate for this lane was already claimed by an earlier lane this tick | `[[lane]].priority`, `kind`, `tiers`. Units go to the first lane in evaluation order |
+| 19 | `global_cap` | for a fix lane: running fix sessions reach `max_concurrent`, or the slots left after reserves for other kinds are used up. For a review lane: running reviews reach `max_reviews` With `[admission] enabled` the fix cap is `[admission].ceiling` when set (else `max_concurrent`) and is only a safety ceiling | `[global].max_concurrent`, `[admission].ceiling`, `[global].max_reviews`, `[global].reserved` |
+| 20 | `account_cap` | D-135, admission on: the account the lane would start on runs `account_caps.<account>` sessions (running plus planned, any role) | `[admission].account_caps`
+| 21 | `outside_ceiling` | D-136, admission on, a `band_exempt` fix lane (CI fixes, ports): the exempt lanes of its lane kind already run `outside_ceiling` sessions | `[admission].outside_ceiling`
+| 22 | `band_capacity` | D-95, banded lane without `band_exempt`: its band already runs as many fix sessions as its slots (share, less what it lent, plus what other bands lent it). The reason names what was lent and borrowed. Admission on: never refuses (`band_floor` and the deficit order replace it) | `[[band]].share`, `[bands].lend` |
+| 23 | `band_floor` | D-136, admission on, a fix lane that is not `band_exempt` and whose own band is at or above its floor: after its reserve the memory headroom would be less than what the floors not yet met need: `band_floor` slots of every other band with startable work (each at the largest reserve of that band's startable lanes) and `review_floor` reviews while a review lane could start. The reason names each floor kept | `[admission].band_floor`, `review_floor`
+| 24 | `review_backlog` | for a fix lane: running fix sessions reach the cap set by the backlog of units awaiting review | `[autoscale].enabled`, `backlog_slow`, `backlog_hold`; `[global].max_concurrent` (D-09) |
+| 25 | `build_pool` | D-66, a session that builds: `max_builds` builds (running, planned this tick, merge trains) are in use | repo.toml `[build_pool]` |
+| 26 | `memory_pressure` | D-135, admission on: `/proc/pressure/memory` `some avg60` is at or above the threshold. Unreadable PSI does not refuse | `[admission].psi_some_avg60_pct`
+| 27 | `memory_budget` | D-135, admission on: Σ reserve(running) + Σ reserve(planned this tick) + reserve(lane) is above the budget `min(slice MemoryHigh − build_pool_gb − train_gb while a train runs, MemAvailable − ram floor + resident)`. The reason prints the sum, the lane's reserve and where it came from, and the budget's arithmetic. Unreadable RAM fails closed | `[admission]` `fix_gb`, `review_gb`, `subagent_gb`, `learn*`, `build_pool_gb`, `train_gb`, `slice_high_gb`, `ram_floor_gb`; `kads-sessions.slice` `MemoryHigh`
+| 28 | `ram_floor` | available RAM minus the floor minus RAM planned this tick is less than the lane's need. Unreadable RAM fails closed. Admission on: never refuses (`memory_budget` / `disk_budget` replace it) | `[resources].ram_floor_gb`, `ram_floor_gaming_gb`, `gaming_command`; `[[lane]].needs.ram_gb` |
+| 29 | `disk_budget` | D-135, admission on: free disk − Σ disk reserve of the running and planned sessions − the lane's disk reserve is below the floor. Unreadable disk fails closed | `[admission]` `disk_floor_gb`, `disk_fix_gb`, `disk_review_gb`; `[[lane]].needs.disk_gb`
+| 30 | `disk_floor` | the lane needs disk, or the floor is set, and free disk minus the floor is less than the need. Unreadable disk fails closed. With the floor at its default of 40 GB, a lane is refused whenever free disk is below 40 GB. Admission on: never refuses (`memory_budget` / `disk_budget` replace it) | `[resources].disk_floor_gb`, `disk_path`; `[[lane]].needs.disk_gb` |
 
 If every gate passes, the lane gets a `start` result. It records the unit, the account, whether failover
 was used, and the models.

@@ -51,6 +51,9 @@ pub struct PolicyFile {
     pub self_heal: SelfHealCfg,
     /// `[sessions]` (D-115): sessions as transient systemd units (the default) or supervisor threads.
     pub sessions: super::sessions::SessionsCfg,
+    /// `[admission]` (WP-A, D-135): memory-budget admission, band floors and per-account caps. Off by
+    /// default.
+    pub admission: super::admission::AdmissionCfg,
 }
 
 /// `[checks]`: a unit whose submit check or negative control fails is bounced back to its fixer. The

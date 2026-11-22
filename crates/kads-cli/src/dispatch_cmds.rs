@@ -63,7 +63,17 @@ fn open_for_reading(ctx: &Ctx) -> Result<(ConfigSet, Store)> {
 
 /// The world at `now`, and the plan a tick would make on it. Reads only.
 pub(crate) fn tick(set: &ConfigSet, store: &Store, now: DateTime<Utc>) -> Result<(World, Plan)> {
-    tick_with(set, store, now, 0, Vec::new())
+    tick_with(set, store, now, trains_from_lock(store), Vec::new())
+}
+
+/// 1 when the store's train lock is held by a live process, else 0. The supervisor knows its own
+/// trains; a read-only view (`why`, `slots`, `plan`) learns of them here, so admission's train
+/// reserve (D-135) and the build pool read the same in both.
+fn trains_from_lock(store: &Store) -> usize {
+    match store.kv_get(kads_train::train::LOCK_KEY) {
+        Ok(Some(v)) if kads_train::train::lock_owner(&v) == kads_train::train::LockOwner::Alive => 1,
+        _ => 0,
+    }
 }
 
 /// `tick`, with the merge trains the supervisor has running (D-66) and the sessions it has

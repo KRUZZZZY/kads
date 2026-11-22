@@ -23,6 +23,7 @@ use crate::select::select_agent;
 use serde::Serialize;
 use serde_json::{json, Map, Value};
 
+use crate::admission;
 use crate::bands::{self, BandProbe};
 use crate::expr_ctx::{lane_view, policy_active, EvalCtx};
 use crate::rank::{self, Keyed, Spec};
@@ -32,7 +33,9 @@ use crate::position::{
 };
 use crate::world::World;
 
-/// Gate order. The first gate that fails is the one recorded for the lane.
+/// Gate order. The first gate that fails is the one recorded for the lane. The lane's own
+/// conditions come first and the shared capacity gates ([`CAPACITY_GATES`]) last (P0-2, D-137), so a
+/// lane that is quota-blocked, resting or without work is explained by that, not by a full cap.
 pub const GATES: &[&str] = &[
     "enabled",
     "pause_window",
@@ -40,10 +43,6 @@ pub const GATES: &[&str] = &[
     "sweep_gate",
     "slot_group",
     "max_open",
-    "global_cap",
-    "band_capacity",
-    "build_pool",
-    "review_backlog",
     "account_available",
     "account_protect",
     "weekly_reserve",
@@ -54,10 +53,38 @@ pub const GATES: &[&str] = &[
     "provider_resting",
     "model_slots",
     "schedule_block",
-    "ram_floor",
-    "disk_floor",
     "queue_has_work_for_tiers",
     "claim_conflict",
+    "global_cap",
+    "account_cap",
+    "outside_ceiling",
+    "band_capacity",
+    "band_floor",
+    "review_backlog",
+    "build_pool",
+    "memory_pressure",
+    "memory_budget",
+    "ram_floor",
+    "disk_budget",
+    "disk_floor",
+];
+
+/// The gates about room shared by every lane (slots, memory, disk, builds). A band or review probe
+/// asks whether a lane could start were there room, so with admission on it skips all of these
+/// (with it off, only `global_cap` and `band_capacity`, as before).
+pub const CAPACITY_GATES: &[&str] = &[
+    "global_cap",
+    "account_cap",
+    "outside_ceiling",
+    "band_capacity",
+    "band_floor",
+    "review_backlog",
+    "build_pool",
+    "memory_pressure",
+    "memory_budget",
+    "ram_floor",
+    "disk_budget",
+    "disk_floor",
 ];
 
 /// A session the tick plans to start.
@@ -205,6 +232,11 @@ struct Tick {
     claimed: BTreeMap<String, String>,
     starts: Vec<Start>,
     planned_ram_gb: f64,
+    /// Memory and disk reserves of the starts planned so far this tick (D-135), in start order.
+    planned_reserves: Vec<f64>,
+    planned_disk_gb: f64,
+    /// The memory budget with nothing planned, computed on first use (D-135).
+    base_budget: std::cell::OnceCell<admission::Budget>,
     /// Band state measured once at the start of the tick (D-95); None without `[[band]]`.
     bands: Option<BandState>,
     /// The world's running units by canonical identity, built on first use (D-105).
@@ -251,17 +283,26 @@ pub fn evaluate(cfg: &ConfigSet, w: &World) -> Plan {
     });
 
     let mut tick = Tick::default();
-    if cfg.bands_on() {
+    if cfg.bands_on() || cfg.policy.admission.enabled {
         tick.bands = Some(band_state(cfg, w, &index));
     }
     let mut results = Vec::with_capacity(order.len());
     let mut flow = Vec::new();
-    for lane in order {
+    let admission_on = cfg.policy.admission.enabled;
+    while !order.is_empty() {
+        // With admission on (D-136) the next lane is the one whose band is furthest below its fair
+        // share, re-judged after every start; with it off, the sorted order as it stands.
+        let next = if admission_on { next_by_deficit(cfg, w, &tick, &order) } else { 0 };
+        let lane = order.remove(next);
         let (result, start, check) = evaluate_lane(cfg, w, &index, lane, &tick);
         flow.extend(check);
         if let Some(start) = start {
             tick.claimed.insert(start.unit.clone(), start.lane.clone());
             tick.planned_ram_gb += lane.needs.ram_gb;
+            if admission_on {
+                tick.planned_reserves.push(admission::lane_reserve(cfg, w, lane).gb);
+                tick.planned_disk_gb += admission::disk_reserve(cfg, Some(lane), lane_role(cfg, lane));
+            }
             tick.starts.push(start);
         }
         results.push(result);
@@ -435,6 +476,12 @@ fn run_gate(gate: &str, ctx: &Ctx<'_>) -> GateOutcome {
         "schedule_block" => gate_schedule_block(ctx),
         "ram_floor" => gate_ram_floor(ctx),
         "disk_floor" => gate_disk_floor(ctx),
+        "account_cap" => gate_account_cap(ctx),
+        "outside_ceiling" => gate_outside_ceiling(ctx),
+        "band_floor" => gate_band_floor(ctx),
+        "memory_pressure" => gate_memory_pressure(ctx),
+        "memory_budget" => gate_memory_budget(ctx),
+        "disk_budget" => gate_disk_budget(ctx),
         "queue_has_work_for_tiers" => gate_queue_has_work(ctx),
         "claim_conflict" => gate_claim_conflict(ctx),
         other => unreachable!("gate '{other}' is listed in GATES but has no implementation"),
@@ -768,13 +815,20 @@ fn gate_max_open(ctx: &Ctx<'_>) -> GateOutcome {
 fn gate_global_cap(ctx: &Ctx<'_>) -> GateOutcome {
     let g = &ctx.cfg.policy.global;
     if is_work_kind_lane(ctx.cfg, ctx.lane) {
-        let max = g.max_concurrent as usize;
+        let max = admission::fix_ceiling(ctx.cfg) as usize;
         let total = count_work(ctx);
         if total >= max {
+            let (what, key) = if ctx.cfg.policy.admission.enabled && ctx.cfg.policy.admission.ceiling > 0 {
+                ("admission safety ceiling", "policy.toml [admission] ceiling")
+            } else if ctx.cfg.policy.admission.enabled {
+                ("safety ceiling max_concurrent", "policy.toml [global] max_concurrent (or [admission] ceiling)")
+            } else {
+                ("global max_concurrent", "policy.toml [global] max_concurrent")
+            };
             return Err(block(
-                format!("global max_concurrent {max} reached: {total} fix sessions running"),
+                format!("{what} {max} reached: {total} fix sessions running"),
                 json!({ "max_concurrent": max, "fix_running": total }),
-                "policy.toml [global] max_concurrent",
+                key,
             ));
         }
         let mut unmet = 0usize;
@@ -835,7 +889,7 @@ fn gate_review_backlog(ctx: &Ctx<'_>) -> GateOutcome {
     let backlog = u32::try_from(ctx.w.units.iter().filter(|u| waiting_at_kind(ctx.cfg, u, RoleKind::Review)).count())
         .unwrap_or(u32::MAX);
     let factor = fixer_factor(backlog, &ctx.cfg.quotas.autoscale);
-    let max = ctx.cfg.policy.global.max_concurrent;
+    let max = admission::fix_ceiling(ctx.cfg);
     let cap = scale(max, factor);
     let running = count_work(ctx);
     if running >= cap as usize {
@@ -1334,6 +1388,10 @@ fn gate_schedule_block(ctx: &Ctx<'_>) -> GateOutcome {
 }
 
 fn gate_ram_floor(ctx: &Ctx<'_>) -> GateOutcome {
+    // With admission on, `memory_budget` holds the floor with the running sessions' reserves (D-135).
+    if ctx.cfg.policy.admission.enabled {
+        return Ok(());
+    }
     let res = &ctx.cfg.repo.resources;
     let gaming = ctx.w.resources.gaming;
     let floor = if gaming { res.ram_floor_gaming_gb } else { res.ram_floor_gb };
@@ -1362,6 +1420,10 @@ fn gate_ram_floor(ctx: &Ctx<'_>) -> GateOutcome {
 }
 
 fn gate_disk_floor(ctx: &Ctx<'_>) -> GateOutcome {
+    // With admission on, `disk_budget` holds the floor with every session's disk reserve (D-135).
+    if ctx.cfg.policy.admission.enabled {
+        return Ok(());
+    }
     let floor = ctx.cfg.repo.resources.disk_floor_gb;
     let need = ctx.lane.needs.disk_gb;
     if floor == 0.0 && need == 0.0 {
@@ -2021,6 +2083,12 @@ struct BandState {
     probes: Vec<BandProbe>,
     /// Bands whose units a harder band's lane may take now.
     takeover: Vec<bool>,
+    /// The largest memory reserve among each band's lanes that could start (admission, D-136).
+    floor_reserve: Vec<f64>,
+    /// A review lane could start a review were there room (admission, D-136).
+    review_startable: bool,
+    /// The largest memory reserve among those review lanes.
+    review_reserve: f64,
 }
 
 /// Whether the lane may take the unit by band: its own band's units, and the units of an easier
@@ -2059,37 +2127,70 @@ fn band_running(cfg: &ConfigSet, w: &World, tick: &Tick) -> Vec<usize> {
     out
 }
 
-/// Probe every band: could a lane of it start a session now, every gate but the global cap and the
-/// band cap passing? Own-band units only (no takeover): lending is about the band's own work.
-fn band_probes(cfg: &ConfigSet, w: &World, index: &Index<'_>) -> Vec<BandProbe> {
+/// Whether `lane` could start a session now with every gate but the ones `skip` names passing.
+fn could_start(cfg: &ConfigSet, w: &World, index: &Index<'_>, lane: &Lane, skip: &[&str]) -> Option<bool> {
+    let none = vec![false; cfg.policy.band.len()];
+    let tick = Tick {
+        bands: Some(BandState {
+            probes: Vec::new(),
+            takeover: none,
+            floor_reserve: Vec::new(),
+            review_startable: false,
+            review_reserve: 0.0,
+        }),
+        ..Tick::default()
+    };
+    let sel = select(cfg, w, index, lane, &tick);
+    if matches!(sel.outcome, Outcome::NoWork) {
+        return None;
+    }
+    let ctx = Ctx { cfg, w, lane, tick: &tick, sel };
+    Some(GATES.iter().filter(|g| !skip.contains(g)).all(|g| run_gate(g, &ctx).is_ok()))
+}
+
+/// The gates a probe skips: with admission on every capacity gate, else the two it always skipped.
+fn probe_skips(cfg: &ConfigSet) -> &'static [&'static str] {
+    if cfg.policy.admission.enabled {
+        CAPACITY_GATES
+    } else {
+        &["global_cap", "band_capacity"]
+    }
+}
+
+/// Probe every band: could a lane of it start a session now, every gate but the capacity gates
+/// passing? Own-band units only (no takeover): lending is about the band's own work. With admission
+/// on, also the reserve each band's floor would need, and whether a review lane could start.
+fn band_state(cfg: &ConfigSet, w: &World, index: &Index<'_>) -> BandState {
     let n = cfg.policy.band.len();
-    let none = vec![false; n];
-    let mut out = vec![BandProbe::default(); n];
+    let skip = probe_skips(cfg);
+    let admission_on = cfg.policy.admission.enabled;
+    let mut probes = vec![BandProbe::default(); n];
+    let mut floor_reserve = vec![0.0f64; n];
     for lane in cfg.lanes.lane.iter().filter(|l| l.enabled) {
         let Some(b) = counted_band_lane(cfg, lane) else {
             continue;
         };
-        let tick = Tick { bands: Some(BandState { probes: Vec::new(), takeover: none.clone() }), ..Tick::default() };
-        let sel = select(cfg, w, index, lane, &tick);
-        if matches!(sel.outcome, Outcome::NoWork) {
+        let Some(ok) = could_start(cfg, w, index, lane, skip) else {
             continue;
+        };
+        probes[b].has_work = true;
+        probes[b].startable |= ok;
+        if ok && admission_on {
+            floor_reserve[b] = floor_reserve[b].max(admission::lane_reserve(cfg, w, lane).gb);
         }
-        out[b].has_work = true;
-        let ctx = Ctx { cfg, w, lane, tick: &tick, sel };
-        let ok = GATES
-            .iter()
-            .filter(|g| !matches!(**g, "global_cap" | "band_capacity"))
-            .all(|g| run_gate(g, &ctx).is_ok());
-        out[b].startable |= ok;
     }
-    out
-}
-
-fn band_state(cfg: &ConfigSet, w: &World, index: &Index<'_>) -> BandState {
-    let probes = band_probes(cfg, w, index);
+    let (mut review_startable, mut review_reserve) = (false, 0.0f64);
+    if admission_on && cfg.policy.admission.review_floor > 0 {
+        for lane in cfg.lanes.lane.iter().filter(|l| l.enabled && is_review_kind_lane(cfg, l)) {
+            if could_start(cfg, w, index, lane, skip) == Some(true) {
+                review_startable = true;
+                review_reserve = review_reserve.max(admission::lane_reserve(cfg, w, lane).gb);
+            }
+        }
+    }
     let running = band_running(cfg, w, &Tick::default());
-    let takeover = bands::stuck(cfg, w, &probes, &running);
-    BandState { probes, takeover }
+    let takeover = if n > 0 { bands::stuck(cfg, w, &probes, &running) } else { Vec::new() };
+    BandState { probes, takeover, floor_reserve, review_startable, review_reserve }
 }
 
 fn band_name(cfg: &ConfigSet, i: usize) -> &str {
@@ -2124,6 +2225,10 @@ fn band_ledger(cfg: &ConfigSet, alloc: &bands::Allowance, b: usize) -> String {
 /// A banded lane runs only while its band is below its slots: the band's share, less what it lent
 /// because it could start nothing, plus what the bands that could start nothing lent to it.
 fn gate_band_capacity(ctx: &Ctx<'_>) -> GateOutcome {
+    // With admission on, bands keep floors inside the memory budget instead of fixed shares (D-136).
+    if ctx.cfg.policy.admission.enabled {
+        return Ok(());
+    }
     let Some(b) = counted_band_lane(ctx.cfg, ctx.lane) else {
         return Ok(());
     };
@@ -2158,4 +2263,297 @@ fn gate_band_capacity(ctx: &Ctx<'_>) -> GateOutcome {
         }),
         "policy.toml [[band]] share, [bands] lend",
     ))
+}
+
+// ---------------------------------------------------------------------------------------------
+// Admission (WP-A, D-135..D-137)
+// ---------------------------------------------------------------------------------------------
+
+/// The memory budget at this point of the tick: the base (nothing planned) once per tick, with the
+/// starts planned so far.
+fn tick_budget(ctx: &Ctx<'_>) -> admission::Budget {
+    let mut b = ctx.tick.base_budget.get_or_init(|| admission::budget(ctx.cfg, ctx.w, &[])).clone();
+    b.planned_gb = ctx.tick.planned_reserves.iter().sum::<f64>() + 0.0;
+    b.planned = ctx.tick.planned_reserves.len();
+    b
+}
+
+/// Running plus planned sessions on `account`, any role.
+fn account_sessions(ctx: &Ctx<'_>, account: &str) -> usize {
+    ctx.w.running.iter().filter(|s| s.account.as_deref() == Some(account)).count()
+        + ctx.tick.starts.iter().filter(|s| s.account.as_deref() == Some(account)).count()
+}
+
+/// `[admission] account_caps`: sessions at once on the account the lane would start on.
+fn gate_account_cap(ctx: &Ctx<'_>) -> GateOutcome {
+    let a = &ctx.cfg.policy.admission;
+    if !a.enabled || a.account_caps.is_empty() {
+        return Ok(());
+    }
+    let Some(choice) = lane_choice(ctx, picked_unit(ctx)) else {
+        return Ok(());
+    };
+    let Some(&cap) = a.account_caps.get(&choice.account) else {
+        return Ok(());
+    };
+    let n = account_sessions(ctx, &choice.account);
+    if n < cap as usize {
+        return Ok(());
+    }
+    Err(block(
+        format!("account '{}' runs {n} of its {cap} sessions at once", choice.account),
+        json!({ "account": choice.account, "sessions": n, "cap": cap }),
+        format!("policy.toml [admission] account_caps.{}", choice.account),
+    ))
+}
+
+/// Band-exempt work lanes (CI fixes, ports) sit outside the bands (D-136): at most
+/// `outside_ceiling` sessions at once across the exempt lanes of one lane kind.
+fn gate_outside_ceiling(ctx: &Ctx<'_>) -> GateOutcome {
+    let a = &ctx.cfg.policy.admission;
+    if !a.enabled || a.outside_ceiling == 0 || !bands::is_exempt(ctx.lane) || !is_work_kind_lane(ctx.cfg, ctx.lane) {
+        return Ok(());
+    }
+    let kind = ctx.lane.kind;
+    let n = count_sessions(ctx, |lane, role| {
+        counts_as_work(ctx.cfg, lane, role)
+            && ctx.cfg.lane(lane).is_some_and(|l| bands::is_exempt(l) && l.kind == kind)
+    });
+    if n < a.outside_ceiling as usize {
+        return Ok(());
+    }
+    Err(block(
+        format!("{} band-exempt {} session(s) run of the outside ceiling {}", n, kind.as_str(), a.outside_ceiling),
+        json!({ "kind": kind.as_str(), "running": n, "outside_ceiling": a.outside_ceiling }),
+        "policy.toml [admission] outside_ceiling",
+    ))
+}
+
+/// What the floors of the other bands (and the review floor) hold back from this lane's start:
+/// (label, slots, GB) per floor not yet met by a band (or review lane) that could start.
+fn unmet_floors(ctx: &Ctx<'_>) -> Vec<(String, usize, f64)> {
+    let a = &ctx.cfg.policy.admission;
+    let Some(state) = ctx.tick.bands.as_ref() else {
+        return Vec::new();
+    };
+    let mine = counted_band_lane(ctx.cfg, ctx.lane);
+    let mut out = Vec::new();
+    if a.band_floor > 0 && !state.probes.is_empty() {
+        let running = band_running(ctx.cfg, ctx.w, ctx.tick);
+        for (b, probe) in state.probes.iter().enumerate() {
+            if Some(b) == mine || !probe.startable {
+                continue;
+            }
+            let short = (a.band_floor as usize).saturating_sub(running[b]);
+            if short > 0 {
+                out.push((band_name(ctx.cfg, b).to_string(), short, short as f64 * state.floor_reserve[b]));
+            }
+        }
+    }
+    if a.review_floor > 0 && state.review_startable {
+        let short = (a.review_floor as usize).saturating_sub(count_review(ctx));
+        if short > 0 {
+            out.push(("review".to_string(), short, short as f64 * state.review_reserve));
+        }
+    }
+    out
+}
+
+/// Band floors (D-136): a fix start must leave room in the memory budget for one session of every
+/// other band that has startable work and runs fewer than `band_floor`, and for `review_floor`
+/// reviews while a review could start. A band still under its own floor is not held back by the
+/// others' (the deficit order decides between them). Exempt lanes (CI, ports) and review lanes are
+/// not held.
+fn gate_band_floor(ctx: &Ctx<'_>) -> GateOutcome {
+    let a = &ctx.cfg.policy.admission;
+    if !a.enabled || !is_work_kind_lane(ctx.cfg, ctx.lane) || bands::is_exempt(ctx.lane) {
+        return Ok(());
+    }
+    if let (Some(b), Some(state)) = (counted_band_lane(ctx.cfg, ctx.lane), ctx.tick.bands.as_ref()) {
+        if !state.probes.is_empty() && band_running(ctx.cfg, ctx.w, ctx.tick)[b] < a.band_floor as usize {
+            return Ok(());
+        }
+    }
+    let floors = unmet_floors(ctx);
+    if floors.is_empty() {
+        return Ok(());
+    }
+    let budget = tick_budget(ctx);
+    let Some(headroom) = budget.headroom_gb() else {
+        return Ok(()); // memory_budget refuses with the reason
+    };
+    let need = admission::lane_reserve(ctx.cfg, ctx.w, ctx.lane);
+    let kept: f64 = floors.iter().map(|f| f.2).sum();
+    let left = headroom - need.gb;
+    if left >= kept - 1e-9 {
+        return Ok(());
+    }
+    let parts: Vec<String> =
+        floors.iter().map(|(n, k, g)| format!("{n} ({k} slot{}, {})", if *k == 1 { "" } else { "s" }, admission::gb(*g))).collect();
+    Err(block(
+        format!(
+            "band floors: this start ({}) would leave {} of the memory headroom {}, and {} is kept for {}",
+            admission::gb(need.gb),
+            admission::gb(left.max(0.0)),
+            admission::gb(headroom),
+            admission::gb(kept),
+            parts.join(", ")
+        ),
+        json!({
+            "headroom_gb": headroom,
+            "needs_gb": need.gb,
+            "kept_gb": kept,
+            "floors": floors.iter().map(|(n, k, g)| json!({"for": n, "slots": k, "gb": g})).collect::<Vec<_>>(),
+        }),
+        "policy.toml [admission] band_floor / review_floor",
+    ))
+}
+
+/// Memory pressure (D-135): no new session while PSI `some avg60` is at or above the threshold.
+fn gate_memory_pressure(ctx: &Ctx<'_>) -> GateOutcome {
+    let a = &ctx.cfg.policy.admission;
+    if !a.enabled || a.psi_some_avg60_pct <= 0.0 {
+        return Ok(());
+    }
+    let Some(psi) = ctx.w.resources.psi_some_avg60 else {
+        return Ok(()); // unreadable PSI does not refuse; the memory bounds still hold
+    };
+    if psi < a.psi_some_avg60_pct {
+        return Ok(());
+    }
+    Err(block(
+        format!("memory pressure: PSI some avg60 {psi:.2}% >= {:.2}%", a.psi_some_avg60_pct),
+        json!({ "psi_some_avg60": psi, "threshold": a.psi_some_avg60_pct }),
+        "policy.toml [admission] psi_some_avg60_pct",
+    ))
+}
+
+/// The memory budget (D-135): Σ reserve(running) + Σ reserve(planned) + reserve(new) <= budget.
+fn gate_memory_budget(ctx: &Ctx<'_>) -> GateOutcome {
+    if !ctx.cfg.policy.admission.enabled {
+        return Ok(());
+    }
+    let b = tick_budget(ctx);
+    let need = admission::lane_reserve(ctx.cfg, ctx.w, ctx.lane);
+    let evidence = || {
+        json!({
+            "budget_gb": b.budget_gb,
+            "math": b.math(),
+            "running_gb": b.running_gb,
+            "running": b.running,
+            "planned_gb": b.planned_gb,
+            "planned": b.planned,
+            "needs_gb": need.gb,
+            "needs_from": need.source,
+            "slice_high_gb": b.slice_high_gb,
+            "cgroup_gb": b.cgroup_gb,
+            "host_gb": b.host_gb,
+            "ram_avail_gb": b.ram_avail_gb,
+            "floor_gb": b.floor_gb,
+            "resident_gb": b.resident_gb,
+            "train_gb": b.train_gb,
+        })
+    };
+    let hint = "policy.toml [admission] (fix_gb, review_gb, build_pool_gb, train_gb, ram_floor_gb); kads-sessions.slice MemoryHigh";
+    let Some(budget) = b.budget_gb else {
+        return Err(block(format!("memory: cannot read available RAM (fails closed); {}", b.math()), evidence(), hint));
+    };
+    let total = b.running_gb + b.planned_gb + need.gb;
+    if total <= budget + 1e-9 {
+        return Ok(());
+    }
+    Err(block(
+        format!(
+            "memory: reserved {} ({} running{}) + this lane {} ({}) = {} > budget {}",
+            admission::gb(b.running_gb),
+            b.running,
+            if b.planned > 0 { format!(", {} planned {}", b.planned, admission::gb(b.planned_gb)) } else { String::new() },
+            admission::gb(need.gb),
+            need.source,
+            admission::gb(total),
+            b.math()
+        ),
+        evidence(),
+        hint,
+    ))
+}
+
+/// The disk budget (D-135): free − Σ disk reserve(running + planned) − need >= floor.
+fn gate_disk_budget(ctx: &Ctx<'_>) -> GateOutcome {
+    if !ctx.cfg.policy.admission.enabled {
+        return Ok(());
+    }
+    let floor = admission::disk_floor(ctx.cfg);
+    let need = admission::disk_reserve(ctx.cfg, Some(ctx.lane), lane_role(ctx.cfg, ctx.lane));
+    let hint = "policy.toml [admission] disk_floor_gb / disk_fix_gb / disk_review_gb, lanes.toml needs.disk_gb";
+    let Some(free) = ctx.w.resources.disk_free_gb else {
+        return Err(block("cannot read free disk space (fails closed)", json!({ "disk_free_gb": null, "floor_gb": floor }), hint));
+    };
+    let running: f64 = ctx.w.running.iter().map(|s| admission::disk_reserve(ctx.cfg, ctx.cfg.lane(&s.lane), s.role)).sum();
+    let reserved = running + ctx.tick.planned_disk_gb;
+    let left = free - reserved - need;
+    if left >= floor {
+        return Ok(());
+    }
+    Err(block(
+        format!(
+            "disk: {} free − {} reserved by {} session(s) − this lane {} = {} < floor {}",
+            admission::gb(free),
+            admission::gb(reserved),
+            ctx.w.running.len() + ctx.tick.starts.len(),
+            admission::gb(need),
+            admission::gb(left),
+            admission::gb(floor)
+        ),
+        json!({ "disk_free_gb": free, "reserved_gb": reserved, "needs_disk_gb": need, "floor_gb": floor }),
+        hint,
+    ))
+}
+
+/// Evaluation class of a lane with admission on (D-136): band-exempt work lanes (CI, ports) first,
+/// then the banded fix lanes, other fix lanes, the other lanes (reviews, ...), overflow lanes last.
+fn admission_class(cfg: &ConfigSet, lane: &Lane) -> u8 {
+    if lane.has_flag(kads_core::config::deprecated::OVERFLOW_FLAG) {
+        return 4;
+    }
+    let work = is_work_kind_lane(cfg, lane);
+    if work && bands::is_exempt(lane) {
+        0
+    } else if counted_band_lane(cfg, lane).is_some() {
+        1
+    } else if work {
+        2
+    } else {
+        3
+    }
+}
+
+/// The index in `order` of the lane to evaluate next with admission on: lowest class, then (banded
+/// lanes) a band under its floor before one at it, then the band running the fewest sessions per
+/// unit of `share` (its deficit against a weighted share of the spare room), then the order as
+/// sorted (cost rank, priority, last dispatch).
+fn next_by_deficit(cfg: &ConfigSet, w: &World, tick: &Tick, order: &[&Lane]) -> usize {
+    let running = band_running(cfg, w, tick);
+    let floor = cfg.policy.admission.band_floor as usize;
+    let key = |lane: &Lane| -> (u8, bool, f64) {
+        let class = admission_class(cfg, lane);
+        match counted_band_lane(cfg, lane).filter(|_| class == 1) {
+            Some(b) => {
+                let share = f64::from(cfg.policy.band[b].share);
+                let ratio = if share > 0.0 { running[b] as f64 / share } else { f64::INFINITY };
+                (class, running[b] >= floor, ratio)
+            }
+            None => (class, false, 0.0),
+        }
+    };
+    let mut best = 0;
+    let mut best_key = key(order[0]);
+    for (i, lane) in order.iter().enumerate().skip(1) {
+        let k = key(lane);
+        if (k.0, k.1).cmp(&(best_key.0, best_key.1)).then(k.2.total_cmp(&best_key.2)) == std::cmp::Ordering::Less {
+            best = i;
+            best_key = k;
+        }
+    }
+    best
 }

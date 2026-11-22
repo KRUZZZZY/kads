@@ -108,11 +108,14 @@ fn the_sequence_of_starts_follows_the_bands() {
     assert_eq!(s.iter().filter(|l| l.starts_with("top")).count(), 1, "{s:?}");
     assert!(!s.contains(&"low".to_string()));
 
-    // `kads why` names the band of a lane, and the bottom lane says where its slot went.
+    // `kads why` names the band of a lane and the real reason the bottom lane waits (no work of its
+    // band, P0-2); the medium lanes say they borrowed its slot.
     let o = kads(&home, &["why", "low"]);
     let text = out(&o);
-    assert!(text.contains("band:") || text.contains("lent 1 to medium"), "{text}");
-    assert!(text.contains("lent 1 to medium"), "{text}");
+    assert!(text.contains("band:   bottom"), "{text}");
+    assert!(text.contains("BLOCKED at queue_has_work_for_tiers"), "{text}");
+    let o = kads(&home, &["why"]);
+    assert!(out(&o).contains("borrowed 1 from bottom"), "{}", out(&o));
     let o = kads(&home, &["why", "mid-a"]);
     assert!(out(&o).contains("band:   medium"), "{}", out(&o));
 }

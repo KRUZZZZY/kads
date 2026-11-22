@@ -199,9 +199,10 @@ fn fixture() -> (ConfigSet, Store, World, kads_dispatch::Plan) {
         quota: QuotaView::load(&store).unwrap(),
         rests: store.rests().unwrap(),
         signals: Default::default(),
-        resources: Resources { ram_avail_gb: Some(12.5), disk_free_gb: Some(180.0), gaming: false },
+        resources: Resources { ram_avail_gb: Some(12.5), disk_free_gb: Some(180.0), gaming: false, ..Default::default() },
         lane_runtime: Default::default(),
         build_trains: 0,
+        mem_peaks: Vec::new(),
     };
     let plan = evaluate(&cfg, &world);
     (cfg, store, world, plan)
@@ -383,9 +384,10 @@ fn vm_of(cfg: &ConfigSet, store: &Store) -> Value {
         quota: QuotaView::load(store).unwrap(),
         rests: store.rests().unwrap(),
         signals: Default::default(),
-        resources: Resources { ram_avail_gb: Some(12.5), disk_free_gb: Some(180.0), gaming: false },
+        resources: Resources { ram_avail_gb: Some(12.5), disk_free_gb: Some(180.0), gaming: false, ..Default::default() },
         lane_runtime: Default::default(),
         build_trains: 0,
+        mem_peaks: Vec::new(),
     };
     let plan = evaluate(cfg, &world);
     build(cfg, store, &world, &plan, now())

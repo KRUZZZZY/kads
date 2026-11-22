@@ -1,5 +1,6 @@
 //! Lanes, slots, gates and the why engine.
 
+pub mod admission;
 pub mod bands;
 pub mod engine;
 pub mod explain;

@@ -80,9 +80,10 @@ fn world(units: Vec<Unit>) -> World {
         quota: QuotaView::default(),
         rests: Vec::new(),
         signals: BTreeMap::new(),
-        resources: Resources { ram_avail_gb: Some(64.0), disk_free_gb: Some(500.0), gaming: false },
+        resources: Resources { ram_avail_gb: Some(64.0), disk_free_gb: Some(500.0), gaming: false, ..Default::default() },
         lane_runtime: BTreeMap::new(),
         build_trains: 0,
+        mem_peaks: Vec::new(),
     }
 }
 
@@ -188,8 +189,17 @@ fn no_easy_work_gives_two_medium_and_one_top() {
     let s = started(&plan);
     assert_eq!(s.iter().filter(|l| l.starts_with("mid")).count(), 2, "{s:?}");
     assert_eq!(s.iter().filter(|l| l.starts_with("top")).count(), 1, "{s:?}");
+    // P0-2 (D-137): the bottom lane is explained by its real cause, no work of its band; the slot it
+    // lent shows on the medium lane that borrowed it.
     let low = plan.results.iter().find(|r| r.lane == "low").unwrap();
-    assert!(low.reason.contains("lent 1 to medium"), "{}", low.reason);
+    assert_eq!(low.gate, "queue_has_work_for_tiers", "{}", low.reason);
+    let ledgers: Vec<String> = plan
+        .results
+        .iter()
+        .filter(|r| r.passed && r.lane.starts_with("mid"))
+        .filter_map(|r| r.evidence["band"]["ledger"].as_str().map(str::to_string))
+        .collect();
+    assert!(ledgers.iter().any(|l| l.contains("borrowed 1 from bottom")), "{ledgers:?}");
 }
 
 #[test]

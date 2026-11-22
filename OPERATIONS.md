@@ -83,8 +83,9 @@ into `repo.train.worktree` (default: the repo path).
 | `kads health [--json]` | One verdict. GREEN only when dispatch ticked recently, every enabled schedule job ran within its interval, no lane failed its last 3 sessions in a row, nothing is stuck (a prepare past its timeout, a claim with no session, a train lock over 6 h, an open stall, a job run over 1 h), the config on disk is the live one, the store passes its integrity check and the quota windows that block on staleness are fresh. Exit 0 green, 1 red, 3 DRAINING (below). Each red line carries its fix. The same line heads `kads status`. `--json` has `green`, `state` (`green`, `draining`, `red`), `line` and `checks`. |
 | `kads tui [--refresh 15s]` | Terminal view with tabs Overview, Work, Resources, Activity and Why. Keys: Tab, Left, Right or 1-5 switch tabs; `r` refreshes; `q` quits. |
 
-`KADS_RESOURCES=ram=<GB>,disk=<GB>,gaming=<0|1>` pins the host readings that the floor gates use
-(available RAM, free disk on `disk_path`, gaming session). Any subset works; readings left out are
+`KADS_RESOURCES=ram=<GB>,disk=<GB>,gaming=<0|1>,psi=<%>,slice_high=<GB>,slice_anon=<GB>` pins the
+host readings that the floor and admission gates use (available RAM, free disk on `disk_path`, gaming
+session, memory PSI `some avg60`, the sessions slice's `MemoryHigh` and anonymous memory). Any subset works; readings left out are
 probed live. This is a test and diagnostic aid, so `plan`, `why` and `slots` can be reproduced on any
 host, for example `KADS_RESOURCES=ram=64,disk=500,gaming=0 kads why`. An invalid value is ignored as a
 whole, with `KADS_RESOURCES ignored: <reason>` logged to stderr once, and the live probes are used.
@@ -203,10 +204,14 @@ Work through these in order. Each step narrows the question. Lane and gate names
    - `BLOCKED at <gate>`, followed by `why:` (the numbers), `clears:` (a time or condition) and
      `change:` (the file and key to edit).
    Disabled lanes are summarised in one `disabled:` line at the end. `kads why <LANE>` shows one lane.
-   The first gate that fails is the one reported, in this order: `enabled`, `policy_hold`, `slot_group`,
-   `max_open`, `global_cap`, `review_backlog`, `account_available`, `account_brake`, `quota_window`,
-   `lane_resting`, `provider_resting`, `model_slots`, `schedule_block`, `ram_floor`, `disk_floor`,
-   `queue_has_work_for_tiers`, `claim_conflict` (17 listed here; `model_slots` added by D-24, `lane_resting` by stream/rest; `CONFIG.md` "Gates" has the full order).
+   The first gate that fails is the one reported. The lane's own conditions come first (`enabled`,
+   `pause_window`, `policy_hold`, `sweep_gate`, `slot_group`, `max_open`, the account and quota gates,
+   rests, `model_slots`, `schedule_block`, `queue_has_work_for_tiers`, `claim_conflict`) and the shared
+   capacity gates last (`global_cap`, `account_cap`, `outside_ceiling`, `band_capacity`, `band_floor`,
+   `review_backlog`, `build_pool`, `memory_pressure`, `memory_budget`, `ram_floor`, `disk_budget`,
+   `disk_floor`), so a full cap is named only when nothing else holds the lane (P0-2, D-137;
+   `CONFIG.md` "Gates" has the full order). With `[admission]` on, `kads why` starts with the memory
+   budget's arithmetic and `kads slots` adds the headroom, PSI, disk, account caps and each lane's reserve.
 
 4. **Is it a slot?**
    `kads slots`. Each slot group lists its members and whether it is free or held. The per-lane table

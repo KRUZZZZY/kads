@@ -1141,7 +1141,7 @@ fn refused(words: &str) -> Result<Outcome, AdapterError> {
 
 /// The dispatcher's plan over the store at `now`, with room on the machine.
 fn plan_at(fx: &Fixture, store: &Store, now: DateTime<Utc>) -> kads_dispatch::Plan {
-    let res = kads_dispatch::Resources { ram_avail_gb: Some(256.0), disk_free_gb: Some(4096.0), gaming: false };
+    let res = kads_dispatch::Resources { ram_avail_gb: Some(256.0), disk_free_gb: Some(4096.0), gaming: false, ..Default::default() };
     let w = kads_dispatch::World::load(store, now, res).unwrap();
     kads_dispatch::evaluate(&fx.cfg, &w)
 }

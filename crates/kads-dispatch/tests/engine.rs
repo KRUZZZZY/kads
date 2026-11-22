@@ -79,9 +79,10 @@ fn world_with(
         quota: QuotaView::default(),
         rests: Vec::new(),
         signals: BTreeMap::new(),
-        resources: Resources { ram_avail_gb: Some(64.0), disk_free_gb: Some(500.0), gaming: false },
+        resources: Resources { ram_avail_gb: Some(64.0), disk_free_gb: Some(500.0), gaming: false, ..Default::default() },
         lane_runtime,
         build_trains: 0,
+        mem_peaks: Vec::new(),
     }
 }
 

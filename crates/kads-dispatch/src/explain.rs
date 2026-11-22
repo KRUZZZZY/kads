@@ -22,6 +22,7 @@ use crate::position::{
     counts_as_review, counts_as_work, held_in_review_like, is_review_kind_lane, position, serves_step, step_kind,
     waiting_at_kind, waiting_at_served_review, waiting_at_served_step, waits_for_children,
 };
+use crate::admission;
 use crate::world::World;
 use crate::engine::Start;
 
@@ -61,6 +62,12 @@ pub fn clears_text_at(r: &GateResult, now: DateTime<Utc>) -> String {
         "provider_resting" | "lane_resting" => "at the end of the rest",
         "schedule_block" => "at the end of the window",
         "ram_floor" | "disk_floor" => "when memory/disk frees up",
+        "memory_budget" => "when a running session ends or memory frees up",
+        "memory_pressure" => "when memory pressure falls below the threshold",
+        "disk_budget" => "when disk frees up or a session ends",
+        "account_cap" => "when a session on the account ends",
+        "outside_ceiling" => "when the running session of that kind ends",
+        "band_floor" => "when the other band starts or loses its work, or memory frees up",
         "sweep_gate" => "when the Terra findings have accepted fixes and the sweeps complete (the Terra gate clears)",
         "queue_has_work_for_tiers" => "when a unit matching the lane's kind and tiers becomes ready",
         "claim_conflict" => "next tick",
@@ -79,6 +86,13 @@ pub fn render_why(cfg: &ConfigSet, w: &World, plan: &Plan, only_lane: Option<&st
         w.running.len(),
         plan.starts.len(),
     );
+    if let Some(a) = admission_view(cfg, w, plan) {
+        for line in admission_lines(&a, false) {
+            out.push_str(&line);
+            out.push('\n');
+        }
+        out.push('\n');
+    }
     if let Some(name) = only_lane {
         let Some(lane) = cfg.lane(name) else {
             out.push_str(&format!("no lane named '{name}' in lanes.toml\n"));
@@ -590,6 +604,142 @@ pub struct SlotsView {
     pub reserved: Vec<ReservedSlot>,
     pub groups: Vec<GroupSlot>,
     pub lanes: Vec<LaneSlot>,
+    /// The memory-budget picture (D-135) while `[admission]` is on.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub admission: Option<AdmissionView>,
+}
+
+/// What admission sees at the end of the planned tick (D-135).
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct AdmissionView {
+    /// `min(slice …, MemAvailable …) = X GB`.
+    pub math: String,
+    pub budget_gb: Option<f64>,
+    pub running: usize,
+    pub running_gb: f64,
+    pub planned: usize,
+    pub planned_gb: f64,
+    /// budget − running − planned.
+    pub headroom_gb: Option<f64>,
+    pub fix_default_gb: f64,
+    pub review_default_gb: f64,
+    /// More sessions that fit in the headroom at the default reserves.
+    pub more_fix: usize,
+    pub more_reviews: usize,
+    pub psi_some_avg60: Option<f64>,
+    pub psi_threshold: f64,
+    pub disk_free_gb: Option<f64>,
+    pub disk_reserved_gb: f64,
+    pub disk_floor_gb: f64,
+    pub ceiling: u32,
+    /// (account, sessions running + planned, cap).
+    pub accounts: Vec<(String, usize, u32)>,
+    /// (lane, reserve GB, where it came from), enabled lanes.
+    pub reserves: Vec<(String, f64, String)>,
+}
+
+/// The admission picture after `plan`'s starts, or None while `[admission]` is off.
+pub fn admission_view(cfg: &ConfigSet, w: &World, plan: &Plan) -> Option<AdmissionView> {
+    let a = &cfg.policy.admission;
+    if !a.enabled {
+        return None;
+    }
+    let planned: Vec<f64> =
+        plan.starts.iter().filter_map(|s| cfg.lane(&s.lane)).map(|l| admission::lane_reserve(cfg, w, l).gb).collect();
+    let b = admission::budget(cfg, w, &planned);
+    let headroom = b.headroom_gb();
+    let disk_reserved: f64 = w
+        .running
+        .iter()
+        .map(|s| admission::disk_reserve(cfg, cfg.lane(&s.lane), s.role))
+        .chain(plan.starts.iter().map(|s| admission::disk_reserve(cfg, cfg.lane(&s.lane), s.role)))
+        .sum();
+    let accounts = a
+        .account_caps
+        .iter()
+        .map(|(acct, &cap)| {
+            let n = w.running.iter().filter(|s| s.account.as_deref() == Some(acct)).count()
+                + plan.starts.iter().filter(|s| s.account.as_deref() == Some(acct)).count();
+            (acct.clone(), n, cap)
+        })
+        .collect();
+    let reserves = cfg
+        .lanes
+        .lane
+        .iter()
+        .filter(|l| l.enabled)
+        .map(|l| {
+            let r = admission::lane_reserve(cfg, w, l);
+            (l.name.clone(), r.gb, r.source)
+        })
+        .collect();
+    Some(AdmissionView {
+        math: b.math(),
+        budget_gb: b.budget_gb,
+        running: b.running,
+        running_gb: b.running_gb,
+        planned: b.planned,
+        planned_gb: b.planned_gb,
+        headroom_gb: headroom,
+        fix_default_gb: a.fix_gb,
+        review_default_gb: a.review_gb,
+        more_fix: headroom.map_or(0, |h| admission::fits(h, a.fix_gb)),
+        more_reviews: headroom.map_or(0, |h| admission::fits(h, a.review_gb)),
+        psi_some_avg60: w.resources.psi_some_avg60,
+        psi_threshold: a.psi_some_avg60_pct,
+        disk_free_gb: w.resources.disk_free_gb,
+        disk_reserved_gb: disk_reserved,
+        disk_floor_gb: admission::disk_floor(cfg),
+        ceiling: admission::fix_ceiling(cfg),
+        accounts,
+        reserves,
+    })
+}
+
+/// The admission picture as text lines (`kads slots`, the head of `kads why`).
+pub fn admission_lines(v: &AdmissionView, with_reserves: bool) -> Vec<String> {
+    let g = admission::gb;
+    let mut out = vec![match v.budget_gb {
+        Some(b) => format!("admission: budget {} = {}", g(b), v.math),
+        None => format!("admission: {}", v.math),
+    }];
+    let headroom = match v.headroom_gb {
+        Some(h) => format!(
+            ", headroom {} ({} more fix at {}, {} more reviews at {})",
+            g(h),
+            v.more_fix,
+            g(v.fix_default_gb),
+            v.more_reviews,
+            g(v.review_default_gb)
+        ),
+        None => String::new(),
+    };
+    out.push(format!(
+        "  reserved {} by {} running, planned {} ({}){headroom}",
+        g(v.running_gb),
+        v.running,
+        v.planned,
+        g(v.planned_gb)
+    ));
+    let psi = match v.psi_some_avg60 {
+        Some(p) if v.psi_threshold > 0.0 => format!("PSI some avg60 {p:.2}% (refuses at {:.2}%)", v.psi_threshold),
+        Some(p) => format!("PSI some avg60 {p:.2}% (not checked)"),
+        None => "PSI unreadable (not checked)".to_string(),
+    };
+    let disk = match v.disk_free_gb {
+        Some(f) => format!("disk {} free − {} reserved, floor {}", g(f), g(v.disk_reserved_gb), g(v.disk_floor_gb)),
+        None => "disk unreadable".to_string(),
+    };
+    out.push(format!("  {psi}; {disk}; fix ceiling {}", v.ceiling));
+    if !v.accounts.is_empty() {
+        let parts: Vec<String> = v.accounts.iter().map(|(a, n, c)| format!("{a} {n}/{c}")).collect();
+        out.push(format!("  accounts: {}", parts.join(", ")));
+    }
+    if with_reserves && !v.reserves.is_empty() {
+        let parts: Vec<String> = v.reserves.iter().map(|(l, gb, src)| format!("{l} {} ({src})", g(*gb))).collect();
+        out.push(format!("  reserves: {}", parts.join("; ")));
+    }
+    out
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -733,7 +883,7 @@ pub fn slots_view(cfg: &ConfigSet, w: &World, plan: &Plan) -> SlotsView {
         planned: lanes.iter().map(|l| l.planned).sum(),
         fix_running,
         fix_planned,
-        max_concurrent: g.max_concurrent,
+        max_concurrent: admission::fix_ceiling(cfg),
         reviews,
         max_reviews: g.max_reviews,
         review_backlog: backlog,
@@ -742,6 +892,7 @@ pub fn slots_view(cfg: &ConfigSet, w: &World, plan: &Plan) -> SlotsView {
         reserved,
         groups,
         lanes,
+        admission: admission_view(cfg, w, plan),
     }
 }
 
@@ -780,6 +931,12 @@ pub fn render_slots_opts(cfg: &ConfigSet, w: &World, plan: &Plan, explain_rank: 
         v.backlog_factor,
         v.backlog_cap,
     );
+    if let Some(a) = &v.admission {
+        for line in admission_lines(a, true) {
+            out.push_str(&line);
+            out.push('\n');
+        }
+    }
     if !v.reserved.is_empty() {
         let parts: Vec<String> = v
             .reserved

@@ -391,6 +391,32 @@ const POLICY_KEYS: &[Key] = &[
     kt("bands", "object", &[k("default", "string"), k("lend", "bool"), k("takeover_after", "string")]),
     kt("band", "object[]", BAND),
     kt("sessions", "object", SESSIONS),
+    kt("admission", "object", ADMISSION),
+];
+/// `[admission]` (D-135..D-137).
+const ADMISSION: &[Key] = &[
+    k("enabled", "bool"),
+    k("ceiling", "int"),
+    k("ram_floor_gb", "number"),
+    k("ram_floor_gaming_gb", "number"),
+    k("disk_floor_gb", "number"),
+    k("fix_gb", "number"),
+    k("review_gb", "number"),
+    k("subagent_gb", "number"),
+    k("learn", "bool"),
+    k("percentile", "number"),
+    k("min_samples", "int"),
+    k("learn_days", "int"),
+    k("build_pool_gb", "number"),
+    k("train_gb", "number"),
+    k("slice_high_gb", "number"),
+    k("psi_some_avg60_pct", "number"),
+    k("disk_fix_gb", "number"),
+    k("disk_review_gb", "number"),
+    kt("account_caps", "map", &[]),
+    k("band_floor", "int"),
+    k("review_floor", "int"),
+    k("outside_ceiling", "int"),
 ];
 /// `[sessions]` (D-115).
 const SESSIONS: &[Key] = &[

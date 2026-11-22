@@ -18,6 +18,22 @@ pub struct Resources {
     pub ram_avail_gb: Option<f64>,
     pub disk_free_gb: Option<f64>,
     pub gaming: bool,
+    /// `/proc/pressure/memory` `some avg60`, percent (D-135). None: not read or unreadable.
+    pub psi_some_avg60: Option<f64>,
+    /// The sessions slice's `MemoryHigh` in GiB (D-135). None: unlimited or unreadable.
+    pub slice_high_gb: Option<f64>,
+    /// The sessions slice's anonymous memory (`memory.stat` `anon`) in GiB (D-135). None: unreadable.
+    pub slice_anon_gb: Option<f64>,
+}
+
+/// One finished session's measured memory peak (`sessions.memory_peak`), for learned reserves (D-135).
+#[derive(Debug, Clone, PartialEq)]
+pub struct MemPeak {
+    pub lane: String,
+    pub model: String,
+    pub role: kads_core::model::LaneRole,
+    pub started: DateTime<Utc>,
+    pub peak_gb: f64,
 }
 
 /// The units of a [`World`] (D-105): shared with the store's parsed copy, so loading a world does not
@@ -87,7 +103,12 @@ pub struct World {
     /// Merge trains running in the supervisor's process now (D-66). The store records a train only
     /// when it finishes, so the supervisor passes this in; `World::load` leaves it at zero.
     pub build_trains: usize,
+    /// Measured session memory peaks of the last [`PEAK_LOOKBACK_DAYS`] days (D-135), newest first.
+    pub mem_peaks: Vec<MemPeak>,
 }
+
+/// How far back `World::load` reads memory peaks; `[admission] learn_days` narrows it further.
+pub const PEAK_LOOKBACK_DAYS: i64 = 60;
 
 impl World {
     pub fn load(store: &Store, now: DateTime<Utc>, resources: Resources) -> Result<World> {
@@ -105,7 +126,8 @@ impl World {
         let rests = store.rests()?;
         let signals = load_signals(store)?;
         let lane_runtime = load_lane_runtime(store)?;
-        Ok(World { now, units, running, quota, rests, signals, resources, lane_runtime, build_trains: 0 })
+        let mem_peaks = load_mem_peaks(store, now)?;
+        Ok(World { now, units, running, quota, rests, signals, resources, lane_runtime, build_trains: 0, mem_peaks })
     }
 }
 
@@ -123,6 +145,28 @@ fn load_signals(store: &Store) -> Result<BTreeMap<String, bool>> {
         let (key, value) = row?;
         let name = key.strip_prefix("signal.").unwrap_or(&key).to_string();
         out.insert(name, matches!(value.trim(), "true" | "1"));
+    }
+    Ok(out)
+}
+
+/// Finished sessions' memory peaks (bytes in the store), newest first. Subagent rows (D-127) share
+/// their driver's unit and carry no peak of their own, so they are left out.
+fn load_mem_peaks(store: &Store, now: DateTime<Utc>) -> Result<Vec<MemPeak>> {
+    let since = (now - chrono::Duration::days(PEAK_LOOKBACK_DAYS)).to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let mut stmt = store.conn().prepare(
+        "SELECT lane, model, role, started, memory_peak FROM sessions \
+         WHERE memory_peak IS NOT NULL AND memory_peak > 0 AND started >= ?1 AND purpose NOT LIKE 'subagent:%' \
+         ORDER BY started DESC LIMIT 5000",
+    )?;
+    let rows = stmt.query_map([since], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?, r.get::<_, i64>(4)?))
+    })?;
+    let mut out = Vec::new();
+    for row in rows {
+        let (lane, model, role, started, peak) = row?;
+        let Ok(role) = role.parse::<kads_core::model::LaneRole>() else { continue };
+        let Ok(started) = parse_ts(&started) else { continue };
+        out.push(MemPeak { lane, model, role, started, peak_gb: peak as f64 / (1024.0 * 1024.0 * 1024.0) });
     }
     Ok(out)
 }

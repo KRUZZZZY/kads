@@ -3,6 +3,7 @@
 //! error with a file, line and column instead of being silently ignored.
 
 pub mod accounts;
+pub mod admission;
 pub mod agents;
 pub mod bands;
 pub mod compat;

@@ -8,6 +8,29 @@ use std::path::Path;
 
 /// Every field name of every config struct, grouped by the source file that defines it.
 const CONFIG_FIELDS: &[&str] = &[
+    // admission.rs: AdmissionCfg (D-135)
+    "admission",
+    "ceiling",
+    "ram_floor_gb",
+    "ram_floor_gaming_gb",
+    "disk_floor_gb",
+    "fix_gb",
+    "review_gb",
+    "subagent_gb",
+    "learn",
+    "percentile",
+    "min_samples",
+    "learn_days",
+    "build_pool_gb",
+    "train_gb",
+    "slice_high_gb",
+    "psi_some_avg60_pct",
+    "disk_fix_gb",
+    "disk_review_gb",
+    "account_caps",
+    "band_floor",
+    "review_floor",
+    "outside_ceiling",
     // repo.rs: RepoFile, RepoSection, Branches, Commands, GateCfg, Rules, Product, NegctlCfg,
     // TrainCfg, Resources, Paths, ReportCfg
     "repo",

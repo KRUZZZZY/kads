@@ -70,6 +70,18 @@ fn event_due(state: &StallState, now: DateTime<Utc>, every: chrono::Duration) ->
     now - state.last_event.unwrap_or(state.since) >= every
 }
 
+/// A refusal that is a wait by design: the owner's pause, or (while sessions run) every slot or the
+/// admission budget in use (D-135). A memory budget that refuses with nothing running is not: it
+/// can never admit, which is a stall worth a notice.
+fn waits_by_design(gate: &str, running: usize) -> bool {
+    match gate {
+        "pause_window" => true,
+        "global_cap" | "band_capacity" | "memory_budget" | "memory_pressure" | "account_cap" | "outside_ceiling"
+        | "band_floor" => running > 0 || gate == "global_cap" || gate == "band_capacity",
+        _ => false,
+    }
+}
+
 /// Run the detector for one cycle at `now`. Called after dispatch, before the notice hook.
 pub fn check_stalls(store: &Store, set: &ConfigSet, now: DateTime<Utc>) -> anyhow::Result<()> {
     let cfg = &set.policy.reliability;
@@ -83,7 +95,7 @@ pub fn check_stalls(store: &Store, set: &ConfigSet, now: DateTime<Utc>) -> anyho
             plan.results
                 .iter()
                 .find(|r| &r.lane == name)
-                .is_some_and(|r| !r.passed && matches!(r.gate.as_str(), "pause_window" | "global_cap" | "band_capacity"))
+                .is_some_and(|r| !r.passed && waits_by_design(&r.gate, world.running.len()))
         });
     let watching = ready > 0 && !free.is_empty() && !by_design;
 
@@ -945,6 +957,15 @@ fn kv_time(store: &Store, key: &str) -> anyhow::Result<Option<DateTime<Utc>>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_full_admission_budget_waits_by_design_only_while_sessions_run() {
+        assert!(waits_by_design("memory_budget", 3));
+        assert!(!waits_by_design("memory_budget", 0), "a budget that admits nothing at all is a stall");
+        assert!(waits_by_design("global_cap", 0));
+        assert!(waits_by_design("pause_window", 0));
+        assert!(!waits_by_design("quota_window", 5));
+    }
 
     #[test]
     fn empty_reason_set_is_unexplained_and_the_key_is_stable() {

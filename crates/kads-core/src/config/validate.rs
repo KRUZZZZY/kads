@@ -225,6 +225,7 @@ pub fn validate(set: &ConfigSet) -> Result<Vec<String>, Vec<ConfigError>> {
     c.pace();
     c.sweep_gate();
     c.sessions();
+    c.admission();
     c.intake_keys();
     c.ranking();
     c.notices();
@@ -1259,6 +1260,25 @@ impl Checker<'_> {
     fn sessions(&mut self) {
         for (key, msg) in self.set.policy.sessions.problems() {
             self.err(POLICY, &[lit("[sessions]"), kv(key, "")].concat(), msg);
+        }
+    }
+
+    /// `[admission]` (D-135): ranges, and every capped account is a known account.
+    fn admission(&mut self) {
+        for (key, msg) in self.set.policy.admission.problems() {
+            self.err(POLICY, &[lit("[admission]"), kv(key, "")].concat(), msg);
+        }
+        let unknown: Vec<String> = self
+            .set
+            .policy
+            .admission
+            .account_caps
+            .keys()
+            .filter(|a| !self.set.accounts.account.iter().any(|x| &x.name == *a))
+            .cloned()
+            .collect();
+        for a in unknown {
+            self.err(POLICY, &[lit("[admission]"), kv("account_caps", "")].concat(), format!("admission: account_caps names unknown account '{a}'"));
         }
     }
 

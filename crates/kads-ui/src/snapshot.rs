@@ -15,7 +15,7 @@ use chrono::{DateTime, Utc};
 use kads_core::config::ConfigSet;
 use kads_dispatch::world::Resources;
 use kads_dispatch::evaluate;
-use kads_quota::resources::{available_ram_gb, free_disk_gb, gaming_active};
+use kads_quota::resources::{available_ram_gb, free_disk_gb, gaming_active, memory_psi_some_avg60, slice_memory, SliceMemory};
 use kads_store::Store;
 use serde_json::Value;
 
@@ -31,9 +31,15 @@ pub struct ResourceOverride {
     pub ram_avail_gb: Option<f64>,
     pub disk_free_gb: Option<f64>,
     pub gaming: Option<bool>,
+    /// `psi=<percent>` (D-135).
+    pub psi_some_avg60: Option<f64>,
+    /// `slice_high=<GB>` (D-135).
+    pub slice_high_gb: Option<f64>,
+    /// `slice_anon=<GB>` (D-135).
+    pub slice_anon_gb: Option<f64>,
 }
 
-/// Parse `ram=<GB>,disk=<GB>,gaming=<0|1>`. Any subset of the three keys is accepted; each key may
+/// Parse `ram=<GB>,disk=<GB>,gaming=<0|1>,psi=<%>,slice_high=<GB>,slice_anon=<GB>`. Any subset of the keys is accepted; each key may
 /// appear at most once. Sizes must be finite and non-negative. Returns the reason on failure.
 pub fn parse_resource_override(raw: &str) -> Result<ResourceOverride, String> {
     if raw.is_empty() {
@@ -51,6 +57,9 @@ pub fn parse_resource_override(raw: &str) -> Result<ResourceOverride, String> {
         match key {
             "ram" => out.ram_avail_gb = Some(parse_gb(key, value)?),
             "disk" => out.disk_free_gb = Some(parse_gb(key, value)?),
+            "psi" => out.psi_some_avg60 = Some(parse_gb(key, value)?),
+            "slice_high" => out.slice_high_gb = Some(parse_gb(key, value)?),
+            "slice_anon" => out.slice_anon_gb = Some(parse_gb(key, value)?),
             "gaming" => {
                 out.gaming = Some(match value {
                     "0" => false,
@@ -121,10 +130,21 @@ pub fn live_resources(cfg: &ConfigSet) -> Resources {
         }
         free
     };
+    // Admission readings (D-135) are read only when `[admission]` is on: the PSI file and the
+    // slice's cgroup (or one `systemctl show` when the slice has no cgroup yet).
+    let adm = cfg.policy.admission.enabled;
+    let slice = if adm && (pinned.slice_high_gb.is_none() || pinned.slice_anon_gb.is_none()) {
+        slice_memory(&cfg.policy.sessions.slice, &cfg.policy.sessions.systemctl)
+    } else {
+        SliceMemory::default()
+    };
     Resources {
         ram_avail_gb: pinned.ram_avail_gb.or_else(available_ram_gb),
         disk_free_gb: pinned.disk_free_gb.or_else(disk),
         gaming: pinned.gaming.unwrap_or_else(|| gaming_active(&res.gaming_command)),
+        psi_some_avg60: pinned.psi_some_avg60.or_else(|| if adm { memory_psi_some_avg60() } else { None }),
+        slice_high_gb: pinned.slice_high_gb.or(slice.high_gb),
+        slice_anon_gb: pinned.slice_anon_gb.or(slice.anon_gb),
     }
 }
 
@@ -160,8 +180,11 @@ mod tests {
                 ram_avail_gb: Some(64.0),
                 disk_free_gb: Some(500.0),
                 gaming: Some(false),
+                ..Default::default()
             }
         );
+        let adm = parse_resource_override("psi=2.5,slice_high=16,slice_anon=11.7").unwrap();
+        assert_eq!((adm.psi_some_avg60, adm.slice_high_gb, adm.slice_anon_gb), (Some(2.5), Some(16.0), Some(11.7)));
         let on = parse_resource_override("gaming=1,ram=6.5,disk=40").unwrap();
         assert_eq!(on.gaming, Some(true));
         assert_eq!(on.ram_avail_gb, Some(6.5));
