@@ -199,9 +199,15 @@ mod tests {
         assert!(started.elapsed() < std::time::Duration::from_millis(2900), "the calls ran side by side");
         let replies: Vec<Value> = String::from_utf8(out).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
         assert_eq!(replies.len(), 2);
-        assert_eq!(replies[0]["id"], 2, "the refusal comes back first, while call 1 still runs: {replies:?}");
-        assert!(replies[0]["result"]["content"][0]["text"].as_str().unwrap().contains("still running"));
-        assert_eq!(replies[1]["id"], 1);
+        // The two calls run side by side, so either one may reach the broker first: match replies by
+        // id. Whichever was refused, its reply comes back first, while the other call still runs.
+        let mut ids: Vec<i64> = replies.iter().map(|r| r["id"].as_i64().unwrap()).collect();
+        ids.sort_unstable();
+        assert_eq!(ids, [1, 2], "{replies:?}");
+        assert!(replies[0]["result"]["content"][0]["text"].as_str().unwrap().contains("still running"), "{replies:?}");
+        assert_eq!(replies[0]["result"]["isError"], true);
+        assert_eq!(replies[1]["result"]["content"][0]["text"], "first done", "{replies:?}");
+        assert_eq!(replies[1]["result"]["isError"], false);
     }
 
 }
