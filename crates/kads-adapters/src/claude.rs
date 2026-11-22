@@ -14,13 +14,14 @@ use std::sync::OnceLock;
 
 use chrono::{DateTime, TimeZone, Utc};
 use kads_core::config::Price;
+use kads_core::limit_text::{self, LimitKind};
 use kads_core::model::WindowKind;
 use regex::Regex;
 use serde_json::Value;
 
 use crate::adapter::{check_account, Adapter, CommandSpec, StreamState};
 use crate::types::{AccountProof, AdapterError, Caps, Outcome, SessionRequest, StopReason};
-use crate::{parse_json, price_usd, session_argv, template_vars, transient_hit, u64_field};
+use crate::{parse_json, plan_limit, price_usd, session_argv, template_vars, transient_hit, u64_field};
 
 /// Appended to the provider command when it has no placeholders of its own.
 const DEFAULT_TAIL: [&str; 7] = ["-C", "{cwd}", "-o", "{out}", "-s", "{mode_sandbox}", "-"];
@@ -139,11 +140,7 @@ impl Adapter for ClaudeAdapter {
         }
         if rc != 0 {
             if let Some(m) = limit_re().find(log_tail) {
-                return Some(Outcome::Limit {
-                    reason: m.as_str().to_string(),
-                    until: None,
-                    window: None,
-                });
+                return Some(plan_limit(m.as_str().to_string(), m.as_str()));
             }
         }
         transient_hit(rc, log_tail)
@@ -198,26 +195,10 @@ impl ClaudeAdapter {
         }
 
         let is_error = v.get("is_error").and_then(Value::as_bool).unwrap_or(false);
-        let api_429 = v.get("api_error_status").and_then(Value::as_u64) == Some(429);
-        if is_error && (api_429 || text.contains("429")) {
-            st.limit_hint = Some(Outcome::Limit {
-                reason: "API error 429: rate limited".to_string(),
-                until: None,
-                window: None,
-            });
-        } else if is_error && cli_limit_re().is_match(text) {
-            // The CLI's own words for a plan limit ("You've hit your session limit · resets 3pm",
-            // "Claude AI usage limit reached|<epoch>"), seen only on an error result.
-            let until = text
-                .split_once('|')
-                .and_then(|(_, rest)| rest.trim().get(..10))
-                .and_then(|secs| secs.parse::<i64>().ok())
-                .and_then(|secs| Utc.timestamp_opt(secs, 0).single());
-            st.limit_hint = Some(Outcome::Limit {
-                reason: text.chars().take(200).collect(),
-                until,
-                window: None,
-            });
+        if is_error {
+            if let Some(hint) = error_outcome(v, text, st.limit_hint.as_ref(), Utc::now()) {
+                st.limit_hint = Some(hint);
+            }
         }
 
         match v.get("total_cost_usd").and_then(Value::as_f64) {
@@ -237,6 +218,54 @@ impl ClaudeAdapter {
             }
         }
         None
+    }
+}
+
+/// The outcome an error result stands for (D-109). The words win over the HTTP status: Claude reports
+/// a spent plan as `"api_error_status":429` with `"api_error":"usage_limit_reached"` and the text
+/// "You've hit your weekly limit · resets Nov 26, 3am (Europe/London)", which is a plan limit with
+/// that reset, not a rate limit. A `rejected` rate-limit event seen earlier (`prior`) keeps its
+/// window and reset; the text fills what it lacks. A 429 with no plan words is a transient rate
+/// limit; 529, "overloaded" or another 5xx is a provider transient. `None` for any other error.
+pub(crate) fn error_outcome(v: &Value, text: &str, prior: Option<&Outcome>, now: DateTime<Utc>) -> Option<Outcome> {
+    let status = v.get("api_error_status").and_then(Value::as_u64);
+    let api_error = v.get("api_error").and_then(Value::as_str).unwrap_or("");
+    let said = format!("{api_error} {text}");
+    let plan = api_error == "usage_limit_reached"
+        || cli_limit_re().is_match(text)
+        || limit_text::classify(&said) == Some(LimitKind::Plan);
+    if plan {
+        let (prior_until, prior_window) = match prior {
+            Some(Outcome::Limit { until, window, .. }) => (*until, *window),
+            _ => (None, None),
+        };
+        let reason: String = if text.is_empty() { api_error.to_string() } else { text.chars().take(200).collect() };
+        return Some(Outcome::Limit {
+            until: prior_until.or_else(|| limit_text::reset_of(text, now)),
+            window: prior_window.or_else(|| limit_text::window_of(&said)),
+            reason,
+        });
+    }
+    // A rejected rate-limit event with an error result that has no words of its own is still that limit.
+    if let Some(hint @ Outcome::Limit { window: Some(_), .. }) = prior {
+        return Some(hint.clone());
+    }
+    let kind = match status {
+        Some(429) => Some(LimitKind::RateLimit),
+        Some(500..=599) => Some(LimitKind::Overloaded),
+        _ => limit_text::classify(&said),
+    };
+    let detail: String = text.chars().take(200).collect();
+    match kind {
+        Some(LimitKind::RateLimit) => Some(Outcome::Limit {
+            reason: format!("API error 429: rate limited{}", if detail.is_empty() { String::new() } else { format!(" ({detail})") }),
+            until: limit_text::retry_after(text).map(|d| now + d),
+            window: None,
+        }),
+        Some(LimitKind::Overloaded) => Some(Outcome::Transient {
+            reason: format!("API error {}: provider overloaded or failing ({detail})", status.map_or("5xx".to_string(), |s| s.to_string())),
+        }),
+        _ => None,
     }
 }
 

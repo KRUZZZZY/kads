@@ -1744,6 +1744,7 @@ fn quota_probe(store: &mut Store, set: &ConfigSet, now: DateTime<Utc>) -> Result
         }
     }
     clear_limits(store, set, now)?;
+    kads_quota::notice_dead_probes(store, set, now)?;
     Ok(format!("{applied} sample(s) applied, {errors} probe error(s)"))
 }
 

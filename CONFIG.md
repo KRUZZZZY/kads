@@ -609,6 +609,8 @@ account, and what a stale number means. Also the autoscaler for fix slots.
 | `[defaults].limit_pct` | f64 | `100.0` | Usage percentage at which a window counts as limited. A window's own `limit_pct` overrides it. |
 | `[defaults].poll_s` | u64 | `300` | Minimum seconds between two polls of a probe. **parsed only.** |
 | `[defaults].max_age_s` | u64 | `600` | Samples older than this are dropped. **parsed only.** |
+| `[defaults].dead_after_polls` | u32 | `3` | D-112. A window with a brake below 100 in force or its own `limit_pct` below 100, whose newest sample is older than this many intervals of its probe (`[[probe]].every` of the window's `probe`), reads as `assume_limited` whatever its `on_stale`, and the quota-probe job sends one pipeline notice ("quota probe '<name>' looks dead") and logs its recovery. Catches a stopped usage monitor within ~30 min at `every = "10m"`. 0 turns the rule off. Windows without a probe or with no sample yet are not affected. |
+| `[defaults].model_limit_margin_pct` | f64 | `20.0` | D-110. A plan limit a session reports while every fresh sample (within `stale_after_s`, before its reset) of the window it names (every window of the account when it names none) is below `limit_pct - margin` is the model's limit: only the model rests until the reset, the account is not blocked and no failover fires. Without such fresh samples the account is blocked, as before. Must be within 0..=100. |
 | `[[probe]]`.name | string | **required** | Probe name. Unique. Referenced by `[[window]].probe`. |
 | `[[probe]]`.kind | enum | **required** | `command` runs a program that prints usage JSON. `file` reads a JSON status file. `session_log` parses rate-limit events from session logs. `json-file` reads one window's usage from a JSON status file by pointers (D-56, below). There is no built-in OAuth or HTTP probe (D-04). |
 | `[[probe]]`.command | [string] | `[]` | argv for kind `command`. Required when kind is `command`. |
@@ -626,6 +628,7 @@ account, and what a stale number means. Also the autoscaler for fix slots.
 | `[[window]]`.limit_pct | f64 | unset | Limit for this window. Must be within 0..=100. Overrides `[defaults].limit_pct`. |
 | `[[window]]`.stale_after_s | u64 | unset | Overrides `[defaults].stale_after_s` for this window. |
 | `[[window]]`.on_stale | enum | unset | Overrides `[defaults].on_stale` for this window. Values: `assume_ok`, `assume_limited`, `use_last` (D-81). The zene instance sets `use_last` on both work windows (owner 2026-11-17). |
+| `[[window]]`.dead_after_polls | u32 | unset | Overrides `[defaults].dead_after_polls` for this window (0 turns the dead-probe rule off for it). |
 | `[reserve].enabled` | bool | `false` | **parsed only.** The reserve gate is not run. Reserve blocks can still be set by an operator (`kads account block --kind reserve`). |
 | `[reserve].cutoff_pct` | f64 | `96.0` | **parsed only.** |
 | `[reserve].horizon_h` | f64 | `24.0` | **parsed only.** |
@@ -650,7 +653,9 @@ watcher keeps current. `~/` at the start of `path` is `$HOME`. The used percent 
 that resolves to nothing, a value that is not a number in 0 to 100, or a reset that is neither epoch
 seconds nor an RFC 3339 string is a probe error, and no sample is stored: the probe never guesses a
 value. The sample's `observed_at` is the file's modification time, so a file its writer stops
-rewriting goes stale (`[defaults].stale_after_s`). A sample alone blocks nothing: admission reads only
+rewriting goes stale (`[defaults].stale_after_s`). A probe pass that reads an observation already stored
+(same account, window and `observed_at`) stores and logs nothing (D-112), and a sample whose `resets_at` has
+passed reads as unknown and never sets a limit. A sample alone blocks nothing: admission reads only
 the samples of a `[[window]]` that names the probe. A weekly (`seven_day`) sample also feeds the
 account's pace (`[[pace]]`, D-54), which reads the sample whether or not a window names the probe. The
 zene instance has no codex probe and no `[[pace]]` table (owner 2026-11-17: no Luna pacing); the code and

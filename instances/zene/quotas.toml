@@ -13,6 +13,11 @@ limit_pct = 100.0
 # Parsed only (the runtime does not read these yet).
 poll_s = 300
 max_age_s = 600
+# D-112: a braked (or limit_pct < 100) window whose newest sample is older than this many probe
+# intervals reads as limited whatever its on_stale, and sends one pipeline notice. 0 = off.
+dead_after_polls = 3
+# D-110: a plan limit while the account's fresh samples are below limit - this margin rests only the model.
+model_limit_margin_pct = 20.0
 
 # (stream/observe) The personal file probe that stood here was removed: the monitor never rewrites
 # CLAUDE-USAGE.personal.json (usage_monitor.py refreshes only the non-personal accounts), so it fed a

@@ -20,12 +20,20 @@ fn write_event(store: &Store, mut rec: EventRecord) -> Result<EventRecord> {
 
 /// Insert `s`, log it, set a Limit block if it is at or over the window's limit, then run
 /// [`clear_limits`]. Returns every event written, in order.
+///
+/// D-112: a sample already stored (same account, window and `observed_at`: a file probe re-reading
+/// an unchanged file) is not stored or logged again; only [`clear_limits`] runs. A sample whose
+/// window has already reset (`resets_at` at or before `now`) never sets a limit. The `limit set`
+/// event is written only when the block is new or its end changed.
 pub fn apply_sample(
     store: &mut Store,
     cfg: &ConfigSet,
     s: &QuotaSample,
     now: DateTime<Utc>,
 ) -> Result<Vec<EventRecord>> {
+    if store.has_sample(&s.account, s.window, s.observed_at)? {
+        return clear_limits(store, cfg, now);
+    }
     let previous = store.sample_before(&s.account, s.window, s.observed_at)?;
     store.insert_sample(s)?;
     let mut events = Vec::new();
@@ -58,8 +66,13 @@ pub fn apply_sample(
         .iter()
         .any(|n| n.account == s.account && n.window == s.window && n.observed_at > s.observed_at);
     let limit = limit_for(cfg, &s.account, s.window);
-    if s.used_pct >= limit && !superseded {
+    let reset_passed = s.resets_at.is_some_and(|r| r <= now);
+    if s.used_pct >= limit && !superseded && !reset_passed {
         let reason = format!("sample at {}%", s.used_pct);
+        let unchanged = store
+            .blocks()?
+            .iter()
+            .any(|b| b.account == s.account && b.kind == BlockKind::Limit && b.window == Some(s.window) && b.until == s.resets_at);
         store.set_block(&AccountBlock {
             account: s.account.clone(),
             kind: BlockKind::Limit,
@@ -69,15 +82,17 @@ pub fn apply_sample(
             source: "sample".to_string(),
             set_at: now,
         })?;
-        let rec = EventRecord::new(
-            EventKind::Limit,
-            ACTOR,
-            format!("limit set: {} {} ({reason})", s.account, s.window),
-        )
-        .at(now)
-        .account(&s.account)
-        .data(json!({ "until": s.resets_at, "source": "sample" }));
-        events.push(write_event(store, rec)?);
+        if !unchanged {
+            let rec = EventRecord::new(
+                EventKind::Limit,
+                ACTOR,
+                format!("limit set: {} {} ({reason})", s.account, s.window),
+            )
+            .at(now)
+            .account(&s.account)
+            .data(json!({ "until": s.resets_at, "source": "sample" }));
+            events.push(write_event(store, rec)?);
+        }
     }
 
     events.extend(clear_limits(store, cfg, now)?);
@@ -205,4 +220,47 @@ fn transient_clear_reason(cfg: &ConfigSet, b: &AccountBlock, samples: &[QuotaSam
         parts.push(format!("{w} {}%", latest.used_pct));
     }
     Some(format!("fresh sample shows every window below its limit: {}", parts.join(", ")))
+}
+
+/// kv prefix of a window whose probe is dead and has been reported (D-112).
+pub const DEAD_KEY_PREFIX: &str = "quota.dead.";
+
+/// D-112: one pipeline notice when a guarded window's probe stops (its newest sample is older than
+/// `dead_after_polls` probe intervals, so admission now reads it as limited), and one plain event when
+/// it recovers. Each episode is reported once (kv `quota.dead.<account>.<window>`). Returns the events.
+pub fn notice_dead_probes(store: &mut Store, cfg: &ConfigSet, now: DateTime<Utc>) -> Result<Vec<EventRecord>> {
+    let view = crate::admit::QuotaView::load(store)?;
+    let dead = crate::admit::dead_windows(cfg, &view, now);
+    let mut events = Vec::new();
+    for (account, window, d) in &dead {
+        let key = format!("{DEAD_KEY_PREFIX}{account}.{}", window.as_str());
+        if store.kv_get(&key)?.is_some() {
+            continue;
+        }
+        store.kv_set(&key, &now.to_rfc3339(), now)?;
+        let text = format!(
+            "quota probe '{}' looks dead: the newest {account} {window} sample is {}m old (over {}m); \
+             the account reads as limited until a fresh sample arrives",
+            d.probe,
+            d.age_s / 60,
+            d.after_s / 60
+        );
+        let rec = EventRecord::new(EventKind::Notify, ACTOR, text)
+            .at(now)
+            .account(account)
+            .data(json!({ "severity": "pipeline", "category": "pipeline", "probe": d.probe, "window": window, "age_s": d.age_s, "after_s": d.after_s }));
+        events.push(write_event(store, rec)?);
+    }
+    for (key, since) in store.kv_prefix(DEAD_KEY_PREFIX)? {
+        let rest = key.trim_start_matches(DEAD_KEY_PREFIX);
+        if dead.iter().any(|(a, w, _)| rest == format!("{a}.{}", w.as_str())) {
+            continue;
+        }
+        store.kv_delete(&key)?;
+        let rec = EventRecord::new(EventKind::Limit, ACTOR, format!("quota probe for {rest} is reporting again (dead since {since})"))
+            .at(now)
+            .data(json!({ "recovered": rest, "since": since }));
+        events.push(write_event(store, rec)?);
+    }
+    Ok(events)
 }

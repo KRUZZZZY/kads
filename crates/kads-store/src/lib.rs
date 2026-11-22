@@ -657,6 +657,17 @@ impl Store {
         Ok(())
     }
 
+    /// Whether a sample of (account, window) observed at exactly `observed_at` is already stored
+    /// (D-112: a file probe re-reads the same observation every pass).
+    pub fn has_sample(&self, account: &str, window: WindowKind, observed_at: DateTime<Utc>) -> Result<bool> {
+        let n: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM quota_samples WHERE account = ?1 AND window = ?2 AND observed_at = ?3",
+            params![account, window.as_str(), ts(&observed_at)],
+            |r| r.get(0),
+        )?;
+        Ok(n > 0)
+    }
+
     /// The newest sample (by `observed_at`, then insertion order) for each (account, window).
     pub fn latest_samples(&self) -> Result<Vec<QuotaSample>> {
         query_rows(

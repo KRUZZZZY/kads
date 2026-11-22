@@ -23,6 +23,14 @@ pub struct QuotaDefaults {
     pub limit_pct: f64,
     pub poll_s: u64,
     pub max_age_s: u64,
+    /// D-112: a window with a brake below 100 or its own `limit_pct` below 100 whose newest sample is
+    /// older than this many intervals of its probe (`[[probe]].every`) reads as `assume_limited`
+    /// whatever its `on_stale`, and raises one pipeline notice. 0 turns the rule off.
+    pub dead_after_polls: u32,
+    /// D-110: a plan limit a session reports while every fresh sample of the window it names (or of
+    /// every window of the account, when it names none) is below `100 - model_limit_margin_pct` is a
+    /// limit of that model, not of the account: the model rests, the account stays admitted.
+    pub model_limit_margin_pct: f64,
 }
 
 impl Default for QuotaDefaults {
@@ -33,6 +41,8 @@ impl Default for QuotaDefaults {
             limit_pct: 100.0,
             poll_s: 300,
             max_age_s: 600,
+            dead_after_polls: 3,
+            model_limit_margin_pct: 20.0,
         }
     }
 }
@@ -82,6 +92,9 @@ pub struct WindowCfg {
     pub stale_after_s: Option<u64>,
     #[serde(default)]
     pub on_stale: Option<OnStale>,
+    /// Overrides `[defaults].dead_after_polls` for this window (0 turns the rule off for it).
+    #[serde(default)]
+    pub dead_after_polls: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

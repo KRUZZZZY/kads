@@ -934,29 +934,34 @@ pub(crate) struct Uncounted<'a> {
     pub source: &'a str,
 }
 
-/// Records what a session that did not count leaves behind: an account block for a limit (or
-/// a rest for the model when no account was used), a rest for provider trouble, or nothing.
+/// Records what a session that did not count leaves behind: for a limit an account block or a model
+/// rest (`kads_quota::rate_limit`, D-109..D-111), a rest for provider trouble, or nothing.
 /// Caps and cancellation never rest a model: a capped session is a counted attempt, and a
 /// cancelled one is not an attempt at all.
 pub(crate) fn settle_uncounted(store: &Store, cfg: &ConfigSet, u: &Uncounted, now: DateTime<Utc>) -> Result<()> {
-    let (provider_rest, provider_limited) = rest_seconds(cfg, u.model);
+    // D-110: a duet names the side that stopped; that side's model rests, not the lane's.
+    let tagged = |r: &str| kads_adapters::model_tag(r).map_or(u.model, |(m, _)| m).to_string();
+    let model = match u.outcome {
+        Outcome::Limit { reason, .. } | Outcome::Transient { reason } | Outcome::Refused { reason, .. } => tagged(reason),
+        _ => u.model.to_string(),
+    };
+    let model = model.as_str();
+    let (provider_rest, provider_limited) = rest_seconds(cfg, model);
     match u.outcome {
         Outcome::Limit { reason, until, window } => {
-            match u.account {
-                // A transient rate limit rests the account briefly (D-98), not until no end.
-                Some(name) => {
-                    kads_quota::rate_limit::record_session_limit(store, name, reason, *until, *window, u.source, now)?;
-                }
-                None => {
-                    if let Some(until) = until {
-                        store.set_rest(&Rest {
-                            target: u.model.to_string(),
-                            until: *until,
-                            reason: reason.clone(),
-                        })?;
-                    }
-                }
-            }
+            // D-109..D-111: a plan limit blocks the account (or rests the model when the account's
+            // fresh samples rule the account out); a rate limit rests the model with jitter.
+            let limit = kads_quota::rate_limit::SessionLimit {
+                account: u.account,
+                model,
+                reason,
+                until: *until,
+                window: *window,
+                source: u.source,
+                fallback_rest_s: provider_limited,
+            };
+            let draw = kads_quota::rate_limit::random_frac();
+            kads_quota::rate_limit::record_session_limit(store, cfg, &limit, draw, now)?;
             let mut ev = EventRecord::new(EventKind::Limit, u.source, reason.clone())
                 .at(now)
                 .unit(u.unit)
@@ -967,32 +972,33 @@ pub(crate) fn settle_uncounted(store: &Store, cfg: &ConfigSet, u: &Uncounted, no
             store.append_event(&ev)?;
         }
         Outcome::Transient { reason } => {
-            rest_model(store, u.model, provider_rest, reason, now)?;
+            rest_model(store, model, provider_rest, reason, now)?;
         }
         // stream/rest: a refusal rests at the scope it is about (see `rest_scope`). One with a reset
         // time, or about the provider or model, rests the model; one local to the lane rests the
         // lane; an ambiguous one rests the lane and escalates on the rule. With no lane to rest
         // (a session run outside a lane) the model rests, as before.
         Outcome::Refused { reason, until } => {
-            let scope = if until.is_some() || u.lane.is_empty() { Scope::Model } else { rest_scope::classify(reason) };
+            let said = kads_adapters::model_tag(reason).map_or(reason.as_str(), |(_, r)| r);
+            let scope = if until.is_some() || u.lane.is_empty() { Scope::Model } else { rest_scope::classify(said) };
             match scope {
                 Scope::Model => {
                     let target = until.unwrap_or_else(|| now + chrono::Duration::seconds(provider_rest as i64));
                     store.set_rest(&Rest {
-                        target: u.model.to_string(),
+                        target: model.to_string(),
                         until: target,
                         reason: reason.clone(),
                     })?;
                 }
                 Scope::Lane { cause } => {
-                    let r = LaneRest { lane: u.lane, model: u.model, cause, reason, ambiguous: false, source: u.source };
+                    let r = LaneRest { lane: u.lane, model, cause, reason, ambiguous: false, source: u.source };
                     rest_scope::rest_lane(store, cfg, &r, now)?;
                 }
                 Scope::Ambiguous => {
                     let cause = "refused with no recognisable cause";
-                    let r = LaneRest { lane: u.lane, model: u.model, cause, reason, ambiguous: true, source: u.source };
+                    let r = LaneRest { lane: u.lane, model, cause, reason, ambiguous: true, source: u.source };
                     rest_scope::rest_lane(store, cfg, &r, now)?;
-                    rest_scope::escalate(store, cfg, u.model, reason, provider_rest, u.source, now)?;
+                    rest_scope::escalate(store, cfg, model, reason, provider_rest, u.source, now)?;
                 }
             }
         }

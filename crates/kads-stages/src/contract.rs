@@ -30,7 +30,8 @@
 //! * A signal is stored as kv `signal.<name>` = `"true"`/`"false"` only when the stage declares
 //!   `"signal:<name>"` in its `outputs`. Undeclared signals are ignored and reported.
 //! * Each event is appended to the audit log as kind `stage`, actor `stage:<name>`.
-//! * `retry_after_s` is parsed but not acted on yet.
+//! * `retry_after_s` (D-111): the stage is not run again before that many seconds from now, whether
+//!   the run succeeded or failed (kv `stage.<name>.not_before`; capped at 30 days).
 //!
 //! Anything else on stdout is ignored. Stderr and stdout are both written to
 //! `<log dir>/<stage>.log`. A non-zero exit, a timeout, an unparsable result or `ok: false` is a

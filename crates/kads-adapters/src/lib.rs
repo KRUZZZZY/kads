@@ -40,8 +40,8 @@ pub use sandbox::{SandboxCtx, Violation, Wrapper};
 pub use script::ScriptAdapter;
 pub use template::{expand, TemplateVars};
 pub use types::{
-    AccountProof, AccountSpec, AdapterError, Caps, CancelToken, DuetInput, Outcome, SessionRequest,
-    SessionResult, StopReason, Usage,
+    model_tag, tag_model, AccountProof, AccountSpec, AdapterError, Caps, CancelToken, DuetInput, Outcome,
+    SessionRequest, SessionResult, StopReason, Usage,
 };
 
 /// The adapter for a provider's `adapter` name, or None for an unknown name.
@@ -85,6 +85,31 @@ fn transient_re() -> &'static Regex {
         Regex::new(r"(?i)\b(overloaded|529|ECONNRESET|ETIMEDOUT|socket hang up)\b")
             .expect("transient regex")
     })
+}
+
+/// The text around a match: from `radius` characters before it to `radius` after, cut at line ends
+/// and on char boundaries. Used to keep a limit message's reset words with the matched words.
+pub(crate) fn around(text: &str, start: usize, end: usize, radius: usize) -> &str {
+    let mut from = text[..start].rfind('\n').map_or(0, |i| i + 1).max(start.saturating_sub(radius));
+    while !text.is_char_boundary(from) {
+        from += 1;
+    }
+    let mut to = text[end..].find('\n').map_or(text.len(), |i| end + i).min(end + radius).min(text.len());
+    while !text.is_char_boundary(to) {
+        to -= 1;
+    }
+    &text[from..to]
+}
+
+/// A plan limit built from the message around a match: the reset and the window come from its
+/// words (D-109).
+pub(crate) fn plan_limit(reason: String, said: &str) -> Outcome {
+    let now = chrono::Utc::now();
+    Outcome::Limit {
+        until: kads_core::limit_text::reset_of(said, now),
+        window: kads_core::limit_text::window_of(said),
+        reason,
+    }
 }
 
 /// The template variables for one session. `effort` is "" when the request has none.

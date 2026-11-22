@@ -580,3 +580,19 @@ fn next_due_is_none_for_manual_and_on() {
     assert!(!due(&When::Manual, None, now()));
     assert!(!due(&When::On("x".into()), None, now()));
 }
+
+/// D-111: a result's `retry_after_s` holds the stage until then (a skip, not a failure), then it runs.
+#[test]
+fn retry_after_holds_the_stage_until_then() {
+    let t = TempDir::new().unwrap();
+    let store = Store::open_in_memory().unwrap();
+    let reg = Registry::new();
+    let sh = script(t.path(), "busy", &emit(r#"{"ok": false, "summary": "provider busy", "retry_after_s": 300}"#));
+    let cfg = stage(json!({"name":"busy","kind":"check","enabled":true,"command":["sh",sh],"outputs":[]}));
+    let r = run(&cfg, &store, &reg, t.path());
+    assert!(!r.ok && r.failure.is_some(), "{r:?}");
+    let held = run_stage(&cfg, &store, &reg, t.path(), &allow, now() + Duration::seconds(299)).unwrap();
+    assert!(held.failure.is_none() && held.summary.starts_with("skipped"), "{held:?}");
+    let again = run_stage(&cfg, &store, &reg, t.path(), &allow, now() + Duration::seconds(300)).unwrap();
+    assert!(again.failure.is_some(), "runs again at the time it named: {again:?}");
+}

@@ -13,6 +13,7 @@ use kads_quota::admit::{admit, choose_account, Admit, ExternalUsage, QuotaView};
 use kads_quota::autoscale::{fixer_factor, scale};
 use kads_quota::limits::{apply_sample, clear_limits};
 use kads_quota::probe::{parse_probe_json, should_poll, FileProbe, QuotaProbe, SessionLogProbe};
+use kads_quota::rate_limit::{record_session_limit, SessionLimit, Settled};
 use kads_quota::resources::{gaming_active, ram_floor};
 use kads_store::{EventFilter, Store};
 
@@ -504,8 +505,10 @@ fn period_override_and_full_window() {
         Admit::Brake { brake_pct, .. } if brake_pct == 60.0
     ));
     // Outside the period the account's own brake (100, i.e. none) applies.
+    // (D-112: the sample must still be inside its window then; one past its reset reads as unknown.)
     let later = at("2026-11-18T12:00:00Z");
-    assert_eq!(admit(&cfg_plain, &work(70.0, resets_after, later), "work", false, later), Admit::Ok);
+    let resets_later = at("2026-11-18T15:00:00Z");
+    assert_eq!(admit(&cfg_plain, &work(70.0, resets_later, later), "work", false, later), Admit::Ok);
 }
 
 // (8b) precedence of the five-hour brake: an active period beats the window's own brake_pct,
@@ -538,10 +541,12 @@ fn active_period_wins_over_window_brake() {
     // Full-window flag and the window ends inside the period: no brake at all, even at 70%.
     assert_eq!(admit(&cfg_allow, &work(70.0, resets_inside, t), "work", false, t), Admit::Ok);
     // Outside the period the window's own brake (40) applies.
+    // (D-112: the sample must still be inside its window then; one past its reset reads as unknown.)
     let later = at("2026-11-18T12:00:00Z");
+    let resets_later = at("2026-11-18T15:00:00Z");
     assert_eq!(
-        admit(&cfg_plain, &work(50.0, resets_after, later), "work", false, later),
-        Admit::Brake { window: WindowKind::FiveHour, used_pct: 50.0, brake_pct: 40.0, until: Some(resets_after) }
+        admit(&cfg_plain, &work(50.0, resets_later, later), "work", false, later),
+        Admit::Brake { window: WindowKind::FiveHour, used_pct: 50.0, brake_pct: 40.0, until: Some(resets_later) }
     );
 }
 
@@ -834,51 +839,222 @@ fn use_last_stale_note_names_the_age_and_only_when_stale() {
     assert_eq!(stale_used_note(&config(), &stale, "work", WindowKind::FiveHour, t), None);
 }
 
-/// D-98: a 429 block clears as soon as a fresh sample shows every window below its limit; a real
-/// usage limit with its reset does not.
-#[test]
-fn a_transient_rate_limit_clears_on_a_fresh_sample_below_every_limit() {
-    use kads_quota::rate_limit::record_session_limit;
-    let cfg = config();
-    let mut store = Store::open_in_memory().unwrap();
-    let t = now();
-    let b = record_session_limit(&store, "personal", "API error 429: rate limited", None, None, "fix", t).unwrap();
-    assert_eq!(b.until, Some(plus(t, 600)));
-    let view = QuotaView::load(&store).unwrap();
-    assert!(matches!(admit(&cfg, &view, "personal", false, plus(t, 60)), Admit::Limit { .. }));
-    // A real usage limit on the other account, with the reset it names.
-    let reset = plus(t, 3 * 3600);
-    record_session_limit(&store, "work", "You've hit your usage limit", Some(reset), None, "fix", t).unwrap();
-
-    // Only five_hour sampled: seven_day has no sample yet, so the block stays.
-    apply_sample(&mut store, &cfg, &sample("personal", WindowKind::FiveHour, 3.0, plus(t, 60), None), plus(t, 60)).unwrap();
-    assert!(store.blocks().unwrap().iter().any(|b| b.account == "personal"), "seven_day unknown");
-    let events = apply_sample(&mut store, &cfg, &sample("personal", WindowKind::SevenDay, 18.0, plus(t, 61), None), plus(t, 61)).unwrap();
-    assert!(events.iter().any(|e| e.summary.contains("limit cleared: personal")), "{events:?}");
-    assert!(!store.blocks().unwrap().iter().any(|b| b.account == "personal"));
-
-    for s in fresh("work", plus(t, 62), 3.0, 18.0) {
-        apply_sample(&mut store, &cfg, &s, plus(t, 62)).unwrap();
-    }
-    let work: Vec<_> = store.blocks().unwrap().into_iter().filter(|b| b.account == "work").collect();
-    assert_eq!(work.len(), 1, "a usage limit keeps its reset: {work:?}");
-    assert_eq!(work[0].until, Some(reset));
+fn limit<'a>(account: Option<&'a str>, model: &'a str, reason: &'a str, until: Option<DateTime<Utc>>) -> SessionLimit<'a> {
+    SessionLimit { account, model, reason, until, window: None, source: "fix", fallback_rest_s: 3600 }
 }
 
-/// D-98: consecutive 429s within an hour double the rest up to 2 h; one after a quiet hour starts over.
+/// The exact result line of P0-1 (state/runs/4919.r2/duet/02-worker/session.log:84), as the claude
+/// adapter now reports it: a plan limit with its reset parsed from the text.
+const WEEKLY: &str = "You've hit your weekly limit · resets Nov 26, 3am (Europe/London)";
+
+/// D-110: a plan limit while the account's fresh sample of that window is well below 100 rests only
+/// the model, until the reset; the account stays admitted and no failover happens.
 #[test]
-fn rate_limit_backoff_doubles_within_the_hour_and_resets_after() {
-    use kads_quota::rate_limit::record_session_limit;
+fn a_plan_limit_under_a_low_fresh_sample_rests_the_model_not_the_account() {
+    let cfg = config();
+    let mut store = Store::open_in_memory().unwrap();
+    let t = at("2026-11-21T22:21:48Z");
+    for s in fresh("personal", plus(t, -60), 10.0, 44.0) {
+        apply_sample(&mut store, &cfg, &s, plus(t, -60)).unwrap();
+    }
+    let reset = at("2026-11-26T03:00:00Z");
+    let mut l = limit(Some("personal"), "claude-haiku-5-5", WEEKLY, Some(reset));
+    l.window = Some(WindowKind::SevenDay);
+    let got = record_session_limit(&store, &cfg, &l, 0.5, t).unwrap();
+    assert!(matches!(&got, Settled::Model(r) if r.target == "claude-haiku-5-5" && r.until == reset), "{got:?}");
+    assert!(store.blocks().unwrap().is_empty(), "no account block");
+    let view = QuotaView::load(&store).unwrap();
+    assert_eq!(admit(&cfg, &view, "personal", false, plus(t, 60)), Admit::Ok);
+    let c = choose_account(&cfg, &view, "personal", None, false, plus(t, 60));
+    assert!(!c.via_failover && c.account == "personal", "{c:?}");
+    // The rest event says why.
+    let ev = store.events(&EventFilter { kind: Some(EventKind::Rest), ..Default::default() }).unwrap();
+    assert!(ev.iter().any(|e| e.summary.contains("plan limit of the model") && e.summary.contains("claude-haiku-5-5")), "{ev:?}");
+}
+
+/// D-110: the same limit blocks the account when the account's own numbers do not rule it out: a
+/// sample near the limit, a stale sample, or none at all. The reset comes from the text.
+#[test]
+fn a_plan_limit_blocks_the_account_when_its_samples_cannot_rule_it_out() {
+    let cfg = config();
+    let t = at("2026-11-21T22:21:48Z");
+    for (case, samples) in [
+        ("near", fresh("personal", plus(t, -60), 10.0, 85.0)),
+        ("stale", fresh("personal", plus(t, -3600), 10.0, 44.0)),
+        ("none", Vec::new()),
+    ] {
+        let mut store = Store::open_in_memory().unwrap();
+        for s in &samples {
+            apply_sample(&mut store, &cfg, s, s.observed_at).unwrap();
+        }
+        let got = record_session_limit(&store, &cfg, &limit(Some("personal"), "claude-haiku-5-5", WEEKLY, None), 0.5, t).unwrap();
+        let Settled::Account(b) = got else { panic!("{case}: {got:?}") };
+        assert_eq!(b.window, Some(WindowKind::SevenDay), "{case}");
+        assert!(b.until.is_some_and(|u| u > t && u - t < Duration::days(6)), "{case}: parsed reset {:?}", b.until);
+        assert!(store.rests().unwrap().is_empty(), "{case}");
+    }
+}
+
+/// D-111: a 429 with no plan words rests the model (not the account) with a full-jitter backoff
+/// counted per (account, model); a Retry-After wins; a quiet hour starts the run over.
+#[test]
+fn a_transient_rate_limit_rests_the_model_with_jittered_backoff_per_account_and_model() {
+    let cfg = config();
     let store = Store::open_in_memory().unwrap();
     let t = now();
     let mut got = Vec::new();
     for i in 0..6 {
         let at = plus(t, i * 600);
-        let b = record_session_limit(&store, "personal", "overloaded", None, None, "fix", at).unwrap();
-        got.push((b.until.unwrap() - at).num_minutes());
+        let s = record_session_limit(&store, &cfg, &limit(Some("personal"), "m1", "API error 429: rate limited", None), 0.5, at).unwrap();
+        assert!(matches!(&s, Settled::Model(r) if r.target == "m1"), "{s:?}");
+        got.push((s.until().unwrap() - at).num_seconds());
     }
-    assert_eq!(got, vec![10, 20, 40, 80, 120, 120]);
+    assert_eq!(got, vec![300, 600, 1200, 2400, 3600, 3600]);
+    assert!(store.blocks().unwrap().is_empty(), "no account block");
+    // Another model on the same account has its own run.
+    let other = record_session_limit(&store, &cfg, &limit(Some("personal"), "m2", "HTTP 429 Too Many Requests", None), 0.5, plus(t, 3000)).unwrap();
+    assert_eq!(other.until(), Some(plus(t, 3000 + 300)));
+    // Retry-After in the message wins over the backoff.
+    let ra = record_session_limit(&store, &cfg, &limit(Some("work"), "m1", "429 Too Many Requests; retry-after: 45", None), 0.5, t).unwrap();
+    assert_eq!(ra.until(), Some(plus(t, 45)));
+    // After a quiet hour the run starts over.
     let quiet = plus(t, 5 * 600 + 3601);
-    let b = record_session_limit(&store, "personal", "overloaded", None, None, "fix", quiet).unwrap();
-    assert_eq!(b.until, Some(plus(quiet, 600)));
+    let s = record_session_limit(&store, &cfg, &limit(Some("personal"), "m1", "overloaded", None), 0.5, quiet).unwrap();
+    assert_eq!(s.until(), Some(plus(quiet, 300)));
+    // No account: still the model.
+    let s = record_session_limit(&store, &cfg, &limit(None, "m3", "GoUsageLimitError: OpenCode Go usage limit reached (monthly, resets in ~12h 37m)", None), 0.5, t).unwrap();
+    assert_eq!(s.until(), Some(plus(t, (12 * 60 + 37) * 60)));
+}
+
+/// D-110: a transient rate-limit block left on an account (the D-98 form) never moves a unit to the
+/// failover account; a real limit still does.
+#[test]
+fn failover_ignores_a_transient_block() {
+    let cfg = config();
+    let t = now();
+    let mut transient = block("personal", BlockKind::Limit, None, Some(plus(t, 600)), t);
+    transient.reason = "API error 429: rate limited (transient: rests 10m, rate limit 1 in a row)".into();
+    let mut samples = fresh("personal", t, 5.0, 5.0);
+    samples.extend(fresh("work", t, 5.0, 5.0));
+    let v = view(samples.clone(), vec![transient]);
+    let c = choose_account(&cfg, &v, "personal", None, false, plus(t, 10));
+    assert!(!c.via_failover && c.account == "personal", "{c:?}");
+    let real = block("personal", BlockKind::Limit, Some(WindowKind::SevenDay), Some(plus(t, 86400)), t);
+    let c = choose_account(&cfg, &view(samples, vec![real]), "personal", None, false, plus(t, 10));
+    assert!(c.via_failover && c.account == "work", "{c:?}");
+}
+
+/// D-112: a file probe that re-reads an unchanged file stores and logs the observation once, and the
+/// `limit set` event is written only when the block is new or its end changes.
+#[test]
+fn unchanged_probe_samples_are_stored_once_and_limit_events_fire_on_change() {
+    let cfg = config();
+    let mut store = Store::open_in_memory().unwrap();
+    let t = now();
+    let reset = plus(t, 86400);
+    let s = sample("personal", WindowKind::SevenDay, 100.0, t, Some(reset));
+    let mut limit_events = 0;
+    for pass in 0..5 {
+        let events = apply_sample(&mut store, &cfg, &s, plus(t, pass * 600)).unwrap();
+        limit_events += events.iter().filter(|e| e.summary.starts_with("limit set")).count();
+    }
+    assert_eq!(limit_events, 1);
+    assert_eq!(store.samples_since("personal", WindowKind::SevenDay, plus(t, -1)).unwrap().len(), 1);
+    let samples = store.events(&EventFilter { kind: Some(EventKind::QuotaSample), ..Default::default() }).unwrap();
+    assert_eq!(samples.len(), 1, "{samples:?}");
+    // A new observation at the same percent and reset: stored, but no new limit event.
+    let events = apply_sample(&mut store, &cfg, &sample("personal", WindowKind::SevenDay, 100.0, plus(t, 900), Some(reset)), plus(t, 900)).unwrap();
+    assert!(!events.iter().any(|e| e.summary.starts_with("limit set")), "{events:?}");
+    // A new reset is a change.
+    let later = plus(reset, 3600);
+    let events = apply_sample(&mut store, &cfg, &sample("personal", WindowKind::SevenDay, 100.0, plus(t, 1800), Some(later)), plus(t, 1800)).unwrap();
+    assert!(events.iter().any(|e| e.summary.starts_with("limit set")), "{events:?}");
+}
+
+/// D-112: a sample whose window has reset says nothing about the window now: it neither limits nor
+/// sets a limit block.
+#[test]
+fn a_sample_past_its_reset_reads_as_unknown() {
+    let cfg = config_full("use_last", Some(40.0), "");
+    let mut store = Store::open_in_memory().unwrap();
+    let t = now();
+    let old = sample("work", WindowKind::FiveHour, 100.0, plus(t, -6 * 3600), Some(plus(t, -3600)));
+    let events = apply_sample(&mut store, &cfg, &old, t).unwrap();
+    assert!(!events.iter().any(|e| e.summary.starts_with("limit set")), "{events:?}");
+    let v = view(vec![old.clone(), sample("work", WindowKind::SevenDay, 10.0, t, None)], vec![]);
+    assert_eq!(admit(&cfg, &v, "work", false, t), Admit::Ok, "use_last: unknown is no verdict");
+    let strict = config();
+    let v = view(vec![old, sample("work", WindowKind::SevenDay, 10.0, t, None)], vec![]);
+    assert!(matches!(admit(&strict, &v, "work", false, t), Admit::Stale { window: WindowKind::FiveHour, .. }));
+}
+
+fn dead_config(polls: Option<u32>) -> ConfigSet {
+    let mut sources = BTreeMap::new();
+    sources.insert("repo.toml".to_string(), "[repo]\nname = \"x\"\npath = \"/tmp/x\"\n".to_string());
+    sources.insert("providers.toml".to_string(), "[[provider]]\nname = \"anthropic\"\nadapter = \"claude\"\n".to_string());
+    sources.insert("accounts.toml".to_string(), accounts_toml(""));
+    let polls = polls.map_or(String::new(), |p| format!("dead_after_polls = {p}\n"));
+    sources.insert(
+        "quotas.toml".to_string(),
+        format!(
+            r#"
+[defaults]
+{polls}
+[[probe]]
+name = "work-usage"
+kind = "file"
+path = "/nonexistent"
+account = "work"
+every = "10m"
+
+[[window]]
+account = "work"
+window = "five_hour"
+probe = "work-usage"
+brake_pct = 40.0
+on_stale = "use_last"
+
+[[window]]
+account = "work"
+window = "seven_day"
+probe = "work-usage"
+on_stale = "use_last"
+"#
+        ),
+    );
+    from_sources(Path::new("."), &sources).expect("test config must validate")
+}
+
+/// D-112: a braked window whose probe stopped (newest sample older than 3 x its 10 m interval)
+/// reads as limited whatever its on_stale, and raises one pipeline notice; an unbraked window keeps
+/// use_last; a fresh sample ends it with one recovery event.
+#[test]
+fn a_dead_probe_on_a_braked_window_reads_as_limited_and_notices_once() {
+    let cfg = dead_config(None);
+    let mut store = Store::open_in_memory().unwrap();
+    let t = now();
+    for s in fresh("work", t, 10.0, 20.0) {
+        apply_sample(&mut store, &cfg, &s, t).unwrap();
+    }
+    let v = QuotaView::load(&store).unwrap();
+    assert_eq!(admit(&cfg, &v, "work", false, plus(t, 30 * 60)), Admit::Ok, "at exactly 3 polls it is still alive");
+    assert_eq!(admit(&cfg, &v, "work", false, plus(t, 31 * 60)), Admit::Stale { window: WindowKind::FiveHour, age_s: 31 * 60 });
+    // Off by config.
+    assert_eq!(admit(&dead_config(Some(0)), &v, "work", false, plus(t, 31 * 60)), Admit::Ok);
+
+    let first = kads_quota::notice_dead_probes(&mut store, &cfg, plus(t, 31 * 60)).unwrap();
+    assert_eq!(first.len(), 1, "{first:?}");
+    assert_eq!(first[0].kind, EventKind::Notify);
+    assert_eq!(first[0].data["severity"], "pipeline");
+    assert!(first[0].summary.contains("work-usage") && first[0].summary.contains("five_hour"), "{}", first[0].summary);
+    assert!(kads_quota::notice_dead_probes(&mut store, &cfg, plus(t, 41 * 60)).unwrap().is_empty(), "once per episode");
+
+    for s in fresh("work", plus(t, 50 * 60), 10.0, 20.0) {
+        apply_sample(&mut store, &cfg, &s, plus(t, 50 * 60)).unwrap();
+    }
+    let back = kads_quota::notice_dead_probes(&mut store, &cfg, plus(t, 51 * 60)).unwrap();
+    assert_eq!(back.len(), 1, "{back:?}");
+    assert!(back[0].summary.contains("reporting again"), "{}", back[0].summary);
+    let v = QuotaView::load(&store).unwrap();
+    assert_eq!(admit(&cfg, &v, "work", false, plus(t, 51 * 60)), Admit::Ok);
 }

@@ -15,7 +15,9 @@ use regex::Regex;
 
 use crate::adapter::{Adapter, CommandSpec, StreamState};
 use crate::types::{AccountProof, AdapterError, Caps, Outcome, SessionRequest, StopReason, Usage};
-use crate::{account_env, last_chars, optional_account, session_argv, template_vars};
+use kads_core::limit_text::LimitKind;
+
+use crate::{account_env, around, last_chars, optional_account, plan_limit, session_argv, template_vars};
 
 /// Appended to the provider command when it has no placeholders of its own.
 const DEFAULT_TAIL: [&str; 8] = [
@@ -114,11 +116,23 @@ impl Adapter for CodexAdapter {
         // Deliberately no bare "rate limit": a failing test named test_rate_limit is not a
         // usage limit (area 06 P3).
         let window = last_chars(log_tail, LIMIT_WINDOW_CHARS);
-        limit_re().find(window).map(|m| Outcome::Limit {
-            reason: m.as_str().to_string(),
-            until: None,
-            window: None,
-        })
+        // D-109: the whole message, so its reset ("try again at Nov 22nd, 2026 9:54 PM") is kept.
+        if let Some(m) = limit_re().find(window) {
+            let said = around(window, m.start(), m.end(), 300).trim();
+            return Some(plan_limit(said.chars().take(300).collect(), said));
+        }
+        // An error line about a rate limit or an overload, with no plan words.
+        let err = error_line_re().find_iter(window).last()?;
+        let said = err.as_str().trim();
+        match kads_core::limit_text::classify(said)? {
+            LimitKind::Plan => Some(plan_limit(said.chars().take(300).collect(), said)),
+            LimitKind::RateLimit => Some(Outcome::Limit {
+                reason: format!("rate limited: {}", said.chars().take(200).collect::<String>()),
+                until: kads_core::limit_text::retry_after(said).map(|d| chrono::Utc::now() + d),
+                window: None,
+            }),
+            LimitKind::Overloaded => Some(Outcome::Transient { reason: format!("exit {rc}: {}", said.chars().take(200).collect::<String>()) }),
+        }
     }
 
     /// A refused Codex login: a failed run whose tail names the login (401, an expired or reused
@@ -166,6 +180,12 @@ fn inline_key(key: &str) -> String {
     } else {
         toml::Value::String(key.to_string()).to_string()
     }
+}
+
+/// A line the CLI prints for an error (`ERROR: ...`, `stream error: ...`).
+fn error_line_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?im)^\s*(?:\[[^\]]*\]\s*)?(?:error|stream error)\b[^\n]*$").expect("codex error line regex"))
 }
 
 fn auth_re() -> &'static Regex {

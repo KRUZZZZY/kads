@@ -17,7 +17,7 @@ use serde_json::Value;
 
 use crate::adapter::{Adapter, CommandSpec, StreamState};
 use crate::types::{AccountProof, AdapterError, Caps, Outcome, SessionRequest, StopReason, Usage};
-use crate::{account_env, optional_account, parse_json, session_argv, template_vars, transient_hit, u64_field};
+use crate::{account_env, around, optional_account, parse_json, plan_limit, session_argv, template_vars, transient_hit, u64_field};
 
 /// Prompt prefix for read-only requests. Advisory only (see the module docs).
 pub const READ_ONLY_PREFIX: &str = "READ-ONLY ROLE: do not edit, create or delete files.\n\n";
@@ -90,10 +90,18 @@ impl Adapter for OpencodeAdapter {
         if rc == 0 {
             return None;
         }
+        // D-109: the message around the match carries the window and the reset ("OpenCode Go usage
+        // limit reached (monthly, resets in ~12h 37m)", "Coding Plan quota resets at <RFC 3339>").
         if let Some(m) = provider_limit_re().find(log_tail) {
+            let said = around(log_tail, m.start(), m.end(), 300).replace("\\\"", "\"");
+            return Some(plan_limit(format!("provider usage limit: {}", m.as_str()), &said));
+        }
+        // A 429 with no plan words is a transient rate limit (it rests the model, with jitter).
+        if let Some(m) = rate_limit_re().find(log_tail) {
+            let said = around(log_tail, m.start(), m.end(), 200);
             return Some(Outcome::Limit {
-                reason: format!("provider usage limit: {}", m.as_str()),
-                until: None,
+                reason: format!("rate limited (429): {}", m.as_str()),
+                until: kads_core::limit_text::retry_after(said).map(|d| chrono::Utc::now() + d),
                 window: None,
             });
         }
@@ -192,6 +200,12 @@ fn session_id_of(v: &Value) -> Option<String> {
         .or_else(|| v.get("part").and_then(|p| p.get("sessionID")))
         .and_then(Value::as_str)
         .map(str::to_string)
+}
+
+/// A provider's 429 in OpenCode's error events (`"status":429`, "Rate limit exceeded", "Too Many Requests").
+fn rate_limit_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r#"(?i)\\?"status\\?":\s*429|rate limit exceeded|too many requests"#).expect("opencode rate limit regex"))
 }
 
 fn provider_limit_re() -> &'static Regex {

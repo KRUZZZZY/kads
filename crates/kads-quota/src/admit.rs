@@ -5,6 +5,7 @@
 use std::collections::BTreeMap;
 
 use chrono::{DateTime, Duration, Utc};
+use kads_core::config::quotas::WindowCfg;
 use kads_core::config::{Account, BrakePeriod, ConfigSet};
 use kads_core::model::{BlockKind, OnStale, WindowKind};
 use kads_core::records::{AccountBlock, QuotaSample, Unit};
@@ -221,6 +222,59 @@ pub fn stale_used_note(cfg: &ConfigSet, view: &QuotaView, account: &str, window:
     Some(format!("stale sample (age {age_m}m) used as last known"))
 }
 
+/// A window whose probe has stopped (D-112): see [`dead_window`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct DeadWindow {
+    /// Age of the newest sample, in seconds.
+    pub age_s: i64,
+    /// The age past which the probe counts as dead: `dead_after_polls` x the probe's `every`.
+    pub after_s: i64,
+    /// The probe that feeds the window.
+    pub probe: String,
+}
+
+/// The window's brake or limit is below 100, so a missing reading could let a session past it.
+fn guarded(acct: &Account, w: &WindowCfg, now: DateTime<Utc>) -> bool {
+    let below = |v: Option<f64>| v.is_some_and(|v| v < 100.0);
+    below(w.brake_pct)
+        || below(w.limit_pct)
+        || (w.window == WindowKind::FiveHour && (acct.brake_five_hour_pct < 100.0 || active_period(acct, now).is_some()))
+}
+
+/// D-112: a guarded window (a brake or its own limit below 100) whose newest sample is older than
+/// `dead_after_polls` intervals of the window's probe. Its `on_stale` no longer applies: it reads as
+/// `assume_limited`, so a stopped usage monitor cannot leave a brake blind. `None` when the rule is off
+/// (0), the window names no probe, the probe's `every` does not parse, or the window has no sample yet.
+pub fn dead_window(cfg: &ConfigSet, acct: &Account, w: &WindowCfg, newest: Option<&QuotaSample>, now: DateTime<Utc>) -> Option<DeadWindow> {
+    let polls = w.dead_after_polls.unwrap_or(cfg.quotas.defaults.dead_after_polls);
+    if polls == 0 || !guarded(acct, w, now) {
+        return None;
+    }
+    let probe = cfg.quotas.probe.iter().find(|p| p.name == w.probe)?;
+    let every = kads_core::timeutil::parse_duration(&probe.every).ok()?.num_seconds();
+    let after_s = every.saturating_mul(i64::from(polls));
+    let newest = newest?;
+    let age_s = (now - newest.observed_at).num_seconds();
+    (after_s > 0 && age_s > after_s).then(|| DeadWindow { age_s, after_s, probe: probe.name.clone() })
+}
+
+/// Every dead window of every enabled account (D-112), for the pipeline notice.
+pub fn dead_windows(cfg: &ConfigSet, view: &QuotaView, now: DateTime<Utc>) -> Vec<(String, WindowKind, DeadWindow)> {
+    let mut out = Vec::new();
+    for w in &cfg.quotas.window {
+        let Some(acct) = cfg.account(&w.account).filter(|a| a.enabled) else { continue };
+        let newest = view
+            .samples
+            .iter()
+            .filter(|s| s.account == w.account && s.window == w.window)
+            .max_by_key(|s| s.observed_at);
+        if let Some(dead) = dead_window(cfg, acct, w, newest, now) {
+            out.push((w.account.clone(), w.window, dead));
+        }
+    }
+    out
+}
+
 /// True when `observed` is more than `secs` before `now`.
 pub(crate) fn older_than(now: DateTime<Utc>, observed: DateTime<Utc>, secs: u64) -> bool {
     let limit_ms = i64::try_from(secs.saturating_mul(1000)).unwrap_or(i64::MAX);
@@ -306,11 +360,17 @@ pub fn admit(cfg: &ConfigSet, view: &QuotaView, account: &str, urgent: bool, now
     for w in cfg.quotas.window.iter().filter(|w| w.account == account) {
         let stale_after_s = w.stale_after_s.unwrap_or(defaults.stale_after_s);
         let on_stale = w.on_stale.unwrap_or(defaults.on_stale);
-        let latest = view
+        let newest = view
             .samples
             .iter()
             .filter(|s| s.account == account && s.window == w.window)
             .max_by_key(|s| s.observed_at);
+        // D-112: a guarded window whose probe has stopped reads as limited, whatever its on_stale.
+        if let Some(dead) = dead_window(cfg, acct, w, newest, now) {
+            return Admit::Stale { window: w.window, age_s: dead.age_s };
+        }
+        // D-112: a sample whose window has reset since says nothing about the window now.
+        let latest = newest.filter(|s| !s.resets_at.is_some_and(|r| r <= now));
         // `use_last` (D-81) reads the latest sample whatever its age: staleness alone never blocks.
         let fresh = latest.filter(|s| on_stale == OnStale::UseLast || !older_than(now, s.observed_at, stale_after_s));
         let Some(s) = fresh else {
@@ -360,11 +420,14 @@ fn has_edge(cfg: &ConfigSet, from: &str, to: &str) -> bool {
 }
 
 /// Verdicts a failover can route around. Unknown, disabled, identity and manual are not quota.
+/// A transient rate-limit block (no window, D-98) is not either (D-110): it lifts in minutes, and a
+/// failover would pin the unit to the other account for good.
 fn is_quota_block(a: &Admit) -> bool {
-    matches!(
-        a,
-        Admit::Limit { .. } | Admit::Brake { .. } | Admit::Stale { .. } | Admit::Infra { .. } | Admit::Reserve { .. }
-    )
+    match a {
+        Admit::Limit { window: None, reason, .. } => !crate::rate_limit::is_transient(reason),
+        Admit::Limit { .. } | Admit::Brake { .. } | Admit::Stale { .. } | Admit::Infra { .. } | Admit::Reserve { .. } => true,
+        _ => false,
+    }
 }
 
 /// DESIGN 4.3 / D-02. `unit.account_pin` is advisory history and is never consulted. A unit that

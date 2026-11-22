@@ -15,6 +15,11 @@ limit_pct = 100.0
 poll_s = 300
 # Samples older than this are dropped (schema default; not read by the runtime yet).
 max_age_s = 600
+# D-112: a braked (or limit_pct < 100) window whose newest sample is older than this many probe
+# intervals reads as limited whatever its on_stale, and sends one pipeline notice. 0 = off.
+dead_after_polls = 3
+# D-110: a plan limit while the account's fresh samples are below limit - this margin rests only the model.
+model_limit_margin_pct = 20.0
 
 [[probe]]
 # Name referenced by [[window]].probe.

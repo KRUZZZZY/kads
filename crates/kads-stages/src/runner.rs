@@ -7,6 +7,8 @@
 //! * `stage.<name>.last_run`: RFC3339 time of every attempt that ran (success or failure).
 //! * `stage.<name>.last_ok`: time of the last successful run.
 //! * `stage.<name>.last_error`: reason of the last failure; removed by the next success.
+//! * `stage.<name>.not_before`: set from a result's `retry_after_s` (D-111); the stage is skipped
+//!   until then.
 //! * `hold.stage.<name>`: reason, written when `on_fail = "hold"` and the run fails. Nothing
 //!   clears it automatically; it is an operator decision.
 //!
@@ -106,11 +108,25 @@ pub fn run_stage(
         }
     }
 
+    // D-111: a stage that asked for `retry_after_s` is not run again before then (a skip, not a failure).
+    let not_before_key = format!("stage.{}.not_before", cfg.name);
+    if let Some(t) = store.kv_get(&not_before_key)?.and_then(|t| DateTime::parse_from_rfc3339(&t).ok()) {
+        if now < t {
+            let summary = format!("skipped: the stage asked not to run before {}", t.with_timezone(&Utc).to_rfc3339());
+            return Ok(StageRun { ok: false, summary, duration_s: 0.0, failure: None });
+        }
+        store.kv_delete(&not_before_key)?;
+    }
+
     let started = Instant::now();
     let input = build_input(cfg, store, now)?;
     let attempt = execute(cfg, &input, registry, log_dir);
     let duration_s = started.elapsed().as_secs_f64();
     store.kv_set(&format!("stage.{}.last_run", cfg.name), &now.to_rfc3339(), now)?;
+    if let Some(secs) = attempt.as_ref().ok().and_then(|o| o.retry_after_s).filter(|s| *s > 0) {
+        let until = now + chrono::Duration::seconds(i64::try_from(secs).unwrap_or(i64::MAX).min(30 * 86_400));
+        store.kv_set(&not_before_key, &until.to_rfc3339(), now)?;
+    }
 
     match attempt {
         Ok(out) if out.ok => finish_ok(cfg, store, out, now, duration_s),
