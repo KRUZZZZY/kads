@@ -1,0 +1,220 @@
+# Zene instance lanes.toml, proposal 2026-11-22 (solo drivers, D-122..D-127), on top of the
+# 2026-11-21 split (WP-D, D-120: enabled lanes here, disabled lanes in lanes.d/disabled.toml).
+#
+# Changes against spec/instance-proposals/2026-11-21/lanes.toml:
+#  - Owner 2026-11-22: duets are replaced by solo drivers that start their own, strictly weaker
+#    subagents. New: solo-top-opus, solo-mid-sonnet, solo-low-deepseek (the three bands), solo-ci-opus and
+#    solo-port-sonnet (CI and port, the leads of their old pairings). Every duet-* lane and the old
+#    ci-deepseek / port-deepseek lanes move, unchanged but enabled = false, to lanes.d/disabled.toml for
+#    rollback.
+#  - Review, triage and supervision lanes are unchanged.
+#  - Each driver keeps its old lead's model and effort: Opus medium (opus-medium), Sonnet high
+#    (sonnet-high), DeepSeek V4.1 Flash (deepseek-flash, no effort).
+#
+# ---- review, patrol, triage and supervision lanes -------------------------------------
+
+[[lane]]
+name = "luna-qa"
+# Luna (GPT 6 Luna, Codex) reviews units waiting in review (LUNA-CAP qa=3). Replaces the Python QA loop.
+# No cost_rank or any_tier: review selection is not tier-filtered and is not ranked.
+role = "review"
+kind = "any"
+enabled = true
+runner = { model = "gpt-6-luna", effort = "max" }
+account = "codex"
+max_open = 0
+holds_slot_in_review = false
+needs = { ram_gb = 1.5 }
+
+[[lane]]
+name = "train-sol"
+# Serves the train-supervise role (the persistent Sol train supervisor). No runner: agent from the role.
+kind = "any"
+enabled = true
+roles = ["train-supervise"]
+max_open = 0
+holds_slot_in_review = false
+note = "Sol train supervisor. Not reachable by submit yet: pipeline.toml declares no train-watch trigger, and submit enters at entry[0] (patrol)."
+
+[[lane]]
+name = "deepseek-qa"
+# DeepSeek reviews units waiting in review while luna-qa is off.
+role = "review"
+kind = "any"
+enabled = true
+runner = { model = "opencode-go/deepseek-v4.1-flash" }
+account = "opencode-go"
+max_open = 0
+holds_slot_in_review = false
+needs = { ram_gb = 1.5 }
+
+[[lane]]
+name = "glm-qa"
+# GLM 5.3 (OpenCode Go, the deepseek-qa harness and account) reviews units waiting in review. Under the
+# family rule (D-107) deepseek-qa cannot review DeepSeek-fixed units and every enabled fix lane but
+# duet-top-opus-haiku and duet-mid-sonnet-haiku runs DeepSeek, so without this lane luna-qa (capped) was
+# the only reviewer for them (D-119). Same shape as deepseek-qa.
+role = "review"
+kind = "any"
+enabled = true
+runner = { model = "opencode-go/glm-5.3" }
+account = "opencode-go"
+max_open = 0
+holds_slot_in_review = false
+needs = { ram_gb = 1.5 }
+
+# ---- stream/train ----
+[[lane]]
+name = "ci-triage"
+# Serves the ci-triage role: the agent comes from the role.
+role = "review"
+kind = "ci"
+enabled = true
+roles = ["ci-triage"]
+max_open = 1
+holds_slot_in_review = false
+note = "Hosted CI failure triage (stream/train)."
+
+[[lane]]
+name = "repair-review"
+# Serves the repair-review role: the agent comes from the role.
+role = "review"
+kind = "any"
+enabled = true
+roles = ["repair-review"]
+max_open = 1
+holds_slot_in_review = false
+note = "Review of Sol's repairs (stream/train)."
+
+# ---- solo drivers (D-122..D-127, owner 2026-11-22) --------------------------------------------------
+# One driver per lane; it may hand bounded work to strictly weaker subagents itself (providers.toml
+# strength at the two efforts, D-123). Claude drivers start Claude Code subagents (Agent tool); the
+# DeepSeek driver gets a delegate_haiku tool that KADS runs as `claude -p` on the personal login (D-124).
+# Haiku never drives (providers.toml driver = false). Strengths (AA index per effort, D-123): Opus medium 48,
+# Sonnet high 42, DeepSeek 33; subagents Sonnet high 42, Haiku high 30. A lane's strength is its driver's
+# (D-125), so promotion runs bottom (33) -> medium (42) -> top (48).
+# Bands and shares are in policy.toml [[band]] (unchanged). Capacity: top and medium had two duet lanes of
+# max_open 1 each, so their solo lanes take max_open = 2; bottom had one.
+
+[[lane]]
+name = "solo-top-opus"
+# Top band: Opus medium drives; Sonnet high and Haiku high are its subagents.
+kind = "any"
+enabled = true
+runner = { model = "claude-opus-5-5", effort = "medium" }
+account = "personal"
+band = "top"
+cost_rank = 3
+max_open = 2
+holds_slot_in_review = false
+needs = { ram_gb = 3.0 }
+driver_prompt = "prompts/solo-driver.md"
+
+[[lane.subagent]]
+name = "sonnet"
+runner = { model = "claude-sonnet-5-5", effort = "high" }
+description = "Sonnet 5.5 at high effort: a capable worker for a well-specified multi-file change, a test you designed, or a focused investigation."
+prompt = "prompts/solo-subagent.md"
+
+[[lane.subagent]]
+name = "haiku"
+runner = { model = "claude-haiku-5-5", effort = "high" }
+description = "Haiku 5.5 at high effort: cheap and fast for mechanical edits, searches (every call site as file:line), reading a long log for one fact, running a command and summarising it. Keep its task small: it works best well under 100K tokens of context."
+prompt = "prompts/solo-subagent.md"
+
+[[lane]]
+name = "solo-mid-sonnet"
+# Medium band: Sonnet high drives; Haiku high is its subagent.
+kind = "any"
+enabled = true
+runner = { model = "claude-sonnet-5-5", effort = "high" }
+account = "personal"
+band = "medium"
+cost_rank = 2
+max_open = 2
+holds_slot_in_review = false
+needs = { ram_gb = 3.0 }
+driver_prompt = "prompts/solo-driver.md"
+
+[[lane.subagent]]
+name = "haiku"
+runner = { model = "claude-haiku-5-5", effort = "high" }
+description = "Haiku 5.5 at high effort: cheap and fast for mechanical edits, searches (every call site as file:line), reading a long log for one fact, running a command and summarising it. Keep its task small: it works best well under 100K tokens of context."
+prompt = "prompts/solo-subagent.md"
+
+[[lane]]
+name = "solo-low-deepseek"
+# Bottom band: DeepSeek V4.1 Flash drives on OpenCode Go; Haiku high is its delegate (the owner's
+# exception, providers.toml [[subagent_exception]] deepseek-haiku), run as `claude -p` on the personal
+# login in the same worktree, at most 8 calls a session. The lane runs on the opencode-go account, so it
+# keeps working while personal is limited; the delegate then answers "unavailable until <time>".
+kind = "any"
+enabled = true
+runner = { model = "opencode-go/deepseek-v4.1-flash" }
+account = "opencode-go"
+band = "bottom"
+cost_rank = 1
+max_open = 1
+holds_slot_in_review = false
+needs = { ram_gb = 3.0 }
+driver_prompt = "prompts/solo-driver.md"
+
+[[lane.subagent]]
+name = "haiku"
+runner = { model = "claude-haiku-5-5", effort = "high" }
+description = "Haiku 5.5 at high effort, on a Claude login: careful mechanical edits, searches, running a build or test command and reporting the failures. Give it the whole task in one request; keep it small."
+prompt = "prompts/solo-subagent.md"
+account = "personal"
+max_calls = 8
+timeout_s = 1800
+exception = "deepseek-haiku"
+
+[[lane]]
+name = "solo-ci-opus"
+# Replaces ci-deepseek (pairing opus-deepseek, lead Opus medium): fixes hosted CI failures once triage says
+# they are product failures. Kind ci and tier ci-urgent; top band, outside the band slots (band_exempt).
+kind = "ci"
+enabled = true
+runner = { model = "claude-opus-5-5", effort = "medium" }
+account = "personal"
+tiers = ["ci-urgent"]
+cost_rank = 3
+max_open = 1
+band = "top"
+flags = ["band_exempt"]
+holds_slot_in_review = false
+needs = { ram_gb = 3.0 }
+note = "CI failure fixes (stream/train); solo Opus since 2026-11-22."
+driver_prompt = "prompts/solo-driver.md"
+
+[[lane.subagent]]
+name = "sonnet"
+runner = { model = "claude-sonnet-5-5", effort = "high" }
+prompt = "prompts/solo-subagent.md"
+
+[[lane.subagent]]
+name = "haiku"
+runner = { model = "claude-haiku-5-5", effort = "high" }
+prompt = "prompts/solo-subagent.md"
+
+[[lane]]
+name = "solo-port-sonnet"
+# Replaces port-deepseek (pairing sonnet-deepseek, lead Sonnet high): rebases a branch the train found
+# conflicting onto the current fix base. Medium band, outside the band slots (band_exempt).
+kind = "integration"
+enabled = true
+runner = { model = "claude-sonnet-5-5", effort = "high" }
+account = "personal"
+cost_rank = 2
+max_open = 1
+band = "medium"
+flags = ["band_exempt"]
+holds_slot_in_review = false
+needs = { ram_gb = 3.0 }
+note = "Port (rebase) jobs from train conflicts (stream/train); solo Sonnet since 2026-11-22."
+driver_prompt = "prompts/solo-driver.md"
+
+[[lane.subagent]]
+name = "haiku"
+runner = { model = "claude-haiku-5-5", effort = "high" }
+prompt = "prompts/solo-subagent.md"

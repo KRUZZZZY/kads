@@ -1,0 +1,244 @@
+# Zene instance, translated from the live Python knobs on 2026-11-17; source: qwen/LANES.json, duet/duet.json, qwen/OPENCODE-FREE.json, qwen/MODEL-SCHEDULE.json, qwen/MULTI-SESSION.json and examples/zene/providers.toml
+# providers.toml: how to reach each provider ([[provider]]) and which models it serves ([[model]]).
+# Lanes, profiles and tiers refer to models by id.
+#
+# Command templates: {model} {effort} {cwd} {out} {mode} {mode_sandbox} {readonly_flag}
+# {session_out} {resume}. The prompt always goes on stdin. A provider's command with no "{" gets its
+# adapter's default tail (CONFIG.md, Command templates).
+#
+# Concurrency: there are NO slots and NO slots_by_kind limits here. The MULTI-SESSION.json per-model
+# caps (for example beam 5, DeepSeek 4, Crouton 2) were removed on owner request 2026-11-17; only the
+# global cap in policy.toml ([global].max_concurrent) limits concurrency. MODEL-SCHEDULE.json peak
+# hours are kept as [[model.block]] windows: they stop new starts, they are not concurrency caps.
+
+# ---- providers ----------------------------------------------------------------
+
+[[provider]]
+name = "anthropic"
+# Claude models run the Claude Code CLI directly (stream/harness 2026-11-18), jailed by claude-session.
+# The previous wrapper, for a one-line swap back: command = ["python3", "/home/kruzzzzy/Documents/AI_KOS_PROJECT/projects/zene-studio-program/tools/haiku/haiku-exec"]
+# (it needs ~/.local/share/zene-bunny-fix/qwen readable and runs its own Landlock jail; drop `sandbox` with it).
+adapter = "claude"
+# --safe-mode: no CLAUDE.md discovery, plug-ins, hooks or user MCP servers (haiku-exec's HAIKU_LEAN);
+# --strict-mcp-config: only the MCP config KADS passes; bypassPermissions: the jail is the permission
+# boundary (no prompt can be answered headless). {tools} is the duet lead's read-only set when it has one.
+command = ["claude", "-p", "--model", "{model}", "--effort", "{effort}", "--output-format", "stream-json", "--verbose", "--resume", "{resume}", "--tools", "{tools}", "--permission-mode", "bypassPermissions", "--safe-mode", "--strict-mcp-config"]
+sandbox = "claude-session"
+env = { DISABLE_AUTOUPDATER = "1" }
+# A side of a mixed duet (a DeepSeek or GLM lead with a Claude worker) runs under this account.
+# personal was at its weekly limit on 2026-11-18 (CLAUDE-USAGE.personal.json seven_day 100).
+default_account = "work"
+# Seconds with no output before a session is treated as stuck (stream-json prints every message).
+quiet_s = 1500
+
+[[provider]]
+name = "opencode-go"
+# OpenCode Go route: DeepSeek V4.1 Flash for the duet workers and the Go models.
+adapter = "opencode"
+command = ["opencode", "run", "--standalone", "--pure", "--auto", "--format", "json", "--dir", "{cwd}", "--model", "{model}", "--session", "{resume}"]
+# Verified against opencode 2.2.6 on 2026-11-17: `--standalone` runs a private server inside the
+# session's jail (the default background service would run the tools outside it), `--pure` ignores
+# plug-ins, `--auto` approves what the permission table below does not deny.
+sandbox = "opencode-jail"
+# OpenCode's own rules (the Python profile(), qwen/opencode_free.py): no sub-sessions, no web, no pushes,
+# no other agent CLIs; project and Claude Code config files are not read.
+env = { OPENCODE_DISABLE_PROJECT_CONFIG = "true", OPENCODE_DISABLE_CLAUDE_CODE = "true", OPENCODE_CONFIG_CONTENT = '{"permission":{"*":"allow","task":"deny","webfetch":"deny","websearch":"deny","bash":{"*":"allow","opencode*":"deny","codex*":"deny","mcode*":"deny","claude*":"deny","git push*":"deny","git * push*":"deny","gh *":"deny"}},"share":"disabled","autoupdate":false,"lsp":false,"formatter":false}' }
+# Seconds with no output before a session is treated as stuck and restarted.
+quiet_s = 1500
+# Seconds to rest after the provider reports a usage limit.
+limited_rest_s = 1800
+# A model of this provider is checked against this account when the lane's own account is not on it.
+default_account = "opencode-go"
+
+[[provider]]
+name = "opencode-zen"
+# OpenCode Zen route: the free models (DeepSeek free, Crouton, LongCat).
+adapter = "opencode"
+command = ["opencode", "run", "--standalone", "--pure", "--auto", "--format", "json", "--dir", "{cwd}", "--model", "{model}", "--session", "{resume}"]
+# Verified against opencode 2.2.6 on 2026-11-17: `--standalone` runs a private server inside the
+# session's jail (the default background service would run the tools outside it), `--pure` ignores
+# plug-ins, `--auto` approves what the permission table below does not deny.
+sandbox = "opencode-jail"
+# OpenCode's own rules (the Python profile(), qwen/opencode_free.py): no sub-sessions, no web, no pushes,
+# no other agent CLIs; project and Claude Code config files are not read.
+env = { OPENCODE_DISABLE_PROJECT_CONFIG = "true", OPENCODE_DISABLE_CLAUDE_CODE = "true", OPENCODE_CONFIG_CONTENT = '{"permission":{"*":"allow","task":"deny","webfetch":"deny","websearch":"deny","bash":{"*":"allow","opencode*":"deny","codex*":"deny","mcode*":"deny","claude*":"deny","git push*":"deny","git * push*":"deny","gh *":"deny"}},"share":"disabled","autoupdate":false,"lsp":false,"formatter":false}' }
+quiet_s = 1500
+
+[[provider]]
+name = "openai-codex"
+# The Codex CLI runs directly (stream/harness 2026-11-18), jailed by codex-session: Luna reviews, Sol
+# supervision, Terra duet workers. The previous wrapper, for a one-line swap back:
+# command = ["python3", "/home/kruzzzzy/Documents/AI_KOS_PROJECT/projects/zene-studio-program/tools/luna/luna-exec"]
+adapter = "codex"
+# --dangerously-bypass-approvals-and-sandbox: KADS's bwrap jail is the sandbox (Codex's own cannot nest);
+# --ignore-user-config/--ignore-rules: the user's ~/.codex/config.toml (approval policy, MCP servers,
+# trusted projects) does not apply; --ephemeral: no session files (a Codex session is never resumed).
+# --disable: the account's cloud connectors (apps: TickTick, Hevy, ...), plug-ins, browser and computer use,
+# image generation, sub-agents and hooks are off in a work session (codex features list, 0.169.0).
+command = ["codex", "exec", "--disable", "apps", "--disable", "plugins", "--disable", "remote_plugin", "--disable", "browser_use", "--disable", "computer_use", "--disable", "image_generation", "--disable", "multi_agent", "--disable", "hooks", "--model", "{model}", "-c", "model_reasoning_effort=\"{effort}\"", "--dangerously-bypass-approvals-and-sandbox", "--ignore-user-config", "--ignore-rules", "--skip-git-repo-check", "--ephemeral", "-C", "{cwd}", "-o", "{out}", "-"]
+sandbox = "codex-session"
+quiet_s = 1500
+# A Codex session cannot be resumed after a restart; each review starts fresh.
+resumable = false
+default_account = "codex"
+
+[[provider]]
+name = "ollama-local"
+# Clef, the local decision model (clef-flash), over HTTP as PY patrol/clef_client.py:34-53 does it.
+# The url and the retry, timeout and model-check defaults are PY's; no process runs (CONFIG.md, adapter clef).
+adapter = "clef"
+url = "http://127.0.0.1:11434/v1/systemone"
+retries = 4
+retry_backoff_s = 3
+timeout_s = 300
+check_model = true
+allow_remote = false
+
+# ---- models ----------------------------------------------------------------
+#
+# 2026-11-22 (solo drivers, D-122..D-127): strength and strength_by_effort are the Artificial Analysis
+# Intelligence Index per effort, read from the artificialanalysis.ai model pages on 2026-11-22 (rounded):
+# Opus 5.5 low 35 / medium 48 / high 52 / xhigh 57 / max 59; Sonnet 5.5 low 26 / medium 31 / high 42 /
+# xhigh 50 / max 55; Haiku 5.5 low 19 / medium 25 / high 30 / xhigh 35 / max 36; DeepSeek V4.1 Flash
+# (1017) high 29 / max 33 (the owner's 33 / high 29). `strength` is the max-effort score and the value
+# for an effort not listed (DeepSeek runs with no effort through OpenCode: 33).
+# They feed two rules: a lane's subagent must be strictly weaker than its driver (D-123), and a unit
+# promoted off a lane goes only to a strictly stronger lane (D-106; with no strengths before, every
+# escalation only stepped the tier ladder).
+
+[[model]]
+id = "claude-opus-5-5"
+provider = "anthropic"
+family = "anthropic"
+strength = 59.0
+strength_by_effort = { low = 35.0, medium = 48.0, high = 52.0, xhigh = 57.0, max = 59.0 }
+
+[[model]]
+id = "claude-sonnet-5-5"
+provider = "anthropic"
+family = "anthropic"
+strength = 55.0
+strength_by_effort = { low = 26.0, medium = 31.0, high = 42.0, xhigh = 50.0, max = 55.0 }
+
+[[model]]
+# Owner 2026-11-10 removed Fable from the ladder, but duet/duet.json still names it in the
+# fable-haiku pairing. Kept so the pairing loads; no lane runs it.
+id = "claude-fable-5-2"
+provider = "anthropic"
+family = "anthropic"
+
+[[model]]
+id = "claude-haiku-5-5"
+provider = "anthropic"
+# Haiku stays under 100K tokens per prompt; above it the cost is about 5x.
+context_cap = 100000
+family = "anthropic"
+strength = 36.0
+strength_by_effort = { low = 19.0, medium = 25.0, high = 30.0, xhigh = 35.0, max = 36.0 }
+# Owner 2026-11-22: Haiku is never a driver (its price rises past 100K context, so it is good only in a
+# fresh subagent context). It stays a subagent, a duet worker and a reviewer (D-122).
+driver = false
+
+[[model]]
+id = "opencode-go/deepseek-v4.1-flash"
+provider = "opencode-go"
+# Paid per token. The session cost cap is PAID_SESSION_CAP_USD = 3.0 (qwen/opencode_free.py).
+paid = true
+cost_cap_usd = 3.0
+family = "deepseek"
+strength = 33.0
+strength_by_effort = { high = 29.0, max = 33.0 }
+# Minutes before a block window at which new starts stop.
+lead_min = 45
+
+# DeepSeek peak hours (MODEL-SCHEDULE.json, tz UTC, Mon-Fri). No new session starts inside them.
+[[model.block]]
+days = "Mon-Fri"
+from = "01:00"
+to = "04:00"
+tz = "UTC"
+why = "DeepSeek peak hours (double price; Go meters it higher)"
+
+[[model.block]]
+days = "Mon-Fri"
+from = "06:00"
+to = "10:00"
+tz = "UTC"
+why = "DeepSeek peak hours (double price; Go meters it higher)"
+
+[[model]]
+id = "opencode/deepseek-v4.1-flash-free"
+provider = "opencode-zen"
+# Duet worker in duet-work-deepseek-free (the free DeepSeek); free-channel label, parsed only.
+context_cap = 190000
+shared_channel = "zen-free"
+family = "deepseek"
+
+[[model]]
+id = "longcat-2.5-free"
+provider = "opencode-zen"
+# Free Zen model from OPENCODE-FREE.json (bug pool, past the bug hold). No lane runs it today.
+family = "longcat"
+
+[[model]]
+id = "crouton-alpha-free"
+provider = "opencode-zen"
+# Free Zen model from OPENCODE-FREE.json (bug pool, past the bug hold). No lane runs it today.
+family = "crouton"
+
+[[model]]
+# Luna: Codex review model. Reviews only, since LUNA-CAP fix=0 (policy luna-fix-off).
+id = "gpt-6-luna"
+provider = "openai-codex"
+family = "openai"
+
+[[model]]
+# Sol: persistent train supervisor and the Sol side of the sol-luna pairing.
+id = "gpt-6.1-sol"
+provider = "openai-codex"
+family = "openai"
+
+[[model]]
+# Terra: GPT 6.1 Terra, the worker of the opus-terra pairing.
+id = "gpt-6.1-terra"
+provider = "openai-codex"
+family = "openai"
+
+[[model]]
+# Clef: local triage model, served by the ollama-local provider (PY patrol/clef_client.py:21 MODEL).
+id = "clef-flash"
+provider = "ollama-local"
+family = "clef"
+
+# ---- stream/harness ----
+
+[[model]]
+# GLM 5.3 on the OpenCode Go account (owner 2026-11-18: $500 of GLM for $10; the same harness as the
+# DeepSeek lanes). Id from `opencode models` (opencode 2.2.6, 2026-11-18). List price there, per million
+# tokens: input 1.4, output 4.4, cache read 0.26; context 1,000,000, output 131,072; variants low/high/max.
+# No peak-hour block: none is documented for GLM (the DeepSeek blocks are DeepSeek's own).
+id = "opencode-go/glm-5.3"
+provider = "opencode-go"
+paid = true
+# The same per-session cap as DeepSeek on this account.
+cost_cap_usd = 3.0
+family = "glm"
+price = { input = 1.4, output = 4.4, cache_read = 0.26, cache_write = 0.0 }
+
+[[model]]
+# GPT 6.2 Sol (Codex). Id from ~/.codex/models_cache.json (codex-cli 0.169.0, 2026-11-18), which lists
+# gpt-6.2-sol, gpt-6.2-astra, gpt-6.1-terra, gpt-6.1-sol, gpt-6-astra, gpt-6-sol, gpt-6-luna and others.
+# The sol-train agent runs this model (stream/train); gpt-6.1-sol above stays for the sol-luna pairing.
+id = "gpt-6.2-sol"
+provider = "openai-codex"
+family = "openai"
+
+# ---- subagent exceptions (D-123) -------------------------------------------------------------------
+# A lane's subagent must be strictly weaker than its driver. Owner 2026-11-22: DeepSeek may delegate to
+# Haiku although Haiku scores slightly higher (36 / high 30 against 33 / high 29). Used by the
+# solo-low-deepseek lane's `haiku` subagent (exception = "deepseek-haiku"); no other pair is loosened.
+[[subagent_exception]]
+name = "deepseek-haiku"
+driver = "opencode-go/deepseek-v4.1-flash"
+subagent = "claude-haiku-5-5"
+why = "owner 2026-11-22: DeepSeek V4.1 Flash may spawn Haiku 5.5 (AA 33/high 29 vs 36/high 30)"

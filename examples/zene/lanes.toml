@@ -264,3 +264,45 @@ account = "codex"
 max_open = 3
 holds_slot_in_review = false
 needs = { ram_gb = 3.0 }
+
+# ---- solo drivers (D-122..D-127) ---------------------------------------------------------
+# A solo lane runs ONE driver model that may hand bounded work to strictly weaker subagents itself
+# (providers.toml strength at the two efforts; D-123). A Claude driver starts them with Claude Code's
+# Agent tool; an OpenCode driver gets a `delegate_<name>` tool that KADS runs on the subagent's own
+# Claude login. The driver prompt and the subagent prompt are instance text (prompts/solo-*.md).
+# Example only, disabled: it needs strengths on the models (providers.toml) to pass `kads config check`.
+#
+# [[lane]]
+# name = "solo-top-opus"
+# kind = "any"
+# enabled = false
+# runner = { model = "claude-opus-5-5", effort = "medium" }
+# account = "personal"
+# driver_prompt = "prompts/solo-driver.md"
+#
+# [[lane.subagent]]
+# name = "sonnet"
+# runner = { model = "claude-sonnet-5-5", effort = "high" }
+# prompt = "prompts/solo-subagent.md"
+#
+# [[lane.subagent]]
+# name = "haiku"
+# runner = { model = "claude-haiku-5-5", effort = "high" }
+# prompt = "prompts/solo-subagent.md"
+#
+# [[lane]]
+# name = "solo-low-deepseek"
+# kind = "any"
+# enabled = false
+# runner = { model = "opencode-go/deepseek-v4.1-flash" }
+# account = "opencode-go"
+# driver_prompt = "prompts/solo-driver.md"
+#
+# [[lane.subagent]]
+# name = "haiku"
+# runner = { model = "claude-haiku-5-5", effort = "high" }
+# prompt = "prompts/solo-subagent.md"
+# account = "personal"          # the delegate's Claude login
+# max_calls = 8
+# exception = "deepseek-haiku"  # providers.toml [[subagent_exception]] (owner 2026-11-22)
+

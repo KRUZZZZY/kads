@@ -409,6 +409,67 @@ loader warns about each of these on enabled lanes (`kads config check`, doctor r
 | `[[lane]]`.urgent_only | bool | `false` | Takes only units marked urgent. |
 | `[[lane]]`.max_new_units | u32 | unset | Most new units this lane may start. Once reached, the lane takes no new unit, but rework it already holds is still allowed (gate `max_open`, D-13). |
 | `[[lane]]`.note | string | `""` | Free text for people. Documentation only: no gate reads it. `kads lane show` prints it, and `kads why <lane>` prints it as a `note:` line under the header. |
+| `[[lane]]`.subagent | [[array]] | `[]` | D-122. Subagents the lane's driver may start itself in a fix session. Only on a lane whose runner is one `model` (a solo driver) and that serves a work role. See **Solo drivers and subagents** below. |
+| `[[lane]]`.driver_prompt | string | unset | D-126. Prompt file (relative to the home) appended to the fix brief of a lane with subagents: when and how the driver delegates. `{subagents}` in it is replaced by one line per subagent (name, model, effort, and for an OpenCode driver the tool name and call budget; a subagent that cannot run this session is listed as unavailable with the reason). Unset: only that list is appended, under `## Subagents`. A warning when set on a lane with no subagents. |
+
+**Solo drivers and subagents (D-122..D-127).** A solo lane runs one driver model, which hands bounded
+work to weaker models itself, in place of a KADS-run lead/worker duet. Each `[[lane.subagent]]`:
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `name` | string | **required** | Letters, digits, `-`, `_`; unique on the lane. The Claude agent name (`subagent_type`), or the delegate tool `delegate_<name>` (`-` becomes `_`) for an OpenCode driver. |
+| `runner` | table | **required** | `{ model = "...", effort = "..." }`. A `pairing` is refused. The model must be served by a `claude` adapter. |
+| `description` | string | generated | What the driver reads about it (the agent description, the delegate tool description). Empty: "<model> at <effort> effort: bounded, well-specified edit or search tasks". |
+| `prompt` | string or [string] | `[]` | Prompt files, joined: the subagent's standing instructions (the agent's prompt; the start of every delegate session's prompt, before `## Task from the driver`). |
+| `tools` | [string] | lean write set | Tools the subagent gets. Empty: `Read, Edit, Write, Bash, Grep, Glob` (never the Agent tool, so subagents do not nest). |
+| `max_calls` | u32 | `5` | Delegate calls per session (OpenCode drivers); a call past it answers "call budget spent ... do the work yourself". Claude Code does not bound its Agent tool, so for a Claude driver the number is only stated in the prompt. At least 1. |
+| `timeout_s` | u64 | `1800` | Seconds one delegate call may run (OpenCode drivers): the delegate session's wall limit (the provider jail's own `limits.wall` when shorter) and, plus 120 s, the MCP request timeout OpenCode is given. |
+| `account` | string | resolved | Account of a delegate session (OpenCode drivers). Unset: the lane's account when it is on the subagent model's provider, else that provider's `default_account`. A Claude driver's subagents run in its own session and process, under the lane's account: setting another one is an error. |
+| `exception` | string | unset | Name of a providers.toml `[[subagent_exception]]` that allows this subagent although it is not strictly weaker than the driver (D-123). Must name exactly this driver model and subagent model. |
+
+What a session gets:
+
+- **Claude driver** (`claude` adapter). The tool list gains `Agent` (the lean write set plus `Agent`
+  when the request names no tools); `<run>/agents.json` defines one agent per subagent (`description`,
+  `prompt`, `model`, `effort`, `tools`) and is passed with `--agents <file>`; every built-in agent type
+  (`claude`, `claude-code-guide`, `Explore`, `general-purpose`, `Plan`, `statusline-setup`, `web-fetch`)
+  is denied with one argument `--disallowedTools=Agent(claude),...` (a built-in would run on the
+  driver's model or an unconfigured one). `--agents` is ignored under `--safe-mode` (claude 2.1.330), so,
+  as for an MCP session, the adapter replaces `--safe-mode` with `--setting-sources local
+  --disable-slash-commands`. A subagent that cannot run at start (its model or provider rests, or the
+  account is blocked) is left out and listed as unavailable; with none left the session runs as a plain
+  solo session (no Agent tool, `--safe-mode` kept).
+- **OpenCode driver** (`opencode` adapter). OpenCode cannot run Claude models on the Claude plan, so
+  each subagent is a tool `delegate_<name>` of a local MCP server `kads_delegate`, added to the
+  provider's `OPENCODE_CONFIG_CONTENT` (its `permission` block, `"task": "deny"` included, is kept):
+  `kads delegate-relay --socket <run>/delegate.sock`. The relay holds no config or login; it passes each
+  call to a broker thread of the KADS process running the session, which runs the subagent's model
+  through its own runner (its provider's command and jail, the account above, the subagent's effort) in
+  the same worktree, one call at a time. The `kads` binary is mounted read-only into the driver's jail
+  (`KADS_BIN`). Each call is a directory `<run>/delegate/NN-<name>/` (its `prompt.md` and session files)
+  and a line of `<run>/delegate/calls.jsonl` (`n`, `name`, `model`, `account`, `outcome`, `minutes`,
+  `usage`, `session`, `dir`, `task_chars`). The socket path must fit in 100 bytes; when it does not, or
+  the socket cannot be bound, the session runs with every subagent listed as unavailable.
+- **Limits.** A subagent or delegate that hits a usage limit never fails the driver's session. A delegate
+  answers "<model> unavailable until <time> (usage limit). Do the work yourself." and refuses later calls;
+  a Claude subagent's failed task or a rejected rate-limit event while a subagent ran is read from the
+  stream, and when the driver still finished on its own its session counts (it is not turned into a
+  limit). After the session that model rests (`rests` target = the model id) until the reset, or the
+  provider's `limited_rest_s` when none is known, or with the D-111 backoff for a rate limit or overload;
+  never the account and never the lane (`kads_quota::rate_limit::record_model_limit`).
+- **Accounting.** Each solo session writes `<run>/subagents.json` (the driver's own usage, each subagent's
+  model, account, calls, usage and limit, agent types that should not have started, subagents left out).
+  The driver's `sessions` row holds the driver's own tokens and cost (Claude: the driver's entry of the
+  final result event's `modelUsage`); every other model the session ran gets a finished row of its own
+  (purpose `subagent:<name>`, its account, tokens and cost), so budgets and per-model costs count it; the
+  lane health count skips those rows. A `supervisor` event names what ran. Every model the session ran
+  goes into the unit's `data.fix_models`, so a reviewer of a subagent's family is not independent (D-107);
+  a lane with subagents whose session left no report counts all of them.
+- **Strength and gating.** The lane's strength is its driver's at its effort (D-106): subagents are
+  weaker by construction, and a D-123 exception does not raise it. A lane is gated, rested and ranked by
+  its driver alone (`lane_models` lists only the driver), so a resting subagent model never holds the
+  lane. Review-coverage checks (`kads config check`, doctor `review-coverage`) count the subagents'
+  families (`lane_families`).
 
 **Validation**
 
@@ -421,10 +482,57 @@ loader warns about each of these on enabled lanes (`kads config check`, doctor r
 - `max_open` is any `u32`; `0` is unlimited. `max_pct` must be within 0..=1.
 - `when` must parse, and every name it reads must start with a known root (see **Condition
   expressions**).
+- D-122: a model with `driver = false` (providers.toml) may not drive an enabled lane that serves a work
+  role, as a solo `model` or as a pairing's lead; disabled lanes are not checked, so lanes kept for
+  rollback still load. Such a model may never have subagents.
+- D-122..D-124, for every lane with `[[lane.subagent]]`, enabled or not: the runner is one `model` (no
+  pairing, not runner-less) on a `claude` or `opencode` adapter; the lane serves a work role; subagent
+  names are valid and unique; `max_calls` and `timeout_s` at least 1; prompt files and `driver_prompt`
+  exist; a subagent runs one model, defined, on a `claude` adapter; a Claude driver's subagents are on
+  the driver's provider and take no other account; an OpenCode driver's delegate has an account (its own,
+  the lane's on that provider, or the provider's default).
+- D-123: each subagent's strength at its effort must be strictly below the driver's at the lane's effort
+  (`[[model]] strength` / `strength_by_effort`). An unknown strength on either side is an error (the rule
+  cannot be checked). A subagent that is not weaker needs `exception = "<name>"` naming a
+  `[[subagent_exception]]` whose `driver` and `subagent` are exactly these two models.
 
 **Example**
 
 ```toml
+# A solo Opus driver that may hand work to Sonnet and Haiku (D-122).
+[[lane]]
+name = "solo-top-opus"
+runner = { model = "claude-opus-5-5", effort = "medium" }
+account = "personal"
+band = "top"
+driver_prompt = "prompts/solo-driver.md"
+
+[[lane.subagent]]
+name = "sonnet"
+runner = { model = "claude-sonnet-5-5", effort = "high" }
+prompt = "prompts/solo-subagent.md"
+
+[[lane.subagent]]
+name = "haiku"
+runner = { model = "claude-haiku-5-5", effort = "high" }
+prompt = "prompts/solo-subagent.md"
+
+# A DeepSeek driver with a Haiku delegate on the personal Claude login (D-123 exception, D-124).
+[[lane]]
+name = "solo-low-deepseek"
+runner = { model = "opencode-go/deepseek-v4.1-flash" }
+account = "opencode-go"
+band = "bottom"
+driver_prompt = "prompts/solo-driver.md"
+
+[[lane.subagent]]
+name = "haiku"
+runner = { model = "claude-haiku-5-5", effort = "high" }
+prompt = "prompts/solo-subagent.md"
+account = "personal"
+max_calls = 8
+exception = "deepseek-haiku"
+
 [[lane]]
 name = "duet-features"
 kind = "feature"
@@ -493,6 +601,18 @@ profiles and tiers refer to models by their `id`.
 | `[[model]]`.family | string | derived | Model family, for example `anthropic` or `openai`. A reviewer is never of the family of any model that fixed the unit (D-107, `kads-dispatch/src/strength.rs`). Empty: derived from the id (`providers.rs` `derive_family`): the route prefix up to the last `/` is dropped, then `gpt-*` is `openai`, anything else its first dash-separated token (`opencode-go/deepseek-v4.1-flash` and `opencode/deepseek-v4.1-flash-free` are `deepseek`, `claude-*` is `claude`, `glm-5.3` is `glm`). Set it when two ids of one vendor must count as one family under another name (the Zene instance writes `anthropic`). |
 | `[[model]]`.strength | f64 | unset | Strength score (D-106), for example the Artificial Analysis Intelligence Index. A unit promoted off a lane (its review rounds, retries or checks ran out there) is taken only by a lane whose strength is strictly greater. Unset: unknown; a lane with no known strength takes only un-promoted units, and `kads config check` warns about it. At least 0. |
 | `[[model]]`.strength_by_effort | table | `{}` | Per-effort strength, for example `{ medium = 61.0, xhigh = 66.0 }`. Keys are efforts (`low` `medium` `high` `xhigh` `max`). An effort not listed uses `strength`. |
+| `[[model]]`.driver | bool | `true` | D-122. `false`: the model never drives an enabled fix lane (a solo `model` or a pairing's lead); it may only be a subagent (`[[lane.subagent]]`) or a duet worker, or review. The Zene instance marks Haiku so: past 100K context its price rises, so it is used only in a fresh subagent context. |
+
+`[[subagent_exception]]` (D-123): a named exception to the rule that a lane's subagent is strictly weaker
+than its driver. Nothing else is loosened: a lane opts in per subagent with `exception = "<name>"`, and the
+exception holds only for its two models.
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `[[subagent_exception]]`.name | string | **required** | Unique. What `[[lane.subagent]]`.exception names. |
+| `[[subagent_exception]]`.driver | string | **required** | The driver's model id (a `[[model]]`). |
+| `[[subagent_exception]]`.subagent | string | **required** | The subagent's model id (a `[[model]]`). |
+| `[[subagent_exception]]`.why | string | `""` | Who asked for it and why. |
 | `[[model.block]]`.days | string | `"*"` | Days of the block, for example `Mon-Fri`. |
 | `[[model.block]]`.from | string | **required** | Start of the block, `HH:MM`. |
 | `[[model.block]]`.to | string | **required** | End of the block, `HH:MM`. |

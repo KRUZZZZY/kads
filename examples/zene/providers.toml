@@ -65,6 +65,14 @@ family = "anthropic"
 # lane goes only to a strictly stronger lane. Per effort, with the plain value as the fallback:
 # strength = <AA index of claude-opus-5-5>
 # strength_by_effort = { medium = <AA at medium>, xhigh = <AA at xhigh> }
+# driver = false marks a model that may only be a subagent, never drive a fix lane (D-122; Haiku on
+# the Zene instance). A lane's subagent must be strictly weaker than its driver unless it names a
+# [[subagent_exception]] for exactly that pair (D-123):
+# [[subagent_exception]]
+# name = "deepseek-haiku"
+# driver = "opencode-go/deepseek-v4.1-flash"
+# subagent = "claude-haiku-5-5"
+# why = "owner 2026-11-22: DeepSeek may delegate to Haiku although Haiku scores slightly higher"
 
 [[model]]
 id = "claude-sonnet-5-5"

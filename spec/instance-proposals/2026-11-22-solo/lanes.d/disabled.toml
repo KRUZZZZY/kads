@@ -1,0 +1,609 @@
+# lanes.d/disabled.toml (D-120): every lane disabled in the live lanes.toml on 2026-11-21, moved here
+# unchanged with its comments, so lanes.toml lists only what runs. KADS loads this file after lanes.toml;
+# `kads lane enable <name>` enables a lane here in place (move the block to lanes.toml by hand if it
+# should stay on). Keys these lanes carry that single-queue mode does not read (max_pct, urgent_only)
+# are warned about only once a lane is enabled.
+
+[[lane]]
+name = "sonnet-1"
+# Opus 5.5 medium on the sonnet-high band (LANES.json model claude-opus-5-5, tier sonnet).
+kind = "feature"
+enabled = false
+runner = { model = "claude-opus-5-5", effort = "medium" }
+account = "personal"
+tiers = ["sonnet-high"]
+cost_rank = 3
+any_tier = true
+max_open = 0
+holds_slot_in_review = false
+needs = { ram_gb = 3.0 }
+
+[[lane]]
+name = "opus-1"
+# Haiku max climbing the ladder (difficulty_ladder). Work account.
+kind = "feature"
+enabled = false
+runner = { model = "claude-haiku-5-5", effort = "max" }
+account = "work"
+tiers = ["haiku-max", "sonnet-high", "opus-medium", "opus-xhigh"]
+flags = ["difficulty_ladder"]
+cost_rank = 1
+any_tier = true
+max_open = 0
+holds_slot_in_review = false
+needs = { ram_gb = 3.0 }
+
+[[lane]]
+name = "haiku-bugs"
+# Easy bugs on Haiku, capped at 35% of the bug queue (bug_queue max_pct 0.35).
+kind = "bug"
+enabled = false
+runner = { model = "claude-haiku-5-5", effort = "max" }
+account = "work"
+tiers = ["bug-easy"]
+max_pct = 0.35
+note = "bug_role easy"
+cost_rank = 1
+any_tier = true
+max_open = 0
+holds_slot_in_review = false
+needs = { ram_gb = 3.0 }
+
+[[lane]]
+name = "sonnet-2"
+# Haiku max across the four feature tiers (difficulty_ladder). No account in LANES.json: personal.
+kind = "feature"
+enabled = false
+runner = { model = "claude-haiku-5-5", effort = "max" }
+account = "personal"
+tiers = ["haiku-max", "sonnet-high", "opus-medium", "opus-xhigh"]
+flags = ["difficulty_ladder"]
+cost_rank = 1
+any_tier = true
+max_open = 0
+holds_slot_in_review = false
+needs = { ram_gb = 3.0 }
+
+[[lane]]
+name = "haiku-bugs-2"
+# Easy bugs on Haiku high, up to half the bug queue (bug_queue max_pct 0.5). No account: personal.
+kind = "bug"
+enabled = false
+runner = { model = "claude-haiku-5-5", effort = "high" }
+account = "personal"
+tiers = ["bug-easy"]
+max_pct = 0.5
+cost_rank = 1
+any_tier = true
+max_open = 0
+holds_slot_in_review = false
+needs = { ram_gb = 3.0 }
+
+[[lane]]
+name = "urgent-1"
+# Urgent bugs on Sonnet high. No account: personal.
+kind = "bug"
+enabled = false
+runner = { model = "claude-sonnet-5-5", effort = "high" }
+account = "personal"
+tiers = ["bug-urgent"]
+cost_rank = 2
+any_tier = true
+max_open = 0
+holds_slot_in_review = false
+needs = { ram_gb = 3.0 }
+
+[[lane]]
+name = "urgent-2"
+# Second urgent-bug lane on Sonnet high. No account: personal.
+kind = "bug"
+enabled = false
+runner = { model = "claude-sonnet-5-5", effort = "high" }
+account = "personal"
+tiers = ["bug-urgent"]
+cost_rank = 2
+any_tier = true
+max_open = 0
+holds_slot_in_review = false
+needs = { ram_gb = 3.0 }
+
+[[lane]]
+name = "haiku-urgent"
+# Haiku high takes only urgent bugs (bug_queue urgent_only). No account: personal.
+kind = "bug"
+enabled = false
+runner = { model = "claude-haiku-5-5", effort = "high" }
+account = "personal"
+tiers = ["bug-urgent"]
+urgent_only = true
+cost_rank = 1
+any_tier = true
+max_open = 0
+holds_slot_in_review = false
+needs = { ram_gb = 3.0 }
+
+[[lane]]
+name = "sonnet-urgent"
+# Sonnet high takes only urgent bugs (bug_queue urgent_only). No account: personal.
+kind = "bug"
+enabled = false
+runner = { model = "claude-sonnet-5-5", effort = "high" }
+account = "personal"
+tiers = ["bug-urgent"]
+urgent_only = true
+cost_rank = 2
+any_tier = true
+max_open = 0
+holds_slot_in_review = false
+needs = { ram_gb = 3.0 }
+
+[[lane]]
+name = "opus-2"
+# Haiku max across the four feature tiers, work account (difficulty_ladder).
+kind = "feature"
+enabled = false
+runner = { model = "claude-haiku-5-5", effort = "max" }
+account = "work"
+tiers = ["haiku-max", "sonnet-high", "opus-medium", "opus-xhigh"]
+flags = ["difficulty_ladder"]
+cost_rank = 1
+any_tier = true
+max_open = 0
+holds_slot_in_review = false
+needs = { ram_gb = 3.0 }
+
+[[lane]]
+name = "sonnet-escalated"
+# Sonnet high takes normal and hard bugs as the escalation step (bug_role escalation). Personal.
+kind = "bug"
+enabled = false
+runner = { model = "claude-sonnet-5-5", effort = "high" }
+account = "personal"
+tiers = ["bug", "bug-hard"]
+note = "bug_role escalation"
+cost_rank = 2
+any_tier = true
+max_open = 0
+holds_slot_in_review = false
+needs = { ram_gb = 3.0 }
+
+# ---- duet lanes: a lead and a worker from pairings.toml ------------------------------
+
+[[lane]]
+name = "duet-features"
+# Opus lead, Haiku worker, on the opus-medium band. Terra downtime may fill it with features.
+kind = "feature"
+enabled = false
+runner = { pairing = "opus-haiku" }
+account = "work"
+tiers = ["opus-medium", "opus-xhigh"]
+flags = ["terra_downtime"]
+cost_rank = 3
+any_tier = true
+max_open = 0
+holds_slot_in_review = false
+needs = { ram_gb = 3.0 }
+
+[[lane]]
+name = "duet-bugs"
+# Easy bugs on the Opus/Haiku duet, up to half the bug queue (bug_queue max_pct 0.5). Personal.
+kind = "bug"
+enabled = false
+runner = { pairing = "opus-haiku" }
+account = "personal"
+tiers = ["bug-easy"]
+max_pct = 0.5
+note = "bug_role easy"
+cost_rank = 3
+any_tier = true
+max_open = 0
+holds_slot_in_review = false
+needs = { ram_gb = 3.0 }
+
+[[lane]]
+name = "duet-opus-deepseek"
+# Opus lead, DeepSeek worker, on the opus-medium band. Own slot (no concurrency group, 2026-11-16).
+kind = "feature"
+enabled = false
+runner = { pairing = "opus-deepseek" }
+account = "work"
+tiers = ["opus-medium", "opus-xhigh"]
+flags = ["terra_downtime"]
+cost_rank = 3
+any_tier = true
+max_open = 0
+holds_slot_in_review = false
+needs = { ram_gb = 3.0 }
+
+[[lane]]
+name = "duet-deepseek-haiku"
+# DeepSeek lead, Haiku worker, on the easy haiku-max band. The easy concurrency group is dropped (Z6).
+kind = "feature"
+enabled = false
+runner = { pairing = "deepseek-haiku" }
+account = "work"
+tiers = ["haiku-max"]
+flags = ["terra_downtime"]
+cost_rank = 1
+any_tier = true
+max_open = 0
+holds_slot_in_review = false
+needs = { ram_gb = 3.0 }
+
+[[lane]]
+name = "duet-sonnet-deepseek"
+# Sonnet lead, DeepSeek worker, on the sonnet-high band. The medium concurrency group is dropped (Z6).
+kind = "feature"
+enabled = false
+runner = { pairing = "sonnet-deepseek" }
+account = "work"
+tiers = ["sonnet-high"]
+flags = ["terra_downtime"]
+cost_rank = 2
+any_tier = true
+max_open = 0
+holds_slot_in_review = false
+needs = { ram_gb = 3.0 }
+
+[[lane]]
+name = "duet-sonnet-haiku"
+# Sonnet lead, Haiku worker, on the sonnet-high band. The medium concurrency group is dropped (Z6).
+kind = "feature"
+enabled = false
+runner = { pairing = "sonnet-haiku" }
+account = "work"
+tiers = ["sonnet-high"]
+flags = ["terra_downtime"]
+cost_rank = 2
+any_tier = true
+max_open = 0
+holds_slot_in_review = false
+needs = { ram_gb = 3.0 }
+
+[[lane]]
+name = "duet-hard"
+# Opus high lead, DeepSeek worker, on the top band. Personal.
+kind = "feature"
+enabled = false
+runner = { pairing = "opus-high-deepseek" }
+account = "personal"
+tiers = ["opus-xhigh"]
+flags = ["terra_downtime"]
+cost_rank = 4
+any_tier = true
+max_open = 0
+holds_slot_in_review = false
+needs = { ram_gb = 3.0 }
+
+[[lane]]
+name = "duet-opus-terra"
+# Opus high lead, GPT-6.1 Terra worker, on the top band. Personal.
+kind = "feature"
+enabled = false
+runner = { pairing = "opus-terra" }
+account = "personal"
+tiers = ["opus-xhigh"]
+flags = ["terra_downtime"]
+cost_rank = 4
+any_tier = true
+max_open = 0
+holds_slot_in_review = false
+needs = { ram_gb = 3.0 }
+
+[[lane]]
+name = "duet-work-deepseek-free"
+# Opus high lead, free DeepSeek worker, on the opus-medium and top bands. Work account.
+kind = "feature"
+enabled = false
+runner = { pairing = "opus-high-deepseek-free" }
+account = "work"
+tiers = ["opus-medium", "opus-xhigh"]
+flags = ["terra_downtime"]
+cost_rank = 4
+any_tier = true
+max_open = 0
+holds_slot_in_review = false
+needs = { ram_gb = 3.0 }
+
+[[lane]]
+name = "patrol"
+# Serves the patrol-scan role (the bug-finding scan). Disabled: PATROL-DISABLED (owner 2026-10-24).
+# No runner: the agent comes from the role (luna-patrol, D-39).
+kind = "any"
+enabled = false
+roles = ["patrol-scan"]
+max_open = 0
+holds_slot_in_review = false
+needs = { ram_gb = 1.5 }
+note = "PATROL-DISABLED 2026-10-24. Enable only on a new owner instruction."
+
+[[lane]]
+name = "clef"
+# Serves the triage role (the Clef decision). No runner: the agent comes from the role (clef).
+# Clef is reached as PY patrol/clef_client.py does (see providers.toml, ollama-local).
+kind = "any"
+enabled = false
+roles = ["triage"]
+max_open = 0
+holds_slot_in_review = false
+note = "Triage (Clef). Units reach it only through patrol, which is disabled."
+
+# ---- DeepSeek lanes (owner 2026-11-17: "use deepseek lanes for testing for now, deepseek duets even") ----
+# While KADS is proven on real sessions, every enabled fix and review lane runs DeepSeek V4.1 Flash on
+# the OpenCode Go account, so no Claude or Codex quota is spent. The Claude duet lanes and luna-qa above
+# are disabled for this period only; re-enable them with `kads lane enable <name>` when the owner says.
+
+[[lane]]
+name = "deepseek-1"
+# One DeepSeek session per unit. DISABLED 2026-11-18 (D-95): no solo DeepSeek fix lanes; the band duet lanes below replace it.
+kind = "feature"
+enabled = false
+runner = { model = "opencode-go/deepseek-v4.1-flash" }
+account = "opencode-go"
+tiers = ["haiku-max", "sonnet-high"]
+cost_rank = 1
+any_tier = true
+max_open = 0
+holds_slot_in_review = false
+needs = { ram_gb = 3.0 }
+
+# ---- stream/harness ----
+# The five duets the owner asked for (2026-11-18), one lane each, and single-model lanes for each harness.
+# All disabled: check one with `kads lane test <name>`, then `kads lane enable <name>`. Kind any (bugs and
+# features), every tier. A lane runs any model or pairing by changing its one `runner` line
+# (`kads lane set <name> runner='{ pairing = "glm-glm" }'`); a side whose provider is not the lane
+# account's runs under that provider's default_account (providers.toml), so the account line can stay.
+
+[[lane]]
+name = "duet-any-opus-haiku"
+# Opus 5.5 medium leads, Haiku 5.5 high works. Work account (personal at its weekly limit 2026-11-18).
+kind = "any"
+enabled = false
+runner = { pairing = "opus-haiku" }
+account = "work"
+tiers = ["haiku-max", "sonnet-high", "opus-medium", "opus-xhigh", "bug-easy", "bug", "bug-hard", "bug-urgent"]
+cost_rank = 3
+any_tier = true
+max_open = 0
+holds_slot_in_review = false
+needs = { ram_gb = 3.0 }
+
+[[lane]]
+name = "duet-any-opus-deepseek"
+# Opus 5.5 medium leads, DeepSeek V4.1 Flash works (OpenCode Go, the provider's default account).
+kind = "any"
+enabled = false
+runner = { pairing = "opus-deepseek" }
+account = "work"
+tiers = ["haiku-max", "sonnet-high", "opus-medium", "opus-xhigh", "bug-easy", "bug", "bug-hard", "bug-urgent"]
+cost_rank = 3
+any_tier = true
+max_open = 0
+holds_slot_in_review = false
+needs = { ram_gb = 3.0 }
+
+[[lane]]
+name = "duet-any-opus-glm"
+# Opus 5.5 medium leads, GLM 5.3 works (OpenCode Go).
+kind = "any"
+enabled = false
+runner = { pairing = "opus-glm" }
+account = "work"
+tiers = ["haiku-max", "sonnet-high", "opus-medium", "opus-xhigh", "bug-easy", "bug", "bug-hard", "bug-urgent"]
+cost_rank = 3
+any_tier = true
+max_open = 0
+holds_slot_in_review = false
+needs = { ram_gb = 3.0 }
+
+[[lane]]
+name = "duet-any-deepseek-haiku"
+# DeepSeek V4.1 Flash leads (OpenCode Go), Haiku 5.5 high works (anthropic default account: work).
+kind = "any"
+enabled = false
+runner = { pairing = "deepseek-haiku" }
+account = "opencode-go"
+tiers = ["haiku-max", "sonnet-high", "opus-medium", "opus-xhigh", "bug-easy", "bug", "bug-hard", "bug-urgent"]
+cost_rank = 1
+any_tier = true
+max_open = 0
+holds_slot_in_review = false
+needs = { ram_gb = 3.0 }
+
+[[lane]]
+name = "duet-any-glm-glm"
+# GLM 5.3 on both sides (OpenCode Go).
+kind = "any"
+enabled = false
+runner = { pairing = "glm-glm" }
+account = "opencode-go"
+tiers = ["haiku-max", "sonnet-high", "opus-medium", "opus-xhigh", "bug-easy", "bug", "bug-hard", "bug-urgent"]
+cost_rank = 1
+any_tier = true
+max_open = 0
+holds_slot_in_review = false
+needs = { ram_gb = 3.0 }
+
+[[lane]]
+name = "glm-1"
+# One GLM 5.3 session per unit (OpenCode Go).
+kind = "any"
+enabled = false
+runner = { model = "opencode-go/glm-5.3" }
+account = "opencode-go"
+tiers = ["haiku-max", "sonnet-high", "opus-medium", "opus-xhigh", "bug-easy", "bug", "bug-hard", "bug-urgent"]
+cost_rank = 1
+any_tier = true
+max_open = 0
+holds_slot_in_review = false
+needs = { ram_gb = 3.0 }
+
+[[lane]]
+name = "haiku-any"
+# One Claude Haiku 5.5 session per unit through the Claude Code CLI (claude-session jail).
+kind = "any"
+enabled = false
+runner = { model = "claude-haiku-5-5", effort = "low" }
+account = "work"
+tiers = ["haiku-max", "sonnet-high", "opus-medium", "opus-xhigh", "bug-easy", "bug", "bug-hard", "bug-urgent"]
+cost_rank = 1
+any_tier = true
+max_open = 0
+holds_slot_in_review = false
+needs = { ram_gb = 3.0 }
+
+[[lane]]
+name = "luna-any"
+# One GPT 6 Luna session per unit through the Codex CLI (codex-session jail).
+kind = "any"
+enabled = false
+runner = { model = "gpt-6-luna", effort = "low" }
+account = "codex"
+tiers = ["haiku-max", "sonnet-high", "opus-medium", "opus-xhigh", "bug-easy", "bug", "bug-hard", "bug-urgent"]
+cost_rank = 1
+any_tier = true
+max_open = 0
+holds_slot_in_review = false
+needs = { ram_gb = 3.0 }
+
+[[lane]]
+name = "sol-qa"
+# GPT 6.2 Sol reviews through the Codex CLI: a review lane on another harness than DeepSeek's.
+role = "review"
+kind = "any"
+enabled = false
+runner = { model = "gpt-6.2-sol", effort = "low" }
+account = "codex"
+max_open = 0
+holds_slot_in_review = false
+needs = { ram_gb = 1.5 }
+
+[[lane]]
+name = "haiku-qa"
+# Claude Haiku 5.5 reviews through the Claude Code CLI (read-only claude-session jail).
+role = "review"
+kind = "any"
+enabled = false
+runner = { model = "claude-haiku-5-5", effort = "low" }
+account = "work"
+max_open = 0
+holds_slot_in_review = false
+needs = { ram_gb = 1.5 }
+
+# ---- disabled 2026-11-22 (solo drivers, D-122): the duet lanes and the old CI/port duets, unchanged
+# but for enabled = false. Rollback: set enabled = true here and disable the solo-* lanes (APPLY.md).
+
+[[lane]]
+name = "duet-deepseek-deepseek"
+# DeepSeek lead and DeepSeek worker (pairing deepseek-deepseek). Features only, as deepseek-1.
+kind = "feature"
+enabled = false
+runner = { pairing = "deepseek-deepseek" }
+account = "opencode-go"
+tiers = ["haiku-max", "sonnet-high", "opus-medium"]
+cost_rank = 1
+any_tier = true
+max_open = 0
+holds_slot_in_review = false
+needs = { ram_gb = 3.0 }
+# Overflow band (D-121): a fallback that runs only while personal is limited, after every banded lane.
+flags = ["overflow"]
+when = "account.personal.limited"
+
+[[lane]]
+name = "ci-deepseek"
+# Now a duet (D-95): Opus leads, DeepSeek works; top band, outside the band slots (band_exempt) so a running band session never holds up a CI fix. Fixes hosted CI failures once triage says they are product failures. Kind ci and tier ci-urgent, so it
+# takes CI units and nothing else (bug work stays held for everything else).
+kind = "ci"
+enabled = false
+runner = { pairing = "opus-deepseek" }
+account = "personal"
+tiers = ["ci-urgent"]
+cost_rank = 3
+max_open = 1
+band = "top"
+flags = ["band_exempt"]
+holds_slot_in_review = false
+needs = { ram_gb = 3.0 }
+note = "CI failure fixes (stream/train)."
+
+[[lane]]
+name = "port-deepseek"
+# Now a duet (D-95): Sonnet leads, DeepSeek works; medium band, outside the band slots (band_exempt). Rebases a branch the train found conflicting (its port unit, kads-train port.rs) onto the current fix
+# base. Port units have no tier. One at a time; each issue is bounded by [train] max_port_attempts.
+kind = "integration"
+enabled = false
+runner = { pairing = "sonnet-deepseek" }
+account = "personal"
+cost_rank = 2
+max_open = 1
+band = "medium"
+flags = ["band_exempt"]
+holds_slot_in_review = false
+needs = { ram_gb = 3.0 }
+note = "Port (rebase) jobs from train conflicts (stream/train)."
+
+[[lane]]
+name = "duet-top-opus-haiku"
+# Top band: Opus medium leads, Haiku (xhigh, 100K cap) works.
+kind = "any"
+enabled = false
+runner = { pairing = "opus-haiku" }
+account = "personal"
+band = "top"
+cost_rank = 3
+max_open = 1
+holds_slot_in_review = false
+needs = { ram_gb = 3.0 }
+
+[[lane]]
+name = "duet-top-opus-deepseek"
+# Top band: Opus medium leads, DeepSeek works.
+kind = "any"
+enabled = false
+runner = { pairing = "opus-deepseek" }
+account = "personal"
+band = "top"
+cost_rank = 3
+max_open = 1
+holds_slot_in_review = false
+needs = { ram_gb = 3.0 }
+
+[[lane]]
+name = "duet-mid-sonnet-haiku"
+# Medium band: Sonnet high leads, Haiku (xhigh, 100K cap) works.
+kind = "any"
+enabled = false
+runner = { pairing = "sonnet-haiku" }
+account = "personal"
+band = "medium"
+cost_rank = 2
+max_open = 1
+holds_slot_in_review = false
+needs = { ram_gb = 3.0 }
+
+[[lane]]
+name = "duet-mid-sonnet-deepseek"
+# Medium band: Sonnet high leads, DeepSeek works.
+kind = "any"
+enabled = false
+runner = { pairing = "sonnet-deepseek" }
+account = "personal"
+band = "medium"
+cost_rank = 2
+max_open = 1
+holds_slot_in_review = false
+needs = { ram_gb = 3.0 }
+
+[[lane]]
+name = "duet-low-deepseek-haiku"
+# Bottom band: DeepSeek leads, Haiku (high, 100K cap) works.
+kind = "any"
+enabled = false
+runner = { pairing = "deepseek-haiku" }
+account = "personal"
+band = "bottom"
+cost_rank = 1
+max_open = 1
+holds_slot_in_review = false
+needs = { ram_gb = 3.0 }
