@@ -550,7 +550,7 @@ fn attempt(store: &mut Store, ctx: &Ctx, prev: &Unit) -> Result<FixOutcome> {
     // that hit a limit. Recorded whatever the driver's outcome: they ran and spent either way.
     let solo_report = crate::solo::read_report(&run_dir);
     if let Some(report) = &solo_report {
-        record_subagents(store, cfg, report, &ctx.lane, unit_id, &run_dir_text, &result, sid)?;
+        record_subagents(store, cfg, report, &ctx.lane, unit_id, &run_dir_text, &result, sid, account_name.as_deref())?;
     }
 
     if let Outcome::DriverError { reason } = &result.outcome {
@@ -1059,6 +1059,7 @@ fn record_subagents(
     run_dir: &str,
     result: &kads_adapters::SessionResult,
     driver_session: i64,
+    account: Option<&str>,
 ) -> Result<()> {
     for sub in &report.subagents {
         if sub.calls > 0 || sub.usage.total_tokens() > 0 {
@@ -1089,7 +1090,9 @@ fn record_subagents(
                 state,
                 None,
                 result.finished,
-                Some(sub.usage.cost_usd),
+                // A cost read from a final result; none from stream tokens alone (a stalled session), so
+                // budgets price the tokens (budget.rs) rather than read a zero.
+                (sub.usage.cost_usd > 0.0 || sub.usage.total_tokens() == 0).then_some(sub.usage.cost_usd),
                 Some(sub.usage.input),
                 Some(sub.usage.output),
                 &detail,
@@ -1120,6 +1123,34 @@ fn record_subagents(
             let l = kads_quota::rate_limit::SessionLimit { reason: &reason, ..l };
             kads_quota::rate_limit::record_session_limit(store, cfg, &l, draw, result.finished)?;
         }
+    }
+    // A limit that came while subagents ran but names none of them, in a session that still counted:
+    // settled on the driver's model and the session's account, as the driver's own limit would be.
+    if let Some(driver) = cfg.lane(lane).and_then(|l| l.runner.as_ref()).and_then(|r| r.model.clone()) {
+        for limit in &report.session_limits {
+            let (_, limited_rest) = rest_seconds(cfg, &driver);
+            let l = kads_quota::rate_limit::SessionLimit {
+                account,
+                model: &driver,
+                reason: &limit.reason,
+                until: limit.until,
+                window: limit.window,
+                source: "fix",
+                fallback_rest_s: limited_rest,
+            };
+            kads_quota::rate_limit::record_session_limit(store, cfg, &l, kads_quota::rate_limit::random_frac(), result.finished)?;
+        }
+    }
+    // The Agent budget hook runs in the driver's jail; a start count past a budget means it did not hold.
+    for (name, starts, max) in &report.budget_breaches {
+        let summary = format!("{lane} session {driver_session}: subagent {name} started {starts} times, budget {max}: the Agent budget hook did not hold");
+        store.append_event(
+            &EventRecord::new(EventKind::Notify, "fix", summary)
+                .at(result.finished)
+                .unit(unit)
+                .lane(lane)
+                .data(json!({"severity": kads_core::model::Severity::Pipeline.as_str(), "category": "pipeline", "session": driver_session, "subagent": name, "starts": starts, "max_calls": max})),
+        )?;
     }
     if !report.subagents.is_empty() || !report.unexpected_agents.is_empty() || !report.unavailable.is_empty() {
         let used: Vec<String> = report

@@ -67,23 +67,45 @@ pub fn relay_message(socket: &Path, message: &Value) -> Option<Value> {
     })
 }
 
-/// Serve MCP on `input`/`output` (newline-delimited JSON-RPC) until the input ends.
-pub fn serve_relay<R: BufRead, W: Write>(socket: &Path, input: R, mut output: W) -> io::Result<()> {
-    for line in input.lines() {
-        let line = line?;
-        if line.trim().is_empty() {
-            continue;
+/// Serve MCP on `input`/`output` (newline-delimited JSON-RPC) until the input ends. Each `tools/call`
+/// is answered on its own thread and its own broker connection, so a call made while another one runs
+/// reaches the broker at once (which refuses it) instead of waiting behind it in this loop. Replies
+/// are written whole, one line each, in the order they are ready (JSON-RPC matches them by id).
+pub fn serve_relay<R: BufRead, W: Write + Send>(socket: &Path, input: R, output: W) -> io::Result<()> {
+    let output = std::sync::Mutex::new(output);
+    let write = |reply: Value| -> io::Result<()> {
+        let mut out = output.lock().unwrap_or_else(|e| e.into_inner());
+        writeln!(out, "{reply}")?;
+        out.flush()
+    };
+    std::thread::scope(|scope| -> io::Result<()> {
+        for line in input.lines() {
+            let line = line?;
+            if line.trim().is_empty() {
+                continue;
+            }
+            let message = match serde_json::from_str::<Value>(&line) {
+                Ok(message) => message,
+                Err(e) => {
+                    write(protocol::error(&Value::Null, protocol::PARSE_ERROR, format!("parse error: {e}")))?;
+                    continue;
+                }
+            };
+            if message.get("method").and_then(Value::as_str) == Some("tools/call") {
+                let write = &write;
+                scope.spawn(move || {
+                    if let Some(reply) = relay_message(socket, &message) {
+                        let _ = write(reply);
+                    }
+                });
+                continue;
+            }
+            if let Some(reply) = relay_message(socket, &message) {
+                write(reply)?;
+            }
         }
-        let reply = match serde_json::from_str::<Value>(&line) {
-            Ok(message) => relay_message(socket, &message),
-            Err(e) => Some(protocol::error(&Value::Null, protocol::PARSE_ERROR, format!("parse error: {e}"))),
-        };
-        if let Some(reply) = reply {
-            writeln!(output, "{reply}")?;
-            output.flush()?;
-        }
-    }
-    Ok(())
+        Ok(())
+    })
 }
 
 #[cfg(test)]
@@ -139,4 +161,47 @@ mod tests {
         assert_eq!(reply["result"]["isError"], true);
         assert!(reply["result"]["content"][0]["text"].as_str().unwrap().contains("Do the work yourself"));
     }
+
+    /// Review finding A: a second call made while one runs reaches the broker at once, so the broker's
+    /// "one at a time" refusal is what the driver sees, not a wait behind the first call.
+    #[test]
+    fn a_second_call_reaches_the_broker_while_the_first_one_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("d.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        let busy = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let broker = std::thread::spawn(move || {
+            std::thread::scope(|scope| {
+                for _ in 0..2 {
+                    let (conn, _) = listener.accept().unwrap();
+                    let busy = std::sync::Arc::clone(&busy);
+                    scope.spawn(move || {
+                        let mut line = String::new();
+                        BufReader::new(&conn).read_line(&mut line).unwrap();
+                        let reply = if busy.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                            json!({"text": "another delegate call is still running", "is_error": true})
+                        } else {
+                            std::thread::sleep(std::time::Duration::from_millis(1500));
+                            json!({"text": "first done", "is_error": false})
+                        };
+                        writeln!(&conn, "{reply}").unwrap();
+                    });
+                }
+            });
+        });
+        let call = |id: u32| json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": "delegate_haiku", "arguments": {"task": "x"}}});
+        // The second call is written right after the first, as a client that does not wait would.
+        let input = format!("{}\n{}\n", call(1), call(2));
+        let mut out = Vec::new();
+        let started = std::time::Instant::now();
+        serve_relay(&sock, input.as_bytes(), &mut out).unwrap();
+        broker.join().unwrap();
+        assert!(started.elapsed() < std::time::Duration::from_millis(2900), "the calls ran side by side");
+        let replies: Vec<Value> = String::from_utf8(out).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+        assert_eq!(replies.len(), 2);
+        assert_eq!(replies[0]["id"], 2, "the refusal comes back first, while call 1 still runs: {replies:?}");
+        assert!(replies[0]["result"]["content"][0]["text"].as_str().unwrap().contains("still running"));
+        assert_eq!(replies[1]["id"], 1);
+    }
+
 }

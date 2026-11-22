@@ -198,6 +198,7 @@ fn claude_solo(inner: Box<dyn SessionRunner>, subs: Vec<SoloSub>, unavailable: O
         kads_bin: PathBuf::from("/bin/kads"),
         opencode_config: None,
         cost_cap_usd: Some(40.0),
+        driver_quiet_s: 0,
     }
 }
 
@@ -251,7 +252,7 @@ fn a_claude_driver_gets_the_agent_tool_its_subagents_and_every_built_in_denied()
     let hook = &settings["hooks"]["PreToolUse"][0];
     assert_eq!(hook["matcher"], "Agent|Task");
     let command = hook["hooks"][0]["command"].as_str().unwrap();
-    assert!(command.starts_with("/bin/kads agent-budget --state ") && command.ends_with("--limit helper=2"), "{command}");
+    assert!(command.starts_with("/bin/kads agent-budget --state ") && command.ends_with("--limit helper=2 || exit 2"), "{command}");
     assert_eq!(settings["env"]["CLAUDE_CODE_DISABLE_CLAUDE_MDS"], "1");
     assert_eq!(settings["env"]["CLAUDE_CODE_DISABLE_AUTO_MEMORY"], "1");
     let agents: Value = serde_json::from_str(&fs::read_to_string(agents_file).unwrap()).unwrap();
@@ -309,9 +310,15 @@ fn request(fx: &Fixture, run_dir: &Path) -> SessionRequest {
 
 /// One solo fix session whose helper hit "You've hit your weekly limit", through `run_fix`.
 fn fix_with_limited_helper(fx: &Fixture, store: &mut Store) -> FixOutcome {
+    fix_with_lines(fx, store, stream_with_limited_helper(), None)
+}
+
+/// One solo fix session (`helper`, max_calls 2) through `run_fix`, printing `lines`.
+fn fix_with_lines(fx: &Fixture, store: &mut Store, lines: Vec<String>, outcome: Option<&str>) -> FixOutcome {
     store.upsert_unit(&unit("608")).unwrap();
     let step = FakeStep {
-        lines: stream_with_limited_helper(),
+        outcome: outcome.map(str::to_string),
+        lines,
         files: vec![
             ("src/lib.txt".to_string(), "fixed\n".to_string()),
             ("tests/t.sh".to_string(), "grep -q fixed src/lib.txt\n".to_string()),
@@ -496,6 +503,7 @@ fn an_opencode_driver_delegates_through_the_broker_and_goes_on_alone_after_a_lim
         kads_bin: PathBuf::from("/bin/kads"),
         opencode_config: Some(r#"{"permission":{"*":"allow","task":"deny"}}"#.to_string()),
         cost_cap_usd: None,
+        driver_quiet_s: 0,
     };
     let mut req = request(&fx, &run_dir);
     req.model = "opencode-go/deepseek".into();
@@ -667,6 +675,7 @@ fn opencode_solo(inner: Box<dyn SessionRunner>, delegate: Box<dyn SessionRunner>
         kads_bin: "/bin/kads".into(),
         opencode_config: None,
         cost_cap_usd: None,
+        driver_quiet_s: 0,
     }
 }
 
@@ -838,4 +847,93 @@ fn the_agent_budget_hook_counts_and_fails_closed() {
     assert!(call("fork").unwrap_err().contains("not allowed"));
     let none = kads_job::solo::agent_budget(&state, &limits, r#"{"tool_name":"Agent","tool_input":{}}"#);
     assert!(none.unwrap_err().contains("'general-purpose' is not allowed"), "a start with no type is the built-in default");
+}
+
+
+// ---- re-review 2026-11-22 (items A-D) --------------------------------------------------------------
+
+/// A: a delegate call that could keep the silent OpenCode driver past its quiet limit is refused, and
+/// no delegate session runs.
+#[test]
+fn a_delegate_call_that_would_pass_the_quiet_limit_is_refused() {
+    let short = tempfile::Builder::new().prefix("kads").tempdir_in("/tmp").unwrap();
+    let run_dir = short.path().join("r");
+    let answers = Arc::new(Mutex::new(Vec::new()));
+    let last = Arc::new(Mutex::new(None));
+    let mut solo = opencode_solo(Box::new(OpencodeSim { answers: Arc::clone(&answers) }), Box::new(SlowDelegate { last: Arc::clone(&last) }));
+    solo.driver_quiet_s = 700; // the helper's timeout_s is 600: 600 + 180 > 700
+    solo.opencode_config = Some(r#"{"permission":{"*":"allow","task":"deny"}}"#.to_string());
+    let mut req = request_bare(&run_dir);
+    req.model = "ds".into();
+    solo.run(&req, &CancelToken::default()).unwrap();
+    let answers = answers.lock().unwrap();
+    assert!(answers[1]["text"].as_str().unwrap().contains("would pass the 700s quiet limit"), "{answers:?}");
+    assert!(last.lock().unwrap().is_none(), "no delegate session ran");
+}
+
+/// B: a model-specific limit type while a subagent ran still counts a driver that finished; the limit
+/// keeps its window. A limit naming no configured subagent is the session's.
+#[test]
+fn a_model_specific_or_unknown_limit_during_a_subagent_still_counts_the_driver() {
+    assert_eq!(kads_job::solo::limit_window("seven_day_sonnet"), Some(WindowKind::SevenDay));
+    assert_eq!(kads_job::solo::limit_window("five_hour"), Some(WindowKind::FiveHour));
+    assert_eq!(kads_job::solo::limit_window("mystery"), None);
+    let fx = fixture();
+    for (n, (agent, kind)) in [("helper", "seven_day_sonnet"), ("mystery", "weird_window")].into_iter().enumerate() {
+        let lines: Vec<String> = [
+            json!({"type": "system", "subtype": "task_started", "tool_use_id": "t1", "subagent_type": agent}),
+            json!({"type": "rate_limit_event", "rate_limit_info": {"status": "rejected", "rateLimitType": kind, "resetsAt": 1795564800}}),
+            json!({"type": "result", "is_error": false, "modelUsage": {"claude-a": {"inputTokens": 5, "outputTokens": 5, "costUSD": 0.2}}}),
+        ]
+        .iter()
+        .map(Value::to_string)
+        .collect();
+        let step = FakeStep { lines, outcome: Some("limit".to_string()), until: Some(t0()), ..FakeStep::default() };
+        let solo = claude_solo(Box::new(FakeAdapter::new(vec![step])), vec![helper("claude-h")], None);
+        let run_dir = fx.dir.path().join(format!("b{n}"));
+        let result = solo.run(&request(&fx, &run_dir), &CancelToken::default()).unwrap();
+        assert_eq!(result.outcome, Outcome::Completed { rc: 0 }, "{kind}");
+        let report = read_report(&run_dir).unwrap();
+        if agent == "helper" {
+            let h = report.subagents.iter().find(|s| s.model == "claude-h").unwrap();
+            assert_eq!(h.limit.as_ref().unwrap().window, Some(WindowKind::SevenDay));
+        } else {
+            assert_eq!(report.session_limits.len(), 1, "{report:?}");
+            assert!(report.session_limits[0].reason.contains("usage limit"), "reads as a plan limit");
+        }
+    }
+}
+
+/// C: the hook refuses when it cannot run (`|| exit 2`), and starts past a budget that the stream shows
+/// are recorded and raised as a pipeline notice.
+#[test]
+fn a_budget_breach_is_recorded_and_noticed() {
+    let fx = fixture();
+    let mut store = Store::open_in_memory().unwrap();
+    let mut lines = Vec::new();
+    for i in 0..3 {
+        lines.push(json!({"type": "system", "subtype": "task_started", "tool_use_id": format!("t{i}"), "subagent_type": "helper"}).to_string());
+        lines.push(json!({"type": "system", "subtype": "task_notification", "tool_use_id": format!("t{i}"), "status": "completed", "summary": "ok"}).to_string());
+    }
+    lines.push(json!({"type": "result", "is_error": false, "modelUsage": {"claude-a": {"inputTokens": 5, "outputTokens": 5, "costUSD": 0.2}}}).to_string());
+    fix_with_lines(&fx, &mut store, lines, None);
+    let notices = store.events(&kads_store::EventFilter { kind: Some(kads_core::model::EventKind::Notify), ..Default::default() }).unwrap();
+    let n = notices.iter().find(|e| e.summary.contains("subagent helper started 3 times, budget 2")).expect("a notice");
+    assert_eq!(n.data["severity"], "pipeline");
+    let settings = kads_job::solo::claude_settings_json(Path::new("/bin/kads"), Path::new("/r/b.json"), &[&helper("claude-h")]);
+    let command = settings["hooks"]["PreToolUse"][0]["hooks"][0]["command"].as_str().unwrap();
+    assert!(command.ends_with(" || exit 2"), "{command}");
+}
+
+/// D: a stalled session's subagent row has no cost (budgets price its tokens), not a zero.
+#[test]
+fn a_stalled_sessions_subagent_row_leaves_its_cost_to_be_priced() {
+    let fx = fixture();
+    let mut store = Store::open_in_memory().unwrap();
+    let lines: Vec<String> = solo_lines_again().into_iter().map(|l| l.replace("\"haiku\"", "\"helper\"")).collect();
+    fix_with_lines(&fx, &mut store, lines, Some("stall"));
+    let sessions = store.sessions_for_unit("608").unwrap();
+    let sub = sessions.iter().find(|s| s.purpose == "subagent:helper").expect("a row for the helper");
+    assert_eq!(sub.input_tokens, Some(5000));
+    assert_eq!(sub.cost_usd, None, "{sub:?}");
 }

@@ -436,9 +436,11 @@ What a session gets:
   `web-fetch`) is denied with one argument `--disallowedTools=Agent(claude),...` (a built-in would run on
   the driver's model or an unconfigured one). `<run>/solo-settings.json` (`--settings`) holds a
   PreToolUse hook on `Agent|Task` that runs `kads agent-budget --state <run>/agent-budget.json --limit
-  <name>=<max_calls> ...`: it refuses (exit 2, reason to the driver) any agent type that is not a
+  <name>=<max_calls> ...`: it refuses (exit 2, reason to the driver; `|| exit 2` makes a hook that cannot run refuse too) any agent type that is not a
   configured subagent, so an agent type added by a later CLI fails closed, and a start past the
-  subagent's `max_calls`; the same file sets `CLAUDE_CODE_DISABLE_CLAUDE_MDS`,
+  subagent's `max_calls` (the hook's state is in the run directory, which the driver can write, so after
+  the session the starts in the stream are compared with each budget and a breach is a pipeline notice);
+  the same file sets `CLAUDE_CODE_DISABLE_CLAUDE_MDS`,
   `CLAUDE_CODE_DISABLE_AUTO_MEMORY` and `autoMemoryEnabled = false`. `--agents` is ignored under
   `--safe-mode` (claude 2.1.330), so the adapter replaces `--safe-mode` with `--disable-slash-commands`
   and the session passes `--setting-sources ""`: no settings file of the worktree (`.claude/`) or the
@@ -458,7 +460,9 @@ What a session gets:
   through its own runner (its provider's command and jail, the account above, the subagent's effort) in
   the same worktree, with the session's environment (the build pool's `MAKEFLAGS`), one call at a time: a
   second call while one runs is answered at once ("another delegate call is still running"), so nothing
-  runs after the driver gave up on it. A relay connection that sends nothing within 10 s is dropped, and
+  runs after the driver gave up on it (the relay answers each call on its own thread, so the overlap
+  reaches the broker). A call is also refused when the driver's silence so far plus `timeout_s` plus 180 s
+  would pass the driver provider's `quiet_s` (two calls chained in one code-mode step). A relay connection that sends nothing within 10 s is dropped, and
   when the driver's run ends (or panics, or the session is cancelled) the broker stops and a running
   delegate is cancelled. The `kads` binary is mounted read-only into the driver's jail
   (`KADS_BIN`). Each call is a directory `<run>/delegate/NN-<name>/` (its `prompt.md` and session files)
@@ -470,7 +474,8 @@ What a session gets:
   For a Claude driver, a subagent's failed task with limit words, or a rejected rate-limit event that
   came while it ran, is put on the model of the subagent that was running (never on another one); when
   the adapter made the session a limit but the driver finished on its own and the limit names a window,
-  the session counts. Either way the limit is settled after the session as any session limit of that
+  the session counts (any limit type; `seven_day_*` and `five_hour_*` types keep their window; a limit
+  that names no configured subagent is settled on the driver's model). Either way the limit is settled after the session as any session limit of that
   account and model (`record_session_limit`, D-109..D-111): a plan or window limit blocks the account
   for its window unless the account's fresh samples show it is the model's (then only that model rests);
   a rate limit or overload rests the model with backoff. A Claude subagent's limit is usually the

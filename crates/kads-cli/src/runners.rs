@@ -470,6 +470,7 @@ pub fn solo_runner(cfg: &ConfigSet, lane: &Lane, inner: Box<dyn SessionRunner>) 
             .unwrap_or_else(|| PathBuf::from("kads")),
         opencode_config: provider.env.get("OPENCODE_CONFIG_CONTENT").cloned(),
         cost_cap_usd,
+        driver_quiet_s: provider.quiet_s,
     })
 }
 

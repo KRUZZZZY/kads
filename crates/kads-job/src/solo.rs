@@ -160,6 +160,14 @@ pub struct SoloReport {
     /// Subagents left out at start, with why.
     pub unavailable: Vec<String>,
     pub notes: Vec<String>,
+    /// Limits of the session that no subagent model carries (run.rs settles them on the driver's model
+    /// and account after a session counted as completed).
+    #[serde(default)]
+    pub session_limits: Vec<SubLimit>,
+    /// Subagents started more often than their `max_calls` (the budget hook should have refused it):
+    /// `(name, starts, max_calls)`.
+    #[serde(default)]
+    pub budget_breaches: Vec<(String, u32, u32)>,
 }
 
 impl SoloReport {
@@ -200,6 +208,9 @@ pub struct SoloRunner {
     /// The driver model's `cost_cap_usd`: a Claude session gets it as `--max-budget-usd`, so the CLI
     /// itself stops a session (subagents included) at that spend.
     pub cost_cap_usd: Option<f64>,
+    /// The driver provider's `quiet_s` (OpenCode drivers): a delegate call that could keep the silent
+    /// driver past it is refused. 0: no check.
+    pub driver_quiet_s: u64,
 }
 
 impl SessionRunner for SoloRunner {
@@ -365,10 +376,18 @@ impl SoloRunner {
         // session limit (`record_session_limit`): the account is blocked unless its fresh samples show
         // the limit is the model's, so no next session is sent onto an exhausted account.
         if let Outcome::Limit { reason, .. } = &result.outcome {
-            let carried = scan.limits.values().any(|l| l.window.is_some());
-            if scan.final_ok == Some(true) && scan.limit_during_subagent && carried {
+            if scan.final_ok == Some(true) && scan.limit_during_subagent {
                 report.notes.push(format!("a subagent hit a limit ({reason}); the driver finished on its own"));
+                report.session_limits = scan.session_limits.clone();
                 result.outcome = Outcome::Completed { rc: 0 };
+            }
+        }
+        // The budget hook runs inside the driver's jail, next to files the driver can write: check the
+        // starts the stream shows against each budget too.
+        for sub in &available {
+            let starts = scan.starts.get(&sub.name).copied().unwrap_or(0);
+            if starts > sub.max_calls {
+                report.budget_breaches.push((sub.name.clone(), starts, sub.max_calls));
             }
         }
         result.usage = driver_usage.clone();
@@ -417,6 +436,8 @@ impl SoloRunner {
             state: Mutex::new(BrokerState::new(self.subs.len(), &gone)),
             busy: AtomicBool::new(false),
             cancel: CancelToken::default(),
+            quiet_s: self.driver_quiet_s,
+            log: req.run_dir.join("session.log"),
         };
         let stop = AtomicBool::new(false);
         let ran = std::thread::scope(|scope| {
@@ -521,7 +542,8 @@ pub fn claude_settings_json(kads_bin: &Path, budget_file: &Path, subs: &[&SoloSu
     }
     json!({
         "hooks": {
-            "PreToolUse": [{"matcher": "Agent|Task", "hooks": [{"type": "command", "command": command.join(" ")}]}]
+            // `|| exit 2`: a hook that cannot run (binary missing, crash) refuses the start too.
+            "PreToolUse": [{"matcher": "Agent|Task", "hooks": [{"type": "command", "command": format!("{} || exit 2", command.join(" "))}]}]
         },
         "env": {"CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1", "CLAUDE_CODE_DISABLE_CLAUDE_MDS": "1"},
         "autoMemoryEnabled": false
@@ -549,8 +571,9 @@ pub fn agent_budget(state: &Path, limits: &[(String, u32)], input: &str) -> Resu
     let file = fs::OpenOptions::new().create(true).truncate(false).read(true).write(true).open(state).map_err(|e| format!("agent budget {}: {e}", state.display()))?;
     use std::os::unix::io::AsRawFd;
     // SAFETY: flock on a file descriptor this function owns; released when `file` is dropped.
-    unsafe {
-        libc::flock(file.as_raw_fd(), libc::LOCK_EX);
+    let locked = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
+    if locked != 0 {
+        return Err(format!("agent budget {}: cannot lock: {}", state.display(), std::io::Error::last_os_error()));
     }
     let mut counts: BTreeMap<String, u32> = fs::read_to_string(state).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
     let used = counts.get(&kind).copied().unwrap_or(0);
@@ -600,6 +623,8 @@ pub struct ClaudeScan {
     /// The subagents' own messages summed per model (deduplicated by message id): the split when the
     /// session ended with no final `result`.
     pub stream_usage: BTreeMap<String, Usage>,
+    /// Rejected limits that came while subagents ran but name no configured subagent model.
+    pub session_limits: Vec<SubLimit>,
 }
 
 /// Read a Claude stream log (one JSON event per line; other lines are skipped).
@@ -685,14 +710,18 @@ pub fn scan_claude_log(log: &str, subs: &[SoloSub], driver_model: &str, now: Dat
                         .and_then(|s| DateTime::<Utc>::from_timestamp(s, 0));
                     let kind = info.and_then(|i| i.get("rateLimitType")).and_then(Value::as_str).unwrap_or("unknown");
                     let models: Vec<String> = running.values().filter_map(|n| model_of(n)).filter(|m| m != driver_model).collect();
+                    let limit = SubLimit {
+                        reason: format!("usage limit rejected ({kind}) while the subagent ran"),
+                        until,
+                        window: limit_window(kind),
+                        transient: false,
+                    };
+                    if models.is_empty() {
+                        // No configured subagent model to put it on: it is the session's (its driver's).
+                        scan.session_limits.push(limit.clone());
+                    }
                     for model in models {
-                        let window = serde_json::from_value::<WindowKind>(json!(kind)).ok();
-                        scan.limits.entry(model).or_insert(SubLimit {
-                            reason: format!("rate limit rejected ({kind}) while the subagent ran"),
-                            until,
-                            window,
-                            transient: false,
-                        });
+                        scan.limits.entry(model).or_insert(limit.clone());
                     }
                 }
             }
@@ -706,6 +735,20 @@ pub fn scan_claude_log(log: &str, subs: &[SoloSub], driver_model: &str, now: Dat
         }
     }
     scan
+}
+
+/// The window of a Claude `rateLimitType`: `five_hour` and `seven_day`, and their model-specific forms
+/// (`seven_day_sonnet`, `seven_day_opus`, ...) as the same window, so `record_session_limit` checks the
+/// account's samples of that window and rests only the model when they rule the account out. An
+/// unknown type has no window; its reason still reads as a usage limit (a plan limit).
+pub fn limit_window(kind: &str) -> Option<WindowKind> {
+    if kind.starts_with("seven_day") {
+        Some(WindowKind::SevenDay)
+    } else if kind.starts_with("five_hour") {
+        Some(WindowKind::FiveHour)
+    } else {
+        serde_json::from_value::<WindowKind>(json!(kind)).ok()
+    }
 }
 
 /// Record a subagent limit when `text` reads as one.
@@ -778,6 +821,9 @@ impl Drop for StopGuard<'_> {
     }
 }
 
+/// Seconds a delegate call must leave before its driver's quiet watchdog (as config check, D-124).
+const QUIET_MARGIN_S: u64 = 180;
+
 /// Seconds the broker waits for a relay's request line before it drops the connection.
 const REQUEST_READ_S: u64 = 10;
 
@@ -793,6 +839,10 @@ struct Broker<'a> {
     busy: AtomicBool,
     /// Cancels the running delegate: when the driver's session ends, or when it is cancelled.
     cancel: CancelToken,
+    /// The driver provider's `quiet_s` (0: no quiet watchdog), and the driver's session log, whose
+    /// last write is the driver's last output.
+    quiet_s: u64,
+    log: PathBuf,
 }
 
 impl Broker<'_> {
@@ -833,6 +883,30 @@ impl Broker<'_> {
         let _ = writeln!(w, "{reply}");
     }
 
+    /// The driver prints nothing while a delegate runs, so its quiet watchdog keeps counting from its
+    /// last output: refuse a call that could run past `quiet_s` (a second delegate call chained in
+    /// one code-mode step, after the first one used up most of the silence).
+    fn too_quiet(&self, sub: &SoloSub) -> Option<String> {
+        if self.quiet_s == 0 {
+            return None;
+        }
+        let silent = fs::metadata(&self.log)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .map_or(0, |d| d.as_secs());
+        let need = silent.saturating_add(sub.timeout_s).saturating_add(QUIET_MARGIN_S);
+        (need > self.quiet_s).then(|| {
+            format!(
+                "{} refused: this session has printed nothing for {silent}s and a call may take {}s, which would pass the {}s quiet limit. \
+                 Make one delegate call per step (let the step end first), or do the work yourself.",
+                sub.tool_name(),
+                sub.timeout_s,
+                self.quiet_s
+            )
+        })
+    }
+
     fn handle(&self, msg: &Value, cancel: &CancelToken) -> Value {
         match msg.get("op").and_then(Value::as_str) {
             Some("list") => json!({"tools": self.subs.iter().map(tool_def).collect::<Vec<_>>()}),
@@ -866,6 +940,9 @@ impl Broker<'_> {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(why) = &st.blocked[i] {
                 return (format!("{} unavailable: {why}. Do the work yourself.", sub.model), true);
+            }
+            if let Some(why) = self.too_quiet(sub) {
+                return (why, true);
             }
             if st.calls[i] >= sub.max_calls {
                 return (
