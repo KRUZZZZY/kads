@@ -76,6 +76,15 @@ const KNOWN_CHECKS: &[&str] = &["internal:submit_check", "internal:negctl"];
 const CHECK_ENGINES: &[&str] = &["submit_check", "negctl", "score"];
 
 /// Needles that find `key = "value"` in a file, in the spellings a writer might use.
+/// A strength as written in the config: no trailing `.0`.
+fn fmt_score(s: f64) -> String {
+    if s.fract() == 0.0 {
+        format!("{s:.0}")
+    } else {
+        format!("{s}")
+    }
+}
+
 fn kv(key: &str, value: &str) -> Vec<String> {
     vec![format!("{key} = \"{value}\""), format!("{key}=\"{value}\""), format!("\"{value}\"")]
 }
@@ -207,6 +216,7 @@ pub fn validate(set: &ConfigSet) -> Result<Vec<String>, Vec<ConfigError>> {
     c.pairings();
     c.tiers();
     c.lanes();
+    c.solo_lanes();
     c.stages();
     c.policy();
     c.pace();
@@ -794,6 +804,206 @@ impl Checker<'_> {
         }
         let when_needles = [kv("when", &lane.when), n.clone()].concat();
         self.check_expr(LANES, &when_needles, &format!("{who} when"), &lane.when);
+    }
+
+    /// Solo drivers and their subagents (D-122..D-124). Every lane's subagent entries are checked,
+    /// enabled or not; the driver rule (`[[model]] driver = false`) binds enabled work lanes only, so
+    /// lanes kept disabled for rollback stay loadable.
+    fn solo_lanes(&mut self) {
+        let set = self.set;
+        self.unique(PROVIDERS, "subagent_exception", "name", set.providers.subagent_exception.iter().map(|e| e.name.as_str()));
+        for e in &set.providers.subagent_exception {
+            let n = kv("name", &e.name);
+            for (key, id) in [("driver", &e.driver), ("subagent", &e.subagent)] {
+                if set.model(id).is_none() {
+                    self.err(PROVIDERS, &n, format!("subagent_exception '{}': {key} model '{id}' is not defined in providers.toml", e.name));
+                }
+            }
+        }
+        for lane in &set.lanes.lane {
+            self.solo_lane(lane);
+        }
+    }
+
+    fn solo_lane(&mut self, lane: &Lane) {
+        let set = self.set;
+        let who = format!("lane '{}'", lane.name);
+        let n = kv("name", &lane.name);
+        let serves_work = set.lane_roles(lane).iter().filter_map(|r| set.role(r)).any(|r| r.kind == RoleKind::Work);
+        // The driver: a solo model, or a pairing's lead (a duet's lead drives it).
+        let driver: Option<(String, Option<Effort>)> = lane.runner.as_ref().and_then(|r| match (&r.model, &r.pairing) {
+            (Some(m), _) => Some((m.clone(), r.effort)),
+            (None, Some(p)) => set.pairing(p).and_then(|p| set.profile(&p.lead)).map(|pr| (pr.model.clone(), pr.effort)),
+            _ => None,
+        });
+        if let Some((model, _)) = &driver {
+            let no_drive = set.model(model).is_some_and(|m| !m.may_drive());
+            if no_drive && lane.enabled && serves_work {
+                self.err(
+                    LANES,
+                    &n,
+                    format!("{who}: model '{model}' has driver = false in providers.toml and may not drive a fix lane; use it as a subagent (D-122)"),
+                );
+            }
+            if no_drive && !lane.subagent.is_empty() {
+                self.err(LANES, &n, format!("{who}: model '{model}' has driver = false and cannot start subagents (D-122)"));
+            }
+        }
+        if lane.subagent.is_empty() {
+            if lane.driver_prompt.is_some() {
+                self.warn(format!("{who}: driver_prompt is set but the lane has no subagents; it is not used"));
+            }
+            return;
+        }
+        let solo = lane.runner.as_ref().filter(|r| r.pairing.is_none()).and_then(|r| r.model.clone());
+        let Some(driver_model) = solo else {
+            self.err(LANES, &n, format!("{who}: [[lane.subagent]] needs a solo driver (runner = {{ model = ... }}), not a pairing or no runner (D-122)"));
+            return;
+        };
+        if !serves_work {
+            self.err(LANES, &n, format!("{who}: [[lane.subagent]] is only for lanes that serve a work role (fix sessions)"));
+        }
+        let driver_effort = lane.runner.as_ref().and_then(|r| r.effort);
+        let driver_adapter = set.model_provider(&driver_model).map(|p| p.adapter.clone()).unwrap_or_default();
+        if !driver_adapter.is_empty() && driver_adapter != "claude" && driver_adapter != "opencode" {
+            self.err(
+                LANES,
+                &n,
+                format!("{who}: subagents need a claude or opencode driver; '{driver_model}' runs on adapter '{driver_adapter}' (D-124)"),
+            );
+        }
+        if let Some(path) = &lane.driver_prompt {
+            if !set.dir.join(path).is_file() {
+                self.err(LANES, &[kv("driver_prompt", path), n.clone()].concat(), format!("{who}: driver_prompt '{path}' does not exist"));
+            }
+        }
+        let mut names = BTreeSet::new();
+        for sub in &lane.subagent {
+            let sw = format!("{who} subagent '{}'", sub.name);
+            let sn = [kv("name", &sub.name), n.clone()].concat();
+            if sub.name.is_empty() || !sub.name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+                self.err(LANES, &sn, format!("{sw}: the name must be letters, digits, '-' or '_'"));
+            }
+            if !names.insert(sub.name.as_str()) {
+                self.err(LANES, &sn, format!("{who}: duplicate subagent '{}'", sub.name));
+            }
+            if sub.max_calls == 0 {
+                self.err(LANES, &sn, format!("{sw}: max_calls must be at least 1"));
+            }
+            if sub.timeout_s == 0 {
+                self.err(LANES, &sn, format!("{sw}: timeout_s must be at least 1"));
+            }
+            for path in &sub.prompt.0 {
+                if !set.dir.join(path).is_file() {
+                    self.err(LANES, &sn, format!("{sw}: prompt file '{path}' does not exist"));
+                }
+            }
+            if sub.runner.pairing.is_some() {
+                self.err(LANES, &sn, format!("{sw}: a subagent runs one model; runner.pairing is not allowed"));
+                continue;
+            }
+            let Some(model) = sub.runner.model.clone() else {
+                self.err(LANES, &sn, format!("{sw}: runner.model is required"));
+                continue;
+            };
+            let Some(provider) = set.model_provider(&model) else {
+                self.err(LANES, &sn, format!("{sw}: model '{model}' is not defined in providers.toml (or has no provider)"));
+                continue;
+            };
+            if provider.adapter != "claude" {
+                self.err(
+                    LANES,
+                    &sn,
+                    format!("{sw}: model '{model}' runs on adapter '{}'; only claude models can be subagents (D-124)", provider.adapter),
+                );
+            }
+            match (driver_adapter.as_str(), &sub.account) {
+                ("claude", Some(acc)) if Some(acc) != lane.account.as_ref() => {
+                    self.err(
+                        LANES,
+                        &sn,
+                        format!("{sw}: a Claude driver's subagents run in its own session, under the lane's account; remove account = \"{acc}\""),
+                    );
+                }
+                ("claude", _) => {
+                    let same = set.model_provider(&driver_model).is_some_and(|p| p.name == provider.name);
+                    if !same {
+                        self.err(LANES, &sn, format!("{sw}: model '{model}' is not on the driver's provider; a Claude driver starts only its own provider's models"));
+                    }
+                }
+                (_, Some(acc)) => match set.account(acc) {
+                    None => self.err(LANES, &sn, format!("{sw}: account '{acc}' is not defined in accounts.toml")),
+                    Some(a) if a.provider != provider.name => self.err(
+                        LANES,
+                        &sn,
+                        format!("{sw}: account '{acc}' is on provider '{}', but '{model}' runs on '{}'", a.provider, provider.name),
+                    ),
+                    Some(_) => {}
+                },
+                (_, None) => {
+                    let lane_ok = lane.account.as_deref().and_then(|a| set.account(a)).is_some_and(|a| a.provider == provider.name);
+                    if !lane_ok && provider.default_account.is_none() {
+                        self.err(
+                            LANES,
+                            &sn,
+                            format!("{sw}: no account for the delegate: set account = \"...\" (an account on provider '{}')", provider.name),
+                        );
+                    }
+                }
+            }
+            // D-123: strictly weaker than the driver, or a named exception for exactly this pair.
+            let d = set.model_strength(&driver_model, driver_effort);
+            let s = set.model_strength(&model, sub.runner.effort);
+            let effort = |e: Option<Effort>| e.map_or_else(|| "default effort".to_string(), |e| e.to_string());
+            match (d, s) {
+                (Some(d), Some(s)) if s < d => {}
+                (Some(d), Some(s)) => {
+                    if sub.exception.is_none() {
+                        self.err(
+                            LANES,
+                            &sn,
+                            format!(
+                                "{sw}: '{model}' at {} has strength {} and the driver '{driver_model}' at {} has {}; a subagent must be strictly weaker \
+                                 (or name a [[subagent_exception]] with exception = \"...\", D-123)",
+                                effort(sub.runner.effort),
+                                fmt_score(s),
+                                effort(driver_effort),
+                                fmt_score(d)
+                            ),
+                        );
+                    }
+                }
+                _ => {
+                    let missing: Vec<String> = [(d, &driver_model, driver_effort), (s, &model, sub.runner.effort)]
+                        .iter()
+                        .filter(|(v, _, _)| v.is_none())
+                        .map(|(_, m, e)| format!("'{m}' at {}", effort(*e)))
+                        .collect();
+                    self.err(
+                        LANES,
+                        &sn,
+                        format!(
+                            "{sw}: no strength known for {}: cannot check that the subagent is weaker than its driver (set strength in providers.toml, D-123)",
+                            missing.join(" and ")
+                        ),
+                    );
+                }
+            }
+            if let Some(name) = &sub.exception {
+                match set.subagent_exception(name) {
+                    None => self.err(LANES, &sn, format!("{sw}: exception '{name}' is not a [[subagent_exception]] in providers.toml")),
+                    Some(e) if e.driver != driver_model || e.subagent != model => self.err(
+                        LANES,
+                        &sn,
+                        format!(
+                            "{sw}: exception '{name}' allows driver '{}' with subagent '{}', not '{driver_model}' with '{model}'",
+                            e.driver, e.subagent
+                        ),
+                    ),
+                    Some(_) => {}
+                }
+            }
+        }
     }
 
     /// The runner of a lane that names one: exactly one of a pairing or a model, both defined.
@@ -2942,4 +3152,136 @@ to = "locked"
         assert!(set.flows.is_empty());
         assert!(set.warnings.is_empty(), "{:?}", set.warnings);
     }
+
+    // ---- D-122..D-124: solo drivers and their subagents --------------------------------------
+
+    fn solo_providers() -> String {
+        format!(
+            "{PROVIDERS}
+[[model]]
+id = \"sonnet\"
+provider = \"claude\"
+strength = 50.0
+strength_by_effort = {{ medium = 31.0, high = 42.0 }}
+
+[[model]]
+id = \"haiku\"
+provider = \"claude\"
+strength = 36.0
+strength_by_effort = {{ high = 30.0 }}
+driver = false
+
+[[model]]
+id = \"ds\"
+provider = \"opencode\"
+strength = 33.0
+strength_by_effort = {{ high = 29.0 }}
+
+[[subagent_exception]]
+name = \"ds-haiku\"
+driver = \"ds\"
+subagent = \"haiku\"
+why = \"owner 2026-11-22\"
+"
+        )
+    }
+
+    fn solo_lanes(extra: &str) -> String {
+        format!("{LANES}\n{extra}")
+    }
+
+    fn solo_errors(extra: &str) -> Vec<String> {
+        let providers = solo_providers();
+        let lanes = solo_lanes(extra);
+        match load(&[("providers.toml", providers.as_str()), ("lanes.toml", lanes.as_str())]) {
+            Ok(_) => Vec::new(),
+            Err(errs) => errs.into_iter().map(|e| e.message).collect(),
+        }
+    }
+
+    fn has(msgs: &[String], needle: &str) -> bool {
+        msgs.iter().any(|m| m.contains(needle))
+    }
+
+    #[test]
+    fn a_solo_driver_may_start_strictly_weaker_subagents() {
+        let ok = "[[lane]]\nname = \"solo-opus\"\nrunner = { model = \"opus\", effort = \"high\" }\naccount = \"personal\"\n\n\
+                  [[lane.subagent]]\nname = \"sonnet\"\nrunner = { model = \"sonnet\", effort = \"high\" }\n\n\
+                  [[lane.subagent]]\nname = \"haiku\"\nrunner = { model = \"haiku\", effort = \"high\" }\n\n\
+                  [[lane]]\nname = \"solo-sonnet\"\nrunner = { model = \"sonnet\", effort = \"high\" }\naccount = \"personal\"\n\n\
+                  [[lane.subagent]]\nname = \"haiku\"\nrunner = { model = \"haiku\", effort = \"high\" }\n";
+        assert!(solo_errors(ok).is_empty(), "{:?}", solo_errors(ok));
+        let providers = solo_providers();
+        let lanes = solo_lanes(ok);
+        let set = load(&[("providers.toml", providers.as_str()), ("lanes.toml", lanes.as_str())]).unwrap();
+        // The lane's strength is its driver's: subagents are weaker by construction (D-125).
+        assert_eq!(set.lane_strength(set.lane("solo-opus").unwrap()), Some(60.0));
+        assert_eq!(set.lane_strength(set.lane("solo-sonnet").unwrap()), Some(42.0));
+        // Gating models: the driver only; families: the subagents too (D-107).
+        assert_eq!(set.lane_models(set.lane("solo-sonnet").unwrap()).len(), 1);
+        assert_eq!(set.lane_subagent_models(set.lane("solo-opus").unwrap()).len(), 2);
+    }
+
+    #[test]
+    fn a_subagent_as_strong_as_its_driver_is_refused_unless_a_named_exception_allows_it() {
+        // Sonnet at medium (31) is weaker than Haiku at its default (36).
+        let lane = "[[lane]]\nname = \"solo-sonnet\"\nrunner = { model = \"sonnet\", effort = \"medium\" }\naccount = \"personal\"\n\n\
+                    [[lane.subagent]]\nname = \"haiku\"\nrunner = { model = \"haiku\" }\n";
+        let msgs = solo_errors(lane);
+        assert!(has(&msgs, "has strength 36 and the driver 'sonnet' at medium has 31"), "{msgs:?}");
+        // DeepSeek (33) with Haiku at high (30) is weaker anyway; at its default (36) it needs the exception.
+        let ds = |extra: &str| {
+            format!(
+                "[[lane]]\nname = \"solo-ds\"\nrunner = {{ model = \"ds\" }}\n\n\
+                 [[lane.subagent]]\nname = \"haiku\"\nrunner = {{ model = \"haiku\" }}\n{extra}"
+            )
+        };
+        assert!(has(&solo_errors(&ds("")), "a subagent must be strictly weaker"));
+        assert!(solo_errors(&ds("exception = \"ds-haiku\"\n")).is_empty(), "{:?}", solo_errors(&ds("exception = \"ds-haiku\"\n")));
+        assert!(has(&solo_errors(&ds("exception = \"nope\"\n")), "exception 'nope' is not a [[subagent_exception]]"));
+        // An exception is for exactly its pair: Sonnet may not borrow DeepSeek's.
+        let msgs = solo_errors(&format!("{lane}exception = \"ds-haiku\"\n"));
+        assert!(has(&msgs, "allows driver 'ds' with subagent 'haiku', not 'sonnet' with 'haiku'"), "{msgs:?}");
+    }
+
+    #[test]
+    fn driver_false_models_never_drive_an_enabled_fix_lane() {
+        let msgs = solo_errors("[[lane]]\nname = \"haiku-bugs\"\nrunner = { model = \"haiku\" }\naccount = \"personal\"\n");
+        assert!(has(&msgs, "has driver = false"), "{msgs:?}");
+        // A lane kept disabled for rollback stays loadable.
+        let off = "[[lane]]\nname = \"haiku-bugs\"\nenabled = false\nrunner = { model = \"haiku\" }\naccount = \"personal\"\n";
+        assert!(solo_errors(off).is_empty(), "{:?}", solo_errors(off));
+        // A duet's lead drives it.
+        let pairings = format!("{PAIRINGS}\n[profile.h]\nmodel = \"haiku\"\n\n[pairing.hh]\nlead = \"h\"\nworker = \"h\"\n");
+        let providers = solo_providers();
+        let lanes = solo_lanes("[[lane]]\nname = \"duet-hh\"\nrunner = { pairing = \"hh\" }\naccount = \"personal\"\n");
+        let errs = load(&[("providers.toml", providers.as_str()), ("lanes.toml", lanes.as_str()), ("pairings.toml", pairings.as_str())])
+            .expect_err("haiku lead");
+        assert!(errs.iter().any(|e| e.message.contains("driver = false")), "{errs:?}");
+    }
+
+    #[test]
+    fn subagents_need_a_solo_claude_or_opencode_driver_and_claude_subagents() {
+        let msgs = solo_errors("[[lane]]\nname = \"d\"\nrunner = { pairing = \"duet\" }\naccount = \"personal\"\n\n[[lane.subagent]]\nname = \"h\"\nrunner = { model = \"haiku\" }\n");
+        assert!(has(&msgs, "needs a solo driver"), "{msgs:?}");
+        let msgs = solo_errors("[[lane]]\nname = \"o\"\nrunner = { model = \"opus\" }\naccount = \"personal\"\n\n[[lane.subagent]]\nname = \"k\"\nrunner = { model = \"kimi\" }\n");
+        assert!(has(&msgs, "only claude models can be subagents"), "{msgs:?}");
+        let msgs = solo_errors("[[lane]]\nname = \"o\"\nrunner = { model = \"opus\" }\naccount = \"personal\"\n\n[[lane.subagent]]\nname = \"bad name\"\nrunner = { model = \"haiku\" }\naccount = \"work\"\nmax_calls = 0\n");
+        assert!(has(&msgs, "letters, digits"), "{msgs:?}");
+        assert!(has(&msgs, "max_calls must be at least 1"), "{msgs:?}");
+        assert!(has(&msgs, "run in its own session, under the lane's account"), "{msgs:?}");
+        let msgs = solo_errors("[[lane]]\nname = \"q\"\nrole = \"review\"\nrunner = { model = \"opus\" }\naccount = \"personal\"\n\n[[lane.subagent]]\nname = \"h\"\nrunner = { model = \"haiku\" }\n");
+        assert!(has(&msgs, "only for lanes that serve a work role"), "{msgs:?}");
+    }
+
+    #[test]
+    fn a_subagent_without_a_known_strength_cannot_be_checked() {
+        let msgs = solo_errors("[[lane]]\nname = \"o\"\nrunner = { model = \"opus\" }\naccount = \"personal\"\n\n[[lane.subagent]]\nname = \"k\"\nrunner = { model = \"nostrength\" }\n");
+        assert!(has(&msgs, "is not defined in providers.toml"), "{msgs:?}");
+        let providers = format!("{}\n[[model]]\nid = \"blank\"\nprovider = \"claude\"\n", solo_providers());
+        let lanes = solo_lanes("[[lane]]\nname = \"o\"\nrunner = { model = \"opus\" }\naccount = \"personal\"\n\n[[lane.subagent]]\nname = \"b\"\nrunner = { model = \"blank\" }\n");
+        let errs = load(&[("providers.toml", providers.as_str()), ("lanes.toml", lanes.as_str())]).expect_err("no strength");
+        assert!(errs.iter().any(|e| e.message.contains("no strength known for 'blank' at default effort")), "{errs:?}");
+    }
+
 }

@@ -860,10 +860,12 @@ impl Store {
     /// How many of `lane`'s newest finished sessions failed to start in a row (states in
     /// [`FAILED_SESSION_STATES`]), looking at the newest ten. `kads health` and the lane rest's
     /// back-off both count with this, so the lane health calls failing is the one resting longest.
+    /// A solo driver's subagent rows (purpose `subagent:<name>`, D-127) are not the lane's starts.
     pub fn lane_failed_in_a_row(&self, lane: &str) -> Result<usize> {
         let states: Vec<String> = query_rows(
             &self.conn,
-            "SELECT state FROM sessions WHERE lane = ?1 AND finished IS NOT NULL ORDER BY finished DESC, id DESC LIMIT 10",
+            "SELECT state FROM sessions WHERE lane = ?1 AND finished IS NOT NULL AND purpose NOT LIKE 'subagent:%' \
+             ORDER BY finished DESC, id DESC LIMIT 10",
             params![lane],
             |r| r.get::<_, String>(0),
         )?;

@@ -44,6 +44,12 @@ use ctx::Ctx;
 /// Run one parsed command line. Returns the process exit code: 0 on success, 1 when the command
 /// ran but failed (a rejected edit, an invalid config, a missing name).
 pub fn run(cli: cli::Cli) -> anyhow::Result<i32> {
+    // The delegate relay runs in a session's jail with no KADS home: it needs none (D-124).
+    if let Cmd::DelegateRelay { socket } = &cli.command {
+        let stdin = std::io::stdin();
+        kads_mcp::relay::serve_relay(socket, stdin.lock(), std::io::stdout())?;
+        return Ok(0);
+    }
     let ctx = Ctx::resolve(cli.home, &cli.instance)?;
     let now = cli.now;
     match cli.command {
@@ -284,6 +290,7 @@ pub fn run(cli: cli::Cli) -> anyhow::Result<i32> {
         }
         Cmd::Stop { queue, drain } => supervisor::stop(&ctx, now.as_deref(), queue, drain),
         Cmd::SessionRun { id } => session_unit::session_run(&ctx, &id),
+        Cmd::DelegateRelay { .. } => Ok(0),
         Cmd::Reload => supervisor::request(&ctx, now.as_deref(), "reload"),
         Cmd::Mcp(args) => mcp_cmds::run(&ctx, args, now.as_deref()),
         Cmd::Sandbox { command } => sandbox_cmds::run(&ctx, command),

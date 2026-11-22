@@ -35,11 +35,11 @@ use sha2::{Digest, Sha256};
 pub use compat::{Strictness, KADS_VERSION, MIN_VERSION_KEY};
 pub use accounts::{Account, AccountsFile, BrakePeriod, FailoverEdge};
 pub use agents::{Agent, AgentsFile, Budget, OneOrMany, Subagent, SubagentMode};
-pub use lanes::{Lane, LanesFile, Needs, Runner};
+pub use lanes::{Lane, LaneSubagent, LanesFile, Needs, Runner};
 pub use pairings::{Pairing, PairingsFile, Profile};
 pub use pipeline::{PipelineFile, PipelineHead, StatusMap, Step, StepBudget, Trigger};
 pub use policy::{ActionsCfg, NotifyTarget, Policy, PolicyFile, Scope, NOTIFY_CATEGORIES};
-pub use providers::{derive_family, BlockWindow, ModelCfg, Price, Provider, ProvidersFile};
+pub use providers::{derive_family, BlockWindow, ModelCfg, Price, Provider, ProvidersFile, SubagentException};
 pub use quotas::QuotasFile;
 pub use repo::{BuildPoolCfg, RepoFile};
 pub use roles::{OnInvalid, Role, RoleKind, RoleNeeds, RolesFile, Select, SuperviseCfg};
@@ -505,9 +505,30 @@ impl ConfigSet {
             .collect()
     }
 
-    /// Every family a lane's fix sessions run (D-107): both sides of a pairing.
+    /// Every family a lane's fix sessions run (D-107): both sides of a pairing, and every subagent a
+    /// solo driver may start (D-122).
     pub fn lane_families(&self, lane: &Lane) -> BTreeSet<String> {
-        self.lane_models(lane).iter().map(|(_, m, _)| self.model_family(m)).collect()
+        self.lane_models(lane)
+            .iter()
+            .map(|(_, m, _)| m.clone())
+            .chain(self.lane_subagent_models(lane).into_iter().map(|(_, m, _)| m))
+            .map(|m| self.model_family(&m))
+            .collect()
+    }
+
+    /// The subagents a lane's driver may start (D-122), as (subagent name, model id, effort). Not part
+    /// of [`ConfigSet::lane_models`]: a lane is gated, rested and ranked by its driver alone, so a
+    /// resting subagent model never holds the lane (the driver works on without it).
+    pub fn lane_subagent_models(&self, lane: &Lane) -> Vec<(String, String, Option<Effort>)> {
+        lane.subagent
+            .iter()
+            .filter_map(|s| s.runner.model.clone().map(|m| (s.name.clone(), m, s.runner.effort)))
+            .collect()
+    }
+
+    /// A providers.toml `[[subagent_exception]]` by name (D-123).
+    pub fn subagent_exception(&self, name: &str) -> Option<&providers::SubagentException> {
+        self.providers.subagent_exception.iter().find(|e| e.name == name)
     }
 
     /// The models one runner block resolves to, under `side`. Same shape as [`ConfigSet::lane_models`]

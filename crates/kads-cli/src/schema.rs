@@ -61,7 +61,21 @@ const LANE: &[Key] = &[
     k("cost_rank", "int"),
     k("any_tier", "bool"),
     k("band", "string"),
+    kt("subagent", "object[]", LANE_SUBAGENT),
+    k("driver_prompt", "string"),
     k("note", "string"),
+];
+
+const LANE_SUBAGENT: &[Key] = &[
+    k("name", "string"),
+    kt("runner", "object", RUNNER),
+    k("description", "string"),
+    k("prompt", "any"),
+    k("tools", "string[]"),
+    k("max_calls", "int"),
+    k("timeout_s", "int"),
+    k("account", "string"),
+    k("exception", "string"),
 ];
 
 const SUBAGENT: &[Key] = &[
@@ -205,7 +219,12 @@ const MODEL: &[Key] = &[
     k("cost_cap_usd", "number"),
     k("family", "string"),
     k("retired", "bool"),
+    k("strength", "number"),
+    k("strength_by_effort", "object"),
+    k("driver", "bool"),
 ];
+
+const SUBAGENT_EXCEPTION: &[Key] = &[k("name", "string"), k("driver", "string"), k("subagent", "string"), k("why", "string")];
 
 const TRIGGER: &[Key] = &[k("on", "string"), kt("submit", "map", &[])];
 
@@ -288,7 +307,11 @@ const DUET_PROMPTS: &[Key] = &[
 ];
 
 const LANES_KEYS: &[Key] = &[kt("lane", "object[]", LANE)];
-const PROVIDERS_KEYS: &[Key] = &[kt("provider", "object[]", PROVIDER), kt("model", "object[]", MODEL)];
+const PROVIDERS_KEYS: &[Key] = &[
+    kt("provider", "object[]", PROVIDER),
+    kt("model", "object[]", MODEL),
+    kt("subagent_exception", "object[]", SUBAGENT_EXCEPTION),
+];
 const ACCOUNTS_KEYS: &[Key] = &[kt("account", "object[]", ACCOUNT), k("failover", "object[]")];
 const QUOTAS_KEYS: &[Key] = &[
     k("defaults", "object"),

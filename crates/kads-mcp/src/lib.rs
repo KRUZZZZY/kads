@@ -6,6 +6,7 @@
 //! memory; no real CLI has been run against this server.
 
 pub mod protocol;
+pub mod relay;
 pub mod registry;
 pub mod server;
 pub mod token;

@@ -19,6 +19,7 @@ use kads_core::config::{Agent, ConfigSet, Lane, Profile, Runner};
 use kads_core::model::Effort;
 use kads_job::duet::{duet_from_config, DuetTemplates};
 use kads_job::run::{AdapterRunner, SessionRunner};
+use kads_job::solo::{Availability, DriverKind, SoloRunner, SoloSub};
 
 /// Runs `inner` with the request shaped by a lane or a pairing profile: effort, caps, the
 /// provider's command and env, and the profile's autocompact setting. Values already on the
@@ -376,7 +377,123 @@ pub fn build_runner(cfg: &ConfigSet, lane: &Lane) -> Result<(Box<dyn SessionRunn
     let Some(runner) = &lane.runner else {
         bail!("lane '{}' has no runner; its roles name the agents that run on it", lane.name);
     };
-    build_runner_for(cfg, runner, &format!("lane '{}'", lane.name))
+    let (inner, label, caps) = build_runner_for(cfg, runner, &format!("lane '{}'", lane.name))?;
+    if lane.subagent.is_empty() {
+        return Ok((inner, label, caps));
+    }
+    Ok((Box::new(solo_runner(cfg, lane, inner)?), label, caps))
+}
+
+/// The driver runner of a lane with `[[lane.subagent]]` (D-122): the lane's own runner wrapped so the
+/// driver can start its subagents (Claude: the Agent tool; OpenCode: delegate tools).
+pub fn solo_runner(cfg: &ConfigSet, lane: &Lane, inner: Box<dyn SessionRunner>) -> Result<SoloRunner> {
+    let who = format!("lane '{}'", lane.name);
+    let driver_model = lane
+        .runner
+        .as_ref()
+        .filter(|r| r.pairing.is_none())
+        .and_then(|r| r.model.clone())
+        .ok_or_else(|| anyhow!("{who}: subagents need a solo driver (runner.model)"))?;
+    let provider = cfg
+        .model_provider(&driver_model)
+        .ok_or_else(|| anyhow!("{who}: model '{driver_model}' has no provider"))?;
+    let kind = match provider.adapter.as_str() {
+        "claude" => DriverKind::Claude,
+        "opencode" => DriverKind::Opencode,
+        other => bail!("{who}: subagents need a claude or opencode driver, not adapter '{other}'"),
+    };
+    let read = |path: &str| -> Result<String> {
+        std::fs::read_to_string(cfg.dir.join(path)).map_err(|e| anyhow!("{who}: {path}: {e}"))
+    };
+    let mut subs = Vec::new();
+    let mut delegates: Vec<Box<dyn SessionRunner>> = Vec::new();
+    for sub in &lane.subagent {
+        let model = sub.runner.model.clone().ok_or_else(|| anyhow!("{who} subagent '{}': runner.model is required", sub.name))?;
+        let prompt = sub.prompt.0.iter().map(|p| read(p)).collect::<Result<Vec<_>>>()?.join("\n\n");
+        let account = match kind {
+            DriverKind::Claude => None,
+            DriverKind::Opencode => {
+                let name = sub.account.clone().or_else(|| side_account_name(cfg, lane.account.as_deref(), &model));
+                let name = name.ok_or_else(|| anyhow!("{who} subagent '{}': no account for '{model}'", sub.name))?;
+                Some(account_spec(cfg, &name).ok_or_else(|| anyhow!("{who} subagent '{}': no account '{name}'", sub.name))?)
+            }
+        };
+        if kind == DriverKind::Opencode {
+            // The delegate's own runner: its model's provider command, jail and account rule, with the
+            // subagent's effort and a wall limit of `timeout_s` (the jail's own limit when shorter).
+            let parts = model_parts(cfg, &model)?;
+            let caps = Caps { wall_s: sub.timeout_s, ..parts.caps.clone() };
+            delegates.push(Box::new(ProfileRunner {
+                inner: parts.runner,
+                effort: sub.runner.effort,
+                caps,
+                command: parts.command,
+                env: parts.env,
+                sandbox: parts.sandbox,
+                side_account: Some(parts.side_account),
+            }));
+        }
+        subs.push(SoloSub {
+            name: sub.name.clone(),
+            model,
+            effort: sub.runner.effort,
+            description: sub.description.clone(),
+            prompt,
+            tools: sub.tools.clone(),
+            max_calls: sub.max_calls,
+            timeout_s: sub.timeout_s,
+            account,
+        });
+    }
+    let driver_prompt = match &lane.driver_prompt {
+        Some(path) => read(path)?,
+        None => String::new(),
+    };
+    let db = cfg.dir.join(&cfg.repo.paths.state_dir).join("kads.db");
+    let providers: BTreeMap<String, String> =
+        subs.iter().filter_map(|s| cfg.model(&s.model).map(|m| (s.model.clone(), m.provider.clone()))).collect();
+    let availability: Availability = Box::new(move |model, account| subagent_unavailable(&db, &providers, model, account, chrono::Utc::now()));
+    Ok(SoloRunner {
+        inner,
+        kind,
+        driver_model,
+        subs,
+        delegates,
+        driver_prompt,
+        availability,
+        kads_bin: std::env::current_exe().unwrap_or_else(|_| PathBuf::from("kads")),
+        opencode_config: provider.env.get("OPENCODE_CONFIG_CONTENT").cloned(),
+    })
+}
+
+/// Why a subagent may not run now: its model (or its provider) rests, or its account is blocked.
+/// `None` when it may, or when the store cannot be read (the session then finds out itself).
+fn subagent_unavailable(
+    db: &Path,
+    providers: &BTreeMap<String, String>,
+    model: &str,
+    account: Option<&str>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Option<String> {
+    let store = kads_store::Store::open_read_only(db).ok()?;
+    let provider_target = providers.get(model).map(|p| format!("provider:{p}"));
+    if let Ok(rests) = store.rests() {
+        if let Some(r) = rests
+            .iter()
+            .find(|r| r.until > now && (r.target == model || Some(&r.target) == provider_target.as_ref()))
+        {
+            return Some(format!("{} rests until {}: {}", r.target, r.until.format("%Y-%m-%d %H:%M UTC"), clip_reason(&r.reason)));
+        }
+    }
+    let account = account?;
+    let blocks = store.blocks().ok()?;
+    let b = blocks.iter().find(|b| b.account == account && b.until.is_none_or(|u| u > now))?;
+    let until = b.until.map_or_else(|| "further notice".to_string(), |u| u.format("%Y-%m-%d %H:%M UTC").to_string());
+    Some(format!("account {account} is blocked ({}) until {until}: {}", b.kind.as_str(), clip_reason(&b.reason)))
+}
+
+fn clip_reason(reason: &str) -> String {
+    reason.chars().take(120).collect()
 }
 
 /// The runner for a `runner` block (a lane's, or a subagent's). `who` names the block in errors.

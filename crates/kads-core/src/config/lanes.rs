@@ -66,8 +66,65 @@ pub struct Lane {
     /// the units of its band and runs within the band's share of the global slots.
     #[serde(default)]
     pub band: Option<String>,
+    /// Subagents the lane's driver may start itself during a fix session (D-122): `[[lane.subagent]]`.
+    /// Only on a lane whose runner is one model (a solo driver). Each must be strictly weaker than
+    /// the driver (providers.toml strength at the two efforts) unless it names a
+    /// `[[subagent_exception]]` (D-123). A Claude driver starts them as Claude Code subagents (the
+    /// Agent tool); an OpenCode driver calls them through a KADS delegate tool (D-124).
+    #[serde(default)]
+    pub subagent: Vec<LaneSubagent>,
+    /// Prompt file (relative to the config directory) appended to the fix brief of a lane with
+    /// subagents: when and how the driver delegates (D-126). `{subagents}` in it is replaced by one
+    /// line per subagent the session may use.
+    #[serde(default)]
+    pub driver_prompt: Option<String>,
     #[serde(default)]
     pub note: String,
+}
+
+/// One `[[lane.subagent]]` (D-122): a model the lane's driver may hand bounded work to.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct LaneSubagent {
+    /// Letters, digits, `-` and `_`. The Claude agent name, and `delegate_<name>` for a delegate tool.
+    pub name: String,
+    /// `{ model = "...", effort = "..." }`; a pairing is not allowed.
+    pub runner: Runner,
+    /// What the driver reads about it (the Claude agent description, the delegate tool description).
+    /// Empty: a generated line naming the model and effort.
+    #[serde(default)]
+    pub description: String,
+    /// Prompt files (relative to the config directory), joined: the subagent's standing instructions.
+    #[serde(default)]
+    pub prompt: super::agents::OneOrMany,
+    /// Tools the subagent gets. Empty: the lean write set (Read, Edit, Write, Bash, Grep, Glob).
+    #[serde(default)]
+    pub tools: Vec<String>,
+    /// Delegate calls per session (OpenCode drivers). Claude Code does not bound its Agent tool;
+    /// the driver prompt states the number instead.
+    #[serde(default = "five")]
+    pub max_calls: u32,
+    /// Seconds one delegate call may run (OpenCode drivers): the delegate session's wall limit and
+    /// the MCP request timeout. The provider's sandbox wall limit still applies when shorter.
+    #[serde(default = "delegate_timeout")]
+    pub timeout_s: u64,
+    /// Account of a delegate session (OpenCode drivers). Unset: the lane's account when it is on
+    /// the subagent model's provider, else that provider's `default_account`. A Claude driver's
+    /// subagents always run in the driver's session, under its account.
+    #[serde(default)]
+    pub account: Option<String>,
+    /// Name of a providers.toml `[[subagent_exception]]` that allows this subagent although it is not
+    /// strictly weaker than the driver (D-123).
+    #[serde(default)]
+    pub exception: Option<String>,
+}
+
+fn five() -> u32 {
+    5
+}
+
+fn delegate_timeout() -> u64 {
+    1800
 }
 
 impl Default for Lane {
@@ -94,6 +151,8 @@ impl Default for Lane {
             cost_rank: None,
             any_tier: false,
             band: None,
+            subagent: Vec::new(),
+            driver_prompt: None,
             note: String::new(),
         }
     }

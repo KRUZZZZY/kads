@@ -544,6 +544,13 @@ fn attempt(store: &mut Store, ctx: &Ctx, prev: &Unit) -> Result<FixOutcome> {
         })),
     )?;
 
+    // 8b. A solo driver's subagents (D-127): their own session rows, and a rest of the model of one
+    // that hit a limit. Recorded whatever the driver's outcome: they ran and spent either way.
+    let solo_report = crate::solo::read_report(&run_dir);
+    if let Some(report) = &solo_report {
+        record_subagents(store, cfg, report, &ctx.lane, unit_id, &run_dir_text, &result, sid)?;
+    }
+
     if let Outcome::DriverError { reason } = &result.outcome {
         return driver_error(store, ctx, prev, lid, sid, reason);
     }
@@ -617,7 +624,13 @@ fn attempt(store: &mut Store, ctx: &Ctx, prev: &Unit) -> Result<FixOutcome> {
         Vec::new()
     };
     let lane_models = cfg.lane(&ctx.lane).map(|l| cfg.lane_models(l)).unwrap_or_default();
-    for m in std::iter::once(ctx.model.clone()).chain(lane_models.into_iter().map(|(_, m, _)| m)) {
+    // D-127: every model a solo session ran counts, subagents included; a lane with subagents whose
+    // session left no report counts all of them.
+    let sub_models: Vec<String> = match &solo_report {
+        Some(report) => report.used_models(),
+        None => cfg.lane(&ctx.lane).map(|l| cfg.lane_subagent_models(l).into_iter().map(|(_, m, _)| m).collect()).unwrap_or_default(),
+    };
+    for m in std::iter::once(ctx.model.clone()).chain(lane_models.into_iter().map(|(_, m, _)| m)).chain(sub_models) {
         if !m.is_empty() && !m.starts_with("pairing:") && !fixers.contains(&m) {
             fixers.push(m);
         }
@@ -1026,6 +1039,92 @@ pub(crate) fn settle_uncounted(store: &Store, cfg: &ConfigSet, u: &Uncounted, no
             rest_model(store, u.model, provider_rest, &format!("{reason:?}"), now)?;
         }
         _ => {}
+    }
+    Ok(())
+}
+
+/// The subagents of a solo session (D-127): one finished `sessions` row per model besides the driver
+/// (purpose `subagent:<name>`, its own account, tokens and cost, so budgets and per-model costs see
+/// it), a model rest for each limit one hit (`record_model_limit`: the model, never the account or the
+/// lane), and an event naming what ran.
+#[allow(clippy::too_many_arguments)]
+fn record_subagents(
+    store: &Store,
+    cfg: &ConfigSet,
+    report: &crate::solo::SoloReport,
+    lane: &str,
+    unit: &str,
+    run_dir: &str,
+    result: &kads_adapters::SessionResult,
+    driver_session: i64,
+) -> Result<()> {
+    for sub in &report.subagents {
+        if sub.calls > 0 || sub.usage.total_tokens() > 0 {
+            let state = if sub.limit.is_some() { "limit" } else { "completed" };
+            let sid = store.start_session(&SessionRecord {
+                id: 0,
+                unit: unit.to_string(),
+                lane: lane.to_string(),
+                role: LaneRole::Fix,
+                purpose: format!("{}{}", crate::solo::SUBAGENT_PURPOSE, sub.name),
+                account: sub.account.clone(),
+                model: sub.model.clone(),
+                adapter: "claude".to_string(),
+                started: result.started,
+                finished: None,
+                state: "running".to_string(),
+                rc: None,
+                run_dir: Some(run_dir.to_string()),
+                cost_usd: None,
+                input_tokens: None,
+                output_tokens: None,
+                pid: None,
+                detail: String::new(),
+            })?;
+            let detail = format!("subagent of session {driver_session}: {} call(s)", sub.calls);
+            store.finish_session(
+                sid,
+                state,
+                None,
+                result.finished,
+                Some(sub.usage.cost_usd),
+                Some(sub.usage.input),
+                Some(sub.usage.output),
+                &detail,
+            )?;
+        }
+        if let Some(limit) = &sub.limit {
+            let (_, limited_rest) = rest_seconds(cfg, &sub.model);
+            let l = kads_quota::rate_limit::SessionLimit {
+                account: sub.account.as_deref(),
+                model: &sub.model,
+                reason: &limit.reason,
+                until: limit.until,
+                window: limit.window,
+                source: "fix",
+                fallback_rest_s: limited_rest,
+            };
+            let draw = kads_quota::rate_limit::random_frac();
+            kads_quota::rate_limit::record_model_limit(store, &l, limit.transient, draw, result.finished)?;
+        }
+    }
+    if !report.subagents.is_empty() || !report.unexpected_agents.is_empty() || !report.unavailable.is_empty() {
+        let used: Vec<String> = report
+            .subagents
+            .iter()
+            .map(|s| format!("{} ({}, {} call(s), ${:.4}{})", s.name, s.model, s.calls, s.usage.cost_usd, if s.limit.is_some() { ", limited" } else { "" }))
+            .collect();
+        let mut summary = format!("{lane} session {driver_session} subagents: {}", if used.is_empty() { "none ran".to_string() } else { used.join(", ") });
+        if !report.unexpected_agents.is_empty() {
+            summary.push_str(&format!("; unexpected agent types started: {}", report.unexpected_agents.join(", ")));
+        }
+        store.append_event(
+            &EventRecord::new(EventKind::Supervisor, "fix", summary)
+                .at(result.finished)
+                .unit(unit)
+                .lane(lane)
+                .data(json!({"session": driver_session, "subagents": report.subagents, "unexpected_agents": report.unexpected_agents, "unavailable": report.unavailable, "notes": report.notes})),
+        )?;
     }
     Ok(())
 }

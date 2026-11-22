@@ -422,6 +422,14 @@ pub enum Cmd {
     /// unit; `ID` names the launch directory under `<state>/sessions/`. Not for hand use.
     #[command(hide = true)]
     SessionRun { id: String },
+    /// The delegate tool of an OpenCode solo driver (D-124): an MCP server on stdio that relays each
+    /// call to the broker of the KADS process running the session, over the unix socket PATH. OpenCode
+    /// starts it inside the session's jail. Not for hand use.
+    #[command(hide = true)]
+    DelegateRelay {
+        #[arg(long, value_name = "PATH")]
+        socket: std::path::PathBuf,
+    },
     /// Ask the running supervisor to reload the config at its next cycle.
     Reload,
     /// The MCP server agent sessions talk to: `--stdio` serves one session (token in KADS_SESSION),

@@ -9,6 +9,25 @@ use serde::{Deserialize, Serialize};
 pub struct ProvidersFile {
     pub provider: Vec<Provider>,
     pub model: Vec<ModelCfg>,
+    /// Named exceptions to the subagent strength rule (D-123): a lane's subagent that is not
+    /// strictly weaker than its driver is allowed only when it names one of these.
+    pub subagent_exception: Vec<SubagentException>,
+}
+
+/// `[[subagent_exception]]` (D-123): `driver` may start `subagent` although the subagent's strength is
+/// not below the driver's. A lane opts in per subagent with `exception = "<name>"`; nothing else is
+/// loosened.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct SubagentException {
+    pub name: String,
+    /// The driver's model id.
+    pub driver: String,
+    /// The subagent's model id.
+    pub subagent: String,
+    /// Who asked for it and why.
+    #[serde(default)]
+    pub why: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -225,9 +244,19 @@ pub struct ModelCfg {
     /// Per-effort strength (`{ medium = 61.0, xhigh = 66.0 }`); an effort not listed uses `strength`.
     #[serde(default)]
     pub strength_by_effort: BTreeMap<String, f64>,
+    /// `false`: the model never drives a fix lane (D-122): it may only be a subagent. Haiku is marked
+    /// so on the Zene instance (its price rises past 100K context, so it is good only in a fresh
+    /// subagent context). Unset means true.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub driver: Option<bool>,
 }
 
 impl ModelCfg {
+    /// Whether the model may drive a fix lane (D-122): `driver` unset or true.
+    pub fn may_drive(&self) -> bool {
+        self.driver.unwrap_or(true)
+    }
+
     /// The model's family: the configured `family`, else [`derive_family`] of its id.
     pub fn family_name(&self) -> String {
         if self.family.trim().is_empty() {

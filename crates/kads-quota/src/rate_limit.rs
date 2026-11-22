@@ -115,7 +115,7 @@ pub fn record_session_limit(store: &Store, cfg: &ConfigSet, l: &SessionLimit, dr
         _ => LimitKind::Plan,
     };
     if kind != LimitKind::Plan {
-        return transient(store, l, draw, now);
+        return transient_rest(store, l, draw, now);
     }
     let window = l.window.or_else(|| limit_text::window_of(l.reason));
     let until = l.until.or_else(|| limit_text::reset_of(l.reason, now));
@@ -140,6 +140,24 @@ pub fn record_session_limit(store: &Store, cfg: &ConfigSet, l: &SessionLimit, dr
     };
     store.set_block(&block)?;
     Ok(Settled::Account(block))
+}
+
+/// Record the limit a subagent or delegate hit in another model's session (D-127): always a rest of
+/// that model, never an account block, since the driver kept working on the same account. A plan
+/// limit rests the model until its reset (the provider's `limited_rest_s` when none is known); a rate
+/// limit or overload (`transient`) rests it with the D-111 backoff.
+pub fn record_model_limit(store: &Store, l: &SessionLimit, transient: bool, draw: f64, now: DateTime<Utc>) -> Result<Settled> {
+    let kind = match limit_text::classify(l.reason) {
+        Some(k) if l.window.is_none() => k,
+        _ => LimitKind::Plan,
+    };
+    if transient || kind != LimitKind::Plan {
+        return transient_rest(store, l, draw, now);
+    }
+    let until = l.until.or_else(|| limit_text::reset_of(l.reason, now));
+    let fallback = now + Duration::seconds(i64::try_from(l.fallback_rest_s).unwrap_or(i64::MAX));
+    let data = json!({ "scope": "model", "subagent": true, "window": l.window });
+    rest_model(store, l, until.unwrap_or(fallback), "plan limit of a subagent's model", data, now)
 }
 
 /// The fresh samples that show a plan limit is the model's, or `None` when the account's own
@@ -202,7 +220,7 @@ fn rest_model(store: &Store, l: &SessionLimit, until: DateTime<Utc>, what: &str,
 
 /// A transient rate limit or overload: rest the model for the message's `Retry-After` (or the
 /// adapter's own reset), else a full-jitter backoff counted per (account, model).
-fn transient(store: &Store, l: &SessionLimit, draw: f64, now: DateTime<Utc>) -> Result<Settled> {
+fn transient_rest(store: &Store, l: &SessionLimit, draw: f64, now: DateTime<Utc>) -> Result<Settled> {
     let key = format!("{KV_PREFIX}{}.{}", l.account.unwrap_or("-"), l.model);
     let prev: Run = store.kv_get(&key)?.and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
     let in_run = prev.last.is_some_and(|last| now - last <= Duration::seconds(RUN_WINDOW_S));
