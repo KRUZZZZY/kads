@@ -10,7 +10,7 @@ Not applied. Nothing in `~/.config/kads/zene` was changed.
 
 | File | Goes to | What changes |
 |---|---|---|
-| `providers.toml` | `providers.toml` | `strength` / `strength_by_effort` on Opus, Sonnet, Haiku and DeepSeek (AA index per effort, 2026-11-22, see the file header); `driver = false` on Haiku; `[[subagent_exception]] deepseek-haiku`. Nothing else. |
+| `providers.toml` | `providers.toml` | `strength` / `strength_by_effort` on Opus, Sonnet, Haiku and DeepSeek (AA index per effort, 2026-11-22, see the file header); `driver = false` on Haiku; `cost_cap_usd` 60 on Opus and 30 on Sonnet (a solo session's bound, passed as `--max-budget-usd`; Opus-led duets averaged 27 and peaked at 55 since 2026-11-15, Sonnet-led 7-10, p90 16-25); `[[subagent_exception]] deepseek-haiku`. Nothing else. |
 | `lanes.toml` | `lanes.toml` | The enabled lanes. Review, triage and supervision lanes as in the 2026-11-21 proposal (with its `glm-qa`). New: `solo-top-opus`, `solo-mid-sonnet`, `solo-low-deepseek`, `solo-ci-opus`, `solo-port-sonnet`. |
 | `lanes.d/disabled.toml` | `lanes.d/disabled.toml` | The 2026-11-21 disabled list, plus every duet lane that ran (`duet-top-opus-haiku`, `duet-top-opus-deepseek`, `duet-mid-sonnet-haiku`, `duet-mid-sonnet-deepseek`, `duet-low-deepseek-haiku`, `duet-deepseek-deepseek`) and `ci-deepseek` / `port-deepseek`, unchanged but `enabled = false`. |
 | `prompts/solo-driver.md`, `prompts/solo-subagent.md` | `prompts/` | New: the driver's standing delegation section (`driver_prompt`) and the subagents' instructions. Same text as `examples/zene/prompts/`. |
@@ -21,11 +21,15 @@ changes; its step 2 (`kads doctor migrate-stuck`) is separate and not part of th
 
 | Lane | Driver (old lead) | Subagents (strength) | Lane strength | Band | Account | max_open |
 |---|---|---|---|---|---|---|
-| solo-top-opus | Opus 5.5 medium (opus-medium) | Sonnet high (42), Haiku high (30) | 48 | top | personal | 2 (was two lanes of 1) |
-| solo-mid-sonnet | Sonnet 5.5 high (sonnet-high) | Haiku high (30) | 42 | medium | personal | 2 (was two lanes of 1) |
+| solo-top-opus | Opus 5.5 medium (opus-medium) | Sonnet high (42), Haiku high (30) | 48 | top | personal | 1 (was two lanes of 1; raise to 2 once it runs right) |
+| solo-mid-sonnet | Sonnet 5.5 high (sonnet-high) | Haiku high (30) | 42 | medium | personal | 1 (was two lanes of 1; raise to 2 once it runs right) |
 | solo-low-deepseek | DeepSeek V4.1 Flash (deepseek-flash) | Haiku high (30), delegate on `personal`, 8 calls, exception `deepseek-haiku` | 33 | bottom | opencode-go | 1 |
 | solo-ci-opus | Opus 5.5 medium (ci-deepseek: opus-deepseek) | Sonnet high, Haiku high | 48 | top, band_exempt | personal | 1 |
 | solo-port-sonnet | Sonnet 5.5 high (port-deepseek: sonnet-deepseek) | Haiku high | 42 | medium, band_exempt | personal | 1 |
+
+Every solo lane needs `ram_gb = 5` (a Claude driver with background subagents runs up to three Claude
+processes). The delegate's `timeout_s` is 1200: the DeepSeek driver prints nothing while it waits, and
+opencode-go's `quiet_s` is 1500 (config check requires `timeout_s + 180 <= quiet_s`).
 
 `solo-low-deepseek` runs on the `opencode-go` account (the duet ran on `personal`), so it keeps working
 while personal is limited; its Haiku delegate then answers "unavailable until <time>, do the work
@@ -39,7 +43,7 @@ On a copy of `~/.config/kads/zene` (config files) and a `sqlite3 .backup` of `st
 
 - Live copy as it is: `kads config check` ok (warnings: eight enabled lanes without strength, D-120/D-121
   notes); `kads plan`: one start, 4919 on duet-low-deepseek-haiku (own rework).
-- With these files: `kads config check` ok, `config ok (134fb04ba664)`; the strength and review-coverage
+- With these files: `kads config check` ok, `config ok (77b33c49ed7a)`; the strength and review-coverage
   warnings are gone (remaining: an expired pause window, train-sol max_open, the in-process sandbox).
   `kads plan`: one start, 4919 on solo-low-deepseek as opencode-go (unowned rework: its duet lane is off);
   the other solo lanes are held only by `global_cap` (3 fix sessions: two duet-deepseek-deepseek sessions
@@ -51,11 +55,12 @@ On a copy of `~/.config/kads/zene` (config files) and a `sqlite3 .backup` of `st
 What a session runs (argv from that test; sandbox prefix not shown):
 
 ```
-claude --agents <run>/agents.json --disallowedTools=Agent(claude),Agent(claude-code-guide),Agent(Explore),Agent(general-purpose),Agent(Plan),Agent(statusline-setup),Agent(web-fetch) -p --model claude-opus-5-5 --effort medium --output-format stream-json --verbose --tools Read,Edit,Write,Bash,Grep,Glob,Agent --permission-mode bypassPermissions --setting-sources local --disable-slash-commands --strict-mcp-config
+claude --agents <run>/agents.json --disallowedTools=Agent(claude),Agent(claude-code-guide),Agent(Explore),Agent(fork),Agent(general-purpose),Agent(Plan),Agent(statusline-setup),Agent(web-fetch) --settings <run>/solo-settings.json --setting-sources "" --max-budget-usd 60 -p --model claude-opus-5-5 --effort medium --output-format stream-json --verbose --tools Read,Edit,Write,Bash,Grep,Glob,Agent --permission-mode bypassPermissions --disable-slash-commands --strict-mcp-config
+  solo-settings.json: PreToolUse hook on Agent|Task -> "<kads> agent-budget --state <run>/agent-budget.json --limit sonnet=5 --limit haiku=5"; env CLAUDE_CODE_DISABLE_CLAUDE_MDS=1, CLAUDE_CODE_DISABLE_AUTO_MEMORY=1
 opencode run --standalone --pure --auto --format json --dir <worktree> --model opencode-go/deepseek-v4.1-flash
-  with OPENCODE_CONFIG_CONTENT = the provider's JSON + "mcp": {"kads_delegate": {"type": "local", "command": ["<kads>", "delegate-relay", "--socket", "<run>/delegate.sock"], "enabled": true, "timeout": 1920000}}
+  with OPENCODE_CONFIG_CONTENT = the provider's JSON + "mcp": {"kads_delegate": {"type": "local", "command": ["<kads>", "delegate-relay", "--socket", "<run>/delegate.sock"], "enabled": true, "timeout": 1320000}}
 delegate call (built by the same adapter from the broker's request; not captured by the test):
-  claude -p --model claude-haiku-5-5 --effort high --output-format stream-json --verbose --tools Read,Edit,Write,Bash,Grep,Glob --permission-mode bypassPermissions --safe-mode --strict-mcp-config   (claude-session jail, CLAUDE_CONFIG_DIR of personal, cwd = the unit's worktree)
+  claude -p --model claude-haiku-5-5 --effort high --output-format stream-json --verbose --tools Read,Edit,Write,Bash,Grep,Glob --permission-mode bypassPermissions --safe-mode --strict-mcp-config   (claude-session jail, CLAUDE_CONFIG_DIR of personal, cwd = the unit's worktree, the session's env)
 ```
 
 ## Order
@@ -103,20 +108,31 @@ delegate call (built by the same adapter from the broker's request; not captured
 - **No overflow lane.** `duet-deepseek-deepseek` (the `when = account.personal.limited` fallback) is off
   with the other duets; while personal is limited only `solo-low-deepseek` and the review lanes run.
   A solo DeepSeek overflow lane can be added later if wanted.
-- **Claude sessions with subagents are not in `--safe-mode`** (`--safe-mode` drops `--agents`): like the
-  MCP sessions they run with `--setting-sources local --disable-slash-commands`, so CLAUDE.md files (the
-  worktree's, the account profile's) and built-in plugins load. Seen in the 2.1.330 init event.
-- **Haiku's 100K context cap is not enforced inside a Claude session**: the adapter applies caps to the
+- **Claude sessions with subagents are not in `--safe-mode`** (`--safe-mode` drops `--agents`). They run
+  with `--setting-sources ""` (no settings files of the worktree or the login), CLAUDE.md and auto
+  memory switched off through the settings file, and `--disable-slash-commands`; Claude Code's built-in
+  plugins (seen in the 2.1.330 init event) still load.
+- **Subagent limits now block the account** when they name a window (five-hour, weekly) and the account's
+  fresh samples do not rule it out (D-128): today personal's seven_day is at 100% until 2026-11-26, so the
+  Claude solo lanes on personal hold (or fail over to work, as the duets did) until then.
+- **Haiku's 100K context cap is not enforced inside a Claude session** (the per-start budget bounds how
+  many Haiku contexts a session opens, not their size): the adapter applies caps to the
   driver's own requests only. Delegates (DeepSeek lane) do run under Haiku's `context_cap = 100000`, but
   without the duet profile's `HAIKU_AUTOCOMPACT`; a delegate past 100K is killed and the driver is told.
 - **DeepSeek's `cost_cap_usd = 3.0`** now caps a whole solo fix session (a duet turn was one session).
 - Not run for real: a full solo fix session on either driver in its jail (no model was called for a
-  unit). Verified on this box instead: `--agents <file>`, the `--disallowedTools=Agent(...)` form (a
-  denied built-in is refused), the Agent tool name, per-model `modelUsage` (claude 2.1.330); OpenCode
+  unit). Verified on this box instead (outside the jails): `--agents <file>`, the
+  `--disallowedTools=Agent(...)` form (a denied built-in is refused), the Agent tool name, per-model
+  `modelUsage`, the exact Claude argv above with `--setting-sources ""`, `--settings` and
+  `--max-budget-usd` (the `kads agent-budget` hook let one start through, refused the second and `fork`,
+  a `.claude/settings.local.json` hook did not run, a CLAUDE.md instruction was not followed) (claude
+  2.1.330); OpenCode
   2.2.6 starting `kads delegate-relay` from `OPENCODE_CONFIG_CONTENT` and calling the tool through its
   code mode (`tools.kads_delegate.delegate_haiku`), including a 130 s call, outside the jail. Not
   verified: the relay inside `opencode-jail` (the binary is mounted read-only through `KADS_BIN`, the
-  socket is in the run directory, which the jail binds read-write), the `effort` field of a Claude agent
-  definition, and the exact stream shape of a subagent that hits a usage limit (read from
+  socket is in the run directory, which the jail binds read-write), the budget hook inside the
+  claude-session jail (the binary is mounted the same way, the state file is in the run directory),
+  whether `--max-budget-usd` stops a session cleanly when reached, the agent `effort` field's effect (it
+  is in the 2.1.330 agent schema and passed to the agent's run; not measured), and the exact stream shape of a subagent that hits a usage limit (read from
   `task_notification` status/summary and rejected rate-limit events; a miss means the subagent's model
-  is not rested, never that the driver fails).
+  or account is not settled, never that the driver fails).

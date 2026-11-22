@@ -50,6 +50,22 @@ pub fn run(cli: cli::Cli) -> anyhow::Result<i32> {
         kads_mcp::relay::serve_relay(socket, stdin.lock(), std::io::stdout())?;
         return Ok(0);
     }
+    // The Agent budget hook runs inside a Claude session's jail, with no KADS home either.
+    if let Cmd::AgentBudget { state, limits } = &cli.command {
+        let limits: Vec<(String, u32)> = limits
+            .iter()
+            .filter_map(|l| l.split_once('=').and_then(|(n, v)| v.parse().ok().map(|v| (n.to_string(), v))))
+            .collect();
+        let mut input = String::new();
+        let _ = std::io::Read::read_to_string(&mut std::io::stdin(), &mut input);
+        return Ok(match kads_job::solo::agent_budget(state, &limits, &input) {
+            Ok(()) => 0,
+            Err(why) => {
+                eprintln!("{why}");
+                2
+            }
+        });
+    }
     let ctx = Ctx::resolve(cli.home, &cli.instance)?;
     let now = cli.now;
     match cli.command {
@@ -290,7 +306,7 @@ pub fn run(cli: cli::Cli) -> anyhow::Result<i32> {
         }
         Cmd::Stop { queue, drain } => supervisor::stop(&ctx, now.as_deref(), queue, drain),
         Cmd::SessionRun { id } => session_unit::session_run(&ctx, &id),
-        Cmd::DelegateRelay { .. } => Ok(0),
+        Cmd::DelegateRelay { .. } | Cmd::AgentBudget { .. } => Ok(0),
         Cmd::Reload => supervisor::request(&ctx, now.as_deref(), "reload"),
         Cmd::Mcp(args) => mcp_cmds::run(&ctx, args, now.as_deref()),
         Cmd::Sandbox { command } => sandbox_cmds::run(&ctx, command),

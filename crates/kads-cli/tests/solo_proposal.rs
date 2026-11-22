@@ -112,7 +112,11 @@ fn the_proposal_loads_and_its_claude_driver_runs_with_agents_and_the_builtins_de
     assert!(spec.args.windows(2).any(|w| w[0] == "--tools" && w[1] == "Read,Edit,Write,Bash,Grep,Glob,Agent"), "{argv:?}");
     assert!(spec.args.iter().any(|a| a.starts_with("--disallowedTools=Agent(claude),")), "{argv:?}");
     assert!(!spec.args.contains(&"--safe-mode".to_string()), "--safe-mode drops --agents: {argv:?}");
-    assert!(spec.args.windows(2).any(|w| w[0] == "--setting-sources" && w[1] == "local"), "{argv:?}");
+    assert!(spec.args.windows(2).any(|w| w[0] == "--setting-sources" && w[1].is_empty()), "no setting files: {argv:?}");
+    assert!(!spec.args.iter().any(|a| a == "local"), "{argv:?}");
+    assert!(spec.args.windows(2).any(|w| w[0] == "--settings" && w[1].ends_with("/r1/solo-settings.json")), "{argv:?}");
+    assert!(spec.args.windows(2).any(|w| w[0] == "--max-budget-usd" && w[1] == "60"), "Opus cost cap: {argv:?}");
+    assert!(req.env.contains_key("KADS_BIN"), "the budget hook binary is mounted");
     let agents: Value = serde_json::from_str(&fs::read_to_string(tmp.path().join("r1/agents.json")).unwrap()).unwrap();
     assert_eq!(agents["sonnet"]["model"], "claude-sonnet-5-5");
     assert_eq!(agents["haiku"]["model"], "claude-haiku-5-5");
@@ -134,6 +138,6 @@ fn the_deepseek_driver_gets_the_delegate_mcp_server_in_its_opencode_config() {
     let cmd: Vec<&str> = config["mcp"]["kads_delegate"]["command"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
     assert_eq!(&cmd[1..3], ["delegate-relay", "--socket"]);
     assert!(cmd[3].ends_with("/r2/delegate.sock"), "{cmd:?}");
-    assert_eq!(config["mcp"]["kads_delegate"]["timeout"], 1_920_000);
+    assert_eq!(config["mcp"]["kads_delegate"]["timeout"], 1_320_000);
     assert!(req.prompt.contains("tool `delegate_haiku`: claude-haiku-5-5 at high effort, at most 8 calls"), "{}", req.prompt);
 }

@@ -105,7 +105,8 @@ pub struct LaneSubagent {
     #[serde(default = "five")]
     pub max_calls: u32,
     /// Seconds one delegate call may run (OpenCode drivers): the delegate session's wall limit and
-    /// the MCP request timeout. The provider's sandbox wall limit still applies when shorter.
+    /// the MCP request timeout. The provider's sandbox wall limit still applies when shorter. It must
+    /// end 180 s before the driver provider's `quiet_s` (the driver is silent while it waits).
     #[serde(default = "delegate_timeout")]
     pub timeout_s: u64,
     /// Account of a delegate session (OpenCode drivers). Unset: the lane's account when it is on
@@ -124,7 +125,7 @@ fn five() -> u32 {
 }
 
 fn delegate_timeout() -> u64 {
-    1800
+    1200
 }
 
 impl Default for Lane {

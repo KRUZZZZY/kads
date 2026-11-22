@@ -422,8 +422,8 @@ work to weaker models itself, in place of a KADS-run lead/worker duet. Each `[[l
 | `description` | string | generated | What the driver reads about it (the agent description, the delegate tool description). Empty: "<model> at <effort> effort: bounded, well-specified edit or search tasks". |
 | `prompt` | string or [string] | `[]` | Prompt files, joined: the subagent's standing instructions (the agent's prompt; the start of every delegate session's prompt, before `## Task from the driver`). |
 | `tools` | [string] | lean write set | Tools the subagent gets. Empty: `Read, Edit, Write, Bash, Grep, Glob` (never the Agent tool, so subagents do not nest). |
-| `max_calls` | u32 | `5` | Delegate calls per session (OpenCode drivers); a call past it answers "call budget spent ... do the work yourself". Claude Code does not bound its Agent tool, so for a Claude driver the number is only stated in the prompt. At least 1. |
-| `timeout_s` | u64 | `1800` | Seconds one delegate call may run (OpenCode drivers): the delegate session's wall limit (the provider jail's own `limits.wall` when shorter) and, plus 120 s, the MCP request timeout OpenCode is given. |
+| `max_calls` | u32 | `5` | Starts (Claude driver) or delegate calls (OpenCode driver) per session; stated in the driver prompt. Claude: the Agent hook (`kads agent-budget`) refuses a start past it with "budget spent ... do the work yourself". OpenCode: a call past it gets the same answer. At least 1. |
+| `timeout_s` | u64 | `1200` | Seconds one delegate call may run (OpenCode drivers): the delegate session's wall limit (the provider jail's own `limits.wall` when shorter) and, plus 120 s, the MCP request timeout OpenCode is given. The driver prints nothing while it waits, so `timeout_s + 180` must not exceed the driver provider's `quiet_s` (config error). |
 | `account` | string | resolved | Account of a delegate session (OpenCode drivers). Unset: the lane's account when it is on the subagent model's provider, else that provider's `default_account`. A Claude driver's subagents run in its own session and process, under the lane's account: setting another one is an error. |
 | `exception` | string | unset | Name of a providers.toml `[[subagent_exception]]` that allows this subagent although it is not strictly weaker than the driver (D-123). Must name exactly this driver model and subagent model. |
 
@@ -432,31 +432,50 @@ What a session gets:
 - **Claude driver** (`claude` adapter). The tool list gains `Agent` (the lean write set plus `Agent`
   when the request names no tools); `<run>/agents.json` defines one agent per subagent (`description`,
   `prompt`, `model`, `effort`, `tools`) and is passed with `--agents <file>`; every built-in agent type
-  (`claude`, `claude-code-guide`, `Explore`, `general-purpose`, `Plan`, `statusline-setup`, `web-fetch`)
-  is denied with one argument `--disallowedTools=Agent(claude),...` (a built-in would run on the
-  driver's model or an unconfigured one). `--agents` is ignored under `--safe-mode` (claude 2.1.330), so,
-  as for an MCP session, the adapter replaces `--safe-mode` with `--setting-sources local
-  --disable-slash-commands`. A subagent that cannot run at start (its model or provider rests, or the
-  account is blocked) is left out and listed as unavailable; with none left the session runs as a plain
-  solo session (no Agent tool, `--safe-mode` kept).
+  (`claude`, `claude-code-guide`, `Explore`, `fork`, `general-purpose`, `Plan`, `statusline-setup`,
+  `web-fetch`) is denied with one argument `--disallowedTools=Agent(claude),...` (a built-in would run on
+  the driver's model or an unconfigured one). `<run>/solo-settings.json` (`--settings`) holds a
+  PreToolUse hook on `Agent|Task` that runs `kads agent-budget --state <run>/agent-budget.json --limit
+  <name>=<max_calls> ...`: it refuses (exit 2, reason to the driver) any agent type that is not a
+  configured subagent, so an agent type added by a later CLI fails closed, and a start past the
+  subagent's `max_calls`; the same file sets `CLAUDE_CODE_DISABLE_CLAUDE_MDS`,
+  `CLAUDE_CODE_DISABLE_AUTO_MEMORY` and `autoMemoryEnabled = false`. `--agents` is ignored under
+  `--safe-mode` (claude 2.1.330), so the adapter replaces `--safe-mode` with `--disable-slash-commands`
+  and the session passes `--setting-sources ""`: no settings file of the worktree (`.claude/`) or the
+  login is read, so their hooks do not run (checked: a `.claude/settings.local.json` hook did not fire, a
+  CLAUDE.md instruction was not followed). The driver model's `cost_cap_usd`, when set, is passed as
+  `--max-budget-usd` and bounds the whole session, subagents included. A subagent that cannot run at
+  start (its model or provider rests, or the account is blocked) is left out and listed as unavailable;
+  with none left the session runs as a plain solo session (no Agent tool, `--safe-mode` kept).
+- **Only the implementation run.** Subagents are offered only in a fix session's implementation run
+  (`purpose = "implementation"`, write mode). A diagnostic or any read-only session on a solo lane runs
+  the driver alone, with its own tools and write mode, and writes no report.
 - **OpenCode driver** (`opencode` adapter). OpenCode cannot run Claude models on the Claude plan, so
   each subagent is a tool `delegate_<name>` of a local MCP server `kads_delegate`, added to the
   provider's `OPENCODE_CONFIG_CONTENT` (its `permission` block, `"task": "deny"` included, is kept):
   `kads delegate-relay --socket <run>/delegate.sock`. The relay holds no config or login; it passes each
   call to a broker thread of the KADS process running the session, which runs the subagent's model
   through its own runner (its provider's command and jail, the account above, the subagent's effort) in
-  the same worktree, one call at a time. The `kads` binary is mounted read-only into the driver's jail
+  the same worktree, with the session's environment (the build pool's `MAKEFLAGS`), one call at a time: a
+  second call while one runs is answered at once ("another delegate call is still running"), so nothing
+  runs after the driver gave up on it. A relay connection that sends nothing within 10 s is dropped, and
+  when the driver's run ends (or panics, or the session is cancelled) the broker stops and a running
+  delegate is cancelled. The `kads` binary is mounted read-only into the driver's jail
   (`KADS_BIN`). Each call is a directory `<run>/delegate/NN-<name>/` (its `prompt.md` and session files)
   and a line of `<run>/delegate/calls.jsonl` (`n`, `name`, `model`, `account`, `outcome`, `minutes`,
   `usage`, `session`, `dir`, `task_chars`). The socket path must fit in 100 bytes; when it does not, or
   the socket cannot be bound, the session runs with every subagent listed as unavailable.
 - **Limits.** A subagent or delegate that hits a usage limit never fails the driver's session. A delegate
-  answers "<model> unavailable until <time> (usage limit). Do the work yourself." and refuses later calls;
-  a Claude subagent's failed task or a rejected rate-limit event while a subagent ran is read from the
-  stream, and when the driver still finished on its own its session counts (it is not turned into a
-  limit). After the session that model rests (`rests` target = the model id) until the reset, or the
-  provider's `limited_rest_s` when none is known, or with the D-111 backoff for a rate limit or overload;
-  never the account and never the lane (`kads_quota::rate_limit::record_model_limit`).
+  answers "<model> unavailable until <time> (usage limit). Do the work yourself." and refuses later calls.
+  For a Claude driver, a subagent's failed task with limit words, or a rejected rate-limit event that
+  came while it ran, is put on the model of the subagent that was running (never on another one); when
+  the adapter made the session a limit but the driver finished on its own and the limit names a window,
+  the session counts. Either way the limit is settled after the session as any session limit of that
+  account and model (`record_session_limit`, D-109..D-111): a plan or window limit blocks the account
+  for its window unless the account's fresh samples show it is the model's (then only that model rests);
+  a rate limit or overload rests the model with backoff. A Claude subagent's limit is usually the
+  login's five-hour or weekly window, which the driver's next request would hit too, so the next session
+  is not sent onto an exhausted account.
 - **Accounting.** Each solo session writes `<run>/subagents.json` (the driver's own usage, each subagent's
   model, account, calls, usage and limit, agent types that should not have started, subagents left out).
   The driver's `sessions` row holds the driver's own tokens and cost (Claude: the driver's entry of the
@@ -464,7 +483,10 @@ What a session gets:
   (purpose `subagent:<name>`, its account, tokens and cost), so budgets and per-model costs count it; the
   lane health count skips those rows. A `supervisor` event names what ran. Every model the session ran
   goes into the unit's `data.fix_models`, so a reviewer of a subagent's family is not independent (D-107);
-  a lane with subagents whose session left no report counts all of them.
+  a lane with subagents whose session left no report counts all of them. A session that ended with no
+  final `result` (stalled, killed) counts every subagent that started, splits the tokens from the
+  subagents' own stream messages (the driver row keeps the rest), and counts every offered subagent in
+  the fix models. The report is removed before each session, so it is only ever about that session.
 - **Strength and gating.** The lane's strength is its driver's at its effort (D-106): subagents are
   weaker by construction, and a D-123 exception does not raise it. A lane is gated, rested and ranked by
   its driver alone (`lane_models` lists only the driver), so a resting subagent model never holds the
@@ -483,8 +505,8 @@ What a session gets:
 - `when` must parse, and every name it reads must start with a known root (see **Condition
   expressions**).
 - D-122: a model with `driver = false` (providers.toml) may not drive an enabled lane that serves a work
-  role, as a solo `model` or as a pairing's lead; disabled lanes are not checked, so lanes kept for
-  rollback still load. Such a model may never have subagents.
+  role, as a solo `model`, as a pairing's lead, or (on a lane with no runner) as the model of an agent of
+  its roles; disabled lanes are not checked, so lanes kept for rollback still load. Such a model may never have subagents.
 - D-122..D-124, for every lane with `[[lane.subagent]]`, enabled or not: the runner is one `model` (no
   pairing, not runner-less) on a `claude` or `opencode` adapter; the lane serves a work role; subagent
   names are valid and unique; `max_calls` and `timeout_s` at least 1; prompt files and `driver_prompt`

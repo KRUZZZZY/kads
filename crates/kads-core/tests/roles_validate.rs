@@ -324,3 +324,23 @@ fn a_builtin_role_on_a_lane_with_a_runner_loads() {
     let set = load(&with_two(("roles.toml", &roles), ("lanes.toml", lanes))).unwrap_or_else(|e| panic!("{e:#?}"));
     assert!(set.lane("f1").unwrap().runner.is_some());
 }
+
+/// D-122: a `driver = false` model may not drive an enabled fix lane through the agents of its roles
+/// either; as a subagent of such an agent it may.
+#[test]
+fn a_driver_false_model_never_drives_through_a_role_agent() {
+    let providers = format!("{PROVIDERS}\n[[model]]\nid = \"h\"\nprovider = \"fake\"\ndriver = false\n");
+    let roles = format!("{ROLES}\n[[role]]\nname = \"fixr\"\nkind = \"work\"\nagents = [\"hlead\"]\n");
+    let lanes = format!("{LANES}\n[[lane]]\nname = \"w\"\nroles = [\"fixr\"]\n");
+    let agents = |runner: &str| format!("{AGENTS}\n[[agent]]\nname = \"hlead\"\nrunner = {{ model = \"{runner}\" }}\nsandbox = \"box\"\n\n[[agent.subagent]]\nname = \"helper\"\nrunner = {{ model = \"h\" }}\n");
+    let mut src = base();
+    src.insert("providers.toml".into(), providers.clone());
+    src.insert("roles.toml".into(), roles.clone());
+    src.insert("lanes.toml".into(), lanes.clone());
+    src.insert("agents.toml".into(), agents("h"));
+    let errs = load(&src).expect_err("a Haiku-like agent drives the lane");
+    assert!(errs.iter().any(|e| e.message.contains("agent 'hlead' runs model 'h', which has driver = false")), "{errs:#?}");
+    src.insert("agents.toml".into(), agents("m"));
+    let ok = load(&src);
+    assert!(ok.as_ref().err().is_none_or(|errs| !errs.iter().any(|e| e.message.contains("driver = false"))), "{ok:?}");
+}

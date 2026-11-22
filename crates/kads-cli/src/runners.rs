@@ -453,6 +453,7 @@ pub fn solo_runner(cfg: &ConfigSet, lane: &Lane, inner: Box<dyn SessionRunner>) 
     let providers: BTreeMap<String, String> =
         subs.iter().filter_map(|s| cfg.model(&s.model).map(|m| (s.model.clone(), m.provider.clone()))).collect();
     let availability: Availability = Box::new(move |model, account| subagent_unavailable(&db, &providers, model, account, chrono::Utc::now()));
+    let cost_cap_usd = cfg.model(&driver_model).and_then(|m| m.cost_cap_usd);
     Ok(SoloRunner {
         inner,
         kind,
@@ -461,8 +462,14 @@ pub fn solo_runner(cfg: &ConfigSet, lane: &Lane, inner: Box<dyn SessionRunner>) 
         delegates,
         driver_prompt,
         availability,
-        kads_bin: std::env::current_exe().unwrap_or_else(|_| PathBuf::from("kads")),
+        // As for an agent session's MCP server (agent_run.rs): KADS_BIN when set, else this executable.
+        kads_bin: std::env::var_os("KADS_BIN")
+            .filter(|p| !p.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| std::env::current_exe().ok())
+            .unwrap_or_else(|| PathBuf::from("kads")),
         opencode_config: provider.env.get("OPENCODE_CONFIG_CONTENT").cloned(),
+        cost_cap_usd,
     })
 }
 

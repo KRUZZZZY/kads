@@ -76,6 +76,9 @@ const KNOWN_CHECKS: &[&str] = &["internal:submit_check", "internal:negctl"];
 const CHECK_ENGINES: &[&str] = &["submit_check", "negctl", "score"];
 
 /// Needles that find `key = "value"` in a file, in the spellings a writer might use.
+/// Seconds a delegate call must leave before its OpenCode driver's quiet watchdog (D-124).
+const DELEGATE_QUIET_MARGIN_S: u64 = 180;
+
 /// A strength as written in the config: no trailing `.0`.
 fn fmt_score(s: f64) -> String {
     if s.fract() == 0.0 {
@@ -836,6 +839,23 @@ impl Checker<'_> {
             (None, Some(p)) => set.pairing(p).and_then(|p| set.profile(&p.lead)).map(|pr| (pr.model.clone(), pr.effort)),
             _ => None,
         });
+        // A lane with no runner drives through the agents of its roles (D-39): each agent's own model
+        // (and a pairing agent's lead) drives; its subagents and a pairing's worker do not.
+        if lane.runner.is_none() && lane.enabled && serves_work {
+            for (side, model, _) in set.lane_models(lane) {
+                if side.contains('/') || side.ends_with(":worker") {
+                    continue;
+                }
+                if set.model(&model).is_some_and(|m| !m.may_drive()) {
+                    let agent = side.split(':').next().unwrap_or(&side).to_string();
+                    self.err(
+                        LANES,
+                        &n,
+                        format!("{who}: agent '{agent}' runs model '{model}', which has driver = false in providers.toml and may not drive a fix lane (D-122)"),
+                    );
+                }
+            }
+        }
         if let Some((model, _)) = &driver {
             let no_drive = set.model(model).is_some_and(|m| !m.may_drive());
             if no_drive && lane.enabled && serves_work {
@@ -892,6 +912,21 @@ impl Checker<'_> {
             }
             if sub.timeout_s == 0 {
                 self.err(LANES, &sn, format!("{sw}: timeout_s must be at least 1"));
+            }
+            // An OpenCode driver prints nothing while it waits on a delegate: the call must end well
+            // before the driver's quiet watchdog stops the session.
+            if driver_adapter == "opencode" {
+                let quiet = set.model_provider(&driver_model).map_or(0, |p| p.quiet_s);
+                if quiet > 0 && sub.timeout_s.saturating_add(DELEGATE_QUIET_MARGIN_S) > quiet {
+                    self.err(
+                        LANES,
+                        &sn,
+                        format!(
+                            "{sw}: timeout_s {} is too close to the driver provider's quiet_s {quiet}: a delegate call must end at least {DELEGATE_QUIET_MARGIN_S} s before the quiet watchdog stops the silent driver",
+                            sub.timeout_s
+                        ),
+                    );
+                }
             }
             for path in &sub.prompt.0 {
                 if !set.dir.join(path).is_file() {
@@ -3282,6 +3317,22 @@ why = \"owner 2026-11-22\"
         let lanes = solo_lanes("[[lane]]\nname = \"o\"\nrunner = { model = \"opus\" }\naccount = \"personal\"\n\n[[lane.subagent]]\nname = \"b\"\nrunner = { model = \"blank\" }\n");
         let errs = load(&[("providers.toml", providers.as_str()), ("lanes.toml", lanes.as_str())]).expect_err("no strength");
         assert!(errs.iter().any(|e| e.message.contains("no strength known for 'blank' at default effort")), "{errs:?}");
+    }
+
+
+    #[test]
+    fn a_delegate_call_must_end_well_before_the_silent_driver_is_called_quiet() {
+        let providers = solo_providers().replacen("adapter = \"opencode\"\n", "adapter = \"opencode\"\nquiet_s = 1500\n", 1);
+        let lane = |t: u64| {
+            solo_lanes(&format!(
+                "[[lane]]\nname = \"solo-ds\"\nrunner = {{ model = \"ds\" }}\n\n[[lane.subagent]]\nname = \"haiku\"\nrunner = {{ model = \"haiku\", effort = \"high\" }}\ntimeout_s = {t}\n"
+            ))
+        };
+        let too_long = lane(1400);
+        let errs = load(&[("providers.toml", providers.as_str()), ("lanes.toml", too_long.as_str())]).expect_err("1400 + 180 > 1500");
+        assert!(errs.iter().any(|e| e.message.contains("timeout_s 1400 is too close to the driver provider's quiet_s 1500")), "{errs:#?}");
+        let fits = lane(1200);
+        load(&[("providers.toml", providers.as_str()), ("lanes.toml", fits.as_str())]).unwrap_or_else(|e| panic!("{e:#?}"));
     }
 
 }

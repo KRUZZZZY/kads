@@ -47,7 +47,15 @@ pub const SUBAGENT_PURPOSE: &str = "subagent:";
 pub const REPORT_FILE: &str = "subagents.json";
 /// Claude Code's built-in agent types (claude 2.1.330: the `agents` list of the init event). They run
 /// on the driver's own model or an unconfigured one, so a solo session denies every one of them.
-pub const BUILTIN_AGENTS: &[&str] = &["claude", "claude-code-guide", "Explore", "general-purpose", "Plan", "statusline-setup", "web-fetch"];
+pub const BUILTIN_AGENTS: &[&str] =
+    &["claude", "claude-code-guide", "Explore", "fork", "general-purpose", "Plan", "statusline-setup", "web-fetch"];
+/// The purpose of a fix session's implementation run: the only session a solo driver starts
+/// subagents in. Diagnostic and other sessions on a solo lane run the driver alone.
+pub const IMPLEMENTATION: &str = "implementation";
+/// The budget file the Agent-tool hook of a Claude solo session counts starts in.
+pub const BUDGET_FILE: &str = "agent-budget.json";
+/// The settings file a Claude solo session is given with `--settings`.
+pub const SETTINGS_FILE: &str = "solo-settings.json";
 /// The tools a subagent gets when its entry names none: edit, build and test in the worktree.
 pub const LEAN_WRITE_TOOLS: &[&str] = &["Read", "Edit", "Write", "Bash", "Grep", "Glob"];
 /// Longest delegate answer handed back to the driver, in characters.
@@ -133,6 +141,10 @@ pub struct SubUse {
     pub calls: u32,
     pub usage: Usage,
     pub limit: Option<SubLimit>,
+    /// Counted as used although the session left no proof either way (it ended with no final
+    /// `result`): its model goes into the fix models (D-107), conservatively.
+    #[serde(default)]
+    pub assumed: bool,
 }
 
 /// `<run>/subagents.json`.
@@ -155,7 +167,7 @@ impl SoloReport {
     pub fn used_models(&self) -> Vec<String> {
         let mut out: Vec<String> = Vec::new();
         for s in &self.subagents {
-            if (s.calls > 0 || s.usage.total_tokens() > 0) && !out.contains(&s.model) {
+            if (s.calls > 0 || s.usage.total_tokens() > 0 || s.assumed) && !out.contains(&s.model) {
                 out.push(s.model.clone());
             }
         }
@@ -185,10 +197,20 @@ pub struct SoloRunner {
     pub kads_bin: PathBuf,
     /// The provider's `OPENCODE_CONFIG_CONTENT`, which the delegate MCP server is added to.
     pub opencode_config: Option<String>,
+    /// The driver model's `cost_cap_usd`: a Claude session gets it as `--max-budget-usd`, so the CLI
+    /// itself stops a session (subagents included) at that spend.
+    pub cost_cap_usd: Option<f64>,
 }
 
 impl SessionRunner for SoloRunner {
     fn run(&self, req: &SessionRequest, cancel: &CancelToken) -> Result<SessionResult, AdapterError> {
+        // A report is only ever about the session that wrote it.
+        let _ = fs::remove_file(req.run_dir.join(REPORT_FILE));
+        // Subagents only in a fix session's implementation run: a diagnostic or read-only session on a
+        // solo lane runs the driver alone, with its own tools and write mode (D-127).
+        if !req.write || req.purpose != IMPLEMENTATION {
+            return self.inner.run(req, cancel);
+        }
         let mut unavailable: Vec<(usize, String)> = Vec::new();
         for (i, s) in self.subs.iter().enumerate() {
             let account = match self.kind {
@@ -223,10 +245,11 @@ impl SoloRunner {
             }
             lines.push(match self.kind {
                 DriverKind::Claude => format!(
-                    "- `{}`: {} at {} effort. {} Start it with the Agent tool, subagent_type \"{}\".",
+                    "- `{}`: {} at {} effort, at most {} starts this session. {} Start it with the Agent tool, subagent_type \"{}\".",
                     s.name,
                     s.model,
                     s.effort_text(),
+                    s.max_calls,
                     s.describe(),
                     s.name
                 ),
@@ -261,67 +284,91 @@ impl SoloRunner {
         let mut shaped = req.clone();
         shaped.prompt.push_str(&self.prompt_section(unavailable));
         if !available.is_empty() {
-            let path = req.run_dir.join("agents.json");
-            let doc = claude_agents_json(&available);
-            fs::write(&path, serde_json::to_string_pretty(&doc).unwrap_or_default())
-                .map_err(|e| AdapterError::Other(format!("{}: {e}", path.display())))?;
+            let io = |path: &Path, e: std::io::Error| AdapterError::Other(format!("{}: {e}", path.display()));
+            let agents = req.run_dir.join("agents.json");
+            fs::write(&agents, serde_json::to_string_pretty(&claude_agents_json(&available)).unwrap_or_default()).map_err(|e| io(&agents, e))?;
+            let budget = req.run_dir.join(BUDGET_FILE);
+            let _ = fs::remove_file(&budget);
+            let settings = req.run_dir.join(SETTINGS_FILE);
+            let doc = claude_settings_json(&self.kads_bin, &budget, &available);
+            fs::write(&settings, serde_json::to_string_pretty(&doc).unwrap_or_default()).map_err(|e| io(&settings, e))?;
             let mut tools = shaped.tools.clone().unwrap_or_else(|| LEAN_WRITE_TOOLS.iter().map(|s| s.to_string()).collect());
             if !tools.iter().any(|t| t == "Agent" || t == "Task") {
                 tools.push("Agent".to_string());
             }
             shaped.tools = Some(tools);
-            shaped.extra_args.extend(claude_extra_args(&path));
+            shaped.extra_args.extend(claude_extra_args(&agents, &settings, self.cost_cap_usd));
+            // The budget hook runs `kads agent-budget` inside the session's jail.
+            shaped.env.insert("KADS_BIN".to_string(), self.kads_bin.display().to_string());
         }
         let mut result = self.inner.run(&shaped, cancel)?;
         let log = fs::read_to_string(&result.log_path).unwrap_or_default();
         let scan = scan_claude_log(&log, &self.subs, &self.driver_model, Utc::now());
+        let account = req.account.as_ref().map(|a| a.name.clone());
         let mut report = SoloReport {
             driver: self.driver_model.clone(),
             unavailable: unavailable.iter().map(|(i, why)| format!("{}: {why}", self.subs[*i].name)).collect(),
             unexpected_agents: scan.unexpected.iter().cloned().collect(),
             ..SoloReport::default()
         };
-        // The driver's row holds its own share; each other model gets its own (run.rs).
+        // Per-model usage: the final result's `modelUsage`; without one (a stalled or killed session),
+        // the subagents' own messages summed from the stream, and the driver keeps the rest.
+        let final_usage = !scan.model_usage.is_empty();
+        let sub_usage: BTreeMap<String, Usage> = if final_usage {
+            scan.model_usage.iter().filter(|(m, _)| **m != self.driver_model).map(|(m, u)| (m.clone(), u.clone())).collect()
+        } else {
+            scan.stream_usage.clone()
+        };
         let driver_usage = match scan.model_usage.get(&self.driver_model) {
             Some(u) => Usage { requests: result.usage.requests, peak_ctx: result.usage.peak_ctx, ..u.clone() },
-            None if scan.model_usage.is_empty() => result.usage.clone(),
-            None => Usage { requests: result.usage.requests, peak_ctx: result.usage.peak_ctx, ..Usage::default() },
+            None => {
+                let mut u = result.usage.clone();
+                for s in sub_usage.values() {
+                    subtract_usage(&mut u, s);
+                }
+                u
+            }
         };
-        for (model, usage) in scan.model_usage.iter().filter(|(m, _)| **m != self.driver_model) {
-            let name = self.subs.iter().find(|s| &s.model == model).map_or_else(|| "(unlisted)".to_string(), |s| s.name.clone());
+        let name_of = |model: &str| self.subs.iter().find(|s| s.model == model).map_or_else(|| "(unlisted)".to_string(), |s| s.name.clone());
+        for (model, usage) in &sub_usage {
+            let name = name_of(model);
             let calls = scan.starts.get(&name).copied().unwrap_or(0);
-            report.subagents.push(SubUse {
-                name,
-                model: model.clone(),
-                account: req.account.as_ref().map(|a| a.name.clone()),
-                calls,
-                usage: usage.clone(),
-                limit: None,
-            });
+            report.subagents.push(SubUse { name, model: model.clone(), account: account.clone(), calls, usage: usage.clone(), ..SubUse::default() });
         }
+        // Every configured subagent that started counts, tokens seen or not.
+        for (name, n) in &scan.starts {
+            if let Some(sub) = self.subs.iter().find(|s| &s.name == name) {
+                if !report.subagents.iter().any(|u| u.model == sub.model) {
+                    report.subagents.push(SubUse { name: name.clone(), model: sub.model.clone(), account: account.clone(), calls: *n, ..SubUse::default() });
+                }
+            }
+        }
+        // No final result: nothing proves which subagents ran, so every one offered counts (D-107).
+        if scan.final_ok.is_none() {
+            for sub in &available {
+                if !report.subagents.iter().any(|u| u.model == sub.model) {
+                    report.subagents.push(SubUse { name: sub.name.clone(), model: sub.model.clone(), account: account.clone(), assumed: true, ..SubUse::default() });
+                }
+            }
+            report.notes.push("the session ended with no final result: subagent usage is read from the stream".to_string());
+        }
+        // Limits, each on the model of the subagent that was running when it came (never on another).
         for (model, limit) in &scan.limits {
             match report.subagents.iter_mut().find(|s| &s.model == model) {
                 Some(s) => s.limit = Some(limit.clone()),
-                None => report.subagents.push(SubUse {
-                    name: self.subs.iter().find(|s| &s.model == model).map_or_else(|| "(unlisted)".to_string(), |s| s.name.clone()),
-                    model: model.clone(),
-                    account: req.account.as_ref().map(|a| a.name.clone()),
-                    calls: 0,
-                    usage: Usage::default(),
-                    limit: Some(limit.clone()),
-                }),
+                None => report.subagents.push(SubUse { name: name_of(model), model: model.clone(), account: account.clone(), limit: Some(limit.clone()), ..SubUse::default() }),
             }
         }
-        // A limit the stream reported while a subagent ran, in a session whose driver finished on its
-        // own: the subagent's limit, not the driver's (the driver would have failed with it).
-        if let Outcome::Limit { reason, until, window } = result.outcome.clone() {
-            if scan.final_ok == Some(true) && scan.limit_during_subagent {
+        // The adapter turned a rejected rate-limit event into a session limit, but it came while a
+        // subagent ran and the driver finished on its own: the session counts. The limit itself stays
+        // on record (on the running subagents' models, with its window), and run.rs settles it as any
+        // session limit (`record_session_limit`): the account is blocked unless its fresh samples show
+        // the limit is the model's, so no next session is sent onto an exhausted account.
+        if let Outcome::Limit { reason, .. } = &result.outcome {
+            let carried = scan.limits.values().any(|l| l.window.is_some());
+            if scan.final_ok == Some(true) && scan.limit_during_subagent && carried {
                 report.notes.push(format!("a subagent hit a limit ({reason}); the driver finished on its own"));
-                let reason = reason.clone();
                 result.outcome = Outcome::Completed { rc: 0 };
-                if let Some(s) = report.subagents.iter_mut().find(|s| s.limit.is_none() && s.model != self.driver_model) {
-                    s.limit = Some(SubLimit { reason, until, window, transient: false });
-                }
             }
         }
         result.usage = driver_usage.clone();
@@ -368,15 +415,18 @@ impl SoloRunner {
             req,
             dir: req.run_dir.join("delegate"),
             state: Mutex::new(BrokerState::new(self.subs.len(), &gone)),
+            busy: AtomicBool::new(false),
+            cancel: CancelToken::default(),
         };
         let stop = AtomicBool::new(false);
         let ran = std::thread::scope(|scope| {
+            // Whatever way the driver's run ends (a return or a panic), the broker stops and a delegate
+            // still running is cancelled: nobody is left to read its answer.
+            let _guard = StopGuard { stop: &stop, cancel: &broker.cancel };
             if let Some(l) = &listener {
                 scope.spawn(|| broker.serve(l, &stop, cancel));
             }
-            let ran = self.inner.run(&shaped, cancel);
-            stop.store(true, Ordering::SeqCst);
-            ran
+            self.inner.run(&shaped, cancel)
         });
         let _ = fs::remove_file(&socket);
         let result = ran?;
@@ -400,6 +450,7 @@ impl SoloRunner {
                 calls,
                 usage: st.usage[i].clone(),
                 limit: st.limits[i].clone(),
+                assumed: false,
             });
         }
         write_report(&req.run_dir, &report);
@@ -437,11 +488,78 @@ pub fn claude_agents_json(subs: &[&SoloSub]) -> Value {
     Value::Object(out)
 }
 
-/// The arguments a Claude solo session adds: its agents file and the deny rules for every built-in
-/// agent type. One `=` argument for the deny list, so the variadic flag eats nothing after it.
-pub fn claude_extra_args(agents_file: &Path) -> Vec<String> {
+/// The arguments a Claude solo session adds: its agents file, the deny rules for every built-in
+/// agent type (one `=` argument, so the variadic flag eats nothing after it), its settings file (the
+/// Agent budget hook), no setting files of the worktree or the login (`--setting-sources ""`: no
+/// `.claude/settings.local.json` hooks), and the driver model's cost cap as `--max-budget-usd`.
+pub fn claude_extra_args(agents_file: &Path, settings_file: &Path, cost_cap_usd: Option<f64>) -> Vec<String> {
     let deny: Vec<String> = BUILTIN_AGENTS.iter().map(|a| format!("Agent({a})")).collect();
-    vec!["--agents".to_string(), agents_file.display().to_string(), format!("--disallowedTools={}", deny.join(","))]
+    let mut out = vec![
+        "--agents".to_string(),
+        agents_file.display().to_string(),
+        format!("--disallowedTools={}", deny.join(",")),
+        "--settings".to_string(),
+        settings_file.display().to_string(),
+        "--setting-sources".to_string(),
+        String::new(),
+    ];
+    if let Some(cap) = cost_cap_usd.filter(|c| *c > 0.0) {
+        out.extend(["--max-budget-usd".to_string(), format!("{cap}")]);
+    }
+    out
+}
+
+/// The `--settings` document of a Claude solo session: a PreToolUse hook on the Agent tool that runs
+/// `kads agent-budget` (it refuses an agent type that is not a configured subagent, and a start past
+/// the subagent's `max_calls`), and the switches that keep the session lean: no CLAUDE.md files and no
+/// auto memory (checked on claude 2.1.330: a CLAUDE.md instruction was not followed with them).
+pub fn claude_settings_json(kads_bin: &Path, budget_file: &Path, subs: &[&SoloSub]) -> Value {
+    let mut command = vec![shell_quote(&kads_bin.display().to_string()), "agent-budget".to_string(), "--state".to_string(), shell_quote(&budget_file.display().to_string())];
+    for s in subs {
+        command.push("--limit".to_string());
+        command.push(shell_quote(&format!("{}={}", s.name, s.max_calls)));
+    }
+    json!({
+        "hooks": {
+            "PreToolUse": [{"matcher": "Agent|Task", "hooks": [{"type": "command", "command": command.join(" ")}]}]
+        },
+        "env": {"CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1", "CLAUDE_CODE_DISABLE_CLAUDE_MDS": "1"},
+        "autoMemoryEnabled": false
+    })
+}
+
+fn shell_quote(s: &str) -> String {
+    if !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || "/._-=+:,@".contains(c)) {
+        s.to_string()
+    } else {
+        format!("'{}'", s.replace('\'', "'\\''"))
+    }
+}
+
+/// `kads agent-budget` (the Agent hook of a Claude solo session): read the hook's JSON from `input`,
+/// count the start in `state` (locked, so parallel starts count right) and refuse it with a message for
+/// the driver when the agent type is not one of `limits` or its budget is spent. `Ok` lets it run.
+pub fn agent_budget(state: &Path, limits: &[(String, u32)], input: &str) -> Result<(), String> {
+    let v: Value = serde_json::from_str(input).unwrap_or(Value::Null);
+    let kind = v.pointer("/tool_input/subagent_type").and_then(Value::as_str).unwrap_or("general-purpose").to_string();
+    let Some((_, max)) = limits.iter().find(|(n, _)| *n == kind) else {
+        let names: Vec<&str> = limits.iter().map(|(n, _)| n.as_str()).collect();
+        return Err(format!("agent type '{kind}' is not allowed in this session; the subagents are: {}", names.join(", ")));
+    };
+    let file = fs::OpenOptions::new().create(true).truncate(false).read(true).write(true).open(state).map_err(|e| format!("agent budget {}: {e}", state.display()))?;
+    use std::os::unix::io::AsRawFd;
+    // SAFETY: flock on a file descriptor this function owns; released when `file` is dropped.
+    unsafe {
+        libc::flock(file.as_raw_fd(), libc::LOCK_EX);
+    }
+    let mut counts: BTreeMap<String, u32> = fs::read_to_string(state).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+    let used = counts.get(&kind).copied().unwrap_or(0);
+    if used >= *max {
+        return Err(format!("subagent '{kind}' budget spent ({used} of {max} starts this session): do the work yourself"));
+    }
+    counts.insert(kind, used + 1);
+    fs::write(state, serde_json::to_string(&counts).unwrap_or_default()).map_err(|e| format!("agent budget {}: {e}", state.display()))?;
+    Ok(())
 }
 
 /// The OpenCode config of a session with delegates: the provider's config (`OPENCODE_CONFIG_CONTENT`)
@@ -479,6 +597,9 @@ pub struct ClaudeScan {
     pub limits: BTreeMap<String, SubLimit>,
     /// A rejected rate-limit event arrived while a subagent was running.
     pub limit_during_subagent: bool,
+    /// The subagents' own messages summed per model (deduplicated by message id): the split when the
+    /// session ended with no final `result`.
+    pub stream_usage: BTreeMap<String, Usage>,
 }
 
 /// Read a Claude stream log (one JSON event per line; other lines are skipped).
@@ -486,6 +607,7 @@ pub fn scan_claude_log(log: &str, subs: &[SoloSub], driver_model: &str, now: Dat
     let mut scan = ClaudeScan::default();
     // tool_use id of a running subagent -> its agent name.
     let mut running: BTreeMap<String, String> = BTreeMap::new();
+    let mut seen: BTreeSet<String> = BTreeSet::new();
     let model_of = |name: &str| subs.iter().find(|s| s.name == name).map(|s| s.model.clone());
     for line in log.lines() {
         let Ok(v) = serde_json::from_str::<Value>(line.trim()) else { continue };
@@ -508,6 +630,18 @@ pub fn scan_claude_log(log: &str, subs: &[SoloSub], driver_model: &str, now: Dat
             Some("assistant") => {
                 // A subagent's message: an API error it got (a limit) carries the words.
                 let parent = v.get("parent_tool_use_id").and_then(Value::as_str).unwrap_or("");
+                let model = v.pointer("/message/model").and_then(Value::as_str).unwrap_or("");
+                let id = v.pointer("/message/id").and_then(Value::as_str).unwrap_or("");
+                if !model.is_empty() && model != "<synthetic>" && (id.is_empty() || seen.insert(id.to_string())) {
+                    let u = v.pointer("/message/usage");
+                    let n = |k: &str| u.and_then(|u| u.get(k)).and_then(Value::as_u64).unwrap_or(0);
+                    let total = scan.stream_usage.entry(model.to_string()).or_default();
+                    total.requests += 1;
+                    total.input += n("input_tokens");
+                    total.output += n("output_tokens");
+                    total.cache_read += n("cache_read_input_tokens");
+                    total.cache_write += n("cache_creation_input_tokens");
+                }
                 let text = message_text(&v);
                 let api_error = v.pointer("/message/model").and_then(Value::as_str) == Some("<synthetic>")
                     || v.get("isApiErrorMessage").and_then(Value::as_bool) == Some(true)
@@ -631,41 +765,72 @@ impl BrokerState {
     }
 }
 
-/// Runs delegate calls for one OpenCode session, one at a time.
+/// Sets the broker's stop flag and cancels its delegate when dropped.
+struct StopGuard<'a> {
+    stop: &'a AtomicBool,
+    cancel: &'a CancelToken,
+}
+
+impl Drop for StopGuard<'_> {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        self.cancel.cancel();
+    }
+}
+
+/// Seconds the broker waits for a relay's request line before it drops the connection.
+const REQUEST_READ_S: u64 = 10;
+
+/// Runs delegate calls for one OpenCode session, one at a time: a second call while one runs is
+/// answered at once (the driver waits or works alone), so nothing runs after the driver gave up on it.
 struct Broker<'a> {
     subs: &'a [SoloSub],
     runners: &'a [Box<dyn SessionRunner>],
     req: &'a SessionRequest,
     dir: PathBuf,
     state: Mutex<BrokerState>,
+    /// A delegate session is running.
+    busy: AtomicBool,
+    /// Cancels the running delegate: when the driver's session ends, or when it is cancelled.
+    cancel: CancelToken,
 }
 
 impl Broker<'_> {
-    /// Accept relay connections until `stop`: one request line, one reply line per connection.
+    /// Accept relay connections until `stop`: one request line, one reply line per connection, each
+    /// connection on its own thread, so a silent or slow one never holds up the loop or the session.
     fn serve(&self, listener: &UnixListener, stop: &AtomicBool, cancel: &CancelToken) {
         if listener.set_nonblocking(true).is_err() {
             return;
         }
-        while !stop.load(Ordering::SeqCst) {
-            match listener.accept() {
-                Ok((conn, _)) => {
-                    let _ = conn.set_nonblocking(false);
-                    let mut reader = BufReader::new(&conn);
-                    let mut line = String::new();
-                    if reader.read_line(&mut line).is_err() {
-                        continue;
-                    }
-                    let reply = match serde_json::from_str::<Value>(line.trim()) {
-                        Ok(msg) => self.handle(&msg, cancel),
-                        Err(e) => json!({"text": format!("bad request: {e}"), "is_error": true}),
-                    };
-                    let mut w = &conn;
-                    let _ = writeln!(w, "{reply}");
+        std::thread::scope(|scope| {
+            while !stop.load(Ordering::SeqCst) {
+                if cancel.is_cancelled() {
+                    self.cancel.cancel();
                 }
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => std::thread::sleep(Duration::from_millis(100)),
-                Err(_) => std::thread::sleep(Duration::from_millis(100)),
+                match listener.accept() {
+                    Ok((conn, _)) => {
+                        scope.spawn(move || self.answer(conn));
+                    }
+                    Err(_) => std::thread::sleep(Duration::from_millis(100)),
+                }
             }
+        });
+    }
+
+    fn answer(&self, conn: std::os::unix::net::UnixStream) {
+        let _ = conn.set_nonblocking(false);
+        let _ = conn.set_read_timeout(Some(Duration::from_secs(REQUEST_READ_S)));
+        let mut reader = BufReader::new(&conn);
+        let mut line = String::new();
+        if reader.read_line(&mut line).is_err() || line.trim().is_empty() {
+            return;
         }
+        let reply = match serde_json::from_str::<Value>(line.trim()) {
+            Ok(msg) => self.handle(&msg, &self.cancel),
+            Err(e) => json!({"text": format!("bad request: {e}"), "is_error": true}),
+        };
+        let mut w = &conn;
+        let _ = writeln!(w, "{reply}");
     }
 
     fn handle(&self, msg: &Value, cancel: &CancelToken) -> Value {
@@ -680,7 +845,14 @@ impl Broker<'_> {
                 if task.is_empty() {
                     return json!({"text": "give the task in `task`: what to change or find, where, and how to check it", "is_error": true});
                 }
+                if self.busy.swap(true, Ordering::SeqCst) {
+                    return json!({
+                        "text": "another delegate call is still running; call one at a time (wait for its answer), or do this yourself",
+                        "is_error": true
+                    });
+                }
                 let (text, is_error) = self.call(i, &task, cancel);
+                self.busy.store(false, Ordering::SeqCst);
                 json!({"text": text, "is_error": is_error})
             }
             _ => json!({"text": "unknown op", "is_error": true}),
@@ -729,7 +901,9 @@ impl Broker<'_> {
             resume: None,
             account: sub.account.clone(),
             caps: kads_adapters::Caps::default(),
-            env: BTreeMap::new(),
+            // The session's own environment (the build pool's MAKEFLAGS and CMAKE_BUILD_PARALLEL_LEVEL);
+            // the delegate's provider adds its own keys and its jail filters the rest.
+            env: self.req.env.clone(),
             command: Vec::new(),
             tools: Some(sub.tools()),
             extra_args: Vec::new(),
@@ -826,6 +1000,14 @@ fn tool_def(s: &SoloSub) -> Value {
             "required": ["task"]
         }
     })
+}
+
+fn subtract_usage(total: &mut Usage, u: &Usage) {
+    total.input = total.input.saturating_sub(u.input);
+    total.output = total.output.saturating_sub(u.output);
+    total.cache_read = total.cache_read.saturating_sub(u.cache_read);
+    total.cache_write = total.cache_write.saturating_sub(u.cache_write);
+    total.cost_usd = (total.cost_usd - u.cost_usd).max(0.0);
 }
 
 fn add_usage(total: &mut Usage, u: &Usage) {

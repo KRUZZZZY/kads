@@ -10,11 +10,11 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex};
 
-use chrono::{DateTime, TimeZone, Utc};
+use chrono::{DateTime, Duration, TimeZone, Utc};
 use kads_adapters::{AccountSpec, AdapterError, Caps, CancelToken, FakeAdapter, FakeStep, Outcome, SessionRequest, SessionResult, Usage};
 use kads_core::config::{from_sources, ConfigSet};
-use kads_core::model::{UnitKind, UnitStatus};
-use kads_core::records::Unit;
+use kads_core::model::{UnitKind, UnitStatus, WindowKind};
+use kads_core::records::{QuotaSample, Unit};
 use kads_job::run::{run_fix, FixJob, FixOutcome, SessionRunner};
 use kads_job::solo::{read_report, DriverKind, SoloRunner, SoloSub, BUILTIN_AGENTS};
 use kads_store::Store;
@@ -197,6 +197,7 @@ fn claude_solo(inner: Box<dyn SessionRunner>, subs: Vec<SoloSub>, unavailable: O
         availability: Box::new(move |_, _| unavailable.map(str::to_string)),
         kads_bin: PathBuf::from("/bin/kads"),
         opencode_config: None,
+        cost_cap_usd: Some(40.0),
     }
 }
 
@@ -241,13 +242,25 @@ fn a_claude_driver_gets_the_agent_tool_its_subagents_and_every_built_in_denied()
         assert!(deny.contains(&format!("Agent({builtin})")), "{deny}");
     }
     assert!(deny.starts_with("--disallowedTools="), "one argument, so the variadic flag eats nothing: {deny}");
+    assert!(deny.contains("Agent(fork)"), "{deny}");
+    let settings_file = run_dir.join("solo-settings.json");
+    assert_eq!(got.extra_args[3..7], ["--settings".to_string(), settings_file.display().to_string(), "--setting-sources".to_string(), String::new()]);
+    assert_eq!(got.extra_args[7..], ["--max-budget-usd", "40"], "the driver model's cost cap bounds the whole session");
+    assert_eq!(got.env["KADS_BIN"], "/bin/kads", "the budget hook's binary is mounted into the jail");
+    let settings: Value = serde_json::from_str(&fs::read_to_string(&settings_file).unwrap()).unwrap();
+    let hook = &settings["hooks"]["PreToolUse"][0];
+    assert_eq!(hook["matcher"], "Agent|Task");
+    let command = hook["hooks"][0]["command"].as_str().unwrap();
+    assert!(command.starts_with("/bin/kads agent-budget --state ") && command.ends_with("--limit helper=2"), "{command}");
+    assert_eq!(settings["env"]["CLAUDE_CODE_DISABLE_CLAUDE_MDS"], "1");
+    assert_eq!(settings["env"]["CLAUDE_CODE_DISABLE_AUTO_MEMORY"], "1");
     let agents: Value = serde_json::from_str(&fs::read_to_string(agents_file).unwrap()).unwrap();
     assert_eq!(agents["helper"]["model"], "claude-h");
     assert_eq!(agents["helper"]["effort"], "high");
     assert_eq!(agents["helper"]["prompt"], "Do the task; do not commit.");
     assert_eq!(agents["helper"]["tools"], json!(["Read", "Edit", "Write", "Bash", "Grep", "Glob"]));
     assert!(got.prompt.starts_with("the brief\n\n## Delegating"), "{}", got.prompt);
-    assert!(got.prompt.contains("- `helper`: claude-h at high effort."), "{}", got.prompt);
+    assert!(got.prompt.contains("- `helper`: claude-h at high effort, at most 2 starts this session."), "{}", got.prompt);
     assert!(!got.prompt.contains("{subagents}"));
 }
 
@@ -294,10 +307,8 @@ fn request(fx: &Fixture, run_dir: &Path) -> SessionRequest {
     }
 }
 
-#[test]
-fn a_subagent_limit_rests_only_its_model_and_every_model_is_recorded() {
-    let fx = fixture();
-    let mut store = Store::open_in_memory().unwrap();
+/// One solo fix session whose helper hit "You've hit your weekly limit", through `run_fix`.
+fn fix_with_limited_helper(fx: &Fixture, store: &mut Store) -> FixOutcome {
     store.upsert_unit(&unit("608")).unwrap();
     let step = FakeStep {
         lines: stream_with_limited_helper(),
@@ -313,20 +324,27 @@ fn a_subagent_limit_rests_only_its_model_and_every_model_is_recorded() {
     };
     let last = Arc::new(Mutex::new(None));
     let solo = claude_solo(Box::new(Seen { inner: FakeAdapter::new(vec![step]), last }), vec![helper("claude-h")], None);
-    let out = run_fix(FixJob {
+    run_fix(FixJob {
         cfg: &fx.cfg,
-        store: &mut store,
+        store,
         runner: &solo,
         runs_root: fx.dir.path().join("runs"),
         lane: "solo-1".to_string(),
         unit: "608".to_string(),
         model: "claude-a".to_string(),
-        account: Some(personal(&fx)),
+        account: Some(personal(fx)),
         caps: Caps::default(),
         now: t0(),
         cancel: CancelToken::default(),
     })
-    .unwrap();
+    .unwrap()
+}
+
+#[test]
+fn a_subagent_weekly_limit_blocks_the_account_and_every_model_is_recorded() {
+    let fx = fixture();
+    let mut store = Store::open_in_memory().unwrap();
+    let out = fix_with_limited_helper(&fx, &mut store);
     assert_eq!(out, FixOutcome::InQa, "the driver's session counts although its subagent was limited");
 
     let sessions = store.sessions_for_unit("608").unwrap();
@@ -341,18 +359,42 @@ fn a_subagent_limit_rests_only_its_model_and_every_model_is_recorded() {
     assert_eq!(sub.state, "limit");
     assert_eq!(store.lane_failed_in_a_row("solo-1").unwrap(), 0, "a subagent row is not a failed start of the lane");
 
-    // The helper's model rests until its reset; the account and the driver's model do not.
-    let rests = store.rests().unwrap();
-    let rest = rests.iter().find(|r| r.target == "claude-h").expect("claude-h rests");
-    assert_eq!(rest.until, Utc.with_ymd_and_hms(2026, 11, 26, 3, 0, 0).unwrap());
-    assert!(!rests.iter().any(|r| r.target == "claude-a"), "{rests:?}");
-    assert!(store.blocks().unwrap().is_empty(), "no account block");
+    // A weekly limit with no fresh sample to rule the account out is the account's (D-110): personal
+    // is blocked until the reset, so no next session is sent onto it; no model id rests for every account.
+    let blocks = store.blocks().unwrap();
+    let b = blocks.iter().find(|b| b.account == "personal").expect("personal is blocked");
+    assert_eq!(b.until, Some(Utc.with_ymd_and_hms(2026, 11, 26, 3, 0, 0).unwrap()));
+    assert!(store.rests().unwrap().is_empty(), "{:?}", store.rests().unwrap());
 
     // D-107: a reviewer of either family is not independent.
     let u = store.get_unit("608").unwrap().unwrap();
     assert_eq!(u.status, UnitStatus::InQa);
     let fixers: Vec<&str> = u.data["fix_models"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
     assert!(fixers.contains(&"claude-a") && fixers.contains(&"claude-h"), "{fixers:?}");
+}
+
+#[test]
+fn a_subagent_limit_the_accounts_fresh_samples_rule_out_rests_only_that_model() {
+    let fx = fixture();
+    let mut store = Store::open_in_memory().unwrap();
+    for window in [WindowKind::SevenDay, WindowKind::Weekly, WindowKind::FiveHour] {
+        store
+            .insert_sample(&QuotaSample {
+                account: "personal".to_string(),
+                window,
+                used_pct: 10.0,
+                resets_at: Some(Utc::now() + Duration::days(3)),
+                observed_at: Utc::now(),
+                source: "test".to_string(),
+            })
+            .unwrap();
+    }
+    assert_eq!(fix_with_limited_helper(&fx, &mut store), FixOutcome::InQa);
+    let rests = store.rests().unwrap();
+    let rest = rests.iter().find(|r| r.target == "claude-h").expect("claude-h rests");
+    assert_eq!(rest.until, Utc.with_ymd_and_hms(2026, 11, 26, 3, 0, 0).unwrap());
+    assert!(!rests.iter().any(|r| r.target == "claude-a"), "{rests:?}");
+    assert!(store.blocks().unwrap().is_empty(), "the account's own numbers say it is not spent");
 }
 
 #[test]
@@ -376,7 +418,7 @@ fn a_limit_seen_while_a_subagent_ran_does_not_void_a_driver_that_finished() {
     assert_eq!(result.outcome, Outcome::Completed { rc: 0 });
     let report = read_report(&run_dir).unwrap();
     let limited = report.subagents.iter().find(|s| s.model == "claude-h").expect("the helper carries the limit");
-    assert!(limited.limit.is_some());
+    assert_eq!(limited.limit.as_ref().unwrap().window, Some(WindowKind::SevenDay), "settled as the account window it names");
     assert_eq!(report.driver_usage.cost_usd, 0.2);
 }
 
@@ -453,6 +495,7 @@ fn an_opencode_driver_delegates_through_the_broker_and_goes_on_alone_after_a_lim
         availability: Box::new(|_, _| None),
         kads_bin: PathBuf::from("/bin/kads"),
         opencode_config: Some(r#"{"permission":{"*":"allow","task":"deny"}}"#.to_string()),
+        cost_cap_usd: None,
     };
     let mut req = request(&fx, &run_dir);
     req.model = "opencode-go/deepseek".into();
@@ -502,4 +545,297 @@ fn the_real_stream_splits_usage_by_model_and_counts_the_start() {
     assert!((sonnet.cost_usd - 0.0087965).abs() < 1e-9);
     let haiku = &scan.model_usage["claude-haiku-5-5"];
     assert!((haiku.cost_usd - 0.00084713).abs() < 1e-9);
+}
+
+// ---- review findings 2026-11-22 (ported from the reviewer's scratch tests, inverted) ---------------
+
+fn two_subs_solo(lines: Vec<Value>, outcome: Option<&str>) -> SoloRunner {
+    let step = FakeStep { lines: lines.iter().map(Value::to_string).collect(), outcome: outcome.map(str::to_string), ..FakeStep::default() };
+    let mut sonnet = helper("claude-s");
+    sonnet.name = "sonnet".to_string();
+    let mut haiku = helper("claude-h");
+    haiku.name = "haiku".to_string();
+    claude_solo(Box::new(FakeAdapter::new(vec![step])), vec![sonnet, haiku], None)
+}
+
+/// Finding 2: a limit goes only to the model that was running when it came, never to another one.
+#[test]
+fn a_limit_goes_to_the_running_subagent_and_never_to_an_innocent_one() {
+    let fx = fixture();
+    let lines = vec![
+        json!({"type":"system","subtype":"task_started","tool_use_id":"t0","subagent_type":"haiku"}),
+        json!({"type":"system","subtype":"task_notification","tool_use_id":"t0","status":"completed","summary":"ok"}),
+        json!({"type":"system","subtype":"task_started","tool_use_id":"t1","subagent_type":"sonnet"}),
+        json!({"type":"rate_limit_event","rate_limit_info":{"status":"rejected","rateLimitType":"seven_day","resetsAt":1795564800}}),
+        json!({"type":"system","subtype":"task_notification","tool_use_id":"t1","status":"failed","summary":"stopped"}),
+        json!({"type":"result","is_error":false,"modelUsage":{
+            "claude-a":{"inputTokens":5,"outputTokens":5,"costUSD":0.2},
+            "claude-h":{"inputTokens":5,"outputTokens":5,"costUSD":0.01},
+            "claude-s":{"inputTokens":5,"outputTokens":5,"costUSD":0.05}}}),
+    ];
+    let run_dir = fx.dir.path().join("r");
+    let r = two_subs_solo(lines, Some("limit")).run(&request(&fx, &run_dir), &CancelToken::default()).unwrap();
+    let rep = read_report(&run_dir).unwrap();
+    assert!(rep.subagents.iter().find(|s| s.model == "claude-h").unwrap().limit.is_none(), "haiku had finished: {rep:?}");
+    assert!(rep.subagents.iter().find(|s| s.model == "claude-s").unwrap().limit.is_some(), "sonnet was running: {rep:?}");
+    assert_eq!(r.outcome, Outcome::Completed { rc: 0 });
+}
+
+/// Finding 5: with no final result event, the subagents that ran still count, with their own tokens.
+#[test]
+fn a_session_without_a_final_result_still_records_its_subagents() {
+    let fx = fixture();
+    let run_dir = fx.dir.path().join("r");
+    let mut solo = two_subs_solo(Vec::new(), None);
+    solo.inner = Box::new(FakeAdapter::new(vec![FakeStep {
+        lines: solo_lines_again(),
+        outcome: Some("stall".into()),
+        usage: Usage { input: 5010, output: 505, ..Usage::default() },
+        ..FakeStep::default()
+    }]));
+    let r = solo.run(&request(&fx, &run_dir), &CancelToken::default()).unwrap();
+    let rep = read_report(&run_dir).unwrap();
+    let used = rep.used_models();
+    assert!(used.contains(&"claude-h".to_string()), "haiku ran: {rep:?}");
+    assert!(used.contains(&"claude-s".to_string()), "no result: every offered subagent counts for D-107: {rep:?}");
+    let h = rep.subagents.iter().find(|s| s.model == "claude-h").unwrap();
+    assert_eq!((h.calls, h.usage.input, h.usage.output), (1, 5000, 500), "one message, counted once");
+    assert_eq!((r.usage.input, r.usage.output), (10, 5), "the driver row does not absorb the subagent's tokens");
+}
+
+fn solo_lines_again() -> Vec<String> {
+    [
+        json!({"type":"assistant","parent_tool_use_id":null,"message":{"id":"m1","model":"claude-a","content":[{"type":"tool_use","id":"t1","name":"Agent","input":{"subagent_type":"haiku"}}],"usage":{"input_tokens":10,"output_tokens":5}}}),
+        json!({"type":"system","subtype":"task_started","tool_use_id":"t1","subagent_type":"haiku"}),
+        json!({"type":"assistant","parent_tool_use_id":"t1","message":{"id":"m2","model":"claude-h","content":[{"type":"text","text":"edit"}],"usage":{"input_tokens":5000,"output_tokens":500}}}),
+        json!({"type":"assistant","parent_tool_use_id":"t1","message":{"id":"m2","model":"claude-h","content":[{"type":"text","text":"edit"}],"usage":{"input_tokens":5000,"output_tokens":500}}}),
+    ]
+    .iter()
+    .map(Value::to_string)
+    .collect()
+}
+
+/// A relay that connects and never writes (OpenCode killed during startup).
+struct SilentClient;
+
+impl SessionRunner for SilentClient {
+    fn run(&self, req: &SessionRequest, _c: &CancelToken) -> Result<SessionResult, AdapterError> {
+        let cfg: Value = serde_json::from_str(&req.env["OPENCODE_CONFIG_CONTENT"]).unwrap();
+        let sock = cfg["mcp"]["kads_delegate"]["command"][3].as_str().unwrap().to_string();
+        let s = UnixStream::connect(&sock).unwrap();
+        std::mem::forget(s);
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        Ok(SessionResult {
+            outcome: Outcome::Completed { rc: 0 },
+            usage: Usage::default(),
+            session_id: None,
+            text: String::new(),
+            log_path: req.run_dir.join("x.log"),
+            started: Utc::now(),
+            finished: Utc::now(),
+            account_proof: None,
+        })
+    }
+
+    fn name(&self) -> String {
+        "opencode".into()
+    }
+}
+
+/// A driver whose run panics.
+struct Panics;
+
+impl SessionRunner for Panics {
+    fn run(&self, _req: &SessionRequest, _c: &CancelToken) -> Result<SessionResult, AdapterError> {
+        panic!("driver blew up");
+    }
+
+    fn name(&self) -> String {
+        "opencode".into()
+    }
+}
+
+fn opencode_solo(inner: Box<dyn SessionRunner>, delegate: Box<dyn SessionRunner>) -> SoloRunner {
+    SoloRunner {
+        inner,
+        kind: DriverKind::Opencode,
+        driver_model: "ds".into(),
+        subs: vec![helper("claude-h")],
+        delegates: vec![delegate],
+        driver_prompt: String::new(),
+        availability: Box::new(|_, _| None),
+        kads_bin: "/bin/kads".into(),
+        opencode_config: None,
+        cost_cap_usd: None,
+    }
+}
+
+/// Finding 3: a silent relay connection, or a panic in the driver's run, never hangs the session.
+#[test]
+fn the_broker_never_hangs_the_session() {
+    let short = tempfile::Builder::new().prefix("kads").tempdir_in("/tmp").unwrap();
+    for (n, inner) in [(0, Box::new(SilentClient) as Box<dyn SessionRunner>), (1, Box::new(Panics))] {
+        let run_dir = short.path().join(format!("r{n}"));
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let solo = opencode_solo(inner, Box::new(FakeAdapter::new(vec![])));
+            let mut req = SessionRequest { model: "ds".into(), account: None, ..request_bare(&run_dir) };
+            req.cwd = run_dir.clone();
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| solo.run(&req, &CancelToken::default()).is_ok()));
+            let _ = tx.send(r);
+        });
+        let got = rx.recv_timeout(std::time::Duration::from_secs(20));
+        assert!(got.is_ok(), "case {n}: the session did not return within 20 s");
+    }
+}
+
+fn request_bare(run_dir: &Path) -> SessionRequest {
+    SessionRequest {
+        unit: "u".into(),
+        lane: "l".into(),
+        role: kads_core::model::LaneRole::Fix,
+        purpose: "implementation".into(),
+        model: "claude-a".into(),
+        effort: None,
+        prompt: "brief".into(),
+        cwd: run_dir.to_path_buf(),
+        run_dir: run_dir.to_path_buf(),
+        write: true,
+        resume: None,
+        account: None,
+        caps: Caps::default(),
+        env: BTreeMap::new(),
+        command: Vec::new(),
+        tools: None,
+        extra_args: Vec::new(),
+        sandbox_prefix: Vec::new(),
+        env_allow: None,
+        duet: None,
+    }
+}
+
+/// Finding 1 and 6: a diagnostic (read-only) session on a solo lane runs the driver alone, with its own
+/// tools and write mode, and no report from an earlier session survives.
+#[test]
+fn a_diagnostic_session_runs_the_driver_alone_and_clears_a_stale_report() {
+    let fx = fixture();
+    let run_dir = fx.dir.path().join("diag");
+    fs::create_dir_all(&run_dir).unwrap();
+    fs::write(run_dir.join("subagents.json"), r#"{"driver":"x","subagents":[{"name":"old","model":"claude-h","calls":3}]}"#).unwrap();
+    let last = Arc::new(Mutex::new(None));
+    let seen = Seen { inner: FakeAdapter::new(vec![FakeStep::default()]), last: Arc::clone(&last) };
+    let solo = claude_solo(Box::new(seen), vec![helper("claude-h")], None);
+    let mut req = request(&fx, &run_dir);
+    req.purpose = "diagnostic".into();
+    req.write = false;
+    solo.run(&req, &CancelToken::default()).unwrap();
+    let got = last.lock().unwrap().clone().unwrap();
+    assert!(got.tools.is_none(), "the read-only default tools stay the adapter's choice");
+    assert!(got.extra_args.is_empty());
+    assert_eq!(got.prompt, "the brief");
+    assert!(!got.write);
+    assert!(read_report(&run_dir).is_none(), "the stale report is gone and none was written");
+}
+
+/// Records the delegate request and answers after a pause.
+struct SlowDelegate {
+    last: Arc<Mutex<Option<SessionRequest>>>,
+}
+
+impl SessionRunner for SlowDelegate {
+    fn run(&self, req: &SessionRequest, _c: &CancelToken) -> Result<SessionResult, AdapterError> {
+        *self.last.lock().unwrap() = Some(req.clone());
+        std::thread::sleep(std::time::Duration::from_millis(800));
+        Ok(SessionResult {
+            outcome: Outcome::Completed { rc: 0 },
+            usage: Usage::default(),
+            session_id: None,
+            text: "done".into(),
+            log_path: req.run_dir.join("x.log"),
+            started: Utc::now(),
+            finished: Utc::now(),
+            account_proof: None,
+        })
+    }
+
+    fn name(&self) -> String {
+        "claude".into()
+    }
+}
+
+/// Calls `delegate_helper` twice at once.
+struct TwoAtOnce {
+    answers: Arc<Mutex<Vec<Value>>>,
+}
+
+impl SessionRunner for TwoAtOnce {
+    fn run(&self, req: &SessionRequest, _c: &CancelToken) -> Result<SessionResult, AdapterError> {
+        let cfg: Value = serde_json::from_str(&req.env["OPENCODE_CONFIG_CONTENT"]).unwrap();
+        let sock = cfg["mcp"]["kads_delegate"]["command"][3].as_str().unwrap().to_string();
+        let call = json!({"op": "call", "name": "delegate_helper", "arguments": {"task": "t"}});
+        let handles: Vec<_> = (0..2)
+            .map(|i| {
+                let (sock, call) = (sock.clone(), call.clone());
+                std::thread::spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_millis(i * 200));
+                    ask(&sock, &call)
+                })
+            })
+            .collect();
+        for h in handles {
+            self.answers.lock().unwrap().push(h.join().unwrap());
+        }
+        Ok(SessionResult {
+            outcome: Outcome::Completed { rc: 0 },
+            usage: Usage::default(),
+            session_id: None,
+            text: String::new(),
+            log_path: req.run_dir.join("x.log"),
+            started: Utc::now(),
+            finished: Utc::now(),
+            account_proof: None,
+        })
+    }
+
+    fn name(&self) -> String {
+        "opencode".into()
+    }
+}
+
+/// Findings 10 and 11: a second call while one runs is refused at once, and the delegate inherits the
+/// session's build environment.
+#[test]
+fn a_second_concurrent_delegate_call_is_refused_and_the_delegate_inherits_the_build_env() {
+    let short = tempfile::Builder::new().prefix("kads").tempdir_in("/tmp").unwrap();
+    let run_dir = short.path().join("r");
+    let answers = Arc::new(Mutex::new(Vec::new()));
+    let last = Arc::new(Mutex::new(None));
+    let solo = opencode_solo(Box::new(TwoAtOnce { answers: Arc::clone(&answers) }), Box::new(SlowDelegate { last: Arc::clone(&last) }));
+    let mut req = request_bare(&run_dir);
+    req.model = "ds".into();
+    req.env.insert("MAKEFLAGS".into(), "-j3".into());
+    solo.run(&req, &CancelToken::default()).unwrap();
+    let answers = answers.lock().unwrap();
+    assert_eq!(answers.iter().filter(|a| a["is_error"] == false).count(), 1, "{answers:?}");
+    assert!(answers.iter().any(|a| a["text"].as_str().unwrap_or("").contains("another delegate call is still running")), "{answers:?}");
+    let child = last.lock().unwrap().clone().unwrap();
+    assert_eq!(child.env["MAKEFLAGS"], "-j3");
+    assert!(!child.env.contains_key("OPENCODE_CONFIG_CONTENT"), "the driver's own config is not the delegate's");
+}
+
+/// Finding 4: the Agent hook counts starts per subagent and refuses past the budget, and refuses any
+/// agent type that is not a configured subagent (built-ins and `fork` included).
+#[test]
+fn the_agent_budget_hook_counts_and_fails_closed() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("b.json");
+    let limits = vec![("helper".to_string(), 2)];
+    let call = |kind: &str| kads_job::solo::agent_budget(&state, &limits, &json!({"tool_name": "Agent", "tool_input": {"subagent_type": kind}}).to_string());
+    assert!(call("helper").is_ok());
+    assert!(call("helper").is_ok());
+    assert!(call("helper").unwrap_err().contains("budget spent (2 of 2 starts this session)"));
+    assert!(call("general-purpose").unwrap_err().contains("not allowed"));
+    assert!(call("fork").unwrap_err().contains("not allowed"));
+    let none = kads_job::solo::agent_budget(&state, &limits, r#"{"tool_name":"Agent","tool_input":{}}"#);
+    assert!(none.unwrap_err().contains("'general-purpose' is not allowed"), "a start with no type is the built-in default");
 }

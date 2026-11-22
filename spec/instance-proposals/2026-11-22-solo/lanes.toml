@@ -93,8 +93,9 @@ note = "Review of Sol's repairs (stream/train)."
 # Haiku never drives (providers.toml driver = false). Strengths (AA index per effort, D-123): Opus medium 48,
 # Sonnet high 42, DeepSeek 33; subagents Sonnet high 42, Haiku high 30. A lane's strength is its driver's
 # (D-125), so promotion runs bottom (33) -> medium (42) -> top (48).
-# Bands and shares are in policy.toml [[band]] (unchanged). Capacity: top and medium had two duet lanes of
-# max_open 1 each, so their solo lanes take max_open = 2; bottom had one.
+# Bands and shares are in policy.toml [[band]] (unchanged). Capacity: every solo lane starts at max_open 1
+# (top and medium had two duet lanes each); raise top and medium to 2 once the first sessions look right.
+# RAM: a Claude driver with background subagents runs up to three Claude processes; ram_gb 5.
 
 [[lane]]
 name = "solo-top-opus"
@@ -105,9 +106,9 @@ runner = { model = "claude-opus-5-5", effort = "medium" }
 account = "personal"
 band = "top"
 cost_rank = 3
-max_open = 2
+max_open = 1
 holds_slot_in_review = false
-needs = { ram_gb = 3.0 }
+needs = { ram_gb = 5.0 }
 driver_prompt = "prompts/solo-driver.md"
 
 [[lane.subagent]]
@@ -131,9 +132,9 @@ runner = { model = "claude-sonnet-5-5", effort = "high" }
 account = "personal"
 band = "medium"
 cost_rank = 2
-max_open = 2
+max_open = 1
 holds_slot_in_review = false
-needs = { ram_gb = 3.0 }
+needs = { ram_gb = 5.0 }
 driver_prompt = "prompts/solo-driver.md"
 
 [[lane.subagent]]
@@ -156,7 +157,7 @@ band = "bottom"
 cost_rank = 1
 max_open = 1
 holds_slot_in_review = false
-needs = { ram_gb = 3.0 }
+needs = { ram_gb = 5.0 }
 driver_prompt = "prompts/solo-driver.md"
 
 [[lane.subagent]]
@@ -166,7 +167,7 @@ description = "Haiku 5.5 at high effort, on a Claude login: careful mechanical e
 prompt = "prompts/solo-subagent.md"
 account = "personal"
 max_calls = 8
-timeout_s = 1800
+timeout_s = 1200
 exception = "deepseek-haiku"
 
 [[lane]]
@@ -183,18 +184,20 @@ max_open = 1
 band = "top"
 flags = ["band_exempt"]
 holds_slot_in_review = false
-needs = { ram_gb = 3.0 }
+needs = { ram_gb = 5.0 }
 note = "CI failure fixes (stream/train); solo Opus since 2026-11-22."
 driver_prompt = "prompts/solo-driver.md"
 
 [[lane.subagent]]
 name = "sonnet"
 runner = { model = "claude-sonnet-5-5", effort = "high" }
+description = "Sonnet 5.5 at high effort: a capable worker for a well-specified multi-file change, a test you designed, or a focused investigation."
 prompt = "prompts/solo-subagent.md"
 
 [[lane.subagent]]
 name = "haiku"
 runner = { model = "claude-haiku-5-5", effort = "high" }
+description = "Haiku 5.5 at high effort: cheap and fast for mechanical edits, searches (every call site as file:line), reading a long log for one fact, running a command and summarising it. Keep its task small: it works best well under 100K tokens of context."
 prompt = "prompts/solo-subagent.md"
 
 [[lane]]
@@ -210,11 +213,12 @@ max_open = 1
 band = "medium"
 flags = ["band_exempt"]
 holds_slot_in_review = false
-needs = { ram_gb = 3.0 }
+needs = { ram_gb = 5.0 }
 note = "Port (rebase) jobs from train conflicts (stream/train); solo Sonnet since 2026-11-22."
 driver_prompt = "prompts/solo-driver.md"
 
 [[lane.subagent]]
 name = "haiku"
 runner = { model = "claude-haiku-5-5", effort = "high" }
+description = "Haiku 5.5 at high effort: cheap and fast for mechanical edits, searches (every call site as file:line), reading a long log for one fact, running a command and summarising it. Keep its task small: it works best well under 100K tokens of context."
 prompt = "prompts/solo-subagent.md"

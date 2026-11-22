@@ -458,6 +458,8 @@ fn attempt(store: &mut Store, ctx: &Ctx, prev: &Unit) -> Result<FixOutcome> {
         // A pairing lane renders its duet prompts against the unit's context (D-61, D-65).
         duet: brief::duet_input(cfg, &*store, prev, &wt, &logs, &branch, &base, round),
     };
+    // A solo session's report is about this session only (D-127).
+    let _ = fs::remove_file(run_dir.join(crate::solo::REPORT_FILE));
     let (called, lost) = run_resuming(ctx.runner, &req, &ctx.cancel);
     if let Some(lost) = &lost {
         // D-100: the session to resume is gone; the fresh session got the full brief instead.
@@ -1045,8 +1047,8 @@ pub(crate) fn settle_uncounted(store: &Store, cfg: &ConfigSet, u: &Uncounted, no
 
 /// The subagents of a solo session (D-127): one finished `sessions` row per model besides the driver
 /// (purpose `subagent:<name>`, its own account, tokens and cost, so budgets and per-model costs see
-/// it), a model rest for each limit one hit (`record_model_limit`: the model, never the account or the
-/// lane), and an event naming what ran.
+/// it), each limit one hit settled as a session limit of its account and model, and an event naming
+/// what ran.
 #[allow(clippy::too_many_arguments)]
 fn record_subagents(
     store: &Store,
@@ -1104,8 +1106,19 @@ fn record_subagents(
                 source: "fix",
                 fallback_rest_s: limited_rest,
             };
+            // Settled as any session limit of that account and model (D-109..D-111): a plan or window
+            // limit blocks the account unless its fresh samples show it is the model's (then only the
+            // model rests); a rate limit or overload rests the model with backoff. A Claude subagent's
+            // limit is usually the account's own (five-hour or weekly window), which the driver's next
+            // request would hit too.
             let draw = kads_quota::rate_limit::random_frac();
-            kads_quota::rate_limit::record_model_limit(store, &l, limit.transient, draw, result.finished)?;
+            let reason = if limit.transient && kads_core::limit_text::classify(&limit.reason).is_none() {
+                format!("rate limited (429): {}", limit.reason)
+            } else {
+                limit.reason.clone()
+            };
+            let l = kads_quota::rate_limit::SessionLimit { reason: &reason, ..l };
+            kads_quota::rate_limit::record_session_limit(store, cfg, &l, draw, result.finished)?;
         }
     }
     if !report.subagents.is_empty() || !report.unexpected_agents.is_empty() || !report.unavailable.is_empty() {

@@ -75,9 +75,16 @@ impl Adapter for ClaudeAdapter {
         // `--safe-mode` also drops the servers of `--mcp-config` (claude 2.1.326, checked 2026-11-18:
         // init lists no server). A session that has an MCP config (an agent with KADS tools) keeps the
         // lean start another way: only local settings (no user hooks or plug-ins) and no slash commands.
+        // A session that chooses its own setting sources (a solo driver: `--setting-sources ""`, D-127)
+        // keeps that choice; it only loses the slash commands.
         if !req.extra_args.is_empty() {
             if let Some(at) = args.iter().position(|a| a == "--safe-mode") {
-                args.splice(at..=at, ["--setting-sources", "local", "--disable-slash-commands"].map(String::from));
+                let own_sources = req.extra_args.iter().any(|a| a == "--setting-sources" || a.starts_with("--setting-sources="));
+                if own_sources {
+                    args.splice(at..=at, ["--disable-slash-commands".to_string()]);
+                } else {
+                    args.splice(at..=at, ["--setting-sources", "local", "--disable-slash-commands"].map(String::from));
+                }
             }
         }
 
@@ -404,6 +411,16 @@ mod tests {
         ro.write = false;
         let spec = ClaudeAdapter::default().command(&ro);
         assert!(spec.args.windows(2).any(|w| w[0] == "--tools" && w[1] == LEAN_READ_TOOLS), "{:?}", spec.args);
+    }
+
+    #[test]
+    fn a_session_that_names_its_setting_sources_keeps_them() {
+        let extra = vec!["--agents".into(), "/r/agents.json".into(), "--setting-sources".into(), String::new()];
+        let spec = ClaudeAdapter::default().command(&req(extra));
+        assert!(!spec.args.contains(&"--safe-mode".to_string()), "{:?}", spec.args);
+        assert!(!spec.args.iter().any(|a| a == "local"), "no local settings: {:?}", spec.args);
+        assert_eq!(spec.args.iter().filter(|a| *a == "--setting-sources").count(), 1, "{:?}", spec.args);
+        assert!(spec.args.contains(&"--disable-slash-commands".to_string()));
     }
 
     #[test]

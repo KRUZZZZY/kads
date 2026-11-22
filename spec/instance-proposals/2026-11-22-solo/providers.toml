@@ -112,6 +112,9 @@ provider = "anthropic"
 family = "anthropic"
 strength = 59.0
 strength_by_effort = { low = 35.0, medium = 48.0, high = 52.0, xhigh = 57.0, max = 59.0 }
+# 2026-11-22: a cost bound on a solo session (list-price USD, subagents included; the CLI gets it as
+# --max-budget-usd). Duet sessions led by Opus cost 27 on average and 55 at most since 2026-11-15.
+cost_cap_usd = 60.0
 
 [[model]]
 id = "claude-sonnet-5-5"
@@ -119,6 +122,8 @@ provider = "anthropic"
 family = "anthropic"
 strength = 55.0
 strength_by_effort = { low = 26.0, medium = 31.0, high = 42.0, xhigh = 50.0, max = 55.0 }
+# 2026-11-22: a cost bound on a solo session (as Opus). Sonnet-led duets: 7-10 average, p90 16-25.
+cost_cap_usd = 30.0
 
 [[model]]
 # Owner 2026-11-10 removed Fable from the ladder, but duet/duet.json still names it in the

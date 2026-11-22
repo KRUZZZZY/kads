@@ -430,6 +430,16 @@ pub enum Cmd {
         #[arg(long, value_name = "PATH")]
         socket: std::path::PathBuf,
     },
+    /// The Agent-tool hook of a Claude solo session (D-127): reads the hook's JSON on stdin, counts the
+    /// start in STATE and exits 2 (refusing it, with the reason on stderr) when the agent type is not
+    /// one of the `--limit NAME=N` subagents or its budget is spent. Not for hand use.
+    #[command(hide = true)]
+    AgentBudget {
+        #[arg(long, value_name = "STATE")]
+        state: std::path::PathBuf,
+        #[arg(long = "limit", value_name = "NAME=N")]
+        limits: Vec<String>,
+    },
     /// Ask the running supervisor to reload the config at its next cycle.
     Reload,
     /// The MCP server agent sessions talk to: `--stdio` serves one session (token in KADS_SESSION),
