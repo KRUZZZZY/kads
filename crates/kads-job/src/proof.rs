@@ -112,7 +112,7 @@ pub fn port_needed_kinds(cfg: &ProofCfg, verdict: Option<&str>, rebase_touched: 
 }
 
 /// The changed `ui_globs` / `state_globs` files whose change on this branch differs from the
-/// accepted head's change to them: the added and removed lines of `base..HEAD` against those of
+/// accepted head's change to them: the added and removed lines of `base...HEAD` against those of
 /// `fork..accepted_head`, where `fork` is where the accepted head left the new base. A file whose
 /// change cannot be compared (git failed, accepted head unknown) counts as touched.
 fn rebase_touched(inp: &ProofInput, port: &PortProof, changed: &[String]) -> Vec<String> {
@@ -134,7 +134,7 @@ fn rebase_touched(inp: &ProofInput, port: &PortProof, changed: &[String]) -> Vec
     watched
         .into_iter()
         .filter(|f| {
-            let now = git(inp.wt, &["diff", "--no-renames", "-U0", &format!("{}..HEAD", inp.base), "--", f]);
+            let now = git(inp.wt, &["diff", "--no-renames", "-U0", &format!("{}...HEAD", inp.base), "--", f]);
             let then = git(inp.wt, &["diff", "--no-renames", "-U0", &format!("{fork}..{}", port.accepted_head), "--", f]);
             match (now, then) {
                 (Ok(a), Ok(b)) => changed_lines(&a) != changed_lines(&b),
@@ -176,7 +176,9 @@ fn carried_artifacts(port: &PortProof) -> Vec<Value> {
 /// Run the check. Never panics; an error reading git or the schema is a FAIL with the reason.
 pub fn check(inp: &ProofInput) -> ProofResult {
     let path = inp.run_dir.join(&inp.cfg.file);
-    let changed = match git(inp.wt, &["diff", "--name-only", "--no-renames", &format!("{}..HEAD", inp.base)]) {
+    // Three dots: what the branch changed since it left the base, so a fix base the branch has not
+    // merged yet does not lend it the base's own ui/state changes (D-141).
+    let changed = match git(inp.wt, &["diff", "--name-only", "--no-renames", &format!("{}...HEAD", inp.base)]) {
         Ok(s) => s.lines().filter(|l| !l.is_empty()).map(str::to_string).collect::<Vec<_>>(),
         Err(e) => return fail(None, Vec::new(), format!("git diff failed: {e}")),
     };

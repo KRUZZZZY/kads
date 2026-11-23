@@ -220,6 +220,26 @@ fn a_state_sequence_names_two_states_and_the_test_that_drove_them() {
     assert_ne!(run_check(&fx, Some("FIXED")).0, Level::Fail);
 }
 
+/// Live 2026-11-22 (new-p14-257 r2): the fix base moved to a train the branch had not merged, and
+/// the base's own GUI and state changes were counted as the branch's, demanding a screenshot and a
+/// state sequence for a fix that touched neither.
+#[test]
+fn a_moved_fix_base_the_branch_has_not_merged_adds_no_needs_of_its_own() {
+    let fx = fixture(false);
+    let fix = git(&fx.wt, &["rev-parse", "HEAD"]);
+    git(&fx.wt, &["checkout", "-q", "-b", "train", &fx.base]);
+    fs::write(fx.wt.join("src/gui/train.cpp"), "// ui from the train\n").unwrap();
+    fs::write(fx.wt.join("src/core/Song.cpp"), "// state from the train\n").unwrap();
+    git(&fx.wt, &["add", "-A"]);
+    git(&fx.wt, &["commit", "-q", "-m", "train"]);
+    let moved = git(&fx.wt, &["rev-parse", "HEAD"]);
+    git(&fx.wt, &["checkout", "-q", &fix]);
+    let fx = Fx { base: moved, ..fx };
+    write(&fx, &manifest(&fx, vec![regression(&fx)]));
+    let (level, detail) = run_check(&fx, Some("FIXED"));
+    assert_ne!(level, Level::Fail, "{detail}");
+}
+
 fn run_port_check(fx: &Fx, port: PortProof) -> (Level, String) {
     let tests = globs(&["tests/**"]);
     let product = globs(&["src/**"]);
