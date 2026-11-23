@@ -1,0 +1,29 @@
+{
+  "outcome": "config_error",
+  "stop_reason": null,
+  "error": {
+    "message": "Invalid API key (from env var MISTRAL_API_KEY). Please check your API key and try again.",
+    "code": "invalid_api_key"
+  },
+  "session_id": "ccae5082-746c-940f-4d4e-5d5f7599e8f1",
+  "usage": {
+    "input_tokens": 0,
+    "output_tokens": 0,
+    "cached_input_tokens": 0,
+    "total_tokens": 0
+  },
+  "cost_usd": 0.0,
+  "steps": 1,
+  "schema_version": 1,
+  "vibe_version": "3.1.4",
+  "journal_dir": "session",
+  "started_at": "2026-11-23T17:52:53.127888Z",
+  "ended_at": "2026-11-23T17:52:55.935320Z",
+  "limits": {
+    "max_turns": null,
+    "max_price": null,
+    "max_tokens": null,
+    "time_limit_s": null
+  },
+  "exit_code": 1
+}

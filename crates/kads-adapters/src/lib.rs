@@ -2,7 +2,7 @@
 //! adapter, and the deterministic fake used by integration tests (DESIGN section 8).
 //!
 //! Provider adapters: `claude` (haiku-exec), `opencode` (OpenCode and its free/DSH
-//! relatives), `codex` (luna-exec), `clef` (the local Clef decision model, HTTP, no process), plus
+//! relatives), `codex` (luna-exec), `vibe` (Mistral Vibe), `clef` (the local Clef decision model, HTTP, no process), plus
 //! `command` (ScriptAdapter) and `fake`.
 //! Area 06 section 2 describes each one.
 
@@ -26,6 +26,7 @@ pub mod sandbox;
 pub mod script;
 pub mod template;
 pub mod types;
+pub mod vibe;
 
 pub use adapter::{
     base_env, check_account, filter_env, no_push_env, run, tail, Adapter, CommandSpec, StreamState,
@@ -39,13 +40,14 @@ pub use opencode::OpencodeAdapter;
 pub use sandbox::{SandboxCtx, Violation, Wrapper};
 pub use script::ScriptAdapter;
 pub use template::{expand, TemplateVars};
+pub use vibe::VibeAdapter;
 pub use types::{
     model_tag, tag_model, AccountProof, AccountSpec, AdapterError, Caps, CancelToken, DuetInput, Outcome,
     SessionRequest, SessionResult, StopReason, Usage,
 };
 
 /// The adapter for a provider's `adapter` name, or None for an unknown name.
-/// `claude` has no price table here; use `ClaudeAdapter::with_price` to supply one.
+/// `claude` and `vibe` have no price table here; use their `with_price` to supply one.
 pub fn adapter_for(adapter: &str) -> Option<Box<dyn Adapter>> {
     match adapter {
         "claude" => Some(Box::new(ClaudeAdapter::default())),
@@ -53,6 +55,7 @@ pub fn adapter_for(adapter: &str) -> Option<Box<dyn Adapter>> {
         "codex" => Some(Box::new(CodexAdapter)),
         "clef" => Some(Box::new(ClefAdapter::default())),
         "command" => Some(Box::new(ScriptAdapter)),
+        "vibe" => Some(Box::new(VibeAdapter::default())),
         _ => None,
     }
 }

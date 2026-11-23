@@ -44,7 +44,7 @@ const WORKTREE_FROM: &[&str] = &["unit-base", "integration-tip", "fix-base"];
 const NET_MODES: &[&str] = &["deny", "loopback", "allow"];
 const TRIGGER_PREFIXES: &[&str] = &["schedule:", "event:", "git:"];
 
-const ADAPTERS: &[&str] = &["claude", "opencode", "codex", "fake", "command", "clef"];
+const ADAPTERS: &[&str] = &["claude", "opencode", "codex", "fake", "command", "clef", "vibe"];
 const PROBE_KINDS: &[&str] = &["command", "file", "session_log", "json-file"];
 const STAGE_KINDS: &[&str] = &["finder", "triage", "classifier", "check", "metric", "notifier", "other"];
 const ON_FAIL: &[&str] = &["log", "hold", "notify"];

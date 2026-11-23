@@ -1,0 +1,26 @@
+{
+  "outcome": "turn_limit",
+  "stop_reason": "limit",
+  "error": null,
+  "session_id": "eed03a8f-6200-886f-7c3a-ded24a158042",
+  "usage": {
+    "input_tokens": 8329,
+    "output_tokens": 200,
+    "cached_input_tokens": 0,
+    "total_tokens": 8529
+  },
+  "cost_usd": 0.0,
+  "steps": 1,
+  "schema_version": 1,
+  "vibe_version": "3.1.4",
+  "journal_dir": "session",
+  "started_at": "2026-11-23T17:55:22.932362Z",
+  "ended_at": "2026-11-23T17:55:27.273526Z",
+  "limits": {
+    "max_turns": 1,
+    "max_price": null,
+    "max_tokens": null,
+    "time_limit_s": null
+  },
+  "exit_code": 3
+}

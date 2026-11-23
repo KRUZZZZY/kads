@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{anyhow, bail, Result};
 use kads_adapters::{
     adapter_for, codex, AccountSpec, AdapterError, Caps, CancelToken, ClaudeAdapter, ClefAdapter, FakeAdapter,
-    SessionRequest, SessionResult, Usage,
+    SessionRequest, SessionResult, Usage, VibeAdapter,
 };
 use kads_adapters::sandbox::{git_config_path, git_write_paths, wrap, wrap_read_only_worktree, writes_worktree};
 use kads_adapters::SandboxCtx;
@@ -243,6 +243,14 @@ fn model_parts(cfg: &ConfigSet, model_id: &str) -> Result<ModelParts> {
             let adapter = match model.price.clone() {
                 Some(price) => ClaudeAdapter::with_price(price),
                 None => ClaudeAdapter::default(),
+            };
+            Box::new(AdapterRunner(Box::new(adapter)))
+        }
+        "vibe" => {
+            // Vibe exports no cost for a catalog model (DeepSeek on Mistral): the model's price fills it.
+            let adapter = match model.price.clone() {
+                Some(price) => VibeAdapter::with_price(price),
+                None => VibeAdapter::default(),
             };
             Box::new(AdapterRunner(Box::new(adapter)))
         }

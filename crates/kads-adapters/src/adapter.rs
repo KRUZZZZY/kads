@@ -64,6 +64,10 @@ pub trait Adapter: Send + Sync {
     fn command(&self, req: &SessionRequest) -> CommandSpec;
     /// Called for every stdout line. Returning a reason stops the session.
     fn on_line(&self, line: &str, st: &mut StreamState, caps: &Caps) -> Option<StopReason>;
+    /// Called once the child has exited and its output is drained, before the outcome is decided
+    /// (also after a stop by the runner). An adapter whose CLI reports usage or how it ended in a file
+    /// rather than on stdout (vibe: `export.json`) reads it here into `st`. The default does nothing.
+    fn after_exit(&self, _req: &SessionRequest, _rc: i32, _st: &mut StreamState) {}
     /// Called once the session is over. `Some` overrides the default outcome.
     fn detect_limit(
         &self,
@@ -249,7 +253,8 @@ pub fn run(
     let finished = Utc::now();
     let elapsed_s = t0.elapsed().as_secs();
     let rc = exit_code(exit);
-    let Watch { st, stop, .. } = w;
+    let Watch { mut st, stop, .. } = w;
+    adapter.after_exit(req, rc, &mut st);
 
     let outcome = match stop {
         Some(r @ (StopReason::FirstEventTimeout { .. } | StopReason::Quiet { .. } | StopReason::WallTimeout { .. })) => {

@@ -592,8 +592,8 @@ profiles and tiers refer to models by their `id`.
 | Key | Type | Default | Meaning |
 |---|---|---|---|
 | `[[provider]]`.name | string | **required** | Provider name, referenced by accounts, models and policy scopes. Unique. |
-| `[[provider]]`.adapter | enum | **required** | Driver code. One of `claude`, `opencode`, `codex`, `fake`, `command`, `clef`. `clef` is the local Clef model over HTTP, with no process (see **Adapter clef** below). |
-| `[[provider]]`.command | [string] | `[]` | argv that starts one session. Placeholders are listed in **Command templates**. The prompt always goes on stdin. Required and non-empty when `adapter = "command"`. When the command contains no `{`, the adapter's default tail is used (`adapters/claude.rs:26`, `opencode.rs:30`, `codex.rs:23`). |
+| `[[provider]]`.adapter | enum | **required** | Driver code. One of `claude`, `opencode`, `codex`, `fake`, `command`, `clef`, `vibe`. `clef` is the local Clef model over HTTP, with no process (see **Adapter clef** below); `vibe` is the Mistral Vibe CLI (see **Adapter vibe** below). |
+| `[[provider]]`.command | [string] | `[]` | argv that starts one session. Placeholders are listed in **Command templates**. The prompt always goes on stdin. Required and non-empty when `adapter = "command"`. When the command contains no `{`, the adapter's default tail is used (`adapters/claude.rs:26`, `opencode.rs:30`, `codex.rs:23`, `vibe.rs` `DEFAULT_TAIL`). |
 | `[[provider]]`.env | map<string,string> | `{}` | Environment variables set for each session (`adapters/adapter.rs`). |
 | `[[provider]]`.default_account | string | unset | Account that a model of this provider is checked against when the lane's own account is not on this provider (`kads-dispatch/src/engine.rs`, `side_accounts`). Must exist in accounts.toml. |
 | `[[provider]]`.rest_s | u64 | `900` | Seconds a model rests after provider trouble, before it is tried again (`kads-job/src/run.rs:585-662`). |
@@ -650,7 +650,7 @@ exception holds only for its two models.
 **Validation**
 
 - Provider names and model ids are each unique.
-- `adapter` must be one of `claude`, `opencode`, `codex`, `fake`, `command`, `clef`.
+- `adapter` must be one of `claude`, `opencode`, `codex`, `fake`, `command`, `clef`, `vibe`.
 - `adapter = "command"` needs a non-empty `command`.
 - `adapter = "clef"` takes no `command`. Its `url` must be `http://` and loopback unless `allow_remote = true`; `retries` and `timeout_s` at least 1; `retry_backoff_s` finite and 0 or more. The clef-only keys (`url`, `retries`, `retry_backoff_s`, `timeout_s`, `check_model`, `allow_remote`) are refused on any other adapter (`kads-core/src/config/validate.rs` `providers`).
 - `default_account`, when set, must exist.
@@ -1684,6 +1684,29 @@ No process starts, so the session has no worktree, no sandbox wrapper, no tools 
   is down, or no POST attempt returned a usable answer.
 - The PY values are the defaults: `url`, `retries = 4`, `retry_backoff_s = 3`, `timeout_s = 300`.
 - The contract, the PY files it was read from, and the manual check: `spec/REAL-TRIAL.md`, "Clef contract".
+
+## Adapter vibe
+
+`adapter = "vibe"` runs the Mistral Vibe CLI headless (`crates/kads-adapters/src/vibe.rs`, checked against vibe 3.1.4,
+D-146). With a provider `command` of just `["vibe"]` the default tail is `--workdir {cwd} --trust --output streaming
+--output-dir <run>/vibe --model {model} --thinking {effort} --resume {resume} -p`, and the prompt goes on stdin. A resume
+drops `--model` and `--thinking` (Vibe refuses them on a resumed session).
+
+- The adapter always adds `--auto-approve` (the jail is the boundary), `--disabled-tools ask_user_question`, and for a
+  read-only session (a reviewer) `--disabled-tools write_file --disabled-tools edit`; bash stays, the jail binds the
+  worktree read-only. `max_requests` becomes `--max-turns`; a wall cap becomes `--time-limit` one minute inside it.
+- Login: the account's `config_dir` is `VIBE_HOME` and `VIBE_TEST_DISABLE_KEYRING=1` is set, so Vibe reads
+  `MISTRAL_API_KEY` from `$VIBE_HOME/.env`. A jail with `env.allow` must list `VIBE_HOME`; give the provider
+  `VIBE_TEST_DISABLE_KEYRING` in its `env` (provider env keys pass the allowlist) and put `{account}` in `fs.write`.
+- The effort is passed to `--thinking` as written; the model must list that level (DeepSeek on Mistral: none, low,
+  high, max; Mistral Large 4: low, medium, high). An unknown level or model is a refusal (exit 1).
+- Usage comes from `<run>/vibe/export.json` (the stream carries none): the run's `usage` plus its subagents',
+  `cached_input_tokens` counted as `cache_read`. When the export prices nothing (`cost_usd` 0, a catalog model) the
+  model's `[[model]].price` costs it. `context_cap` and `cost_cap_usd` cannot stop a running session.
+- Outcomes: `error.code` `usage_limit` or `model_billing_denied` (HTTP 402, the plan allowance spent) is a `monthly`
+  limit until 00:00 UTC on the 1st of the next month unless the message names a reset; `rate_limit` (429 after Vibe's
+  retries) is a limit with no window; `turn_limit` is a request-cap stop; `deadline` is a wall timeout;
+  `infrastructure_failure`/`aborted` are transient; "Invalid API key" with nothing spent is an account error.
 
 ## Command templates
 
