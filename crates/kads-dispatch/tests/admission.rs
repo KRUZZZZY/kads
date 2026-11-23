@@ -144,7 +144,7 @@ fn the_budget_admits_while_the_reserves_fit_and_names_the_math_when_they_do_not(
     let r = result(&plan, "fix");
     assert_eq!(r.gate, "memory_budget", "{}", r.reason);
     assert!(r.reason.contains("reserved 6.0 GB (4 running)"), "{}", r.reason);
-    assert!(r.reason.contains("= 7.5 GB > budget min(slice MemoryHigh 16.0 GB (configured) − build pool 9.0 GB − train 0.0 GB = 7.0 GB"), "{}", r.reason);
+    assert!(r.reason.contains("= 7.5 GB > budget min(slice MemoryHigh 16.0 GB (configured) − build pool 9.0 GB = 7.0 GB"), "{}", r.reason);
     assert!(r.reason.contains("default fix 1.5 GB"), "{}", r.reason);
 }
 
@@ -175,13 +175,22 @@ fn unreadable_ram_fails_closed_and_a_train_takes_its_reserve() {
     assert_eq!(result(&plan, "fix").gate, "memory_budget");
     assert!(result(&plan, "fix").reason.contains("fails closed"));
 
-    // A train: 16 − 9 − 6 = 1.0 GB, below one fix session.
+    // A train reserves host RAM, not the sessions slice (it builds in kads-zene.service, D-142):
+    // slice 16 − 9 = 7.0 GB stays; host 13.0 − 6 − 6 = 1.0 GB, below one fix session.
     let mut w = world(bugs(1, 0.5), Vec::new());
     w.build_trains = 1;
+    w.resources.ram_avail_gb = Some(13.0);
     let plan = evaluate(&c, &w);
     let r = result(&plan, "fix");
     assert_eq!(r.gate, "memory_budget", "{}", r.reason);
-    assert!(r.reason.contains("train 6.0 GB = 1.0 GB"), "{}", r.reason);
+    assert!(r.reason.contains("build pool 9.0 GB = 7.0 GB"), "{}", r.reason);
+    assert!(r.reason.contains("MemAvailable 13.0 GB − floor 6.0 GB − train 6.0 GB + resident 0.0 GB = 1.0 GB"), "{}", r.reason);
+
+    // With plenty of host RAM a train no longer shrinks the slice bound: the session starts.
+    let mut w = world(bugs(1, 0.5), Vec::new());
+    w.build_trains = 1;
+    let plan = evaluate(&c, &w);
+    assert_ne!(result(&plan, "fix").gate, "memory_budget");
 }
 
 #[test]

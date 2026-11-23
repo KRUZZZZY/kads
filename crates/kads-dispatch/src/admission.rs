@@ -95,9 +95,11 @@ pub struct Budget {
     /// `slice_high_gb` came from `[admission] slice_high_gb` (else from the cgroup or systemd).
     pub slice_high_configured: bool,
     pub build_pool_gb: f64,
-    /// The train reserve applied now (0 when no train runs).
+    /// The train reserve applied now (0 when no train runs). Taken from the host bound only: the
+    /// train builds in the supervisor's own cgroup (kads-zene.service), never in kads-sessions.slice,
+    /// so it does not count against the slice's MemoryHigh (D-142).
     pub train_gb: f64,
-    /// `slice_high − build_pool − train`; None when the slice limit is unknown.
+    /// `slice_high − build_pool`; None when the slice limit is unknown.
     pub cgroup_gb: Option<f64>,
     pub ram_avail_gb: Option<f64>,
     pub floor_gb: f64,
@@ -105,7 +107,7 @@ pub struct Budget {
     pub slice_anon_gb: Option<f64>,
     /// The running sessions' reserves they already hold: min(Σ reserve(running), slice current).
     pub resident_gb: f64,
-    /// `MemAvailable − floor + resident`; None when MemAvailable is unknown.
+    /// `MemAvailable − floor − train + resident`; None when MemAvailable is unknown.
     pub host_gb: Option<f64>,
     /// min of the two bounds; None when MemAvailable is unknown (admission fails closed).
     pub budget_gb: Option<f64>,
@@ -123,22 +125,24 @@ impl Budget {
         self.budget_gb.map(|b| b - self.running_gb - self.planned_gb)
     }
 
-    /// `min(slice 16.0 − build pool 9.0 − train 0.0 = 7.0, MemAvailable 22.0 − floor 6.0 + resident 4.5 = 20.5) = 7.0 GB`.
+    /// `min(slice 16.0 − build pool 9.0 = 7.0, MemAvailable 22.0 − floor 6.0 − train 6.0 + resident 4.5 = 14.5) = 7.0 GB`.
     pub fn math(&self) -> String {
         let cg = match (self.slice_high_gb, self.cgroup_gb) {
             (Some(h), Some(c)) => format!(
-                "slice MemoryHigh {}{} − build pool {} − train {} = {}",
+                "slice MemoryHigh {}{} − build pool {} = {}",
                 gb(h),
                 if self.slice_high_configured { " (configured)" } else { "" },
                 gb(self.build_pool_gb),
-                gb(self.train_gb),
                 gb(c)
             ),
             _ => "slice MemoryHigh unknown (host bound only)".to_string(),
         };
         let floor = if self.gaming { format!("gaming floor {}", gb(self.floor_gb)) } else { format!("floor {}", gb(self.floor_gb)) };
         let host = match (self.ram_avail_gb, self.host_gb) {
-            (Some(a), Some(h)) => format!("MemAvailable {} − {floor} + resident {} = {}", gb(a), gb(self.resident_gb), gb(h)),
+            (Some(a), Some(h)) => {
+                let train = if self.train_gb > 0.0 { format!(" − train {}", gb(self.train_gb)) } else { String::new() };
+                format!("MemAvailable {} − {floor}{train} + resident {} = {}", gb(a), gb(self.resident_gb), gb(h))
+            }
             _ => "MemAvailable unreadable".to_string(),
         };
         match self.budget_gb {
@@ -155,7 +159,7 @@ pub fn budget(cfg: &ConfigSet, w: &World, planned: &[f64]) -> Budget {
     let (slice_high_gb, slice_high_configured) =
         if a.slice_high_gb > 0.0 { (Some(a.slice_high_gb), true) } else { (w.resources.slice_high_gb, false) };
     let train_gb = if w.build_trains > 0 { a.train_gb } else { 0.0 };
-    let cgroup_gb = slice_high_gb.map(|h| h - a.build_pool_gb - train_gb);
+    let cgroup_gb = slice_high_gb.map(|h| h - a.build_pool_gb);
     let gaming = w.resources.gaming;
     let floor_gb = if gaming {
         a.ram_floor_gaming_gb.unwrap_or(res.ram_floor_gaming_gb)
@@ -164,7 +168,7 @@ pub fn budget(cfg: &ConfigSet, w: &World, planned: &[f64]) -> Budget {
     };
     let running_gb: f64 = w.running.iter().map(|s| session_reserve(cfg, w, s).gb).sum();
     let resident_gb = w.resources.slice_anon_gb.map_or(0.0, |c| c.min(running_gb).max(0.0));
-    let host_gb = w.resources.ram_avail_gb.map(|av| av - floor_gb + resident_gb);
+    let host_gb = w.resources.ram_avail_gb.map(|av| av - floor_gb - train_gb + resident_gb);
     let budget_gb = host_gb.map(|h| cgroup_gb.map_or(h, |c| c.min(h)));
     Budget {
         slice_high_gb,
