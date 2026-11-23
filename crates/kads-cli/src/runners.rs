@@ -442,6 +442,16 @@ pub fn solo_runner(cfg: &ConfigSet, lane: &Lane, inner: Box<dyn SessionRunner>) 
             tools: sub.tools.clone(),
             max_calls: sub.max_calls,
             timeout_s: sub.timeout_s,
+            failover: match &account {
+                Some(primary) => cfg
+                    .accounts
+                    .failover
+                    .iter()
+                    .filter(|e| e.from == primary.name)
+                    .filter_map(|e| account_spec(cfg, &e.to))
+                    .collect(),
+                None => Vec::new(),
+            },
             account,
         });
     }
@@ -452,7 +462,21 @@ pub fn solo_runner(cfg: &ConfigSet, lane: &Lane, inner: Box<dyn SessionRunner>) 
     let db = cfg.dir.join(&cfg.repo.paths.state_dir).join("kads.db");
     let providers: BTreeMap<String, String> =
         subs.iter().filter_map(|s| cfg.model(&s.model).map(|m| (s.model.clone(), m.provider.clone()))).collect();
-    let availability: Availability = Box::new(move |model, account| subagent_unavailable(&db, &providers, model, account, chrono::Utc::now()));
+    // A failover target (D-145) must also pass its quota admission: protect hours, weekly reserve,
+    // brake. The primary keeps the plain block and rest check it always had.
+    let failover_targets: std::collections::BTreeSet<String> = subs.iter().flat_map(|s| s.failover.iter().map(|a| a.name.clone())).collect();
+    let quota_cfg = cfg.clone();
+    let availability: Availability = Box::new(move |model, account| {
+        let now = chrono::Utc::now();
+        if let Some(why) = subagent_unavailable(&db, &providers, model, account, now) {
+            return Some(why);
+        }
+        let acc = account.filter(|a| failover_targets.contains(*a))?;
+        let store = kads_store::Store::open_read_only(&db).ok()?;
+        let view = kads_quota::QuotaView::load(&store).ok()?;
+        let verdict = kads_quota::admit(&quota_cfg, &view, acc, false, now);
+        (!verdict.is_ok()).then(|| verdict.explain(acc))
+    });
     let cost_cap_usd = cfg.model(&driver_model).and_then(|m| m.cost_cap_usd);
     Ok(SoloRunner {
         inner,

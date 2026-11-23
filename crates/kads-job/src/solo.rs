@@ -87,6 +87,10 @@ pub struct SoloSub {
     /// The account a delegate session runs under (OpenCode drivers); `None` for Claude subagents,
     /// which run in the driver's session.
     pub account: Option<AccountSpec>,
+    /// Accounts tried in order when `account` is unavailable at session start (OpenCode drivers): the
+    /// accounts.toml failover edges from it (D-145: personal -> work). Each must pass the availability
+    /// check, which for a failover target includes its quota admission (protect hours, weekly reserve).
+    pub failover: Vec<AccountSpec>,
 }
 
 impl SoloSub {
@@ -223,19 +227,49 @@ impl SessionRunner for SoloRunner {
             return self.inner.run(req, cancel);
         }
         let mut unavailable: Vec<(usize, String)> = Vec::new();
-        for (i, s) in self.subs.iter().enumerate() {
+        // This session's subagents: an OpenCode delegate whose account is unavailable moves to the first
+        // failover account that is available (D-145), for this session only.
+        let mut subs = self.subs.clone();
+        let mut notes = Vec::new();
+        for (i, s) in subs.iter_mut().enumerate() {
             let account = match self.kind {
-                DriverKind::Claude => req.account.as_ref().map(|a| a.name.as_str()),
-                DriverKind::Opencode => s.account.as_ref().map(|a| a.name.as_str()),
+                DriverKind::Claude => req.account.as_ref().map(|a| a.name.clone()),
+                DriverKind::Opencode => s.account.as_ref().map(|a| a.name.clone()),
             };
-            if let Some(why) = (self.availability)(&s.model, account) {
-                unavailable.push((i, why));
+            let Some(why) = (self.availability)(&s.model, account.as_deref()) else {
+                continue;
+            };
+            let mut refused = Vec::new();
+            let mut moved = None;
+            if self.kind == DriverKind::Opencode {
+                for fo in &s.failover {
+                    match (self.availability)(&s.model, Some(fo.name.as_str())) {
+                        None => {
+                            moved = Some(fo.clone());
+                            break;
+                        }
+                        Some(no) => refused.push(format!("failover {}: {no}", fo.name)),
+                    }
+                }
+            }
+            match moved {
+                Some(fo) => {
+                    notes.push(format!(
+                        "{}: {} unavailable ({why}); runs on failover account {} this session",
+                        s.name,
+                        account.as_deref().unwrap_or("its account"),
+                        fo.name
+                    ));
+                    s.account = Some(fo);
+                }
+                None if refused.is_empty() => unavailable.push((i, why)),
+                None => unavailable.push((i, format!("{why}; {}", refused.join("; ")))),
             }
         }
         fs::create_dir_all(&req.run_dir).map_err(|e| AdapterError::Other(format!("run dir {}: {e}", req.run_dir.display())))?;
         match self.kind {
             DriverKind::Claude => self.run_claude(req, cancel, &unavailable),
-            DriverKind::Opencode => self.run_opencode(req, cancel, &unavailable),
+            DriverKind::Opencode => self.run_opencode(req, cancel, &unavailable, &subs, notes),
         }
     }
 
@@ -396,9 +430,11 @@ impl SoloRunner {
         Ok(result)
     }
 
-    fn run_opencode(&self, req: &SessionRequest, cancel: &CancelToken, unavailable: &[(usize, String)]) -> Result<SessionResult, AdapterError> {
+    fn run_opencode(&self, req: &SessionRequest, cancel: &CancelToken, unavailable: &[(usize, String)],
+        subs: &[SoloSub],
+        mut notes: Vec<String>,
+    ) -> Result<SessionResult, AdapterError> {
         let socket = req.run_dir.join("delegate.sock");
-        let mut notes = Vec::new();
         let _ = fs::remove_file(&socket);
         let listener = if socket.as_os_str().len() > SOCKET_PATH_MAX {
             notes.push(format!("delegate socket path too long ({} bytes): no delegates this session", socket.as_os_str().len()));
@@ -414,7 +450,7 @@ impl SoloRunner {
         };
         let mut gone: Vec<(usize, String)> = unavailable.to_vec();
         if listener.is_none() {
-            for i in 0..self.subs.len() {
+            for i in 0..subs.len() {
                 if !gone.iter().any(|(j, _)| *j == i) {
                     gone.push((i, "the delegate tool could not start".to_string()));
                 }
@@ -423,17 +459,17 @@ impl SoloRunner {
         let mut shaped = req.clone();
         shaped.prompt.push_str(&self.prompt_section(&gone));
         if listener.is_some() {
-            let timeout_ms = self.subs.iter().map(|s| s.timeout_s).max().unwrap_or(1800).saturating_add(120).saturating_mul(1000);
+            let timeout_ms = subs.iter().map(|s| s.timeout_s).max().unwrap_or(1800).saturating_add(120).saturating_mul(1000);
             let config = opencode_config_with_delegate(self.opencode_config.as_deref(), &self.kads_bin, &socket, timeout_ms);
             shaped.env.insert("OPENCODE_CONFIG_CONTENT".to_string(), config);
             shaped.env.insert("KADS_BIN".to_string(), self.kads_bin.display().to_string());
         }
         let broker = Broker {
-            subs: &self.subs,
+            subs,
             runners: &self.delegates,
             req,
             dir: req.run_dir.join("delegate"),
-            state: Mutex::new(BrokerState::new(self.subs.len(), &gone)),
+            state: Mutex::new(BrokerState::new(subs.len(), &gone)),
             busy: AtomicBool::new(false),
             cancel: CancelToken::default(),
             quiet_s: self.driver_quiet_s,
@@ -455,11 +491,11 @@ impl SoloRunner {
         let mut report = SoloReport {
             driver: self.driver_model.clone(),
             driver_usage: result.usage.clone(),
-            unavailable: unavailable.iter().map(|(i, why)| format!("{}: {why}", self.subs[*i].name)).collect(),
+            unavailable: unavailable.iter().map(|(i, why)| format!("{}: {why}", subs[*i].name)).collect(),
             notes,
             ..SoloReport::default()
         };
-        for (i, s) in self.subs.iter().enumerate() {
+        for (i, s) in subs.iter().enumerate() {
             let calls = st.calls[i];
             if calls == 0 && st.limits[i].is_none() {
                 continue;

@@ -16,7 +16,7 @@ use kads_core::config::{from_sources, ConfigSet};
 use kads_core::model::{UnitKind, UnitStatus, WindowKind};
 use kads_core::records::{QuotaSample, Unit};
 use kads_job::run::{run_fix, FixJob, FixOutcome, SessionRunner};
-use kads_job::solo::{read_report, DriverKind, SoloRunner, SoloSub, BUILTIN_AGENTS};
+use kads_job::solo::{read_report, Availability, DriverKind, SoloRunner, SoloSub, BUILTIN_AGENTS};
 use kads_store::Store;
 use serde_json::{json, Value};
 use tempfile::TempDir;
@@ -143,6 +143,7 @@ fn helper(model: &str) -> SoloSub {
         max_calls: 2,
         timeout_s: 600,
         account: None,
+        failover: Vec::new(),
     }
 }
 
@@ -936,4 +937,77 @@ fn a_stalled_sessions_subagent_row_leaves_its_cost_to_be_priced() {
     let sub = sessions.iter().find(|s| s.purpose == "subagent:helper").expect("a row for the helper");
     assert_eq!(sub.input_tokens, Some(5000));
     assert_eq!(sub.cost_usd, None, "{sub:?}");
+}
+
+/// D-145: an OpenCode driver's delegate whose account is unavailable runs on the first failover
+/// account that is available, for that session; with every failover refused it is left out.
+#[test]
+fn an_opencode_delegate_moves_to_an_available_failover_account() {
+    let fx = fixture();
+    let work = AccountSpec { name: "work".to_string(), ..personal(&fx) };
+    let steps = || {
+        vec![
+            FakeStep { report: Some("renamed x to y".to_string()), ..FakeStep::default() },
+            FakeStep { report: Some("second".to_string()), ..FakeStep::default() },
+        ]
+    };
+    let run = |availability: Availability, dir: &str| {
+        let answers = Arc::new(Mutex::new(Vec::new()));
+        let last = Arc::new(Mutex::new(None));
+        let mut sub = helper("claude-h");
+        sub.max_calls = 2;
+        sub.account = Some(personal(&fx));
+        sub.failover = vec![work.clone()];
+        let short = tempfile::Builder::new().prefix("kads").tempdir_in("/tmp").unwrap();
+        let run_dir = short.path().join(dir);
+        let solo = SoloRunner {
+            inner: Box::new(OpencodeSim { answers: Arc::clone(&answers) }),
+            kind: DriverKind::Opencode,
+            driver_model: "opencode-go/deepseek".to_string(),
+            subs: vec![sub],
+            delegates: vec![Box::new(Seen { inner: FakeAdapter::new(steps()), last: Arc::clone(&last) })],
+            driver_prompt: "{subagents}".to_string(),
+            availability,
+            kads_bin: PathBuf::from("/bin/kads"),
+            opencode_config: Some(r#"{"permission":{"*":"allow","task":"deny"}}"#.to_string()),
+            cost_cap_usd: None,
+            driver_quiet_s: 0,
+        };
+        let mut req = request(&fx, &run_dir);
+        req.model = "opencode-go/deepseek".into();
+        req.account = None;
+        solo.run(&req, &CancelToken::default()).unwrap();
+        let seen = last.lock().unwrap().clone();
+        let answers = answers.lock().unwrap().clone();
+        (read_report(&run_dir).unwrap(), seen, answers, short)
+    };
+
+    // personal is blocked, work admits: the delegate runs on work and the report says so.
+    let (report, seen, answers, _keep) = run(
+        Box::new(|_, a| (a == Some("personal")).then(|| "account personal is blocked (limit)".to_string())),
+        "a",
+    );
+    assert_eq!(seen.expect("the delegate ran").account.map(|a| a.name).as_deref(), Some("work"));
+    assert_eq!(answers[1]["is_error"], false, "{}", answers[1]);
+    assert_eq!(report.subagents[0].account.as_deref(), Some("work"));
+    assert!(report.notes.iter().any(|n| n.contains("runs on failover account work")), "{:?}", report.notes);
+    assert!(report.unavailable.is_empty(), "{:?}", report.unavailable);
+
+    // work is refused too (protected hours): the delegate is left out and says why, for both.
+    let (report, seen, _, _keep) = run(
+        Box::new(|_, a| match a {
+            Some("personal") => Some("account personal is blocked (limit)".to_string()),
+            Some("work") => Some("work protected 09:00-17:00".to_string()),
+            _ => None,
+        }),
+        "b",
+    );
+    assert!(seen.is_none(), "no delegate session ran");
+    assert_eq!(report.unavailable.len(), 1, "{:?}", report.unavailable);
+    assert!(report.unavailable[0].contains("failover work: work protected"), "{:?}", report.unavailable);
+
+    // personal available: no move.
+    let (report, seen, _, _keep) = run(Box::new(|_, _| None), "c");
+    assert_eq!(seen.unwrap().account.map(|a| a.name).as_deref(), Some("personal"));
+    assert!(report.notes.is_empty(), "{:?}", report.notes);
 }
