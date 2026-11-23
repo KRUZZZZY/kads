@@ -384,3 +384,37 @@ fn the_diagnostic_session_is_read_only() {
     assert_eq!(git(&fx.repo, &["rev-parse", "bugs/kads-608"]), head);
     assert_eq!(git(&fx.worktree("608"), &["rev-list", "--count", "main..HEAD"]), "1");
 }
+
+/// D-143: a removed worktree is checked out again from the unit's branch and the diagnostic runs.
+#[test]
+fn a_removed_worktree_is_checked_out_again_from_the_branch() {
+    let (fx, mut store) = stalled_unit();
+    let wt = fx.worktree("608");
+    git(&fx.repo, &["worktree", "remove", "--force", wt.to_str().unwrap()]);
+    assert!(!wt.exists());
+    let runner = FakeAdapter::new(vec![diagnostic_step(plan_text(
+        "retry",
+        "rewrite the test to compare the whole file contents",
+    ))]);
+    let out = diagnose(&fx, &mut store, &runner, "608");
+    assert!(matches!(out, DiagnoseOutcome::Approved { .. }), "{out:?}");
+    assert!(wt.exists(), "the worktree is back");
+    assert_eq!(git(&wt, &["rev-parse", "HEAD"]), git(&fx.repo, &["rev-parse", "bugs/kads-608"]));
+}
+
+/// D-143: with neither worktree nor branch there is nothing to diagnose; the unit is held instead of
+/// going back to the queue (which re-picked it every tick).
+#[test]
+fn a_missing_worktree_without_a_branch_holds_the_unit() {
+    let (fx, mut store) = stalled_unit();
+    let wt = fx.worktree("608");
+    git(&fx.repo, &["worktree", "remove", "--force", wt.to_str().unwrap()]);
+    git(&fx.repo, &["branch", "-D", "bugs/kads-608"]);
+    let runner = FakeAdapter::new(vec![]);
+    match diagnose(&fx, &mut store, &runner, "608") {
+        DiagnoseOutcome::Held { reason } => assert!(reason.contains("does not exist"), "{reason}"),
+        other => panic!("expected Held, got {other:?}"),
+    }
+    assert!(runner.calls().is_empty());
+    assert_eq!(store.get_unit("608").unwrap().unwrap().status, UnitStatus::BlockedDiagnostic);
+}

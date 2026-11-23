@@ -23,6 +23,7 @@ use serde_json::{json, Value};
 use crate::brief;
 use crate::ledger::{self, DiagnosticPlan, LedgerKind};
 use crate::review_job::{unique_dir, worktree_of};
+use crate::checks::git;
 use crate::run::{self, SessionRunner, Uncounted};
 use crate::status;
 
@@ -147,11 +148,30 @@ fn diagnose(store: &mut Store, ctx: &Ctx, prev: &Unit) -> Result<DiagnoseOutcome
 
     // 2. The worktree the implementation sessions left behind.
     let repo = brief::repo_path(cfg);
-    let wt = worktree_of(cfg, &repo, prev);
+    // A removed worktree (worktree gc, a train's cleanup, an old pipeline's tree) is checked out again
+    // from the unit's branch. Without a branch there is no earlier attempt to read, so the unit is
+    // held for a person: putting it back in the queue re-picked it every tick, forever (D-143: 3,047
+    // starts in 24 h on three units, two lanes doing nothing).
+    let mut wt = worktree_of(cfg, &repo, prev);
     if !wt.exists() {
-        let reason = format!("worktree {} is missing", wt.display());
-        run::restore(cfg, store, prev, &reason, now)?;
-        return Ok(DiagnoseOutcome::DriverError { reason });
+        let missing = wt.display().to_string();
+        let branch = prev.branch.clone().unwrap_or_else(|| run::branch_for(cfg, prev));
+        let ref_name = format!("refs/heads/{branch}");
+        let has_branch = git(&repo, &["rev-parse", "--verify", "--quiet", ref_name.as_str()]).is_ok();
+        let fresh = run::checked_out_at(&repo, &branch).unwrap_or_else(|| run::worktree_path(cfg, &repo, unit_id));
+        if has_branch && run::ensure_worktree(&repo, &fresh, &branch, &run::fix_base(cfg, &*store)).is_ok() {
+            let mut unit = run::reload(store, unit_id)?;
+            run::set_data(&mut unit, "worktree", json!(fresh.display().to_string()));
+            store.upsert_unit(&unit)?;
+            wt = fresh;
+        } else {
+            let reason = format!(
+                "diagnostic needs the earlier attempt, but worktree {missing} is gone and branch {branch} {}",
+                if has_branch { "could not be checked out" } else { "does not exist" }
+            );
+            ledger::hold_synced(store, cfg, unit_id, UnitStatus::BlockedDiagnostic, &reason, None, now)?;
+            return Ok(DiagnoseOutcome::Held { reason });
+        }
     }
 
     // 3. The brief: recent history, earlier reviews, earlier checkpoints.
