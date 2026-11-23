@@ -99,7 +99,10 @@ fn accept(store: &Store, unit: &str, branch: &str, head: &str, mins_ago: i64) {
             batch_of: None,
         })
         .unwrap();
-    store.upsert_unit(&Unit::new(unit, UnitKind::Bug, unit.to_string(), at)).unwrap();
+    // Reviewed and accepted, as the review job leaves it (D-140: only accepted units merge).
+    let mut u = Unit::new(unit, UnitKind::Bug, unit.to_string(), at);
+    u.status = UnitStatus::Accepted;
+    store.upsert_unit(&u).unwrap();
 }
 
 fn run(repo: &RepoFile, store: &mut Store) -> TrainVerdict {
@@ -151,7 +154,7 @@ fn a_base_that_does_not_build_blames_no_merge() {
         TrainVerdict::Failed { reason } => assert!(reason.contains("does not build; no merge is blamed"), "{reason}"),
         other => panic!("expected Failed, got {other:?}"),
     }
-    assert_eq!(status(&store, "u-a"), UnitStatus::Queued, "nobody is sent back");
+    assert_eq!(status(&store, "u-a"), UnitStatus::Accepted, "nobody is sent back");
     assert_eq!(git(&f.repo, &["rev-parse", "--abbrev-ref", "HEAD"]), "fix");
 }
 
@@ -170,7 +173,7 @@ fn an_infrastructure_build_failure_blames_no_merge() {
         }
         other => panic!("expected Failed, got {other:?}"),
     }
-    assert_eq!(status(&store, "u-a"), UnitStatus::Queued);
+    assert_eq!(status(&store, "u-a"), UnitStatus::Accepted);
 }
 
 const BAR_ON_SHARED: &str = r#"if grep -q broken shared.txt; then echo '  1/2 Test #1: test_shared ..........***Failed    0.01 sec'; echo '50% tests passed, 1 tests failed out of 2'; exit 1; fi; echo '100% tests passed, 0 tests failed out of 2'"#;
@@ -216,7 +219,7 @@ fn a_failure_already_on_the_base_blames_no_merge() {
         TrainVerdict::Failed { reason } => assert!(reason.contains("also fails on the fix base"), "{reason}"),
         other => panic!("expected Failed, got {other:?}"),
     }
-    assert_eq!(status(&store, "u-a"), UnitStatus::Queued);
+    assert_eq!(status(&store, "u-a"), UnitStatus::Accepted);
 }
 
 /// With one slot, a conflicting first candidate no longer takes it: the train scans on and merges the
@@ -472,5 +475,5 @@ fn without_the_key_a_bar_build_break_names_the_compile_error() {
         ),
         other => panic!("expected Failed, got {other:?}"),
     }
-    assert_eq!(status(&store, "u-b"), UnitStatus::Queued, "nobody is blamed by the bar");
+    assert_eq!(status(&store, "u-b"), UnitStatus::Accepted, "nobody is blamed by the bar");
 }

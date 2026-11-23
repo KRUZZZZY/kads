@@ -515,6 +515,10 @@ pub struct HandoffCfg {
     /// The `-D` options inline, in place of `configure_file`: the same lines, each one a `-D...` argument
     /// (`validate::repo`). Empty: `configure_file` is read as before.
     pub configure_args: Vec<String>,
+    /// D-140: with `enabled`, also hand each branch a train took off because a test was pinned on it
+    /// (not a merge conflict, not a build break) to the supervise step once per (unit, head), as a
+    /// `train-watch` unit with `data.job = "culprit"`. False: culprits only go to their port job.
+    pub culprits: bool,
 }
 
 impl Default for HandoffCfg {
@@ -524,6 +528,7 @@ impl Default for HandoffCfg {
             step: "train-watch".into(),
             configure_file: String::new(),
             configure_args: Vec::new(),
+            culprits: false,
         }
     }
 }

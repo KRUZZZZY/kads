@@ -69,8 +69,9 @@ name = "train-supervise"
 # missed heartbeat, within the daily limits below (D-47).
 kind = "supervise"
 agents = ["sol-train"]
-# Dispatcher (D-63): the failure brief (train-sol-unblocker.md, ported from train_sol.py brief()) or the
-# postponed brief (train-sol-postponed.md), by unit.data.job that the train hand-off sets.
+# Dispatcher (D-63): the failure brief (train-sol-unblocker.md, ported from train_sol.py brief()), the
+# postponed brief (train-sol-postponed.md), the correction brief (train-sol-correction.md) or the culprit
+# brief (train-sol-culprit.md, D-140), by unit.data.job that the train hand-off sets.
 prompt = "prompts/train-supervise-brief.md"
 output = "schemas/supervise.json"
 # done completes the unit; continue asks for a fresh session (D-47, [role.supervise] below).

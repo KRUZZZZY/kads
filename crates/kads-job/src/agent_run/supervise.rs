@@ -34,6 +34,8 @@ const DIGEST_ANSWER_CHARS: usize = 2000;
 /// `data.job` of a failed train's hand-off unit; the same value as `JOB_FAILURE` in
 /// `kads-train/src/handoff.rs` (kads-job does not depend on kads-train).
 const JOB_FAILURE: &str = "failure";
+/// `data.job` of a test-pinned culprit's hand-off (D-140); `JOB_CULPRIT` in `kads-train/src/handoff.rs`.
+const JOB_CULPRIT: &str = "culprit";
 /// Characters of the train's failure reason carried into the relayed notice.
 const NOTICE_REASON_CHARS: usize = 200;
 /// Characters of the queued repair's summary carried into the relayed notice.
@@ -141,6 +143,26 @@ fn failure_notice(unit_id: &str, data: &Value, output: Option<&Value>, summary: 
     let summary = summary.trim();
     let summary = if summary.is_empty() { "Sol gave no summary".to_string() } else { format!("Sol: {summary}") };
     let mut text = format!("{unit_id}: train {train} failed ({reason}). {summary}");
+    if let Some(repair) = output.and_then(|o| o.get("repair")).filter(|r| r.is_object()) {
+        let what = head_chars(repair.get("summary").and_then(Value::as_str).unwrap_or_default(), NOTICE_REPAIR_CHARS);
+        if what.is_empty() {
+            text.push_str(" Repair queued.");
+        } else {
+            text.push_str(&format!(" Repair queued: {what}"));
+        }
+    }
+    text
+}
+
+/// The relayed notice of a culprit hand-off's answer (D-140): the culprit, the pinned tests, the train,
+/// Sol's summary and any repair queued.
+fn culprit_notice(unit_id: &str, data: &Value, output: Option<&Value>, summary: &str) -> String {
+    let train = data.get("train").and_then(Value::as_str).unwrap_or("?");
+    let culprit = data.get("culprit_unit").and_then(Value::as_str).unwrap_or("?");
+    let reason = head_chars(data.get("reason").and_then(Value::as_str).unwrap_or_default(), NOTICE_REASON_CHARS);
+    let summary = summary.trim();
+    let summary = if summary.is_empty() { "Sol gave no summary".to_string() } else { format!("Sol: {summary}") };
+    let mut text = format!("{unit_id}: culprit {culprit} taken off train {train} ({reason}). {summary}");
     if let Some(repair) = output.and_then(|o| o.get("repair")).filter(|r| r.is_object()) {
         let what = head_chars(repair.get("summary").and_then(Value::as_str).unwrap_or_default(), NOTICE_REPAIR_CHARS);
         if what.is_empty() {
@@ -402,6 +424,7 @@ pub(super) fn run_supervised(
             run.write_output(out)?;
         }
         run.finish(&*store, "done", Some(&outcome), now)?;
+        // A culprit hand-off's answer (D-140) is relayed the same way as a failure's (`culprit_notice`).
         // A postponed train's answer names what the owner must decide (train-sol-postponed.md). It is
         // sent as one pipeline notice, "Needs you", as the Python handle_postponed sent it. An answer
         // with no owner_decision sends nothing, except the answer to a failed train's hand-off
@@ -422,9 +445,13 @@ pub(super) fn run_supervised(
                     .at(now)
                     .data(json!({ "severity": Severity::Pipeline.as_str(), "category": "pipeline" })),
             )?;
-        } else if unit.data.get("job").and_then(Value::as_str) == Some(JOB_FAILURE) {
+        } else if let Some(text) = match unit.data.get("job").and_then(Value::as_str) {
+            Some(JOB_FAILURE) => Some(failure_notice(unit_id, &unit.data, output.as_ref(), summary)),
+            Some(JOB_CULPRIT) => Some(culprit_notice(unit_id, &unit.data, output.as_ref(), summary)),
+            _ => None,
+        } {
             store.append_event(
-                &EventRecord::new(EventKind::Notify, "supervisor", failure_notice(unit_id, &unit.data, output.as_ref(), summary))
+                &EventRecord::new(EventKind::Notify, "supervisor", text)
                     .at(now)
                     .unit(unit_id)
                     .data(json!({ "severity": Severity::Pipeline.as_str(), "category": "pipeline" })),

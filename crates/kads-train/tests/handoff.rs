@@ -7,7 +7,7 @@
 use chrono::{DateTime, Duration, SecondsFormat, Utc};
 use kads_core::config::repo::{HandoffCfg, RepoFile, RepoSection};
 use kads_core::config::ConfigSet;
-use kads_core::model::{EventKind, UnitKind, Verdict};
+use kads_core::model::{EventKind, UnitKind, UnitStatus, Verdict};
 use kads_core::prompt::{compose_role, render_composition_in, PromptContext};
 use kads_core::records::{AcceptedRow, EventRecord, Unit};
 use kads_store::{EventFilter, Store};
@@ -128,7 +128,10 @@ fn accept(store: &Store, unit: &str, branch: &str, head: &str, at: DateTime<Utc>
             batch_of: None,
         })
         .unwrap();
-    store.upsert_unit(&Unit::new(unit, UnitKind::Bug, format!("fix {unit}"), at)).unwrap();
+    // Reviewed and accepted, as the review job leaves it (D-140: only accepted units merge).
+    let mut u = Unit::new(unit, UnitKind::Bug, format!("fix {unit}"), at);
+    u.status = UnitStatus::Accepted;
+    store.upsert_unit(&u).unwrap();
 }
 
 fn run_with(repo: &RepoFile, set: &ConfigSet, store: &mut Store, now: DateTime<Utc>) -> TrainVerdict {

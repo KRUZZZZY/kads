@@ -229,6 +229,33 @@ fn a_failed_train_answer_without_owner_decision_is_relayed_once() {
 }
 
 #[test]
+fn a_culprit_answer_is_relayed_once_naming_the_culprit() {
+    // D-140: the answer to a culprit hand-off is relayed like a failure's, naming the culprit.
+    let (env, cfg) = Env::new(Policy::default());
+    let mut store = Store::open_in_memory().unwrap();
+    place_handoff(&mut store, &cfg, "tw", "culprit");
+    let mut unit = store.get_unit("tw").unwrap().unwrap();
+    unit.data["culprit_unit"] = serde_json::json!("new-p12-221-port");
+    unit.data["reason"] = serde_json::json!("pinned by test NoteCanvasComplexityGate");
+    store.upsert_unit(&unit).unwrap();
+    let fake = FakeAdapter::new(vec![answer(
+        Some(r#"{"outcome":"done","summary":"The canvas loop was quadratic. Repaired.","repair":{"summary":"cache the note index"}}"#),
+        Usage::default(),
+    )]);
+
+    run(&env, &mut store, &cfg, &fake, "tw", "boss");
+    let notices = pipeline_notices(&store);
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    let text = &notices[0];
+    assert!(
+        text.contains("culprit new-p12-221-port taken off train 050/m0-train-36 (pinned by test NoteCanvasComplexityGate)"),
+        "{text}"
+    );
+    assert!(text.contains("Sol: The canvas loop was quadratic. Repaired."), "{text}");
+    assert!(text.contains("Repair queued: cache the note index"), "{text}");
+}
+
+#[test]
 fn a_failed_train_answer_with_no_summary_says_so() {
     let (env, cfg) = Env::new(Policy::default());
     let mut store = Store::open_in_memory().unwrap();

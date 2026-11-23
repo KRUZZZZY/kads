@@ -110,7 +110,10 @@ fn accept(store: &Store, unit: &str, branch: &str, head: &str, at: DateTime<Utc>
             batch_of: None,
         })
         .unwrap();
-    store.upsert_unit(&Unit::new(unit, UnitKind::Bug, format!("fix {unit}"), at)).unwrap();
+    // Reviewed and accepted, as the review job leaves it (D-140: only accepted units merge).
+    let mut u = Unit::new(unit, UnitKind::Bug, format!("fix {unit}"), at);
+    u.status = UnitStatus::Accepted;
+    store.upsert_unit(&u).unwrap();
 }
 
 fn run(repo: &RepoFile, store: &mut Store, now: DateTime<Utc>, force: bool, dry_run: bool) -> TrainVerdict {
@@ -321,7 +324,7 @@ fn gate_regression_fails_and_keeps_base() {
     assert_eq!(kv(&store, "fix_base").as_deref(), Some("fix"));
     assert_eq!(kv(&store, "gates.last").as_deref(), Some(r#"{"2":"PASS"}"#));
     assert_eq!(strings(&store, "SELECT verdict FROM trains"), vec!["failed".to_string()]);
-    assert_eq!(status(&store, "u-a"), UnitStatus::Queued, "a failed train leaves units as they were");
+    assert_eq!(status(&store, "u-a"), UnitStatus::Accepted, "a failed train leaves units as they were");
 }
 
 // 8. A live lock postpones with a clearing condition; a dirty worktree postpones too.
@@ -412,7 +415,7 @@ fn dry_run_forecasts_without_touching_git_or_state() {
     }
     assert_eq!(kv(&store, "fix_base"), None);
     assert_eq!(kv(&store, "train.lock"), None);
-    assert_eq!(status(&store, "u-a"), UnitStatus::Queued);
+    assert_eq!(status(&store, "u-a"), UnitStatus::Accepted);
     assert_eq!(git(&f.repo_dir, &["branch", "--list", "train-1"]), "");
     assert_eq!(branch_of(&f.repo_dir), "fix");
 }
@@ -639,7 +642,7 @@ fn a_missing_train_list_file_refuses_the_train() {
         other => panic!("expected Aborted, got {other:?}"),
     }
     assert_eq!(git(&f.repo_dir, &["rev-parse", "fix"]), before, "nothing merged");
-    assert_eq!(status(&store, "u-c"), UnitStatus::Queued);
+    assert_eq!(status(&store, "u-c"), UnitStatus::Accepted);
 }
 
 // D-99: an absolute list file outside the product repo is read; a failure it lists is known.

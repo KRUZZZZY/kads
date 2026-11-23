@@ -126,6 +126,8 @@ struct Work {
     bar_log: PathBuf,
     /// The fix base's commit: state 0 of a bisection, and what a rebuilt train starts from.
     base_commit: String,
+    /// Branches taken off because a test was pinned on them (D-140), for the culprit hand-off.
+    culprits: Vec<handoff::Culprit>,
 }
 
 struct Planned {
@@ -922,7 +924,23 @@ fn drop_merge(
     for m in keep {
         merge_one(store, repo, o, w, m.unit, m.branch, m.head, m.generated)?;
     }
-    repair::apply(&w.wt, &name, pending)?;
+    // D-140: a repair made for this culprit (its culprit hand-off) has nothing to apply to once the
+    // culprit is off; it is set aside, so it neither aborts the rebuild nor brings the culprit back.
+    let keep_repairs = repairs_without_culprit(store, &victim.unit, pending, &name, o.now, &mut w.notes)?;
+    repair::apply(&w.wt, &name, &keep_repairs)?;
+    if let Some(test) = reason.strip_prefix("pinned by test ") {
+        match w.culprits.iter_mut().find(|c| c.unit == victim.unit && c.head == victim.head) {
+            Some(c) => c.tests.push(test.to_string()),
+            None => w.culprits.push(handoff::Culprit {
+                unit: victim.unit.clone(),
+                branch: victim.branch.clone(),
+                head: victim.head.clone(),
+                merge_sha: victim.merge_sha.clone(),
+                tests: vec![test.to_string()],
+                bar_log: w.bar_log.display().to_string(),
+            }),
+        }
+    }
     let base = w.base.clone();
     port_pending(store, w.map.as_ref(), &victim.unit, reason, &base, o.now, &mut w.notes)?;
     w.notes.push(format!("took {} off the train: {reason}", victim.branch));
@@ -935,6 +953,37 @@ fn drop_merge(
     )?;
     w.settled.push(Settled { unit: victim.unit, branch: victim.branch, sha: victim.head, outcome: "reverted" });
     Ok(())
+}
+
+/// The repairs of `pending` still pending, without those made for `culprit` (D-140): those are set
+/// aside (status `set-aside`, with a train event and a notice), because their culprit is off the train.
+fn repairs_without_culprit(
+    store: &mut Store,
+    culprit: &str,
+    pending: &[RepairRecord],
+    train: &str,
+    now: DateTime<Utc>,
+    notes: &mut Vec<String>,
+) -> Result<Vec<RepairRecord>> {
+    let mut keep = Vec::new();
+    for r in pending {
+        let for_culprit = handoff::culprit_of_repair(store, &r.source_head)?.is_some_and(|(unit, _)| unit == culprit);
+        if for_culprit {
+            if store.set_repair_status(&r.id, kads_store::REPAIR_PENDING, kads_store::REPAIR_SET_ASIDE, now)? {
+                let text = format!("Train repair {} ({}) set aside: its culprit {culprit} was taken off {train} again", r.id, r.summary);
+                store.append_event(&EventRecord::new(EventKind::Train, "train", text.clone()).at(now).data(json!({ "repair": r.id, "culprit": culprit })))?;
+                store.append_event(
+                    &EventRecord::new(EventKind::Notify, "train", text).at(now).data(json!({ "severity": "pipeline", "category": "train" })),
+                )?;
+            }
+            notes.push(format!("repair {} set aside: its culprit {culprit} is off the train", r.id));
+            continue;
+        }
+        if store.repair(&r.id)?.is_some_and(|row| row.status == kads_store::REPAIR_PENDING) {
+            keep.push(r.clone());
+        }
+    }
+    Ok(keep)
 }
 
 /// Merges one branch onto the train branch. A merge that fails is aborted and its unit is sent back
@@ -1234,8 +1283,10 @@ fn activate_sweep_gate(store: &Store, cfg: &SweepGateCfg, name: &str, now: DateT
 
 /// Accepted work that could merge now, in merge order. Rows are de-duplicated by branch,
 /// keeping the newest. A branch is left out when it is listed in `exclude_file`, when a
-/// conflict excluded it while this fix base was current, when its unit is port-pending or
-/// waiting on integration, or when its head is already in the base.
+/// conflict excluded it while this fix base was current, when its unit is not `accepted` now or
+/// was accepted at another head ([`not_mergeable`], D-140), or when its head is already in the
+/// base. A culprit whose verified repair is pending on this base is kept whatever its status and
+/// merges first (D-140).
 fn select(store: &Store, repo: &RepoFile, wt: &Path, base: &str) -> Result<Selection> {
     let root = Path::new(&repo.repo.path);
     let excluded: BTreeSet<String> = read_list(root, &repo.train.exclude_file)?.into_iter().collect();
@@ -1249,8 +1300,20 @@ fn select(store: &Store, repo: &RepoFile, wt: &Path, base: &str) -> Result<Selec
         }
     }
 
+    // D-140: a culprit whose verified repair is pending on this base comes back to the train with the
+    // head the repair was made for, whatever its status (it is usually parked or in rework by then).
+    let base_commit = repair::resolve_base(wt, base).unwrap_or_default();
+    let mut carried: BTreeMap<String, (String, String)> = BTreeMap::new();
+    if !base_commit.is_empty() {
+        for r in repair::pending_for(store, &base_commit)? {
+            if let Some((unit, head)) = handoff::culprit_of_repair(store, &r.source_head)? {
+                carried.insert(unit, (head, r.id));
+            }
+        }
+    }
+
     let mut notes = Vec::new();
-    let mut out: Vec<(usize, AcceptedRow)> = Vec::new();
+    let mut out: Vec<((usize, usize), AcceptedRow)> = Vec::new();
     for (branch, row) in newest {
         if excluded.contains(&branch) {
             notes.push(format!("{branch}: listed in the exclude file"));
@@ -1260,9 +1323,12 @@ fn select(store: &Store, repo: &RepoFile, wt: &Path, base: &str) -> Result<Selec
             notes.push(format!("{branch}: conflicted with {base}; waits for the fix base to move"));
             continue;
         }
-        if let Some(u) = store.get_unit(&row.unit)? {
-            if matches!(u.status, UnitStatus::PortPending | UnitStatus::IntegrationRequest) {
-                notes.push(format!("{branch}: unit is {}", u.status));
+        let carry = carried.get(&row.unit).filter(|(head, _)| *head == row.head).map(|(_, id)| id.clone());
+        if let Some(id) = &carry {
+            notes.push(format!("{branch}: brought back by verified repair {id} (D-140)"));
+        } else if let Some(u) = store.get_unit(&row.unit)? {
+            if let Some(why) = not_mergeable(&u, &row) {
+                notes.push(format!("{branch}: {why}"));
                 continue;
             }
         }
@@ -1278,7 +1344,8 @@ fn select(store: &Store, repo: &RepoFile, wt: &Path, base: &str) -> Result<Selec
             }
         }
         let rank = first.iter().position(|u| *u == row.unit).unwrap_or(usize::MAX);
-        out.push((rank, row));
+        // A carried culprit leads: its repair has nothing to apply to unless it is merged.
+        out.push(((usize::from(carry.is_none()), rank), row));
     }
     out.sort_by(|a, b| {
         a.0.cmp(&b.0)
@@ -1289,6 +1356,23 @@ fn select(store: &Store, repo: &RepoFile, wt: &Path, base: &str) -> Result<Selec
         candidates: out.into_iter().map(|(_, r)| r).collect(),
         notes,
     })
+}
+
+/// Why an accepted row's unit may not merge now, or None when it may (D-140). Only a unit whose current
+/// status is `accepted` (or `integrating`) merges: a unit in rework, parked, out of budget, queued again,
+/// port-pending or waiting on integration has an accepted row that is no longer its current work (the
+/// live loop of 2026-11-20..23: a parked port was merged, pinned and taken off by every train). The
+/// row's head must also be the head the unit was accepted at (`data.head_after`), when it is recorded;
+/// a short head (an imported row) matches by prefix.
+fn not_mergeable(u: &Unit, row: &AcceptedRow) -> Option<String> {
+    if !matches!(u.status, UnitStatus::Accepted | UnitStatus::Integrating) {
+        return Some(format!("unit is {}, not accepted", u.status));
+    }
+    let accepted = u.data.get("head_after").and_then(serde_json::Value::as_str).map(str::trim).unwrap_or_default();
+    if !accepted.is_empty() && !row.head.is_empty() && !accepted.starts_with(row.head.as_str()) && !row.head.starts_with(accepted) {
+        return Some(format!("accepted head {} is not the unit's head {accepted}", row.head));
+    }
+    None
 }
 
 /// The `-c core.attributesFile=...` pair that gives the train's merges the `union` driver for
@@ -1780,6 +1864,44 @@ fn port_pending(
 /// not run (the Python SOL-QUEUE replaced it). Otherwise the doctor bookkeeping is as before: a Failed
 /// verdict extends the streak and may store a pending request; a Promoted verdict clears the streak.
 fn settle(
+    store: &mut Store,
+    repo: &RepoFile,
+    cfg: Option<&ConfigSet>,
+    verdict: &TrainVerdict,
+    w: &Work,
+    now: DateTime<Utc>,
+) -> Result<()> {
+    let settled = settle_verdict(store, repo, cfg, verdict, w, now);
+    // D-140: after the verdict (a promotion has moved the fix base by now), each test-pinned culprit
+    // goes to the supervise step once per (unit, head), with `[train.handoff] culprits` on.
+    let handed = hand_off_culprits(store, repo, cfg, w, now);
+    settled.and(handed)
+}
+
+/// Hands each culprit of this attempt to the supervise step (D-140). The repair is queued under the
+/// fix base the next train is cut from, which is read after the verdict.
+fn hand_off_culprits(store: &mut Store, repo: &RepoFile, cfg: Option<&ConfigSet>, w: &Work, now: DateTime<Utc>) -> Result<()> {
+    let Some(cfg) = cfg.filter(|_| repo.train.handoff.enabled && repo.train.handoff.culprits) else {
+        return Ok(());
+    };
+    if w.culprits.is_empty() {
+        return Ok(());
+    }
+    let train = w.name.clone().unwrap_or_default();
+    let base = fix_base(store, repo)?;
+    let merges: Vec<String> = w.merged.iter().map(|m| m.branch.clone()).collect();
+    // A hand-off that cannot be made (no train-watch trigger, a checkout that fails) never turns a
+    // settled verdict into an error: it is written as a Train event and the next culprit is tried.
+    for c in &w.culprits {
+        if let Err(e) = handoff::culprit(store, cfg, repo, c, &train, &w.base, &base, &merges, &w.wt, now) {
+            record_event(store, now, &format!("culprit hand-off of {} failed: {e:#}", c.unit), json!({"culprit": c.unit, "train": train}))?;
+        }
+    }
+    Ok(())
+}
+
+/// The verdict half of [`settle`].
+fn settle_verdict(
     store: &mut Store,
     repo: &RepoFile,
     cfg: Option<&ConfigSet>,

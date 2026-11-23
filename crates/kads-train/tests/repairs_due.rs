@@ -5,7 +5,7 @@
 use chrono::{DateTime, Duration, TimeZone, Utc};
 use kads_core::config::policy::SweepGateCfg;
 use kads_core::config::repo::{RepairCfg, RepoFile, RepoSection};
-use kads_core::model::{UnitKind, Verdict};
+use kads_core::model::{UnitKind, UnitStatus, Verdict};
 use kads_core::records::{AcceptedRow, Unit};
 use kads_store::{RepairRecord, Store, REPAIR_PENDING, REPAIR_PROMOTED, REPAIR_SUPERSEDED};
 use kads_train::repair::{self, Attempt, Job, Runner};
@@ -133,7 +133,10 @@ fn accept(store: &Store, unit: &str, branch: &str, head: &str) {
             batch_of: None,
         })
         .unwrap();
-    store.upsert_unit(&Unit::new(unit, UnitKind::Bug, format!("fix {unit}"), now())).unwrap();
+    // Reviewed and accepted, as the review job leaves it (D-140: only accepted units merge).
+    let mut u = Unit::new(unit, UnitKind::Bug, format!("fix {unit}"), now());
+    u.status = UnitStatus::Accepted;
+    store.upsert_unit(&u).unwrap();
 }
 
 fn feature(repo: &Path, branch: &str, file: &str, text: &str, from: &str) -> String {

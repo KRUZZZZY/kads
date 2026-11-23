@@ -614,6 +614,7 @@ fn test_accepted_terra_fix_is_merged_before_the_base_moves() {
     let now = Utc::now();
     let mut u = Unit::new("gui-a", UnitKind::Bug, "title gui-a", now);
     u.data = json!({ "angle": "gui-sweep", "file": "src/x.cpp", "line": 1 });
+    u.status = UnitStatus::Accepted;
     store.upsert_unit(&u).unwrap();
     store
         .add_accepted(&AcceptedRow {
@@ -686,7 +687,9 @@ fn test_advisory_train_is_not_postponed_for_an_open_terra_finding() {
     open.data = json!({ "angle": "gui-sweep", "file": "src/y.cpp", "line": 2 });
     store.upsert_unit(&open).unwrap();
     // An accepted, mergeable feature candidate.
-    store.upsert_unit(&Unit::new("feat-a", UnitKind::Feature, "title feat-a", now)).unwrap();
+    let mut feat = Unit::new("feat-a", UnitKind::Feature, "title feat-a", now);
+    feat.status = UnitStatus::Accepted;
+    store.upsert_unit(&feat).unwrap();
     store
         .add_accepted(&AcceptedRow {
             unit: "feat-a".into(),

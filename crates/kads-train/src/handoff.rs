@@ -3,8 +3,9 @@
 //!
 //! A hand-off is one unit of the trigger `train-watch` (kind `train-watch`), placed at
 //! `[train.handoff].step`. Its `data.job` says which brief the supervise role renders: `failure` (the
-//! train failed or aborted) or `postponed` (the next train has not started for hours). The role prompt
-//! (`prompts/train-supervise-brief.md`) routes on it.
+//! train failed or aborted), `postponed` (the next train has not started for hours), `culprit` (D-140:
+//! a branch the train took off because a test was pinned on it, with `[train.handoff] culprits` on) or
+//! `repair-rejected`. The role prompt (`prompts/train-supervise-brief.md`) routes on it.
 //!
 //! Dedupe: a failure is handed off once per (train, failure id), the failure id being the `trains` row
 //! (or the time, for an abort before the train branch existed). A postponed next train is handed off
@@ -31,6 +32,8 @@ use std::path::{Path, PathBuf};
 pub const JOB_FAILURE: &str = "failure";
 /// `data.job` of a postponed-train hand-off.
 pub const JOB_POSTPONED: &str = "postponed";
+/// `data.job` of a culprit hand-off (D-140): a branch a train took off because a test was pinned on it.
+pub const JOB_CULPRIT: &str = "culprit";
 /// Trigger kind the hand-off units are submitted under (pipeline.toml `[[trigger]]`).
 pub const TRIGGER_KIND: &str = "train-watch";
 /// Lines of the bar log the excerpt carries (the Python brief's tail when no error line matched).
@@ -257,6 +260,134 @@ pub fn ci_failure(store: &mut Store, cfg: &ConfigSet, repo: &RepoFile, inc: &CiI
     let id = submit(store, cfg, &repo.train.handoff, &inc.train, data, now)?;
     store.kv_set(&key, &id, now)?;
     Ok(Some(id))
+}
+
+/// A branch a train took off because a test was pinned on it (D-140), as the culprit hand-off needs it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Culprit {
+    /// The culprit's unit, branch and the head the train merged.
+    pub unit: String,
+    pub branch: String,
+    pub head: String,
+    /// The merge commit of the culprit on the train branch: the train tree WITH the culprit merged
+    /// (the fix base, the merges before it, and the culprit). The repair checkout is made here.
+    pub merge_sha: String,
+    /// The tests pinned on it.
+    pub tests: Vec<String>,
+    /// The bar log the pinned test failed in.
+    pub bar_log: String,
+}
+
+/// kv key of the once-per-(unit, head) dedupe of a culprit hand-off.
+fn culprit_key(unit: &str, head: &str) -> String {
+    format!("train.handoff.culprit.{unit}.{head}")
+}
+
+/// kv key that links a repair's `source_head` (the culprit's merge commit) to the culprit it repairs.
+/// A pending repair on the current fix base whose source head has this link brings its culprit back
+/// to the next train (`train::select`), so the repair delta has the culprit's code to apply to.
+pub fn culprit_link_key(source_head: &str) -> String {
+    format!("train.culprit.source.{source_head}")
+}
+
+/// The culprit a repair was made for: (unit, head), when its `source_head` is a culprit hand-off's.
+pub fn culprit_of_repair(store: &Store, source_head: &str) -> Result<Option<(String, String)>> {
+    if source_head.trim().is_empty() {
+        return Ok(None);
+    }
+    let Some(text) = store.kv_get(&culprit_link_key(source_head))? else {
+        return Ok(None);
+    };
+    let v: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+    let unit = v.get("unit").and_then(Value::as_str).unwrap_or_default();
+    let head = v.get("head").and_then(Value::as_str).unwrap_or_default();
+    if unit.is_empty() || head.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some((unit.to_string(), head.to_string())))
+}
+
+/// Hands a test-pinned culprit to the supervise step (D-140), once per (unit, head). Returns the new
+/// unit id, or None when this head was already handed off. `train` is the train that took it off,
+/// `train_base` the fix base that train was cut from, and `base` the fix base the next train is cut
+/// from (the train itself when it promoted): a repair is queued under `base`. `merges` are the
+/// branches left on the train. The supervisor's repair checkout is made at the culprit's merge
+/// commit, so it holds the train tree with the culprit merged.
+#[allow(clippy::too_many_arguments)]
+pub fn culprit(
+    store: &mut Store,
+    cfg: &ConfigSet,
+    repo: &RepoFile,
+    c: &Culprit,
+    train: &str,
+    train_base: &str,
+    base: &str,
+    merges: &[String],
+    wt: &Path,
+    now: DateTime<Utc>,
+) -> Result<Option<String>> {
+    let key = culprit_key(&c.unit, &c.head);
+    if store.kv_get(&key)?.is_some() {
+        return Ok(None);
+    }
+    let text = fs::read_to_string(&c.bar_log).unwrap_or_default();
+    let excerpt = test_excerpt(&text, &c.tests);
+    let base_commit = repair::resolve_base(wt, base).unwrap_or_default();
+    let pending: Vec<Value> = if base_commit.is_empty() {
+        Vec::new()
+    } else {
+        repair::pending_for(store, &base_commit)?
+            .into_iter()
+            .map(|r| json!({ "id": r.id, "summary": r.summary }))
+            .collect()
+    };
+    let (worktree, repair_tree, source_head) = repair_tree(repo, &[c.merge_sha.as_str()]);
+    let tests = c.tests.join(", ");
+    let reason = format!("pinned by test {tests}");
+    let why = format!(
+        "{} ({}, head {}) was taken off {train} because {tests} failed with it merged and passed without it",
+        c.unit, c.branch, c.head
+    );
+    let data = json!({
+        "job": JOB_CULPRIT,
+        "train": train,
+        "train_base": train_base,
+        "base": base,
+        "reason": reason,
+        "why": why,
+        "culprit_unit": c.unit,
+        "culprit_branch": c.branch,
+        "culprit_head": c.head,
+        "culprit_merge": c.merge_sha,
+        "tests": c.tests,
+        "bar_log": c.bar_log,
+        "log": c.bar_log,
+        "error_excerpt": excerpt,
+        "files": named_files(&excerpt),
+        "merges": merges.iter().map(|b| json!({ "branch": b })).collect::<Vec<_>>(),
+        "worktree": worktree,
+        "repair_worktree": repair_tree,
+        "source_head": source_head,
+        "configure": configure_command(&repo.train.handoff, wt),
+        "pending_repairs": serde_json::to_string_pretty(&pending)?,
+        "history": [],
+    });
+    let id = submit(store, cfg, &repo.train.handoff, train, data, now)?;
+    store.kv_set(&key, &id, now)?;
+    if !source_head.is_empty() {
+        let link = json!({ "unit": c.unit, "branch": c.branch, "head": c.head, "handoff": id });
+        store.kv_set(&culprit_link_key(&source_head), &link.to_string(), now)?;
+    }
+    Ok(Some(id))
+}
+
+/// The bar-log lines that name one of `tests` (at most [`EXCERPT_LINES`]), else the log's tail.
+fn test_excerpt(text: &str, tests: &[String]) -> String {
+    let named: Vec<&str> = text.lines().filter(|l| tests.iter().any(|t| !t.is_empty() && l.contains(t.as_str()))).collect();
+    if named.is_empty() {
+        return tail_lines(text, EXCERPT_LINES);
+    }
+    named[named.len().saturating_sub(EXCERPT_LINES)..].join("\n")
 }
 
 /// `data.job` of a hand-off that returns a rejected repair to the supervisor.
