@@ -294,6 +294,10 @@ pub fn evaluate(cfg: &ConfigSet, w: &World) -> Plan {
         // share, re-judged after every start; with it off, the sorted order as it stands.
         let next = if admission_on { next_by_deficit(cfg, w, &tick, &order) } else { 0 };
         let lane = order.remove(next);
+        if let Some(wait) = overflow_review_wait(cfg, lane, &tick) {
+            results.push(wait);
+            continue;
+        }
         let (result, start, check) = evaluate_lane(cfg, w, &index, lane, &tick);
         flow.extend(check);
         if let Some(start) = start {
@@ -308,6 +312,34 @@ pub fn evaluate(cfg: &ConfigSet, w: &World) -> Plan {
         results.push(result);
     }
     Plan { at: Some(w.now), results, starts: tick.starts, flow }
+}
+
+/// D-144: an overflow review lane takes only the reviews the main reviewers cannot. A main (not
+/// overflow) review lane that started a session this tick is held by the one-start-per-tick rule,
+/// not by its account, family rule or memory, and takes the next review on the next tick, so the
+/// overflow lane waits instead of taking the second review that arrived in the same tick (7 of 48
+/// reviews on 2026-11-23 went to deepseek-qa/glm-qa while luna-qa was free).
+fn overflow_review_wait(cfg: &ConfigSet, lane: &Lane, tick: &Tick) -> Option<GateResult> {
+    if !lane.has_flag(kads_core::config::deprecated::OVERFLOW_FLAG) || lane_role(cfg, lane) != LaneRole::Review {
+        return None;
+    }
+    let overflow = |name: &str| {
+        cfg.lanes
+            .lane
+            .iter()
+            .find(|l| l.name == name)
+            .is_some_and(|l| l.has_flag(kads_core::config::deprecated::OVERFLOW_FLAG))
+    };
+    let main = tick.starts.iter().find(|s| s.role == LaneRole::Review && !overflow(&s.lane))?;
+    let b = block(
+        format!(
+            "overflow reviewer: {} started {} this tick and takes the next review on the next tick",
+            main.lane, main.unit
+        ),
+        json!({ "main_lane": main.lane, "main_unit": main.unit }),
+        "lanes.toml: drop the lane's \"overflow\" flag to let it review alongside the main reviewers",
+    );
+    Some(refusal(lane, "overflow_wait", *b))
 }
 
 fn last_dispatch(w: &World, lane: &Lane) -> Option<DateTime<Utc>> {

@@ -464,3 +464,40 @@ fn slots_and_why_show_the_admission_math() {
     let why = render_why(&c, &w, &plan, None, false);
     assert!(why.contains("admission: budget 7.0 GB"), "{why}");
 }
+
+/// D-144: an overflow reviewer waits while a main reviewer only used its one start of the tick, and
+/// reviews when the main reviewer is held by something real (here its max_open).
+#[test]
+fn an_overflow_reviewer_waits_for_a_main_reviewer_that_started_this_tick() {
+    let review = |name: &str, extra: &str| {
+        format!("[[lane]]\nname = \"{name}\"\nkind = \"any\"\nrole = \"review\"\nrunner = {{ model = \"m2\" }}\n{extra}\n")
+    };
+    let in_qa = |id: &str| {
+        let mut u = bug(id, 0.5);
+        u.status = UnitStatus::InQa;
+        u.data = serde_json::json!({ "fix_models": ["m1"] });
+        u
+    };
+    let policy = format!("[global]\nmax_concurrent = 20\nmax_reviews = 5\n{ADMISSION}");
+    let units = vec![in_qa("Q1"), in_qa("Q2")];
+
+    let lanes = [review("main", "max_open = 0\npriority = 10"), review("spare", "max_open = 0\nflags = [\"overflow\"]")].concat();
+    let plan = evaluate(&config(&lanes, &policy), &world(units.clone(), Vec::new()));
+    assert_eq!(started(&plan), vec!["main"]);
+    let r = result(&plan, "spare");
+    assert_eq!(r.gate, "overflow_wait", "{}", r.reason);
+    assert!(r.reason.contains("main started Q"), "{}", r.reason);
+
+    // The main reviewer cannot take more (max_open 1, holding one): the overflow lane reviews.
+    let lanes = [review("main", "max_open = 1\npriority = 10"), review("spare", "max_open = 0\nflags = [\"overflow\"]")].concat();
+    let mut busy = session(1, "main", None);
+    busy.role = LaneRole::Review;
+    busy.unit = "Q0".into();
+    let mut held = in_qa("Q0");
+    held.status = UnitStatus::Reviewing;
+    held.lane = Some("main".into());
+    let mut all = units.clone();
+    all.push(held);
+    let plan = evaluate(&config(&lanes, &policy), &world(all, vec![busy]));
+    assert_eq!(started(&plan), vec!["spare"], "{:?}", plan.results);
+}
