@@ -53,7 +53,7 @@ pub struct LeanTools {
 impl Default for LeanTools {
     fn default() -> Self {
         LeanTools {
-            worker: ["Read", "Edit", "Write", "Bash", "Grep", "Glob"].iter().map(|s| s.to_string()).collect(),
+            worker: ["Read", "Edit", "Write", "Bash", "Grep", "Glob", "WebSearch", "WebFetch"].iter().map(|s| s.to_string()).collect(),
             lead: ["Read", "Grep", "Glob"].iter().map(|s| s.to_string()).collect(),
         }
     }

@@ -56,8 +56,9 @@ pub const IMPLEMENTATION: &str = "implementation";
 pub const BUDGET_FILE: &str = "agent-budget.json";
 /// The settings file a Claude solo session is given with `--settings`.
 pub const SETTINGS_FILE: &str = "solo-settings.json";
-/// The tools a subagent gets when its entry names none: edit, build and test in the worktree.
-pub const LEAN_WRITE_TOOLS: &[&str] = &["Read", "Edit", "Write", "Bash", "Grep", "Glob"];
+/// The tools a subagent gets when its entry names none, and a Claude driver's base set: edit, build and
+/// test in the worktree, plus web search and fetch (D-147).
+pub const LEAN_WRITE_TOOLS: &[&str] = &["Read", "Edit", "Write", "Bash", "Grep", "Glob", "WebSearch", "WebFetch"];
 /// Longest delegate answer handed back to the driver, in characters.
 const ANSWER_CHARS: usize = 12_000;
 /// A unix socket path longer than this cannot be bound (sun_path is 108 bytes with its NUL).
@@ -1098,10 +1099,11 @@ fn tool_def(s: &SoloSub) -> Value {
         "name": s.tool_name(),
         "description": format!(
             "Hand one bounded, well-specified task to {} ({} effort), which works in this same worktree with \
-             Read/Edit/Write/Bash/Grep/Glob and answers with what it did. At most {} calls this session. {} \
+             {} and answers with what it did. At most {} calls this session. {} \
              Verify what it changed before relying on it.",
             s.model,
             s.effort_text(),
+            s.tools().join("/"),
             s.max_calls,
             s.describe()
         ),

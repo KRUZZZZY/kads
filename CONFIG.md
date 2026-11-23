@@ -422,7 +422,7 @@ work to weaker models itself, in place of a KADS-run lead/worker duet. Each `[[l
 | `runner` | table | **required** | `{ model = "...", effort = "..." }`. A `pairing` is refused. The model must be served by a `claude` adapter. |
 | `description` | string | generated | What the driver reads about it (the agent description, the delegate tool description). Empty: "<model> at <effort> effort: bounded, well-specified edit or search tasks". |
 | `prompt` | string or [string] | `[]` | Prompt files, joined: the subagent's standing instructions (the agent's prompt; the start of every delegate session's prompt, before `## Task from the driver`). |
-| `tools` | [string] | lean write set | Tools the subagent gets. Empty: `Read, Edit, Write, Bash, Grep, Glob` (never the Agent tool, so subagents do not nest). |
+| `tools` | [string] | lean write set | Tools the subagent gets. Empty: `Read, Edit, Write, Bash, Grep, Glob, WebSearch, WebFetch` (never the Agent tool, so subagents do not nest). |
 | `max_calls` | u32 | `5` | Starts (Claude driver) or delegate calls (OpenCode driver) per session; stated in the driver prompt. Claude: the Agent hook (`kads agent-budget`) refuses a start past it with "budget spent ... do the work yourself". OpenCode: a call past it gets the same answer. At least 1. |
 | `timeout_s` | u64 | `1200` | Seconds one delegate call may run (OpenCode drivers): the delegate session's wall limit (the provider jail's own `limits.wall` when shorter) and, plus 120 s, the MCP request timeout OpenCode is given. The driver prints nothing while it waits, so `timeout_s + 180` must not exceed the driver provider's `quiet_s` (config error). |
 | `account` | string | resolved | Account of a delegate session (OpenCode drivers). Unset: the lane's account when it is on the subagent model's provider, else that provider's `default_account`. A Claude driver's subagents run in its own session and process, under the lane's account: setting another one is an error. |
@@ -911,7 +911,7 @@ Duet limits, the lean tool sets, model profiles (`[profile.<name>]`) and lead/wo
 | `[limits].review_diff_chars` | u32 | `30000` | Characters of diff the lead sees when it reviews. The rest is summarised. |
 | `[limits].handoff_chars` | u32 | `4000` | Characters of a handoff note carried from one packet to the next. |
 | `[limits].json_retries` | u32 | `1` | Retries when a model returns malformed JSON before the packet fails. |
-| `[lean_tools].worker` | [string] | `["Read","Edit","Write","Bash","Grep","Glob"]` | Tools a worker session may use. |
+| `[lean_tools].worker` | [string] | `["Read","Edit","Write","Bash","Grep","Glob","WebSearch","WebFetch"]` | Tools a worker session may use. |
 | `[lean_tools].lead` | [string] | `["Read","Grep","Glob"]` | Tools the lead may use. The lead plans and does not edit. |
 | `[profile.<name>].model` | string | **required** | Model id (a `[[model]]`). Must exist. |
 | `[profile.<name>].effort` | enum | unset | `low`, `medium`, `high`, `xhigh`, `max`. |
@@ -1727,7 +1727,7 @@ Two kinds of template exist. They use different rules.
 | `{mode_sandbox}` | `danger-full-access` in write mode, `read-only` otherwise |
 | `{readonly_flag}` | empty in write mode, `--read-only` otherwise |
 | `{resume}` | the resume id, empty when there is none |
-| `{tools}` | the session's tools joined with commas (a duet lead's read-only set), empty when it names none; the claude adapter then uses its lean set (`Read,Edit,Write,Bash,Grep,Glob`, or `Read,Grep,Glob,Bash` read-only) |
+| `{tools}` | the session's tools joined with commas (a duet lead's read-only set), empty when it names none; the claude adapter then uses its lean set (`Read,Edit,Write,Bash,Grep,Glob,WebSearch,WebFetch`, or `Read,Grep,Glob,Bash,WebSearch,WebFetch` read-only). `--tools` limits built-in tools only: the tools of `--mcp-config` servers stay available (D-147) |
 
 - Substitution is a single left-to-right pass. A substituted value is never rescanned for
   placeholders. Unknown placeholders such as `{nope}` are left as written.

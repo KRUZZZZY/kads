@@ -26,11 +26,12 @@ use crate::{parse_json, plan_limit, price_usd, session_argv, template_vars, tran
 /// Appended to the provider command when it has no placeholders of its own.
 const DEFAULT_TAIL: [&str; 7] = ["-C", "{cwd}", "-o", "{out}", "-s", "{mode_sandbox}", "-"];
 
-/// The tools of a write session that names none: edit, build and test in the worktree.
-pub const LEAN_WRITE_TOOLS: &str = "Read,Edit,Write,Bash,Grep,Glob";
+/// The tools of a write session that names none: edit, build and test in the worktree, plus web
+/// search and fetch (D-147: every lane gets web access; neither tool writes to the worktree).
+pub const LEAN_WRITE_TOOLS: &str = "Read,Edit,Write,Bash,Grep,Glob,WebSearch,WebFetch";
 /// The tools of a read-only session that names none (a reviewer): read, search and run read-only
-/// commands; the jail keeps the worktree read-only.
-pub const LEAN_READ_TOOLS: &str = "Read,Grep,Glob,Bash";
+/// commands, plus web search and fetch (D-147); the jail keeps the worktree read-only.
+pub const LEAN_READ_TOOLS: &str = "Read,Grep,Glob,Bash,WebSearch,WebFetch";
 
 /// Without a price table the claude adapter takes `total_cost_usd` as reported.
 #[derive(Debug, Clone, Default)]
@@ -65,8 +66,9 @@ impl Adapter for ClaudeAdapter {
         let session_out = req.run_dir.join("claude-session.json");
         let effort = req.effort.map(|e| e.to_string()).unwrap_or_default();
         let mut vars = template_vars(req, effort.clone(), &session_out);
-        // A session that names no tools gets the lean set (haiku-exec's HAIKU_LEAN default), not the CLI's
-        // default set, which includes sub-agents, web access, schedulers and push notifications.
+        // A session that names no tools gets the lean set, not the CLI's default set, which includes
+        // sub-agents, schedulers and push notifications. `--tools` names built-in tools only: MCP tools
+        // of `--mcp-config` servers stay available whatever it lists (claude 2.1.330, checked 2026-11-23).
         if vars.tools.is_empty() {
             vars.tools = if req.write { LEAN_WRITE_TOOLS } else { LEAN_READ_TOOLS }.to_string();
         }
@@ -76,10 +78,12 @@ impl Adapter for ClaudeAdapter {
         // init lists no server). A session that has an MCP config (an agent with KADS tools) keeps the
         // lean start another way: only local settings (no user hooks or plug-ins) and no slash commands.
         // A session that chooses its own setting sources (a solo driver: `--setting-sources ""`, D-127)
-        // keeps that choice; it only loses the slash commands.
-        if !req.extra_args.is_empty() {
+        // keeps that choice; it only loses the slash commands. An `--mcp-config` written into the provider
+        // command itself counts too (claude 2.1.330, checked 2026-11-23: with `--safe-mode` init lists no server).
+        let has_mcp = args.iter().any(|a| a == "--mcp-config" || a.starts_with("--mcp-config="));
+        if !req.extra_args.is_empty() || has_mcp {
             if let Some(at) = args.iter().position(|a| a == "--safe-mode") {
-                let own_sources = req.extra_args.iter().any(|a| a == "--setting-sources" || a.starts_with("--setting-sources="));
+                let own_sources = args.iter().any(|a| a == "--setting-sources" || a.starts_with("--setting-sources="));
                 if own_sources {
                     args.splice(at..=at, ["--disable-slash-commands".to_string()]);
                 } else {
@@ -411,6 +415,25 @@ mod tests {
         ro.write = false;
         let spec = ClaudeAdapter::default().command(&ro);
         assert!(spec.args.windows(2).any(|w| w[0] == "--tools" && w[1] == LEAN_READ_TOOLS), "{:?}", spec.args);
+    }
+
+    #[test]
+    fn the_lean_sets_include_web_search_and_fetch() {
+        for set in [LEAN_WRITE_TOOLS, LEAN_READ_TOOLS] {
+            let tools: Vec<&str> = set.split(',').collect();
+            assert!(tools.contains(&"WebSearch") && tools.contains(&"WebFetch"), "{set}");
+        }
+        assert!(!LEAN_READ_TOOLS.split(',').any(|t| t == "Edit" || t == "Write"), "{LEAN_READ_TOOLS}");
+    }
+
+    #[test]
+    fn an_mcp_config_in_the_provider_command_also_drops_safe_mode() {
+        let mut r = req(Vec::new());
+        r.command.extend(["--mcp-config", "{\"mcpServers\":{}}"].map(String::from));
+        let spec = ClaudeAdapter::default().command(&r);
+        assert!(!spec.args.contains(&"--safe-mode".to_string()), "{:?}", spec.args);
+        assert!(spec.args.windows(2).any(|w| w[0] == "--setting-sources" && w[1] == "local"), "{:?}", spec.args);
+        assert!(spec.args.contains(&"--disable-slash-commands".to_string()), "{:?}", spec.args);
     }
 
     #[test]

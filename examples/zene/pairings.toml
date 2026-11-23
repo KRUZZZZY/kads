@@ -21,7 +21,7 @@ json_retries = 1
 
 [lean_tools]
 # Tools a worker session is allowed. Lean sets keep prompts short and sessions cheap.
-worker = ["Read", "Edit", "Write", "Bash", "Grep", "Glob"]
+worker = ["Read", "Edit", "Write", "Bash", "Grep", "Glob", "WebSearch", "WebFetch"]
 # Tools the lead is allowed. The lead reads and plans; it does not edit.
 lead = ["Read", "Grep", "Glob"]
 

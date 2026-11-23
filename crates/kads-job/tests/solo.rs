@@ -235,7 +235,7 @@ fn a_claude_driver_gets_the_agent_tool_its_subagents_and_every_built_in_denied()
     solo.run(&req, &CancelToken::default()).unwrap();
     let got = last.lock().unwrap().clone().unwrap();
     let tools = got.tools.unwrap();
-    assert_eq!(tools, ["Read", "Edit", "Write", "Bash", "Grep", "Glob", "Agent"]);
+    assert_eq!(tools, ["Read", "Edit", "Write", "Bash", "Grep", "Glob", "WebSearch", "WebFetch", "Agent"]);
     let agents_file = run_dir.join("agents.json");
     assert_eq!(got.extra_args[0], "--agents");
     assert_eq!(got.extra_args[1], agents_file.display().to_string());
@@ -260,7 +260,7 @@ fn a_claude_driver_gets_the_agent_tool_its_subagents_and_every_built_in_denied()
     assert_eq!(agents["helper"]["model"], "claude-h");
     assert_eq!(agents["helper"]["effort"], "high");
     assert_eq!(agents["helper"]["prompt"], "Do the task; do not commit.");
-    assert_eq!(agents["helper"]["tools"], json!(["Read", "Edit", "Write", "Bash", "Grep", "Glob"]));
+    assert_eq!(agents["helper"]["tools"], json!(["Read", "Edit", "Write", "Bash", "Grep", "Glob", "WebSearch", "WebFetch"]));
     assert!(got.prompt.starts_with("the brief\n\n## Delegating"), "{}", got.prompt);
     assert!(got.prompt.contains("- `helper`: claude-h at high effort, at most 2 starts this session."), "{}", got.prompt);
     assert!(!got.prompt.contains("{subagents}"));

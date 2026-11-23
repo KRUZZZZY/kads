@@ -109,7 +109,7 @@ fn the_proposal_loads_and_its_claude_driver_runs_with_agents_and_the_builtins_de
     let argv = std::iter::once(spec.program.clone()).chain(spec.args.iter().cloned()).collect::<Vec<_>>();
     println!("claude argv: {}", argv.join(" "));
     assert!(spec.args.windows(2).any(|w| w[0] == "--agents" && w[1].ends_with("/r1/agents.json")), "{argv:?}");
-    assert!(spec.args.windows(2).any(|w| w[0] == "--tools" && w[1] == "Read,Edit,Write,Bash,Grep,Glob,Agent"), "{argv:?}");
+    assert!(spec.args.windows(2).any(|w| w[0] == "--tools" && w[1] == "Read,Edit,Write,Bash,Grep,Glob,WebSearch,WebFetch,Agent"), "{argv:?}");
     assert!(spec.args.iter().any(|a| a.starts_with("--disallowedTools=Agent(claude),")), "{argv:?}");
     assert!(!spec.args.contains(&"--safe-mode".to_string()), "--safe-mode drops --agents: {argv:?}");
     assert!(spec.args.windows(2).any(|w| w[0] == "--setting-sources" && w[1].is_empty()), "no setting files: {argv:?}");

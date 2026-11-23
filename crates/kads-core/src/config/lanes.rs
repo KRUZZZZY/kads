@@ -97,7 +97,7 @@ pub struct LaneSubagent {
     /// Prompt files (relative to the config directory), joined: the subagent's standing instructions.
     #[serde(default)]
     pub prompt: super::agents::OneOrMany,
-    /// Tools the subagent gets. Empty: the lean write set (Read, Edit, Write, Bash, Grep, Glob).
+    /// Tools the subagent gets. Empty: the lean write set (Read, Edit, Write, Bash, Grep, Glob, WebSearch, WebFetch).
     #[serde(default)]
     pub tools: Vec<String>,
     /// Delegate calls per session (OpenCode drivers). Claude Code does not bound its Agent tool;
