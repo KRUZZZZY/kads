@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use crate::records::Unit;
 
 /// `[[band]]`: one difficulty band. The tables are written easiest first; a unit falls in the first
-/// band that claims it by `kinds`, then by `tiers`, then by difficulty (`below`).
+/// band that claims it by `kinds` (`ci` first, D-151), then by `tiers`, then by difficulty (`below`).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Band {
@@ -75,9 +75,18 @@ impl BandBy {
 }
 
 /// The band a unit belongs to. `bands` must be non-empty. Pure: only the unit's own fields are read.
+///
+/// A CI regression goes to the band whose `kinds` name `ci` before any band that names its unit kind
+/// (D-151): a CI fix's port is a `port` unit with `ci` set, and it belongs with the CI work, not in
+/// the band that holds ordinary ports.
 pub fn assign(bands: &[Band], default: &str, u: &Unit) -> (usize, BandBy) {
+    if u.ci {
+        if let Some(i) = bands.iter().position(|b| b.kinds.iter().any(|k| k == "ci")) {
+            return (i, BandBy::Kind);
+        }
+    }
     for (i, b) in bands.iter().enumerate() {
-        if b.kinds.iter().any(|k| (k == "ci" && u.ci) || k == u.kind.as_str()) {
+        if b.kinds.iter().any(|k| k == u.kind.as_str()) {
             return (i, BandBy::Kind);
         }
     }

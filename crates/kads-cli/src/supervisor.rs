@@ -400,6 +400,15 @@ pub fn run(ctx: &Ctx, once: bool, now_override: Option<DateTime<Utc>>) -> Result
     if let Err(e) = reliability::recover_after_restart(&mut store, &live, started, &reliability::process_alive, &is_adopted) {
         note(&store, started, format!("restart recovery failed: {e:#}"));
     }
+    // D-151: ports queued before their parent's ranking signals were inherited (a CI fix's port
+    // ranked like ordinary work) take them now; idempotent, one event per port changed.
+    match kads_train::port::backfill_port_signals(&mut store, started) {
+        Ok(fixed) if !fixed.is_empty() => {
+            note(&store, started, format!("port signals backfilled on {} port unit(s) (D-151)", fixed.len()))
+        }
+        Ok(_) => {}
+        Err(e) => note(&store, started, format!("port signal backfill failed: {e:#}")),
+    }
     if let Err(e) = snapshot_store(&store, &state, started) {
         note(&store, started, format!("store snapshot failed: {e:#}"));
     }

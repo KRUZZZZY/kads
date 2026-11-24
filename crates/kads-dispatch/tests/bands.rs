@@ -309,3 +309,95 @@ fn the_start_carries_its_band() {
     assert_eq!(r.evidence["band"]["band"], "bottom");
     assert_eq!(r.evidence["band"]["unit_band"], "bottom");
 }
+
+/// The live band layout (policy.toml 2026-11-22): every port in the bottom band, CI work top, a
+/// banded `kind = "ci"` lane outside the band slots, and the live ranking (ci first).
+const LIVE_LIKE: &str = r#"
+[global]
+max_concurrent = 4
+
+[queue]
+mode = "single"
+
+[ranking]
+terms = [
+  { term = "ci", order = "desc" },
+  { term = "urgent", order = "desc" },
+  { term = "priority", order = "asc" },
+  { term = "age", order = "asc" },
+]
+
+[bands]
+default = "bottom"
+
+[[band]]
+name = "bottom"
+below = 1.01
+kinds = ["port"]
+
+[[band]]
+name = "medium"
+below = 1.02
+
+[[band]]
+name = "top"
+tiers = ["ci-urgent"]
+kinds = ["ci"]
+"#;
+
+/// A port of a CI regression as `queue_port` writes it since D-151: ci, urgent and priority 0 from
+/// its parent, no tier (53 of the 54 live CI parents had none). Newer than every other unit.
+fn ci_port(id: &str) -> Unit {
+    let mut u = Unit::new(id, UnitKind::Port, format!("Port: {id}"), now() + Duration::hours(1));
+    u.status = UnitStatus::Queued;
+    u.ci = true;
+    u.urgent = true;
+    u.priority = 0;
+    u
+}
+
+/// D-151: a CI unit is in the band that names `ci` even when an earlier band names its unit kind, so
+/// a CI fix's port is top (with the CI work) and an ordinary port stays where its kind puts it.
+#[test]
+fn a_ci_port_is_in_the_ci_band_and_a_plain_port_keeps_its_kind_band() {
+    let c = config(&lanes(&[]), LIVE_LIKE);
+    let band = |u: &Unit| {
+        let (i, by) = c.unit_band(u).unwrap();
+        (c.policy.band[i].name.clone(), by.as_str())
+    };
+    let mut plain = bug("P", 0.9, 0);
+    plain.kind = UnitKind::Port;
+    assert_eq!(band(&ci_port("C-port")), ("top".to_string(), "kind"));
+    assert_eq!(band(&plain), ("bottom".to_string(), "kind"));
+    // The test POLICY (port medium, ci top) agrees.
+    let t = cfg(&[]);
+    assert_eq!(t.policy.band[t.unit_band(&ci_port("C-port")).unwrap().0].name, "top");
+}
+
+/// D-151: the CI lane (`kind = "ci"`, top band, band_exempt, as solo-ci-opus) takes a CI port at
+/// once, ahead of an older ordinary unit; the bottom lane keeps the ordinary work and a plain port.
+#[test]
+fn the_ci_lane_takes_a_ci_port_before_older_work() {
+    let lanes = [
+        lane("low", "bottom", ""),
+        lane("ci", "top", "kind = \"ci\"\ntiers = [\"ci-urgent\"]\nflags = [\"band_exempt\"]\npriority = 10"),
+        lane("top-a", "top", ""),
+    ]
+    .concat();
+    let c = config(&lanes, LIVE_LIKE);
+    let mut plain = bug("P-port", 0.1, -20);
+    plain.kind = UnitKind::Port;
+    let mut older_top = bug("T-old", 0.1, -30);
+    older_top.tier = Some("ci-urgent".into());
+    let plan = evaluate(&c, &world(vec![bug("L-old", 0.1, -60), plain, older_top, ci_port("ci-x-port")]));
+    let took = |l: &str| plan.starts.iter().find(|s| s.lane == l).map(|s| s.unit.clone());
+    assert_eq!(took("ci").as_deref(), Some("ci-x-port"), "{:?}", plan.starts);
+    assert_ne!(took("low").as_deref(), Some("ci-x-port"));
+
+    // A top lane that also sees an older top unit still takes the CI port first.
+    let c = config(&lane("top-a", "top", ""), LIVE_LIKE);
+    let mut older_top = bug("T-old", 0.1, -30);
+    older_top.tier = Some("ci-urgent".into());
+    let plan = evaluate(&c, &world(vec![older_top, ci_port("ci-x-port")]));
+    assert_eq!(plan.starts.first().map(|s| s.unit.as_str()), Some("ci-x-port"), "{:?}", plan.starts);
+}

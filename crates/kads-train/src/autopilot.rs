@@ -51,6 +51,8 @@ pub struct AutopilotReport {
     /// Waiting units moved on (D-118): dependencies met, a split parent whose stages all merged, or
     /// a port-pending original whose port merged.
     pub settled: Vec<String>,
+    /// Waiting port units given their port-pending parent's ranking signals (D-151).
+    pub port_signals: Vec<String>,
 }
 
 /// One autopilot pass. `current_base_sha` returns the fix base's head (None when unknown);
@@ -74,6 +76,7 @@ pub fn run_autopilot(
         kads_job::status::set(store, cfg, &s.unit, s.to, &s.reason, ACTOR, now)?;
         report.settled.push(s.unit);
     }
+    report.port_signals = crate::port::backfill_port_signals(store, now)?;
     if last_train_oom {
         adapt_bar_jobs(store, cfg, now, &mut report)?;
     }
@@ -84,10 +87,11 @@ pub fn run_autopilot(
     stall_alerts(store, now, &mut report)?;
 
     let summary = format!(
-        "autopilot: revived {}, diagnostics requeued {}, settled {}, alerts {}, skipped {}",
+        "autopilot: revived {}, diagnostics requeued {}, settled {}, port signals {}, alerts {}, skipped {}",
         report.revived.len(),
         report.diagnostics_requeued.len(),
         report.settled.len(),
+        report.port_signals.len(),
         report.alerts.len(),
         report.skipped.len()
     );

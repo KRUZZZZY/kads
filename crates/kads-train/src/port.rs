@@ -86,6 +86,8 @@ pub fn queue_port_with_map(
             set_field(&mut port.data, "target_base", json!(target_base));
             set_field(&mut port.data, "reason", json!(reason));
             port.updated_at = now;
+            // D-151: a parent that became CI, urgent or pinned since its port was made passes that on.
+            inherit_signals(&mut port, &original);
             let reopened = port.status.is_final();
             if reopened {
                 port.status = UnitStatus::Queued;
@@ -130,6 +132,8 @@ pub fn queue_port_with_map(
                 "source_branch": original.branch,
                 "source_head": original.data.get("head_after").cloned().unwrap_or(Value::Null),
             });
+            // D-151: the port ranks as its parent does (a CI fix's port is still a CI fix).
+            inherit_signals(&mut port, &original);
             store.upsert_unit(&port)?;
             record_port_event(store, now, &pid, &format!("port {pid} queued: {reason}"))?;
         }
@@ -145,6 +149,95 @@ pub fn queue_port_with_map(
         None => store.set_status(unit_id, UnitStatus::PortPending, reason, "train", now)?,
     }
     Ok(pid)
+}
+
+/// The `data` flags the ranking terms read as booleans (`terra`, `pinned`).
+const INHERITED_FLAGS: &[&str] = &["terra", "pinned"];
+
+/// D-151: give a port every ranking signal of the unit it ports, never weakening one it has. A port
+/// carries its parent's fix onto the new base, so it is as urgent as that fix: `ci` and `urgent`
+/// (unit fields, the `ci` and `urgent` ranking terms and the `ci` band kind), `data.terra` and
+/// `data.pinned` (the `terra` and `pinned` terms), `data.clef_rank` (the `clef` term, the higher of
+/// the two), `priority` (the lower, i.e. more urgent, of the two) and the tier when the port has none
+/// (a port's tier is otherwise its own: escalation may have moved it). `min_strength`, rounds and
+/// the fixer families are set once at creation and not touched here. Returns the names of the
+/// signals that changed; empty when the port already ranks at least as its parent.
+pub fn inherit_signals(port: &mut Unit, parent: &Unit) -> Vec<&'static str> {
+    let mut changed = Vec::new();
+    if parent.ci && !port.ci {
+        port.ci = true;
+        changed.push("ci");
+    }
+    if parent.urgent && !port.urgent {
+        port.urgent = true;
+        changed.push("urgent");
+    }
+    if parent.priority < port.priority {
+        port.priority = parent.priority;
+        changed.push("priority");
+    }
+    if port.tier.is_none() && parent.tier.is_some() {
+        port.tier = parent.tier.clone();
+        changed.push("tier");
+    }
+    let flag = |u: &Unit, k: &str| u.data.get(k).and_then(Value::as_bool).unwrap_or(false);
+    for &k in INHERITED_FLAGS {
+        if flag(parent, k) && !flag(port, k) {
+            set_field(&mut port.data, k, json!(true));
+            changed.push(k);
+        }
+    }
+    let rank = |u: &Unit| u.data.get("clef_rank").and_then(Value::as_f64).filter(|r| (0.0..=1.0).contains(r));
+    if let Some(r) = rank(parent) {
+        if rank(port).is_none_or(|mine| r > mine) {
+            set_field(&mut port.data, "clef_rank", json!(r));
+            changed.push("clef_rank");
+        }
+    }
+    changed
+}
+
+/// D-151 backfill: every port unit waiting to be picked up (queued, rework or retry) whose parent
+/// (`data.original`) is port-pending and points back at it (`data.port_unit`) gets the parent's
+/// ranking signals ([`inherit_signals`]). Ports made before D-151 were queued with urgent and ci off
+/// and ranked like ordinary work. Idempotent: a port that already ranks as its parent is not written.
+/// One `train` event per changed port (actor `train`, `data.backfill = "port-signals"`). Returns the
+/// ids of the changed ports. Running ports are left alone (their session owns the row).
+pub fn backfill_port_signals(store: &mut Store, now: DateTime<Utc>) -> Result<Vec<String>> {
+    let units = store.list_units()?;
+    let by_id: std::collections::HashMap<&str, &Unit> = units.iter().map(|u| (u.id.as_str(), u)).collect();
+    let mut fixed = Vec::new();
+    for u in &units {
+        if u.kind != UnitKind::Port || !matches!(u.status, UnitStatus::Queued | UnitStatus::Rework | UnitStatus::Retry) {
+            continue;
+        }
+        let Some(parent) = u.data.get("original").and_then(Value::as_str).and_then(|id| by_id.get(id)) else {
+            continue;
+        };
+        let points_back = parent.data.get("port_unit").and_then(Value::as_str) == Some(u.id.as_str());
+        if parent.status != UnitStatus::PortPending || !points_back {
+            continue;
+        }
+        let mut port = (*u).clone();
+        let changed = inherit_signals(&mut port, parent);
+        if changed.is_empty() {
+            continue;
+        }
+        port.updated_at = now;
+        store.upsert_unit(&port)?;
+        store.append_event(
+            &EventRecord::new(
+                EventKind::Train,
+                "train",
+                format!("port {} takes its parent {}'s ranking signals: {} (D-151)", port.id, parent.id, changed.join(", ")),
+            )
+            .at(now)
+            .unit(&port.id)
+            .data(json!({ "port_unit": port.id, "original": parent.id, "inherited": changed, "backfill": "port-signals" })),
+        )?;
+        fixed.push(port.id);
+    }
+    Ok(fixed)
 }
 
 fn set_field(data: &mut Value, key: &str, value: Value) {
