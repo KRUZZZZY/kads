@@ -195,6 +195,7 @@ fn git_dirs(wt: &Path) -> Option<(PathBuf, PathBuf)> {
         .arg("-C")
         .arg(wt)
         .args(["rev-parse", "--git-dir", "--git-common-dir"])
+        .envs(crate::gitsafe::ceiling_env(wt))
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .output()

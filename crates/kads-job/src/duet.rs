@@ -1076,11 +1076,13 @@ fn state_patch(cwd: &Path, base: &str, index: &Path) -> Result<String> {
 
 /// `git` against a scratch index, so the repository's own index is never touched.
 fn git_index(cwd: &Path, index: &Path, args: &[&str]) -> Result<String> {
+    kads_adapters::gitsafe::guard(cwd, args).map_err(anyhow::Error::msg)?;
     let out = Command::new("git")
         .args(args)
         .current_dir(cwd)
         .env("GIT_INDEX_FILE", index)
         .envs(kads_adapters::no_push_env())
+        .envs(kads_adapters::gitsafe::ceiling_env(cwd))
         .stdin(Stdio::null())
         .output()
         .with_context(|| format!("running git {}", args.join(" ")))?;

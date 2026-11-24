@@ -425,7 +425,13 @@ pub fn build_stamp(tree: Option<&std::path::Path>, base: Option<&str>) -> Option
 }
 
 fn git_head(tree: &std::path::Path) -> Option<String> {
-    let out = std::process::Command::new("git").arg("-C").arg(tree).args(["rev-parse", "HEAD"]).output().ok()?;
+    let out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(tree)
+        .args(["rev-parse", "HEAD"])
+        .envs(kads_adapters::gitsafe::ceiling_env(tree))
+        .output()
+        .ok()?;
     if !out.status.success() {
         return None;
     }

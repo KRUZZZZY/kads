@@ -484,6 +484,7 @@ pub fn dirty_outside(wt: &Path, build_dir: &str) -> Result<Vec<String>> {
         .args(["status", "--porcelain=v1", "--untracked-files=normal", "--ignore-submodules=none"])
         .current_dir(wt)
         .env("GIT_OPTIONAL_LOCKS", "0")
+        .envs(kads_adapters::gitsafe::ceiling_env(wt))
         .stdin(std::process::Stdio::null())
         .output()
         .context("running git status")?;

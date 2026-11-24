@@ -512,6 +512,23 @@ Findings are sorted bad first. Exit 1 means at least one bad finding. Rules and 
   `ram_floor_gaming_gb` (12) while `gaming_command` (`gamemoded -s`) reports a game, and `disk_floor_gb`
   (40) on `disk_path`. The `disk_floor` gate in `why` shows the number. The merge train also postpones
   when free disk on the train worktree is below `disk_floor_gb` (`crates/kads-train/src/train.rs:189-194`).
+- **A unit worktree that is not a worktree** (D-161; the 2026-11-24 `kads-3503` incident: only `build/`,
+  no `.git`, so git climbed to the program repository around it and `git stash -u` took the owner's
+  files). Every git wrapper refuses a mutating command (stash, reset, clean, checkout, merge, commit,
+  worktree, ...) unless the directory holds `.git` and is its own `rev-parse --show-toplevel`, and sets
+  `GIT_CEILING_DIRECTORIES` to the directory's parent (`crates/kads-adapters/src/gitsafe.rs`). When a
+  unit's worktree directory exists but is not a worktree, the next start moves it to
+  `<worktree_root>/.kads-broken/<name>-<UTC stamp>` (never deleted; `worktree gc` does not touch it),
+  runs `git worktree prune` in the repository and makes the worktree again (`housekeeping` event, the
+  unit is not blamed). Look in `.kads-broken/` for leftovers and remove them by hand.
+- **Machine failures are not the unit's** (D-162). A worktree, git or prepare failure whose text (or
+  `prepare.log`) names `No space left on device`, `Disk quota exceeded`, `couldn't set 'refs`, an
+  `index.lock: File exists`, `Read-only file system` or `Cannot allocate memory` puts the unit back where
+  it was claimed from (not `blocked-build`, no attempt counted) and sets the infra hold: gate
+  `infra_hold` in `kads why` stops every lane's new starts for 10 min, doubled when it happens again
+  within 2 h of the last hold ending, at most 2 h (rest target `infra`, kv `infra.hold`). One pipeline
+  notice per hold. A worktree's `index.lock` older than 10 min with no live `git` process in that
+  worktree is removed before the fix step's git commands (`housekeeping` event).
 
 ---
 

@@ -2426,10 +2426,13 @@ pub(crate) struct GitOut {
 }
 
 pub(crate) fn git_rc(dir: &Path, args: &[&str]) -> Result<GitOut> {
+    // D-161: mutating commands only in a worktree root; discovery fenced at the parent.
+    kads_adapters::gitsafe::guard(dir, args).map_err(anyhow::Error::msg)?;
     let out = Command::new("git")
         .args(args)
         .current_dir(dir)
         .envs(kads_adapters::no_push_env())
+        .envs(kads_adapters::gitsafe::ceiling_env(dir))
         .stdin(Stdio::null())
         .output()
         .with_context(|| format!("running git {}", args.join(" ")))?;

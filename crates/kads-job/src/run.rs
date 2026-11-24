@@ -212,6 +212,10 @@ pub fn run_fix(job: FixJob) -> Result<FixOutcome> {
             if still_fixing {
                 let _ = restore(cfg, store, &prev, &format!("fix step failed: {e:#}"), now);
             }
+            // D-162: a machine failure also pauses new starts for a while, with one notice.
+            if let Some(cause) = crate::infra::classify(&format!("{e:#}")) {
+                let _ = crate::infra::hold(store, cause, &ctx.unit_id, &format!("{e:#}"), now);
+            }
             Err(e)
         }
     }
@@ -269,10 +273,17 @@ fn attempt(store: &mut Store, ctx: &Ctx, prev: &Unit) -> Result<FixOutcome> {
     let branch = prev.branch.clone().unwrap_or_else(|| branch_for(cfg, prev));
     let wt = checked_out_at(&repo, &branch).unwrap_or_else(|| worktree_path(cfg, &repo, unit_id));
     let made = match ensure_worktree(&repo, &wt, &branch, &base) {
-        Ok(()) => Ok(()),
+        Ok(r) => Ok(r),
         Err(_) => ensure_worktree(&repo, &wt, &branch, &base),
     };
+    if let Ok(Some(r)) = &made {
+        crate::infra::record_recovered(&*store, unit_id, r, now)?;
+    }
     if let Err(e) = made {
+        // D-162: a machine failure (full disk, a ref git could not write, ...) is not the unit's.
+        if let Some(cause) = crate::infra::classify(&format!("{e:#}")) {
+            return infra_requeue(store, ctx, prev, cause, &format!("worktree failed: {e:#}"));
+        }
         let base_sha = git(&repo, &["rev-parse", base.as_str()])
             .ok()
             .map(|s| s.trim().to_string());
@@ -288,6 +299,8 @@ fn attempt(store: &mut Store, ctx: &Ctx, prev: &Unit) -> Result<FixOutcome> {
             reason,
         });
     }
+    // A stale index.lock left by a crash would fail every git command below (D-162).
+    crate::infra::clear_stale_index_lock(&*store, unit_id, &wt, now)?;
     let mut notes = notes_of(prev);
     // An integration unit is built on the target it names, so the fix base is not merged into it.
     // With `[train] freshen_skip_merged` on, a branch a train already merged is not freshened again: the
@@ -344,6 +357,11 @@ fn attempt(store: &mut Store, ctx: &Ctx, prev: &Unit) -> Result<FixOutcome> {
     // 4b. Prepare the tree (D-74): the repository's own configure-and-build, so the session starts on
     // a built tree. A failure is the machine's, not the fixer's: the unit is held as blocked-build.
     if let Some(reason) = prepare_tree(cfg, &wt, &base, unit_id, &run_dir) {
+        // D-162: a prepare that failed for the machine (its log names a full disk, no memory, ...)
+        // re-queues the unit instead of holding it as blocked-build.
+        if let Some(cause) = crate::infra::classify_with_log(&reason, Some(&run_dir.join("prepare.log"))) {
+            return infra_requeue(store, ctx, prev, cause, &reason);
+        }
         let base_sha = git(&repo, &["rev-parse", base.as_str()]).ok().map(|s| s.trim().to_string());
         let stamp = ledger::build_stamp(Some(wt.as_path()), base_sha.as_deref());
         ledger::hold_synced(store, cfg, unit_id, UnitStatus::BlockedBuild, &reason, stamp.as_deref(), now)?;
@@ -1309,9 +1327,14 @@ pub(crate) fn checked_out_at(repo: &Path, branch: &str) -> Option<PathBuf> {
 
 /// Reuse the worktree if its path exists; else check out the existing branch; else create the
 /// branch from `base`. Never deletes anything.
-pub(crate) fn ensure_worktree(repo: &Path, wt: &Path, branch: &str, base: &str) -> Result<()> {
+///
+/// D-161: a directory at `wt` that is not a real worktree root (no `.git`, or git names another top
+/// level) is moved aside to `<worktree_root>/.kads-broken/` and made again; the returned
+/// [`crate::infra::Recovered`] says so, for the caller's event.
+pub(crate) fn ensure_worktree(repo: &Path, wt: &Path, branch: &str, base: &str) -> Result<Option<crate::infra::Recovered>> {
+    let recovered = crate::infra::recover_worktree(repo, wt, Utc::now())?;
     if wt.exists() {
-        return Ok(());
+        return Ok(recovered);
     }
     if let Some(parent) = wt.parent() {
         fs::create_dir_all(parent)?;
@@ -1323,7 +1346,15 @@ pub(crate) fn ensure_worktree(repo: &Path, wt: &Path, branch: &str, base: &str) 
     } else {
         git(repo, &["worktree", "add", "-b", branch, wt_arg.as_str(), base])?;
     }
-    Ok(())
+    Ok(recovered)
+}
+
+/// D-162: an infrastructure failure before the session started. The dispatch-wide infra hold is set
+/// (or kept), and the unit goes back to the status it was claimed from: not held, not an attempt.
+fn infra_requeue(store: &mut Store, ctx: &Ctx, prev: &Unit, cause: &str, detail: &str) -> Result<FixOutcome> {
+    crate::infra::hold(&*store, cause, &ctx.unit_id, detail, ctx.now)?;
+    restore(ctx.cfg, store, prev, &format!("infrastructure ({cause}), not an attempt: {detail}"), ctx.now)?;
+    Ok(FixOutcome::NotAnAttempt { outcome: format!("infra: {cause}") })
 }
 
 /// Whether a train already merged this branch: one of its accepted heads is an ancestor of the fix
@@ -1339,6 +1370,7 @@ fn merged_by_train(store: &Store, wt: &Path, branch: &str, base: &str) -> Result
         let ok = std::process::Command::new("git")
             .args(["merge-base", "--is-ancestor", head.as_str(), base])
             .current_dir(wt)
+            .envs(kads_adapters::gitsafe::ceiling_env(wt))
             .stdin(std::process::Stdio::null())
             .status()
             .map(|st| st.success())

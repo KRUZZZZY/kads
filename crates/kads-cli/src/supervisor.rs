@@ -699,6 +699,7 @@ fn fix_base_sha(set: &ConfigSet) -> Option<String> {
         .arg("-C")
         .arg(&set.repo.repo.path)
         .args(["rev-parse", base])
+        .envs(kads_adapters::gitsafe::ceiling_env(std::path::Path::new(&set.repo.repo.path)))
         .output()
         .ok()?;
     if !out.status.success() {

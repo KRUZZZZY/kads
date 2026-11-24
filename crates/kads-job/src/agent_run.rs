@@ -246,6 +246,10 @@ pub fn run_step(job: StepJob<'_>) -> Result<StepOutcome> {
                     now,
                 );
             }
+            // D-162: a machine failure also pauses new starts for a while, with one notice.
+            if let Some(cause) = crate::infra::classify(&format!("{e:#}")) {
+                let _ = crate::infra::hold(&*store, cause, &ctx.unit, &format!("{e:#}"), now);
+            }
             Err(e)
         }
     }
@@ -382,7 +386,7 @@ fn attempt_in(store: &mut Store, ctx: &Ctx, role: &Role, lease: &mut Option<Leas
                 return hold_at_worktree(store, ctx, &mut writer, reason);
             }
             let made = if mode == "fresh" {
-                ensure_worktree(&repo, &path, &branch, &base)
+                ensure_worktree(&repo, &path, &branch, &base).map(|_| ())
             } else {
                 add_detached(&repo, &path, &base)
             };
@@ -416,12 +420,15 @@ fn attempt_in(store: &mut Store, ctx: &Ctx, role: &Role, lease: &mut Option<Leas
             if writes {
                 let path = worktree_path(cfg, &repo, unit_id);
                 let made = match ensure_worktree(&repo, &path, &unit_branch, &base) {
-                    Ok(()) => Ok(()),
+                    Ok(r) => Ok(r),
                     Err(_) => ensure_worktree(&repo, &path, &unit_branch, &base),
                 };
-                if let Err(e) = made {
-                    return hold_at_worktree(store, ctx, &mut writer, format!("worktree failed: {e:#}"));
+                match made {
+                    Ok(Some(r)) => crate::infra::record_recovered(&*store, unit_id, &r, now)?,
+                    Ok(None) => {}
+                    Err(e) => return hold_at_worktree(store, ctx, &mut writer, format!("worktree failed: {e:#}")),
                 }
+                crate::infra::clear_stale_index_lock(&*store, unit_id, &path, now)?;
                 notes = prepare_tree(&writer.dir, &path, &base, notes)?;
                 head0 = head(&path)?;
                 wt = path;
@@ -1103,8 +1110,17 @@ fn prepare_tree(run_dir: &Path, path: &Path, base: &str, notes: String) -> Resul
     Ok(notes)
 }
 
-/// Route a unit to a hold because its working copy or sandbox cannot be set up.
+/// Route a unit to a hold because its working copy or sandbox cannot be set up. A machine failure
+/// (D-162: a full disk, a ref git could not write, ...) is not the unit's: it sets the infra hold and
+/// the unit waits at its step again, not an attempt.
 fn hold_at_worktree(store: &mut Store, ctx: &Ctx, writer: &mut RunWriter, reason: String) -> Result<StepOutcome> {
+    if let Some(cause) = crate::infra::classify(&reason) {
+        writer.finish(&*store, "infra", Some("infra"), ctx.now)?;
+        crate::infra::hold(&*store, cause, &ctx.unit, &reason, ctx.now)?;
+        let why = format!("infrastructure ({cause}), not an attempt: {reason}");
+        pipeline::place_at(store, ctx.cfg, &ctx.unit, &ctx.step, StepState::Waiting, None, &why, ctx.now)?;
+        return Ok(StepOutcome::NotAnAttempt { reason: format!("infra: {cause}") });
+    }
     writer.finish(&*store, "held", Some("held"), ctx.now)?;
     pipeline::route_to(store, ctx.cfg, &ctx.unit, Target::Hold(reason.clone()), &reason, ctx.now)?;
     Ok(StepOutcome::Held { reason })

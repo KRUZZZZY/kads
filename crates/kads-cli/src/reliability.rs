@@ -76,7 +76,8 @@ fn event_due(state: &StallState, now: DateTime<Utc>, every: chrono::Duration) ->
 /// can never admit, which is a stall worth a notice.
 fn waits_by_design(gate: &str, running: usize) -> bool {
     match gate {
-        "pause_window" | "start_gap" => true,
+        // D-162: an infra hold clears by itself and sent its own notice when it was set.
+        "pause_window" | "start_gap" | "infra_hold" => true,
         "global_cap" | "band_capacity" | "memory_budget" | "memory_pressure" | "account_cap" | "outside_ceiling"
         | "band_floor" => running > 0 || gate == "global_cap" || gate == "band_capacity",
         _ => false,

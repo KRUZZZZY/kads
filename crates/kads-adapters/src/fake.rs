@@ -423,9 +423,11 @@ fn driver_error(req: &SessionRequest, started: DateTime<Utc>, reason: String) ->
 /// `git add -A && git commit -m <message>` in `cwd`. Identity is passed on the command line.
 /// Git runs with `no_push_env()` like every other child (never push, F-010).
 fn git_commit(cwd: &Path, message: &str) -> Result<(), String> {
+    crate::gitsafe::assert_worktree_root(cwd)?;
     let add = Command::new("git")
         .current_dir(cwd)
         .envs(no_push_env())
+        .envs(crate::gitsafe::ceiling_env(cwd))
         .args(["add", "-A"])
         .output()
         .map_err(|e| format!("git add: {e}"))?;
@@ -438,6 +440,7 @@ fn git_commit(cwd: &Path, message: &str) -> Result<(), String> {
     let commit = Command::new("git")
         .current_dir(cwd)
         .envs(no_push_env())
+        .envs(crate::gitsafe::ceiling_env(cwd))
         .args([
             "-c",
             "user.name=kads-fake",

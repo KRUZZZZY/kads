@@ -39,6 +39,7 @@ use crate::world::World;
 pub const GATES: &[&str] = &[
     "enabled",
     "pause_window",
+    "infra_hold",
     "policy_hold",
     "sweep_gate",
     "slot_group",
@@ -498,6 +499,7 @@ fn run_gate(gate: &str, ctx: &Ctx<'_>) -> GateOutcome {
     match gate {
         "enabled" => gate_enabled(ctx),
         "pause_window" => gate_pause_window(ctx),
+        "infra_hold" => gate_infra_hold(ctx),
         "policy_hold" => gate_policy_hold(ctx),
         "sweep_gate" => gate_sweep(ctx),
         "slot_group" => gate_slot_group(ctx),
@@ -555,6 +557,26 @@ fn gate_pause_window(ctx: &Ctx<'_>) -> GateOutcome {
             p.until,
             json!({ "window": p.name, "until": p.until, "note": p.note }),
             format!("schedule.toml [[pause_window]] '{}'", p.name),
+        )),
+    }
+}
+
+/// D-162: an infrastructure hold (a full disk, a read-only file system, no memory, a ref or lock
+/// git could not write) pauses every lane's new starts, whatever the account, until it ends. Set by
+/// `kads_job::infra::hold` as the rest on `INFRA_REST_TARGET`.
+fn gate_infra_hold(ctx: &Ctx<'_>) -> GateOutcome {
+    let now = ctx.w.now;
+    let target = kads_core::records::INFRA_REST_TARGET;
+    match ctx.w.rests.iter().find(|r| r.target == target && r.until > now) {
+        None => Ok(()),
+        Some(rest) => Err(block_until(
+            format!("infra hold until {}: {}", fmt_local(rest.until), rest.reason),
+            rest.until,
+            json!({ "target": rest.target, "until": rest.until, "rest_reason": rest.reason }),
+            format!(
+                "clears by itself at {}; meanwhile fix the machine (free disk, memory, git locks); kv `infra.hold` keeps the doubling",
+                fmt_local(rest.until)
+            ),
         )),
     }
 }

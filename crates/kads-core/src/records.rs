@@ -257,6 +257,11 @@ pub struct AccountBlock {
     pub set_at: DateTime<Utc>,
 }
 
+/// The rest target of an infrastructure hold (D-162): a machine failure (disk full, read-only file
+/// system, out of memory, a stale git lock) pauses every lane's new starts, whatever the account,
+/// until the rest clears. Gate `infra_hold`.
+pub const INFRA_REST_TARGET: &str = "infra";
+
 /// A model or provider resting after a transient failure (F-097) or retired (F-029).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Rest {

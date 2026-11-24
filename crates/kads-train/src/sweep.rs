@@ -71,6 +71,7 @@ impl Containment for GitContainment {
             .arg("-C")
             .arg(&self.repo)
             .args(["merge-base", "--is-ancestor", ancestor, descendant])
+            .envs(kads_adapters::gitsafe::ceiling_env(&self.repo))
             .status()
             .ok()
             .and_then(|s| s.code());
@@ -106,7 +107,7 @@ fn is_commit_id(s: &str) -> bool {
 }
 
 fn git_out(dir: &Path, args: &[&str]) -> Option<String> {
-    let out = Command::new("git").arg("-C").arg(dir).args(args).output().ok()?;
+    let out = Command::new("git").arg("-C").arg(dir).args(args).envs(kads_adapters::gitsafe::ceiling_env(dir)).output().ok()?;
     out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 

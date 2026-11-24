@@ -18,6 +18,7 @@ pub mod claude;
 pub mod clef;
 pub mod codex;
 pub mod fake;
+pub mod gitsafe;
 pub mod loop_guard;
 pub mod mcp_config;
 pub mod opencode;

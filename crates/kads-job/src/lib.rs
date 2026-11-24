@@ -5,6 +5,7 @@ pub mod brief;
 pub mod check_run;
 pub mod checks;
 pub mod human;
+pub mod infra;
 pub mod intake;
 pub mod diagnose;
 pub mod decide;

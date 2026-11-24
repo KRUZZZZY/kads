@@ -270,11 +270,16 @@ fn kill_session(sid: libc::pid_t) {
 
 /// Runs `git args` in `cwd` and returns stdout. A non-zero exit is an error carrying
 /// stderr.
+///
+/// D-161: a mutating command runs only when `cwd` is a worktree root (`kads_adapters::gitsafe`),
+/// and repository discovery is fenced at `cwd`'s parent (`GIT_CEILING_DIRECTORIES`).
 pub fn git(cwd: &Path, args: &[&str]) -> Result<String> {
+    kads_adapters::gitsafe::guard(cwd, args).map_err(anyhow::Error::msg)?;
     let out = Command::new("git")
         .args(args)
         .current_dir(cwd)
         .envs(kads_adapters::no_push_env())
+        .envs(kads_adapters::gitsafe::ceiling_env(cwd))
         .stdin(Stdio::null())
         .output()
         .with_context(|| format!("running git {}", args.join(" ")))?;
@@ -315,6 +320,7 @@ fn set_to(wt: &Path, rev: &str, files: &[String]) -> Result<()> {
             .args(["cat-file", "-e", spec.as_str()])
             .current_dir(wt)
             .envs(kads_adapters::no_push_env())
+            .envs(kads_adapters::gitsafe::ceiling_env(wt))
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())

@@ -80,7 +80,8 @@ pub fn hold_reason(cfg: &PatrolCfg, units: &[Unit], now: DateTime<Utc>) -> Resul
 }
 
 fn git(repo: &Path, args: &[&str]) -> Result<String> {
-    let out = Command::new("git").arg("-C").arg(repo).args(args).output()?;
+    kads_adapters::gitsafe::guard(repo, args).map_err(anyhow::Error::msg)?;
+    let out = Command::new("git").arg("-C").arg(repo).args(args).envs(kads_adapters::gitsafe::ceiling_env(repo)).output()?;
     if !out.status.success() {
         bail!("git {}: {}", args.join(" "), String::from_utf8_lossy(&out.stderr).trim());
     }

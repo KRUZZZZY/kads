@@ -287,6 +287,7 @@ fn git(dir: &Path, args: &[&str]) -> Result<()> {
         .arg("-C")
         .arg(dir)
         .args(args)
+        .envs(kads_adapters::gitsafe::ceiling_env(dir))
         .output()
         .with_context(|| format!("cannot run git {args:?}"))?;
     if !out.status.success() {
