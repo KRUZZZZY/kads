@@ -100,18 +100,19 @@ pub struct LaneSubagent {
     /// Tools the subagent gets. Empty: the lean write set (Read, Edit, Write, Bash, Grep, Glob, WebSearch, WebFetch).
     #[serde(default)]
     pub tools: Vec<String>,
-    /// Delegate calls per session (OpenCode drivers). Claude Code does not bound its Agent tool;
-    /// the driver prompt states the number instead.
+    /// Delegate calls per session (delegates: an OpenCode driver's subagents and a Claude driver's
+    /// non-Anthropic ones, D-150). A Claude subagent's starts are counted by the Agent budget hook.
     #[serde(default = "five")]
     pub max_calls: u32,
-    /// Seconds one delegate call may run (OpenCode drivers): the delegate session's wall limit and
+    /// Seconds one delegate call may run (delegates): the delegate session's wall limit and
     /// the MCP request timeout. The provider's sandbox wall limit still applies when shorter. It must
     /// end 180 s before the driver provider's `quiet_s` (the driver is silent while it waits).
     #[serde(default = "delegate_timeout")]
     pub timeout_s: u64,
-    /// Account of a delegate session (OpenCode drivers). Unset: the lane's account when it is on
-    /// the subagent model's provider, else that provider's `default_account`. A Claude driver's
-    /// subagents always run in the driver's session, under its account.
+    /// Account of a delegate session (an OpenCode driver's subagent, or a Claude driver's
+    /// non-Anthropic one, D-150). Unset: the lane's account when it is on the subagent model's
+    /// provider, else that provider's `default_account`. A Claude driver's Claude subagents always
+    /// run in the driver's session, under its account.
     #[serde(default)]
     pub account: Option<String>,
     /// Name of a providers.toml `[[subagent_exception]]` that allows this subagent although it is not

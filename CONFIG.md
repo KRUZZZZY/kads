@@ -418,14 +418,14 @@ work to weaker models itself, in place of a KADS-run lead/worker duet. Each `[[l
 
 | Key | Type | Default | Meaning |
 |---|---|---|---|
-| `name` | string | **required** | Letters, digits, `-`, `_`; unique on the lane. The Claude agent name (`subagent_type`), or the delegate tool `delegate_<name>` (`-` becomes `_`) for an OpenCode driver. |
-| `runner` | table | **required** | `{ model = "...", effort = "..." }`. A `pairing` is refused. The model must be served by a `claude` adapter. |
+| `name` | string | **required** | Letters, digits, `-`, `_`; unique on the lane. The Claude agent name (`subagent_type`), or the delegate tool `delegate_<name>` (`-` becomes `_`) for a delegate (an OpenCode driver's subagent, or a Claude driver's non-Anthropic one, D-150; Claude sees it as `mcp__kads_delegate__delegate_<name>`). |
+| `runner` | table | **required** | `{ model = "...", effort = "..." }`. A `pairing` is refused. Under an OpenCode driver the model must be served by a `claude` adapter. Under a Claude driver it is a Claude subagent when its provider's adapter is `claude`, else a delegate (D-150) on an `opencode`, `vibe` or `codex` adapter. |
 | `description` | string | generated | What the driver reads about it (the agent description, the delegate tool description). Empty: "<model> at <effort> effort: bounded, well-specified edit or search tasks". |
 | `prompt` | string or [string] | `[]` | Prompt files, joined: the subagent's standing instructions (the agent's prompt; the start of every delegate session's prompt, before `## Task from the driver`). |
 | `tools` | [string] | lean write set | Tools the subagent gets. Empty: `Read, Edit, Write, Bash, Grep, Glob, WebSearch, WebFetch` (never the Agent tool, so subagents do not nest). |
 | `max_calls` | u32 | `5` | Starts (Claude driver) or delegate calls (OpenCode driver) per session; stated in the driver prompt. Claude: the Agent hook (`kads agent-budget`) refuses a start past it with "budget spent ... do the work yourself". OpenCode: a call past it gets the same answer. At least 1. |
-| `timeout_s` | u64 | `1200` | Seconds one delegate call may run (OpenCode drivers): the delegate session's wall limit (the provider jail's own `limits.wall` when shorter) and, plus 120 s, the MCP request timeout OpenCode is given. The driver prints nothing while it waits, so `timeout_s + 180` must not exceed the driver provider's `quiet_s` (config error). |
-| `account` | string | resolved | Account of a delegate session (OpenCode drivers). Unset: the lane's account when it is on the subagent model's provider, else that provider's `default_account`. A Claude driver's subagents run in its own session and process, under the lane's account: setting another one is an error. |
+| `timeout_s` | u64 | `1200` | Seconds one delegate call may run (delegates): the delegate session's wall limit (the provider jail's own `limits.wall` when shorter) and, plus 120 s, the MCP request timeout the driver is given (OpenCode: the server's `timeout`; Claude: the server's `timeout` in `<run>/delegate-mcp.json`). The driver prints nothing while it waits, so `timeout_s + 180` must not exceed the driver provider's `quiet_s` (config error). |
+| `account` | string | resolved | Account of a delegate session (delegates). Unset: the lane's account when it is on the subagent model's provider, else that provider's `default_account`; at session start an unavailable account moves to its first available accounts.toml failover (D-145). A Claude driver's Claude subagents run in its own session and process, under the lane's account: setting another one is an error. |
 | `exception` | string | unset | Name of a providers.toml `[[subagent_exception]]` that allows this subagent although it is not strictly weaker than the driver (D-123). Must name exactly this driver model and subagent model. |
 
 What a session gets:
@@ -450,6 +450,20 @@ What a session gets:
   `--max-budget-usd` and bounds the whole session, subagents included. A subagent that cannot run at
   start (its model or provider rests, or the account is blocked) is left out and listed as unavailable;
   with none left the session runs as a plain solo session (no Agent tool, `--safe-mode` kept).
+- **Claude driver with delegates** (D-150). A Claude driver's subagent whose model is not on a `claude`
+  provider (DeepSeek on `mistral-vibe` or `opencode-go`) cannot be a Claude Code agent, so it is a
+  delegate, run by the same broker as an OpenCode driver's (below): its own runner (provider command,
+  jail, account, effort, `timeout_s` wall), `max_calls`, `<run>/delegate/calls.jsonl`. The relay is
+  given to `claude` as one more MCP config, `--mcp-config=<run>/delegate-mcp.json` (one `=` argument;
+  claude merges it with a `--mcp-config` in the provider command, `--strict-mcp-config` included), a
+  stdio server `kads_delegate` running `kads delegate-relay --socket <run>/delegate.sock` with
+  `timeout` (ms, `timeout_s` + 120 s) and `alwaysLoad = true` (claude 2.1.331's server schema: the
+  tools stay in the prompt instead of behind tool search). Its tools are allowed with
+  `--allowedTools=mcp__kads_delegate__delegate_<name>,...`. The driver prompt lists each delegate as
+  a tool. Its Claude subagents stay native (`--agents`, the budget hook counts only them). A Claude
+  driver with only delegates gets no Agent tool and no `--agents`. `KADS_BIN` is set, so the provider
+  jail mounts the `kads` binary read-only for the relay; the socket is in the run directory, which the
+  jail binds read-write.
 - **Only the implementation run.** Subagents are offered only in a fix session's implementation run
   (`purpose = "implementation"`, write mode). A diagnostic or any read-only session on a solo lane runs
   the driver alone, with its own tools and write mode, and writes no report.
@@ -516,9 +530,11 @@ What a session gets:
 - D-122..D-124, for every lane with `[[lane.subagent]]`, enabled or not: the runner is one `model` (no
   pairing, not runner-less) on a `claude` or `opencode` adapter; the lane serves a work role; subagent
   names are valid and unique; `max_calls` and `timeout_s` at least 1; prompt files and `driver_prompt`
-  exist; a subagent runs one model, defined, on a `claude` adapter; a Claude driver's subagents are on
-  the driver's provider and take no other account; an OpenCode driver's delegate has an account (its own,
-  the lane's on that provider, or the provider's default).
+  exist; a subagent runs one model, defined; an OpenCode driver's subagents are on a `claude` adapter; a
+  Claude driver's Claude subagents are on the driver's provider and take no other account, and its
+  other subagents (delegates, D-150) are on an `opencode`, `vibe` or `codex` adapter; every delegate has
+  an account on its own provider (its own, the lane's on that provider, or the provider's default) and
+  a `timeout_s` that ends 180 s before the driver provider's `quiet_s`.
 - D-123: each subagent's strength at its effort must be strictly below the driver's at the lane's effort
   (`[[model]] strength` / `strength_by_effort`). An unknown strength on either side is an error (the rule
   cannot be checked). A subagent that is not weaker needs `exception = "<name>"` naming a

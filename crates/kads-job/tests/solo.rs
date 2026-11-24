@@ -143,6 +143,7 @@ fn helper(model: &str) -> SoloSub {
         max_calls: 2,
         timeout_s: 600,
         account: None,
+        delegate: false,
         failover: Vec::new(),
     }
 }
@@ -1010,4 +1011,178 @@ fn an_opencode_delegate_moves_to_an_available_failover_account() {
     let (report, seen, _, _keep) = run(Box::new(|_, _| None), "c");
     assert_eq!(seen.unwrap().account.map(|a| a.name).as_deref(), Some("personal"));
     assert!(report.notes.is_empty(), "{:?}", report.notes);
+}
+
+// ---- D-150: a Claude driver's non-Anthropic subagent is a delegate through the broker -------------
+
+/// Plays a Claude driver with a delegate: reads the relay's MCP config from its `--mcp-config=` argument,
+/// asks the broker for its tools and calls `delegate_deepseek` once, then prints a final result.
+struct ClaudeDelegateSim {
+    answers: Arc<Mutex<Vec<Value>>>,
+    last: Arc<Mutex<Option<SessionRequest>>>,
+}
+
+impl SessionRunner for ClaudeDelegateSim {
+    fn run(&self, req: &SessionRequest, _cancel: &CancelToken) -> Result<SessionResult, AdapterError> {
+        *self.last.lock().unwrap() = Some(req.clone());
+        let file = req.extra_args.iter().find_map(|a| a.strip_prefix("--mcp-config=")).expect("--mcp-config= argument");
+        let doc: Value = serde_json::from_str(&fs::read_to_string(file).unwrap()).unwrap();
+        let server = &doc["mcpServers"]["kads_delegate"];
+        let socket = server["args"][2].as_str().unwrap().to_string();
+        let mut answers = self.answers.lock().unwrap();
+        answers.push(ask(&socket, &json!({"op": "list"})));
+        answers.push(ask(&socket, &json!({"op": "call", "name": "delegate_deepseek", "arguments": {"task": "rename x to y in src/lib.txt"}})));
+        let log = req.run_dir.join("session.log");
+        let result = json!({"type": "result", "is_error": false, "result": "FIXED",
+            "modelUsage": {"claude-a": {"inputTokens": 100, "outputTokens": 50, "cacheReadInputTokens": 0, "cacheCreationInputTokens": 0, "costUSD": 0.4}}});
+        fs::write(&log, format!("{result}\n")).unwrap();
+        Ok(SessionResult {
+            outcome: Outcome::Completed { rc: 0 },
+            usage: Usage { input: 100, output: 50, cost_usd: 0.4, ..Usage::default() },
+            session_id: Some("ses_c".into()),
+            text: "FIXED".into(),
+            log_path: log,
+            started: Utc::now(),
+            finished: Utc::now(),
+            account_proof: None,
+        })
+    }
+
+    fn name(&self) -> String {
+        "claude".to_string()
+    }
+}
+
+fn vibe_account() -> AccountSpec {
+    AccountSpec {
+        name: "mistral-vibe".to_string(),
+        config_dir: PathBuf::from("/nonexistent/vibe-home"),
+        allow_default_dir: false,
+        check_config_dir: false,
+        identity_command: Vec::new(),
+        expect_identity: String::new(),
+    }
+}
+
+#[test]
+fn a_claude_driver_gets_a_non_anthropic_subagent_as_a_delegate_tool_beside_its_native_subagents() {
+    let fx = fixture();
+    let answers = Arc::new(Mutex::new(Vec::new()));
+    let last = Arc::new(Mutex::new(None));
+    let delegate_last = Arc::new(Mutex::new(None));
+    let delegate = Seen {
+        inner: FakeAdapter::new(vec![FakeStep {
+            report: Some("renamed x to y".to_string()),
+            usage: Usage { input: 70, output: 30, cost_usd: 0.01, ..Usage::default() },
+            session_id: Some("v-1".into()),
+            ..FakeStep::default()
+        }]),
+        last: Arc::clone(&delegate_last),
+    };
+    let mut ds = helper("deepseek-v4-1-flash-1017");
+    ds.name = "deepseek".to_string();
+    ds.delegate = true;
+    ds.max_calls = 3;
+    ds.timeout_s = 900;
+    ds.account = Some(vibe_account());
+    let short = tempfile::Builder::new().prefix("kads").tempdir_in("/tmp").unwrap();
+    let run_dir = short.path().join("r");
+    let mut solo = claude_solo(
+        Box::new(ClaudeDelegateSim { answers: Arc::clone(&answers), last: Arc::clone(&last) }),
+        vec![helper("claude-h"), ds],
+        None,
+    );
+    solo.delegates = vec![Box::new(delegate)];
+    let req = request(&fx, &run_dir);
+    let result = solo.run(&req, &CancelToken::default()).unwrap();
+    assert_eq!(result.outcome, Outcome::Completed { rc: 0 });
+
+    let got = last.lock().unwrap().clone().unwrap();
+    // The native Claude subagent keeps the Agent tool path; the delegate is not a Claude agent.
+    assert!(got.extra_args.contains(&"--agents".to_string()), "{:?}", got.extra_args);
+    let agents: Value = serde_json::from_str(&fs::read_to_string(run_dir.join("agents.json")).unwrap()).unwrap();
+    assert!(agents.get("helper").is_some() && agents.get("deepseek").is_none(), "{agents}");
+    let settings = fs::read_to_string(run_dir.join("solo-settings.json")).unwrap();
+    assert!(settings.contains("--limit helper=2") && !settings.contains("deepseek"), "{settings}");
+    // The relay: one `=` argument each, so the variadic flags eat nothing after them.
+    let mcp_file = run_dir.join("delegate-mcp.json");
+    assert!(got.extra_args.contains(&format!("--mcp-config={}", mcp_file.display())), "{:?}", got.extra_args);
+    assert!(got.extra_args.contains(&"--allowedTools=mcp__kads_delegate__delegate_deepseek".to_string()), "{:?}", got.extra_args);
+    let doc: Value = serde_json::from_str(&fs::read_to_string(&mcp_file).unwrap()).unwrap();
+    let server = &doc["mcpServers"]["kads_delegate"];
+    assert_eq!(server["command"], "/bin/kads");
+    assert_eq!(server["args"][0], "delegate-relay");
+    assert_eq!(server["args"][1], "--socket");
+    assert_eq!(server["timeout"], json!((900 + 120) * 1000));
+    assert_eq!(server["alwaysLoad"], true);
+    assert_eq!(got.env["KADS_BIN"], "/bin/kads", "the jail mounts the relay binary");
+    assert!(got.prompt.contains("- tool `mcp__kads_delegate__delegate_deepseek`: deepseek-v4-1-flash-1017 at high effort, at most 3 calls"), "{}", got.prompt);
+    assert!(got.prompt.contains("- `helper`: claude-h at high effort, at most 2 starts this session."), "{}", got.prompt);
+
+    // The broker lists only the delegate and runs it through its own runner, on its own account.
+    let answers = answers.lock().unwrap();
+    let tools: Vec<&str> = answers[0]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
+    assert_eq!(tools, ["delegate_deepseek"]);
+    assert_eq!(answers[1]["is_error"], false, "{}", answers[1]);
+    assert!(answers[1]["text"].as_str().unwrap().starts_with("renamed x to y"), "{}", answers[1]);
+    let child = delegate_last.lock().unwrap().clone().unwrap();
+    assert_eq!(child.model, "deepseek-v4-1-flash-1017");
+    assert_eq!(child.account.as_ref().map(|a| a.name.as_str()), Some("mistral-vibe"));
+    assert_eq!(child.purpose, "subagent:deepseek");
+
+    let report = read_report(&run_dir).unwrap();
+    let d = report.subagents.iter().find(|s| s.name == "deepseek").expect("the delegate is in the report");
+    assert_eq!((d.calls, d.account.as_deref(), d.usage.cost_usd), (1, Some("mistral-vibe"), 0.01));
+    assert!(report.used_models().contains(&"deepseek-v4-1-flash-1017".to_string()), "{:?}", report.used_models());
+    assert!(!report.subagents.iter().any(|s| s.name == "helper"), "the native helper never started: {:?}", report.subagents);
+    let calls = fs::read_to_string(run_dir.join("delegate/calls.jsonl")).unwrap();
+    assert!(calls.contains("\"model\":\"deepseek-v4-1-flash-1017\""), "{calls}");
+    assert!(!run_dir.join("delegate.sock").exists(), "the socket is removed after the session");
+}
+
+#[test]
+fn a_claude_driver_with_only_claude_subagents_gets_no_relay() {
+    let fx = fixture();
+    let last = Arc::new(Mutex::new(None));
+    let seen = Seen { inner: FakeAdapter::new(vec![FakeStep::default()]), last: Arc::clone(&last) };
+    let solo = claude_solo(Box::new(seen), vec![helper("claude-h")], None);
+    let run_dir = fx.dir.path().join("run");
+    solo.run(&request(&fx, &run_dir), &CancelToken::default()).unwrap();
+    let got = last.lock().unwrap().clone().unwrap();
+    assert!(!got.extra_args.iter().any(|a| a.starts_with("--mcp-config") || a.starts_with("--allowedTools")), "{:?}", got.extra_args);
+    assert!(!run_dir.join("delegate-mcp.json").exists());
+}
+
+#[test]
+fn a_claude_drivers_delegate_on_a_limited_account_moves_to_its_failover() {
+    let fx = fixture();
+    let answers = Arc::new(Mutex::new(Vec::new()));
+    let last = Arc::new(Mutex::new(None));
+    let delegate_last = Arc::new(Mutex::new(None));
+    let delegate = Seen {
+        inner: FakeAdapter::new(vec![FakeStep { report: Some("ok".to_string()), ..FakeStep::default() }]),
+        last: Arc::clone(&delegate_last),
+    };
+    let mut ds = helper("deepseek-v4-1-flash-1017");
+    ds.name = "deepseek".to_string();
+    ds.delegate = true;
+    ds.account = Some(vibe_account());
+    ds.failover = vec![AccountSpec { name: "opencode-go".to_string(), ..vibe_account() }];
+    let short = tempfile::Builder::new().prefix("kads").tempdir_in("/tmp").unwrap();
+    let run_dir = short.path().join("r");
+    let mut solo = claude_solo(
+        Box::new(ClaudeDelegateSim { answers: Arc::clone(&answers), last: Arc::clone(&last) }),
+        vec![ds],
+        None,
+    );
+    solo.delegates = vec![Box::new(delegate)];
+    // The driver's own account is fine; the delegate's primary is limited, its failover is not.
+    solo.availability = Box::new(|_, account| (account == Some("mistral-vibe")).then(|| "monthly limit".to_string()));
+    solo.run(&request(&fx, &run_dir), &CancelToken::default()).unwrap();
+    let child = delegate_last.lock().unwrap().clone().unwrap();
+    assert_eq!(child.account.as_ref().map(|a| a.name.as_str()), Some("opencode-go"));
+    let got = last.lock().unwrap().clone().unwrap();
+    assert!(!got.extra_args.contains(&"--agents".to_string()), "no native subagent, no Agent tool: {:?}", got.extra_args);
+    let report = read_report(&run_dir).unwrap();
+    assert!(report.notes.iter().any(|n| n.contains("runs on failover account opencode-go")), "{:?}", report.notes);
 }

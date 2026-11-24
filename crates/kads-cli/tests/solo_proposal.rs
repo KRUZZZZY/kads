@@ -141,3 +141,46 @@ fn the_deepseek_driver_gets_the_delegate_mcp_server_in_its_opencode_config() {
     assert_eq!(config["mcp"]["kads_delegate"]["timeout"], 1_320_000);
     assert!(req.prompt.contains("tool `delegate_haiku`: claude-haiku-5-5 at high effort, at most 8 calls"), "{}", req.prompt);
 }
+
+/// D-150: a DeepSeek subagent on the Opus driver is a delegate: the solo runner builds its own runner
+/// (OpenCode, its account) and the Claude command line gets the relay as one more MCP config, beside
+/// the provider's own, with its tool allowed.
+#[test]
+fn a_deepseek_subagent_on_a_claude_driver_becomes_a_delegate_tool() {
+    let tmp = tempfile::Builder::new().prefix("kads").tempdir_in("/tmp").unwrap();
+    let home = tmp.path().join("h");
+    proposal_instance(&home);
+    let lanes_path = home.join("lanes.toml");
+    let text = fs::read_to_string(&lanes_path).unwrap();
+    let at = text.find("name = \"solo-top-opus\"").unwrap();
+    let next = at + text[at..].find("\n[[lane]]\n").unwrap();
+    let sub = "\n[[lane.subagent]]\nname = \"deepseek\"\nrunner = { model = \"opencode-go/deepseek-v4.1-flash\" }\nmax_calls = 2\ntimeout_s = 900\n";
+    fs::write(&lanes_path, format!("{}{sub}{}", &text[..next], &text[next..])).unwrap();
+    let cfg = ConfigSet::load(&home).unwrap_or_else(|e| panic!("a Claude driver's DeepSeek delegate is refused: {e:#?}"));
+
+    let rec = Recorder::default();
+    let lane = cfg.lane("solo-top-opus").unwrap();
+    let solo = solo_runner(&cfg, lane, Box::new(rec.clone())).unwrap();
+    let ds = solo.subs.iter().find(|s| s.name == "deepseek").unwrap();
+    assert!(ds.delegate, "a non-Anthropic subagent of a Claude driver is a delegate");
+    assert_eq!(ds.account.as_ref().map(|a| a.name.as_str()), Some("opencode-go"), "the provider's default account");
+    assert!(solo.subs.iter().filter(|s| s.name != "deepseek").all(|s| !s.delegate && s.account.is_none()), "Claude subagents stay native");
+    assert_eq!(solo.delegates.len(), 1, "one runner, for the delegate only");
+
+    let short = tempfile::Builder::new().prefix("kads").tempdir_in("/tmp").unwrap();
+    let run_dir = short.path().join("r");
+    let _ = solo.run(&request(&cfg, "solo-top-opus", "claude-opus-5-5", run_dir.clone()), &CancelToken::default());
+    let req = rec.0.lock().unwrap().clone().expect("the driver ran");
+    let spec = ClaudeAdapter::default().command(&req);
+    let argv = std::iter::once(spec.program.clone()).chain(spec.args.iter().cloned()).collect::<Vec<_>>();
+    println!("claude argv: {}", argv.join(" "));
+    let mcp = format!("--mcp-config={}", run_dir.join("delegate-mcp.json").display());
+    assert!(spec.args.contains(&mcp), "{argv:?}");
+    assert!(spec.args.contains(&"--allowedTools=mcp__kads_delegate__delegate_deepseek".to_string()), "{argv:?}");
+    assert!(spec.args.windows(2).any(|w| w[0] == "--agents" && w[1].ends_with("/r/agents.json")), "native subagents too: {argv:?}");
+    assert!(!spec.args.contains(&"--safe-mode".to_string()), "--safe-mode drops --mcp-config servers: {argv:?}");
+    assert!(req.env.contains_key("KADS_BIN"), "the relay binary is mounted into the jail");
+    let doc: Value = serde_json::from_str(&fs::read_to_string(run_dir.join("delegate-mcp.json")).unwrap()).unwrap();
+    assert_eq!(doc["mcpServers"]["kads_delegate"]["args"][0], "delegate-relay");
+    assert!(req.prompt.contains("mcp__kads_delegate__delegate_deepseek"), "{}", req.prompt);
+}

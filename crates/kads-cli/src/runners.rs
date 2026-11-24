@@ -418,15 +418,21 @@ pub fn solo_runner(cfg: &ConfigSet, lane: &Lane, inner: Box<dyn SessionRunner>) 
     for sub in &lane.subagent {
         let model = sub.runner.model.clone().ok_or_else(|| anyhow!("{who} subagent '{}': runner.model is required", sub.name))?;
         let prompt = sub.prompt.0.iter().map(|p| read(p)).collect::<Result<Vec<_>>>()?.join("\n\n");
-        let account = match kind {
-            DriverKind::Claude => None,
-            DriverKind::Opencode => {
-                let name = sub.account.clone().or_else(|| side_account_name(cfg, lane.account.as_deref(), &model));
-                let name = name.ok_or_else(|| anyhow!("{who} subagent '{}': no account for '{model}'", sub.name))?;
-                Some(account_spec(cfg, &name).ok_or_else(|| anyhow!("{who} subagent '{}': no account '{name}'", sub.name))?)
-            }
+        // A delegate runs as its own session through the broker: every subagent of an OpenCode
+        // driver, and a Claude driver's subagent whose model is not on an Anthropic (claude adapter)
+        // provider (D-150). A Claude driver's Claude subagents run inside its session.
+        let delegate = match kind {
+            DriverKind::Opencode => true,
+            DriverKind::Claude => cfg.model_provider(&model).is_some_and(|p| p.adapter != "claude"),
         };
-        if kind == DriverKind::Opencode {
+        let account = if delegate {
+            let name = sub.account.clone().or_else(|| side_account_name(cfg, lane.account.as_deref(), &model));
+            let name = name.ok_or_else(|| anyhow!("{who} subagent '{}': no account for '{model}'", sub.name))?;
+            Some(account_spec(cfg, &name).ok_or_else(|| anyhow!("{who} subagent '{}': no account '{name}'", sub.name))?)
+        } else {
+            None
+        };
+        if delegate {
             // The delegate's own runner: its model's provider command, jail and account rule, with the
             // subagent's effort and a wall limit of `timeout_s` (the jail's own limit when shorter).
             let parts = model_parts(cfg, &model)?;
@@ -450,6 +456,7 @@ pub fn solo_runner(cfg: &ConfigSet, lane: &Lane, inner: Box<dyn SessionRunner>) 
             tools: sub.tools.clone(),
             max_calls: sub.max_calls,
             timeout_s: sub.timeout_s,
+            delegate,
             failover: match &account {
                 Some(primary) => cfg
                     .accounts

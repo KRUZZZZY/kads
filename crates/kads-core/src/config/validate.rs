@@ -78,6 +78,9 @@ const CHECK_ENGINES: &[&str] = &["submit_check", "negctl", "score"];
 /// Needles that find `key = "value"` in a file, in the spellings a writer might use.
 /// Seconds a delegate call must leave before its OpenCode driver's quiet watchdog (D-124).
 const DELEGATE_QUIET_MARGIN_S: u64 = 180;
+/// Adapters a Claude driver's delegate may run on (D-150): session adapters that edit a worktree.
+/// `fake` is the scripted test adapter.
+const DELEGATE_ADAPTERS: &[&str] = &["opencode", "vibe", "codex", "fake"];
 
 /// A strength as written in the config: no trailing `.0`.
 fn fmt_score(s: f64) -> String {
@@ -938,9 +941,12 @@ impl Checker<'_> {
             if sub.timeout_s == 0 {
                 self.err(LANES, &sn, format!("{sw}: timeout_s must be at least 1"));
             }
-            // An OpenCode driver prints nothing while it waits on a delegate: the call must end well
-            // before the driver's quiet watchdog stops the session.
-            if driver_adapter == "opencode" {
+            // A Claude driver's subagent on a non-Anthropic provider is a delegate (D-150).
+            let sub_adapter = sub.runner.model.as_deref().and_then(|m| set.model_provider(m)).map(|p| p.adapter.clone()).unwrap_or_default();
+            let claude_delegate = driver_adapter == "claude" && !sub_adapter.is_empty() && sub_adapter != "claude";
+            // A driver prints nothing while it waits on a delegate: the call must end well before the
+            // driver's quiet watchdog stops the session.
+            if driver_adapter == "opencode" || claude_delegate {
                 let quiet = set.model_provider(&driver_model).map_or(0, |p| p.quiet_s);
                 if quiet > 0 && sub.timeout_s.saturating_add(DELEGATE_QUIET_MARGIN_S) > quiet {
                     self.err(
@@ -970,14 +976,28 @@ impl Checker<'_> {
                 self.err(LANES, &sn, format!("{sw}: model '{model}' is not defined in providers.toml (or has no provider)"));
                 continue;
             };
-            if provider.adapter != "claude" {
+            if driver_adapter == "claude" && provider.adapter != "claude" {
+                // D-150: a delegate tool of the Claude driver, run as its own session by the broker.
+                if !DELEGATE_ADAPTERS.contains(&provider.adapter.as_str()) {
+                    self.err(
+                        LANES,
+                        &sn,
+                        format!(
+                            "{sw}: model '{model}' runs on adapter '{}'; a Claude driver's delegate runs on {} (D-150)",
+                            provider.adapter,
+                            DELEGATE_ADAPTERS.iter().filter(|a| **a != "fake").copied().collect::<Vec<_>>().join(", ")
+                        ),
+                    );
+                }
+            } else if provider.adapter != "claude" {
                 self.err(
                     LANES,
                     &sn,
-                    format!("{sw}: model '{model}' runs on adapter '{}'; only claude models can be subagents (D-124)", provider.adapter),
+                    format!("{sw}: model '{model}' runs on adapter '{}'; only claude models can be subagents of an OpenCode driver (D-124)", provider.adapter),
                 );
             }
-            match (driver_adapter.as_str(), &sub.account) {
+            let as_delegate = if claude_delegate { "delegate" } else { driver_adapter.as_str() };
+            match (as_delegate, &sub.account) {
                 ("claude", Some(acc)) if Some(acc) != lane.account.as_ref() => {
                     self.err(
                         LANES,
@@ -3343,14 +3363,48 @@ why = \"owner 2026-11-22\"
     fn subagents_need_a_solo_claude_or_opencode_driver_and_claude_subagents() {
         let msgs = solo_errors("[[lane]]\nname = \"d\"\nrunner = { pairing = \"duet\" }\naccount = \"personal\"\n\n[[lane.subagent]]\nname = \"h\"\nrunner = { model = \"haiku\" }\n");
         assert!(has(&msgs, "needs a solo driver"), "{msgs:?}");
-        let msgs = solo_errors("[[lane]]\nname = \"o\"\nrunner = { model = \"opus\" }\naccount = \"personal\"\n\n[[lane.subagent]]\nname = \"k\"\nrunner = { model = \"kimi\" }\n");
-        assert!(has(&msgs, "only claude models can be subagents"), "{msgs:?}");
+        let msgs = solo_errors("[[lane]]\nname = \"o\"\nrunner = { model = \"ds\" }\n\n[[lane.subagent]]\nname = \"k\"\nrunner = { model = \"kimi\" }\n");
+        assert!(has(&msgs, "only claude models can be subagents of an OpenCode driver"), "{msgs:?}");
         let msgs = solo_errors("[[lane]]\nname = \"o\"\nrunner = { model = \"opus\" }\naccount = \"personal\"\n\n[[lane.subagent]]\nname = \"bad name\"\nrunner = { model = \"haiku\" }\naccount = \"work\"\nmax_calls = 0\n");
         assert!(has(&msgs, "letters, digits"), "{msgs:?}");
         assert!(has(&msgs, "max_calls must be at least 1"), "{msgs:?}");
         assert!(has(&msgs, "run in its own session, under the lane's account"), "{msgs:?}");
         let msgs = solo_errors("[[lane]]\nname = \"q\"\nrole = \"review\"\nrunner = { model = \"opus\" }\naccount = \"personal\"\n\n[[lane.subagent]]\nname = \"h\"\nrunner = { model = \"haiku\" }\n");
         assert!(has(&msgs, "only for lanes that serve a work role"), "{msgs:?}");
+    }
+
+    /// D-150: a Claude driver's non-Anthropic subagent is a delegate: it needs an account on its own
+    /// provider (or the provider's default), a delegate adapter, a timeout inside the driver's quiet
+    /// limit, and stays strictly weaker than the driver.
+    #[test]
+    fn a_claude_driver_may_have_a_non_anthropic_delegate_with_its_own_account() {
+        let accounts = format!("{ACCOUNTS}\n[[account]]\nname = \"og\"\nprovider = \"opencode\"\n");
+        let run = |providers: &str, sub_extra: &str| -> Vec<String> {
+            let lanes = solo_lanes(&format!(
+                "[[lane]]\nname = \"solo-opus\"\nrunner = {{ model = \"opus\", effort = \"high\" }}\naccount = \"personal\"\n\n\
+                 [[lane.subagent]]\nname = \"deepseek\"\nrunner = {{ model = \"ds\", effort = \"high\" }}\n{sub_extra}"
+            ));
+            match load(&[("providers.toml", providers), ("accounts.toml", accounts.as_str()), ("lanes.toml", lanes.as_str())]) {
+                Ok(_) => Vec::new(),
+                Err(errs) => errs.into_iter().map(|e| e.message).collect(),
+            }
+        };
+        let providers = solo_providers();
+        let ok = run(&providers, "account = \"og\"\n");
+        assert!(ok.is_empty(), "{ok:?}");
+        // The lane's Claude account is not on the delegate's provider; opencode names no default.
+        assert!(has(&run(&providers, ""), "no account for the delegate"));
+        assert!(has(&run(&providers, "account = \"personal\"\n"), "account 'personal' is on provider 'claude', but 'ds' runs on 'opencode'"));
+        // The strength rule still holds (ds at high 29 < opus 60, so make the delegate stronger).
+        let strong = providers.replace("id = \"ds\"\nprovider = \"opencode\"\nstrength = 33.0\nstrength_by_effort = { high = 29.0 }", "id = \"ds\"\nprovider = \"opencode\"\nstrength = 70.0");
+        assert!(has(&run(&strong, "account = \"og\"\n"), "a subagent must be strictly weaker"));
+        // A delegate keeps clear of the Claude driver's quiet watchdog.
+        let quiet = providers.replacen("adapter = \"claude\"\n", "adapter = \"claude\"\nquiet_s = 1500\n", 1);
+        assert!(run(&quiet, "account = \"og\"\ntimeout_s = 1200\n").is_empty());
+        assert!(has(&run(&quiet, "account = \"og\"\ntimeout_s = 1400\n"), "too close to the driver provider's quiet_s 1500"));
+        // Only session adapters that edit a worktree.
+        let command = providers.replace("name = \"opencode\"\nadapter = \"opencode\"", "name = \"opencode\"\nadapter = \"command\"");
+        assert!(has(&run(&command, "account = \"og\"\n"), "a Claude driver's delegate runs on opencode, vibe, codex (D-150)"));
     }
 
     #[test]

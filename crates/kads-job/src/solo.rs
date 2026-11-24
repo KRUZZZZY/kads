@@ -13,9 +13,16 @@
 //! * An **OpenCode** driver cannot run Claude models on the Claude plan, so it gets a delegate tool
 //!   per subagent (`delegate_<name>`): an MCP server (`kads delegate-relay`, started by OpenCode in
 //!   its jail) relays each call over a unix socket in the run directory to a broker thread here,
-//!   which runs `claude -p` for the subagent's model in the same worktree, through the subagent's own
-//!   runner (its provider's jail and account), at most `max_calls` times, and logs each call to
-//!   `<run>/delegate/calls.jsonl` as the duet runner logs its calls.
+//!   which runs a session of the subagent's model in the same worktree, through the subagent's own
+//!   runner (its provider's adapter, jail and account: `claude -p`, `vibe -p`, `opencode run`, ...),
+//!   at most `max_calls` times, and logs each call to `<run>/delegate/calls.jsonl` as the duet runner
+//!   logs its calls.
+//! * A **Claude** driver's subagent whose model is not on an Anthropic (`claude` adapter) provider
+//!   (DeepSeek on Mistral Vibe or OpenCode Go) cannot be a Claude Code subagent, so it is a delegate
+//!   too (D-150): the same broker, and the relay passed to `claude` as one more MCP server
+//!   (`--mcp-config=<run>/delegate-mcp.json`, server `kads_delegate`, tools
+//!   `mcp__kads_delegate__delegate_<name>` allowed with `--allowedTools=`). Its Claude subagents stay
+//!   native.
 //!
 //! A subagent or delegate that hits a usage limit never fails the driver's session: the driver goes
 //! on alone, the delegate tool answers "<model> unavailable until <time>, do the work yourself", and
@@ -59,6 +66,10 @@ pub const SETTINGS_FILE: &str = "solo-settings.json";
 /// The tools a subagent gets when its entry names none, and a Claude driver's base set: edit, build and
 /// test in the worktree, plus web search and fetch (D-147).
 pub const LEAN_WRITE_TOOLS: &[&str] = &["Read", "Edit", "Write", "Bash", "Grep", "Glob", "WebSearch", "WebFetch"];
+/// The MCP server name of the delegate relay, in both drivers' configs.
+pub const DELEGATE_SERVER: &str = "kads_delegate";
+/// The MCP config file a Claude driver with delegates is given (D-150).
+pub const DELEGATE_MCP_FILE: &str = "delegate-mcp.json";
 /// Longest delegate answer handed back to the driver, in characters.
 const ANSWER_CHARS: usize = 12_000;
 /// A unix socket path longer than this cannot be bound (sun_path is 108 bytes with its NUL).
@@ -88,7 +99,11 @@ pub struct SoloSub {
     /// The account a delegate session runs under (OpenCode drivers); `None` for Claude subagents,
     /// which run in the driver's session.
     pub account: Option<AccountSpec>,
-    /// Accounts tried in order when `account` is unavailable at session start (OpenCode drivers): the
+    /// Runs through the delegate broker as its own session (D-150): set for every subagent of an
+    /// OpenCode driver, and for a Claude driver's subagent whose model is not on an Anthropic provider.
+    /// An OpenCode driver's subagents are delegates whatever this says.
+    pub delegate: bool,
+    /// Accounts tried in order when `account` is unavailable at session start (delegates: OpenCode drivers' subagents and Claude drivers' non-Anthropic ones): the
     /// accounts.toml failover edges from it (D-145: personal -> work). Each must pass the availability
     /// check, which for a failover target includes its quota admission (protect hours, weekly reserve).
     pub failover: Vec<AccountSpec>,
@@ -118,6 +133,11 @@ impl SoloSub {
     /// The delegate tool's name.
     pub fn tool_name(&self) -> String {
         format!("delegate_{}", self.name.replace('-', "_"))
+    }
+
+    /// The delegate tool's name as a Claude session sees it: `mcp__kads_delegate__delegate_<name>`.
+    pub fn claude_tool_name(&self) -> String {
+        format!("mcp__{DELEGATE_SERVER}__{}", self.tool_name())
     }
 }
 
@@ -200,8 +220,9 @@ pub struct SoloRunner {
     pub kind: DriverKind,
     pub driver_model: String,
     pub subs: Vec<SoloSub>,
-    /// One runner per entry of `subs` for an OpenCode driver (each subagent's own model, jail and
-    /// account); empty for a Claude driver.
+    /// One runner per delegate subagent, in the order of `subs` (each subagent's own model, adapter,
+    /// jail and account): every entry of `subs` for an OpenCode driver; for a Claude driver, the
+    /// entries with `delegate` set (D-150), none when all its subagents are Claude models.
     pub delegates: Vec<Box<dyn SessionRunner>>,
     /// The lane's `driver_prompt` text (`{subagents}` is filled), empty when the lane names none.
     pub driver_prompt: String,
@@ -233,16 +254,14 @@ impl SessionRunner for SoloRunner {
         let mut subs = self.subs.clone();
         let mut notes = Vec::new();
         for (i, s) in subs.iter_mut().enumerate() {
-            let account = match self.kind {
-                DriverKind::Claude => req.account.as_ref().map(|a| a.name.clone()),
-                DriverKind::Opencode => s.account.as_ref().map(|a| a.name.clone()),
-            };
+            let delegate = self.is_delegate(s);
+            let account = if delegate { s.account.as_ref().map(|a| a.name.clone()) } else { req.account.as_ref().map(|a| a.name.clone()) };
             let Some(why) = (self.availability)(&s.model, account.as_deref()) else {
                 continue;
             };
             let mut refused = Vec::new();
             let mut moved = None;
-            if self.kind == DriverKind::Opencode {
+            if delegate {
                 for fo in &s.failover {
                     match (self.availability)(&s.model, Some(fo.name.as_str())) {
                         None => {
@@ -269,7 +288,7 @@ impl SessionRunner for SoloRunner {
         }
         fs::create_dir_all(&req.run_dir).map_err(|e| AdapterError::Other(format!("run dir {}: {e}", req.run_dir.display())))?;
         match self.kind {
-            DriverKind::Claude => self.run_claude(req, cancel, &unavailable),
+            DriverKind::Claude => self.run_claude(req, cancel, &unavailable, &subs, notes),
             DriverKind::Opencode => self.run_opencode(req, cancel, &unavailable, &subs, notes),
         }
     }
@@ -280,6 +299,71 @@ impl SessionRunner for SoloRunner {
 }
 
 impl SoloRunner {
+    /// Whether `s` runs through the delegate broker: every subagent of an OpenCode driver, and a
+    /// Claude driver's non-Anthropic subagent (D-150).
+    pub fn is_delegate(&self, s: &SoloSub) -> bool {
+        self.kind == DriverKind::Opencode || s.delegate
+    }
+
+    /// Binds the delegate socket in the run directory. `None` (with a note) when it cannot be bound.
+    fn bind_delegate_socket(req: &SessionRequest, notes: &mut Vec<String>) -> (PathBuf, Option<UnixListener>) {
+        let socket = req.run_dir.join("delegate.sock");
+        let _ = fs::remove_file(&socket);
+        let listener = if socket.as_os_str().len() > SOCKET_PATH_MAX {
+            notes.push(format!("delegate socket path too long ({} bytes): no delegates this session", socket.as_os_str().len()));
+            None
+        } else {
+            match UnixListener::bind(&socket) {
+                Ok(l) => Some(l),
+                Err(e) => {
+                    notes.push(format!("delegate socket {}: {e}: no delegates this session", socket.display()));
+                    None
+                }
+            }
+        };
+        (socket, listener)
+    }
+
+    /// Runs the driver's session (`run`) with a broker serving `listener` for `dsubs` (each with its
+    /// runner in `runners`, the same order; `gone` are indices into `dsubs` that may not run). The
+    /// broker stops, and a delegate still running is cancelled, however the session ends.
+    #[allow(clippy::too_many_arguments)]
+    fn with_broker(
+        &self,
+        req: &SessionRequest,
+        cancel: &CancelToken,
+        dsubs: &[SoloSub],
+        runners: &[Box<dyn SessionRunner>],
+        gone: &[(usize, String)],
+        listener: Option<&UnixListener>,
+        socket: &Path,
+        run: impl FnOnce() -> Result<SessionResult, AdapterError>,
+    ) -> (Result<SessionResult, AdapterError>, BrokerState) {
+        let broker = Broker {
+            subs: dsubs,
+            runners,
+            req,
+            dir: req.run_dir.join("delegate"),
+            state: Mutex::new(BrokerState::new(dsubs.len(), gone)),
+            busy: AtomicBool::new(false),
+            cancel: CancelToken::default(),
+            quiet_s: self.driver_quiet_s,
+            log: req.run_dir.join("session.log"),
+        };
+        let stop = AtomicBool::new(false);
+        let ran = std::thread::scope(|scope| {
+            // Whatever way the driver's run ends (a return or a panic), the broker stops and a delegate
+            // still running is cancelled: nobody is left to read its answer.
+            let _guard = StopGuard { stop: &stop, cancel: &broker.cancel };
+            if let Some(l) = listener {
+                scope.spawn(|| broker.serve(l, &stop, cancel));
+            }
+            run()
+        });
+        let _ = fs::remove_file(socket);
+        (ran, broker.state.into_inner().unwrap_or_else(|e| e.into_inner()))
+    }
+
     /// The prompt section appended to the brief: the lane's driver prompt with `{subagents}` filled,
     /// or only the list when the lane names no prompt.
     fn prompt_section(&self, unavailable: &[(usize, String)]) -> String {
@@ -289,8 +373,8 @@ impl SoloRunner {
                 lines.push(format!("- `{}` ({}): unavailable this session ({why}); do that work yourself.", s.name, s.model));
                 continue;
             }
-            lines.push(match self.kind {
-                DriverKind::Claude => format!(
+            lines.push(match (self.kind, self.is_delegate(s)) {
+                (DriverKind::Claude, false) => format!(
                     "- `{}`: {} at {} effort, at most {} starts this session. {} Start it with the Agent tool, subagent_type \"{}\".",
                     s.name,
                     s.model,
@@ -299,7 +383,16 @@ impl SoloRunner {
                     s.describe(),
                     s.name
                 ),
-                DriverKind::Opencode => format!(
+                (DriverKind::Claude, true) => format!(
+                    "- tool `{}`: {} at {} effort, at most {} calls this session, one call at a time. {} \
+                     It is a separate session in this worktree, not an Agent-tool subagent: give it the whole task in `task`.",
+                    s.claude_tool_name(),
+                    s.model,
+                    s.effort_text(),
+                    s.max_calls,
+                    s.describe()
+                ),
+                (DriverKind::Opencode, _) => format!(
                     "- tool `{}`: {} at {} effort, at most {} calls this session. {}",
                     s.tool_name(),
                     s.model,
@@ -319,16 +412,62 @@ impl SoloRunner {
         }
     }
 
-    fn run_claude(&self, req: &SessionRequest, cancel: &CancelToken, unavailable: &[(usize, String)]) -> Result<SessionResult, AdapterError> {
-        let available: Vec<&SoloSub> = self
-            .subs
+    fn run_claude(
+        &self,
+        req: &SessionRequest,
+        cancel: &CancelToken,
+        unavailable: &[(usize, String)],
+        subs: &[SoloSub],
+        mut notes: Vec<String>,
+    ) -> Result<SessionResult, AdapterError> {
+        // Native Claude Code subagents (the Agent tool) and delegates (the broker, D-150).
+        let available: Vec<&SoloSub> = subs
             .iter()
             .enumerate()
-            .filter(|(i, _)| !unavailable.iter().any(|(j, _)| j == i))
+            .filter(|(i, s)| !s.delegate && !unavailable.iter().any(|(j, _)| j == i))
             .map(|(_, s)| s)
             .collect();
+        let delegate_idx: Vec<usize> = (0..subs.len()).filter(|i| subs[*i].delegate).collect();
+        let dsubs: Vec<SoloSub> = delegate_idx.iter().map(|i| subs[*i].clone()).collect();
+        let mut gone_all: Vec<(usize, String)> = unavailable.to_vec();
+        let mut dgone: Vec<(usize, String)> = Vec::new();
+        for (d, i) in delegate_idx.iter().enumerate() {
+            if let Some((_, why)) = unavailable.iter().find(|(j, _)| j == i) {
+                dgone.push((d, why.clone()));
+            }
+        }
+        let live_delegates = dsubs.len() > dgone.len();
+        let (socket, listener) = if live_delegates {
+            if self.delegates.len() != dsubs.len() {
+                notes.push(format!("{} delegate runners for {} delegate subagents: no delegates this session", self.delegates.len(), dsubs.len()));
+                (req.run_dir.join("delegate.sock"), None)
+            } else {
+                Self::bind_delegate_socket(req, &mut notes)
+            }
+        } else {
+            (req.run_dir.join("delegate.sock"), None)
+        };
+        if live_delegates && listener.is_none() {
+            for (d, i) in delegate_idx.iter().enumerate() {
+                if !dgone.iter().any(|(j, _)| *j == d) {
+                    dgone.push((d, "the delegate tool could not start".to_string()));
+                    gone_all.push((*i, "the delegate tool could not start".to_string()));
+                }
+            }
+        }
         let mut shaped = req.clone();
-        shaped.prompt.push_str(&self.prompt_section(unavailable));
+        shaped.prompt.push_str(&self.prompt_section(&gone_all));
+        if listener.is_some() {
+            let io = |path: &Path, e: std::io::Error| AdapterError::Other(format!("{}: {e}", path.display()));
+            let timeout_ms = dsubs.iter().map(|s| s.timeout_s).max().unwrap_or(1800).saturating_add(120).saturating_mul(1000);
+            let file = req.run_dir.join(DELEGATE_MCP_FILE);
+            let doc = claude_delegate_mcp_json(&self.kads_bin, &socket, timeout_ms);
+            fs::write(&file, serde_json::to_string_pretty(&doc).unwrap_or_default()).map_err(|e| io(&file, e))?;
+            let live: Vec<&SoloSub> = dsubs.iter().enumerate().filter(|(d, _)| !dgone.iter().any(|(j, _)| j == d)).map(|(_, s)| s).collect();
+            shaped.extra_args.extend(claude_delegate_args(&file, &live));
+            // The jail mounts KADS_BIN read-only: the relay runs inside it.
+            shaped.env.insert("KADS_BIN".to_string(), self.kads_bin.display().to_string());
+        }
         if !available.is_empty() {
             let io = |path: &Path, e: std::io::Error| AdapterError::Other(format!("{}: {e}", path.display()));
             let agents = req.run_dir.join("agents.json");
@@ -347,14 +486,16 @@ impl SoloRunner {
             // The budget hook runs `kads agent-budget` inside the session's jail.
             shaped.env.insert("KADS_BIN".to_string(), self.kads_bin.display().to_string());
         }
-        let mut result = self.inner.run(&shaped, cancel)?;
+        let (ran, st) = self.with_broker(req, cancel, &dsubs, &self.delegates, &dgone, listener.as_ref(), &socket, || self.inner.run(&shaped, cancel));
+        let mut result = ran?;
         let log = fs::read_to_string(&result.log_path).unwrap_or_default();
         let scan = scan_claude_log(&log, &self.subs, &self.driver_model, Utc::now());
         let account = req.account.as_ref().map(|a| a.name.clone());
         let mut report = SoloReport {
             driver: self.driver_model.clone(),
-            unavailable: unavailable.iter().map(|(i, why)| format!("{}: {why}", self.subs[*i].name)).collect(),
+            unavailable: unavailable.iter().map(|(i, why)| format!("{}: {why}", subs[*i].name)).collect(),
             unexpected_agents: scan.unexpected.iter().cloned().collect(),
+            notes,
             ..SoloReport::default()
         };
         // Per-model usage: the final result's `modelUsage`; without one (a stalled or killed session),
@@ -375,7 +516,7 @@ impl SoloRunner {
                 u
             }
         };
-        let name_of = |model: &str| self.subs.iter().find(|s| s.model == model).map_or_else(|| "(unlisted)".to_string(), |s| s.name.clone());
+        let name_of = |model: &str| self.subs.iter().find(|s| s.model == model && !s.delegate).map_or_else(|| "(unlisted)".to_string(), |s| s.name.clone());
         for (model, usage) in &sub_usage {
             let name = name_of(model);
             let calls = scan.starts.get(&name).copied().unwrap_or(0);
@@ -383,7 +524,7 @@ impl SoloRunner {
         }
         // Every configured subagent that started counts, tokens seen or not.
         for (name, n) in &scan.starts {
-            if let Some(sub) = self.subs.iter().find(|s| &s.name == name) {
+            if let Some(sub) = self.subs.iter().find(|s| &s.name == name && !s.delegate) {
                 if !report.subagents.iter().any(|u| u.model == sub.model) {
                     report.subagents.push(SubUse { name: name.clone(), model: sub.model.clone(), account: account.clone(), calls: *n, ..SubUse::default() });
                 }
@@ -425,6 +566,9 @@ impl SoloRunner {
                 report.budget_breaches.push((sub.name.clone(), starts, sub.max_calls));
             }
         }
+        // Delegates (D-150): the broker knows exactly what each ran, on which account; their usage is
+        // not in the driver's stream, so the driver's share is unchanged.
+        push_delegate_uses(&mut report, &dsubs, &st);
         result.usage = driver_usage.clone();
         report.driver_usage = driver_usage;
         write_report(&req.run_dir, &report);
@@ -435,20 +579,7 @@ impl SoloRunner {
         subs: &[SoloSub],
         mut notes: Vec<String>,
     ) -> Result<SessionResult, AdapterError> {
-        let socket = req.run_dir.join("delegate.sock");
-        let _ = fs::remove_file(&socket);
-        let listener = if socket.as_os_str().len() > SOCKET_PATH_MAX {
-            notes.push(format!("delegate socket path too long ({} bytes): no delegates this session", socket.as_os_str().len()));
-            None
-        } else {
-            match UnixListener::bind(&socket) {
-                Ok(l) => Some(l),
-                Err(e) => {
-                    notes.push(format!("delegate socket {}: {e}: no delegates this session", socket.display()));
-                    None
-                }
-            }
-        };
+        let (socket, listener) = Self::bind_delegate_socket(req, &mut notes);
         let mut gone: Vec<(usize, String)> = unavailable.to_vec();
         if listener.is_none() {
             for i in 0..subs.len() {
@@ -465,30 +596,8 @@ impl SoloRunner {
             shaped.env.insert("OPENCODE_CONFIG_CONTENT".to_string(), config);
             shaped.env.insert("KADS_BIN".to_string(), self.kads_bin.display().to_string());
         }
-        let broker = Broker {
-            subs,
-            runners: &self.delegates,
-            req,
-            dir: req.run_dir.join("delegate"),
-            state: Mutex::new(BrokerState::new(subs.len(), &gone)),
-            busy: AtomicBool::new(false),
-            cancel: CancelToken::default(),
-            quiet_s: self.driver_quiet_s,
-            log: req.run_dir.join("session.log"),
-        };
-        let stop = AtomicBool::new(false);
-        let ran = std::thread::scope(|scope| {
-            // Whatever way the driver's run ends (a return or a panic), the broker stops and a delegate
-            // still running is cancelled: nobody is left to read its answer.
-            let _guard = StopGuard { stop: &stop, cancel: &broker.cancel };
-            if let Some(l) = &listener {
-                scope.spawn(|| broker.serve(l, &stop, cancel));
-            }
-            self.inner.run(&shaped, cancel)
-        });
-        let _ = fs::remove_file(&socket);
+        let (ran, st) = self.with_broker(req, cancel, subs, &self.delegates, &gone, listener.as_ref(), &socket, || self.inner.run(&shaped, cancel));
         let result = ran?;
-        let st = broker.state.into_inner().unwrap_or_else(|e| e.into_inner());
         let mut report = SoloReport {
             driver: self.driver_model.clone(),
             driver_usage: result.usage.clone(),
@@ -496,24 +605,61 @@ impl SoloRunner {
             notes,
             ..SoloReport::default()
         };
-        for (i, s) in subs.iter().enumerate() {
-            let calls = st.calls[i];
-            if calls == 0 && st.limits[i].is_none() {
-                continue;
-            }
-            report.subagents.push(SubUse {
-                name: s.name.clone(),
-                model: s.model.clone(),
-                account: s.account.as_ref().map(|a| a.name.clone()),
-                calls,
-                usage: st.usage[i].clone(),
-                limit: st.limits[i].clone(),
-                assumed: false,
-            });
-        }
+        push_delegate_uses(&mut report, subs, &st);
         write_report(&req.run_dir, &report);
         Ok(result)
     }
+}
+
+/// One `SubUse` per delegate that ran a session or hit a limit.
+fn push_delegate_uses(report: &mut SoloReport, subs: &[SoloSub], st: &BrokerState) {
+    for (i, s) in subs.iter().enumerate() {
+        let calls = st.calls[i];
+        if calls == 0 && st.limits[i].is_none() {
+            continue;
+        }
+        report.subagents.push(SubUse {
+            name: s.name.clone(),
+            model: s.model.clone(),
+            account: s.account.as_ref().map(|a| a.name.clone()),
+            calls,
+            usage: st.usage[i].clone(),
+            limit: st.limits[i].clone(),
+            assumed: false,
+        });
+    }
+}
+
+/// The `--mcp-config` document of a Claude driver with delegates (D-150): one stdio server,
+/// `kads_delegate`, that runs `kads delegate-relay --socket <socket>`. `timeout` (ms) is the per-call
+/// limit (claude 2.1.331's server schema: "Per-server tool-call timeout in milliseconds. Overrides the
+/// MCP_TOOL_TIMEOUT environment variable"); `alwaysLoad` keeps the tools in the prompt instead of
+/// behind tool search, which a lean session's built-in tool list may not include.
+pub fn claude_delegate_mcp_json(kads_bin: &Path, socket: &Path, timeout_ms: u64) -> Value {
+    json!({
+        "mcpServers": {
+            DELEGATE_SERVER: {
+                "type": "stdio",
+                "command": kads_bin.display().to_string(),
+                "args": ["delegate-relay", "--socket", socket.display().to_string()],
+                "timeout": timeout_ms,
+                "alwaysLoad": true,
+            }
+        }
+    })
+}
+
+/// The arguments a Claude driver with delegates adds (D-150): the relay's MCP config, and its tools
+/// in the allowed list. Each is one `=` argument, so the variadic flags eat nothing after them; a
+/// provider command that already has `--mcp-config` keeps its servers (claude merges every
+/// `--mcp-config`, `--strict-mcp-config` included).
+pub fn claude_delegate_args(mcp_file: &Path, live: &[&SoloSub]) -> Vec<String> {
+    let mut out = vec![format!("--mcp-config={}", mcp_file.display())];
+    let names: Vec<String> = live.iter().map(|s| s.claude_tool_name()).collect();
+    if !names.is_empty() {
+        out.push(format!("--allowedTools={}", names.join(",")));
+    }
+    out
 }
 
 fn write_report(run_dir: &Path, report: &SoloReport) {
