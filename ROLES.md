@@ -467,7 +467,10 @@ Gaps: subagent sessions get no `KADS_SESSION` token (see "Gaps"). Subagent promp
 ## MCP tools and sessions
 
 Agents reach KADS through an MCP server. `kads mcp --stdio` serves one session, with the token in
-`KADS_SESSION`. `kads mcp --socket PATH` serves a supervisor. `kads mcp tools` prints the 14-tool table.
+`KADS_SESSION`. `kads mcp --socket PATH` serves a supervisor. D-155: a session the dispatcher starts gets
+its own `kads mcp --socket <run>/kads-mcp.sock`, run by the session's KADS process outside the session's
+jail, and its CLI starts `kads mcp --relay <socket>` (no config or store needed in the jail); the stdio
+server is only the fallback. `kads mcp tools` prints the 14-tool table.
 The table is also in `spec/mcp-tools.md`, which is generated from the code. The tools are: `kads_task_get`,
 `kads_progress`, `kads_finding_submit`, `kads_findings_list`, `kads_decision_submit`, `kads_result_submit`,
 `kads_evidence_attach`, `kads_subagent_call`, `kads_unit_query`, `kads_hold`, `kads_ask_human`,

@@ -190,6 +190,7 @@ train must pass, the train's bar and settings, resource floors, and where report
 | `[train.versions.seed].feature_train` | u32 | (none) | Feature number of the seed version. |
 | `[train.versions.seed].revision` | u32 | (none) | Revision of the seed version. |
 | `[train.handoff].enabled` | bool | `false` | A failed or aborted train (and a postponement past `[train.watch].postponed_alert_h`) is handed once to the supervise step as a `train-watch` unit with `data.job` `failure` or `postponed`, and the doctor ladder does not run while it is on (the Python SOL-QUEUE). Dedupe: one hand-off per train failure (its `trains` row) and per postponed next train (`kads-train/src/handoff.rs`). The answer to a failure hand-off is relayed as one pipeline notice (train, reason, Sol's summary, any repair queued), and a postponed answer's `owner_decision` as one "Needs you" notice (`kads-job/src/agent_run/supervise.rs`). |
+| `[train.handoff]` one unit per train | (behaviour) | | D-156. While a train's hand-off unit is open (at the step, pending, waiting or running), every later hand-off of the same train (a failure, a culprit, a CI failure, a rejected repair, a postponement) is added to it as one more case (kv `supervise.case.<unit>.<NNN>`) instead of a new unit. The session's prompt has every case so far; cases that arrive while it runs go to a follow-up session after its answer (not a restart). After the step closes, a late case goes to a new unit. A test-pinned culprit handed off this way gets no port job (D-159). |
 | `[train.handoff].culprits` | bool | `false` | D-140. With `enabled` also true: a branch the train took off because a test was pinned on it (`pinned by test <name>`, by reversal or bisection; not a merge conflict and not a build break) is handed once per (culprit unit, culprit head) to the supervise step as a `train-watch` unit with `data.job = "culprit"`, after the verdict (`kads-train/src/train.rs` `hand_off_culprits`, `kads-train/src/handoff.rs` `culprit`). The brief data: `culprit_unit`, `culprit_branch`, `culprit_head`, `culprit_merge`, `tests`, `train`, `train_base`, `base` (the fix base the next train is cut from, read after a promotion; the repair is queued under it), `bar_log`, `error_excerpt`, `merges`, `configure`, `pending_repairs`, and, with `[repair]` on, `repair_worktree`/`source_head`: a repair checkout at the culprit's merge commit (the train tree with the culprit merged). A verified repair queued from that checkout brings its culprit back to the next train on `base` whatever the unit's status, merged first with the repair applied on top; if the test is pinned on it again the repair is set aside and the same head is not handed off again. The dispatcher picks `prompts/train-sol-culprit.md` on `data.job`; the answer is relayed as one pipeline notice. False: culprits only go to their port job, as before. |
 | `[train.handoff].step` | string | `"train-watch"` | Pipeline step the handed-off unit enters. Its role must be a supervise role (`kads-train/src/handoff.rs`). |
 | `[train.handoff].configure_file` | string | `""` | Legacy options file whose `-D` lines form the configure command in the brief (`cmake -S . -B build -G Ninja <lines> -DWANT_WASM=<ON\|OFF>`; WASM from the train build's CMakeCache). Empty: no options. Refused together with `configure_args` (`validate.rs`, `handoff_configure`). |
@@ -410,7 +411,7 @@ loader warns about each of these on enabled lanes (`kads config check`, doctor r
 | `[[lane]]`.urgent_only | bool | `false` | Takes only units marked urgent. |
 | `[[lane]]`.max_new_units | u32 | unset | Most new units this lane may start. Once reached, the lane takes no new unit, but rework it already holds is still allowed (gate `max_open`, D-13). |
 | `[[lane]]`.note | string | `""` | Free text for people. Documentation only: no gate reads it. `kads lane show` prints it, and `kads why <lane>` prints it as a `note:` line under the header. |
-| `[[lane]]`.subagent | [[array]] | `[]` | D-122. Subagents the lane's driver may start itself in a fix session. Only on a lane whose runner is one `model` (a solo driver) and that serves a work role. See **Solo drivers and subagents** below. |
+| `[[lane]]`.subagent | [[array]] | `[]` | D-122. Subagents the lane's driver may start itself in a fix session. Only on a lane whose runner is one `model` (a solo driver) and that serves a work role, or (D-158) on a lane with no runner that serves only supervise roles whose agents run one model: that agent drives, in every session of the step. See **Solo drivers and subagents** below. |
 | `[[lane]]`.driver_prompt | string | unset | D-126. Prompt file (relative to the home) appended to the fix brief of a lane with subagents: when and how the driver delegates. `{subagents}` in it is replaced by one line per subagent (name, model, effort, and for an OpenCode driver the tool name and call budget; a subagent that cannot run this session is listed as unavailable with the reason). Unset: only that list is appended, under `## Subagents`. A warning when set on a lane with no subagents. |
 
 **Solo drivers and subagents (D-122..D-127).** A solo lane runs one driver model, which hands bounded
@@ -464,8 +465,18 @@ What a session gets:
   driver with only delegates gets no Agent tool and no `--agents`. `KADS_BIN` is set, so the provider
   jail mounts the `kads` binary read-only for the relay; the socket is in the run directory, which the
   jail binds read-write.
-- **Only the implementation run.** Subagents are offered only in a fix session's implementation run
-  (`purpose = "implementation"`, write mode). A diagnostic or any read-only session on a solo lane runs
+- **Codex driver on a supervise lane** (D-158). A runner-less lane serving only supervise roles (the
+  train supervisor, Sol on `codex exec`) may name subagents; the driver is the roles' one agent model
+  (`kads-cli/src/runners.rs` `build_agent_runner_on`). A Codex driver's subagents are all delegates
+  (on `codex`, `vibe` or `opencode`), given to `codex` as `-c mcp_servers.kads_delegate.command=...`,
+  `.args=["delegate-relay","--socket","<run>/delegate.sock"]`, `.tool_timeout_sec=<timeout_s + 120>`
+  and `.startup_timeout_sec=30`. Every session of the step gets them (not only an implementation
+  run), the delegate works in the session's checkout (its repair checkout) and may edit it, and a
+  delegate never gets the driver's MCP token. The quiet limit is the role's `heartbeat`:
+  `timeout_s + 180` must not exceed it (config error). Each call is a `sessions` row (purpose
+  `subagent:<name>`, with its tokens) and a line of `<run>/delegate/calls.jsonl`.
+- **Only the implementation run.** On a work lane, subagents are offered only in a fix session's
+  implementation run (`purpose = "implementation"`, write mode). A diagnostic or any read-only session on a solo lane runs
   the driver alone, with its own tools and write mode, and writes no report.
 - **OpenCode driver** (`opencode` adapter). OpenCode cannot run Claude models on the Claude plan, so
   each subagent is a tool `delegate_<name>` of a local MCP server `kads_delegate`, added to the
@@ -1929,7 +1940,7 @@ not in `FILES`, so `kads init` still writes exactly the ten files.
 | `[[role]]`.max_rounds | u32 | unset | Rounds allowed before the step gives up. At least 1. |
 | `[[role]]`.note | string | `""` | Free text for people. |
 | `[[role]]`.supervise | table | unset | Long-lived session policy. Valid only on a role of kind `supervise` (`[role.supervise]`, DESIGN-ROLES §3, D-47). When set, the role's outcomes default to `done` and `continue`. |
-| `[role.supervise]`.heartbeat | duration | `"10m"` | Silence allowed before the adapter watchdog stops a session (its `quiet_s`). A stopped session is replaced. Must parse. Note: the watchdog counts the session's output, not `kads_progress` notes. |
+| `[role.supervise]`.heartbeat | duration | `"10m"` | Silence allowed before the adapter watchdog stops a session (its `quiet_s`). A stopped session is replaced. Must parse. Note: the watchdog counts the session's output, not `kads_progress` notes. D-158: it replaces the provider's `quiet_s` for the session (before, the provider's value silently won); a session waiting on a delegate or on a long MCP call prints nothing, so it must exceed `timeout_s + 180` of every delegate of the lane. |
 | `[role.supervise]`.max_session_tokens | u64 | `254000` | Compaction budget. A session whose peak context exceeds it, with no answer, is replaced; a session answering `continue` is replaced whatever its tokens. Must be at least 1. |
 | `[role.supervise]`.max_restarts_per_day | u32 | `5` | Restarts (new sessions after a `continue`, a compaction or a missed heartbeat) allowed per role per UTC day. The next one holds the unit with `supervisor ceiling reached: restarts ...` and sends one `ceiling` notice. |
 | `[role.supervise]`.cost_ceiling_usd_per_day | f64 | `20.0` | Spend allowed per role per UTC day: the cost of its child sessions. Beyond it, the next session holds the unit with `supervisor ceiling reached: spend ...`. Must not be negative. |

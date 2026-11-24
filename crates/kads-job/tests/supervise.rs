@@ -431,7 +431,7 @@ impl kads_job::run::SessionRunner for AddsCaseWhileRunning {
 /// The prompt of each session of the unit's last step run, in order.
 fn session_prompts(store: &Store, unit: &str) -> Vec<String> {
     let runs = store.runs_for_unit(unit).unwrap();
-    let parent = runs.iter().filter(|r| r.parent_run.is_none() && r.step == "boss").last().expect("parent run");
+    let parent = runs.iter().rfind(|r| r.parent_run.is_none() && r.step == "boss").expect("parent run");
     store
         .run_children(parent.id)
         .unwrap()
