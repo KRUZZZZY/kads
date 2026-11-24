@@ -60,6 +60,7 @@ fn res(ram: f64) -> Resources {
         psi_some_avg60: Some(0.5),
         slice_high_gb: None,
         slice_anon_gb: None,
+        btrfs: None,
     }
 }
 

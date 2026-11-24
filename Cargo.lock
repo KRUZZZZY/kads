@@ -745,6 +745,7 @@ dependencies = [
  "kads-core",
  "kads-dispatch",
  "kads-job",
+ "kads-quota",
  "kads-store",
  "regex",
  "serde",

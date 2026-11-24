@@ -90,6 +90,9 @@ pub struct WorktreeGcCfg {
     pub pressure_margin_gb: f64,
     /// Shortest interval between two pressure runs (`15s|10m|3h|1d`).
     pub pressure_every: String,
+    /// D-164: run folders (`<state_dir>/<runs_dir>/*`) of final units untouched for this many days
+    /// are pruned to their small text artefacts. 0 turns the pruning off.
+    pub runs_keep_days: f64,
 }
 
 impl Default for WorktreeGcCfg {
@@ -103,6 +106,7 @@ impl Default for WorktreeGcCfg {
             build_dir: "build".into(),
             pressure_margin_gb: 10.0,
             pressure_every: "10m".into(),
+            runs_keep_days: 14.0,
         }
     }
 }
@@ -675,6 +679,12 @@ pub struct Resources {
     pub gaming_command: Vec<String>,
     pub disk_floor_gb: f64,
     pub disk_path: String,
+    /// D-163: on btrfs, the least metadata headroom (free space in metadata chunks plus half the
+    /// unallocated space, for DUP) before new fix, review and train starts stop. 0 turns it off.
+    pub btrfs_metadata_floor_gb: f64,
+    /// D-163: on btrfs, the least device space not yet allocated to chunks before new starts stop.
+    /// 0 turns it off.
+    pub btrfs_unallocated_floor_gb: f64,
 }
 
 impl Default for Resources {
@@ -685,6 +695,8 @@ impl Default for Resources {
             gaming_command: Vec::new(),
             disk_floor_gb: 40.0,
             disk_path: String::new(),
+            btrfs_metadata_floor_gb: 2.0,
+            btrfs_unallocated_floor_gb: 5.0,
         }
     }
 }

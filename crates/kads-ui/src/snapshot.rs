@@ -15,7 +15,7 @@ use chrono::{DateTime, Utc};
 use kads_core::config::ConfigSet;
 use kads_dispatch::world::Resources;
 use kads_dispatch::evaluate;
-use kads_quota::resources::{available_ram_gb, free_disk_gb, gaming_active, memory_psi_some_avg60, slice_memory, SliceMemory};
+use kads_quota::resources::{available_ram_gb, btrfs_space, free_disk_gb, BtrfsSpace, gaming_active, memory_psi_some_avg60, slice_memory, SliceMemory};
 use kads_store::Store;
 use serde_json::Value;
 
@@ -37,9 +37,14 @@ pub struct ResourceOverride {
     pub slice_high_gb: Option<f64>,
     /// `slice_anon=<GB>` (D-135).
     pub slice_anon_gb: Option<f64>,
+    /// `btrfs_meta=<GB>` (D-163): btrfs metadata headroom. Either btrfs pin makes the reading a
+    /// pinned btrfs one; the other then reads as 1000 GB.
+    pub btrfs_meta_gb: Option<f64>,
+    /// `btrfs_unalloc=<GB>` (D-163): btrfs unallocated space.
+    pub btrfs_unalloc_gb: Option<f64>,
 }
 
-/// Parse `ram=<GB>,disk=<GB>,gaming=<0|1>,psi=<%>,slice_high=<GB>,slice_anon=<GB>`. Any subset of the keys is accepted; each key may
+/// Parse `ram=<GB>,disk=<GB>,gaming=<0|1>,psi=<%>,slice_high=<GB>,slice_anon=<GB>,btrfs_meta=<GB>,btrfs_unalloc=<GB>`. Any subset of the keys is accepted; each key may
 /// appear at most once. Sizes must be finite and non-negative. Returns the reason on failure.
 pub fn parse_resource_override(raw: &str) -> Result<ResourceOverride, String> {
     if raw.is_empty() {
@@ -60,6 +65,8 @@ pub fn parse_resource_override(raw: &str) -> Result<ResourceOverride, String> {
             "psi" => out.psi_some_avg60 = Some(parse_gb(key, value)?),
             "slice_high" => out.slice_high_gb = Some(parse_gb(key, value)?),
             "slice_anon" => out.slice_anon_gb = Some(parse_gb(key, value)?),
+            "btrfs_meta" => out.btrfs_meta_gb = Some(parse_gb(key, value)?),
+            "btrfs_unalloc" => out.btrfs_unalloc_gb = Some(parse_gb(key, value)?),
             "gaming" => {
                 out.gaming = Some(match value {
                     "0" => false,
@@ -138,6 +145,16 @@ pub fn live_resources(cfg: &ConfigSet) -> Resources {
     } else {
         SliceMemory::default()
     };
+    // D-163: the btrfs allocation of the disk path (or, when that is not btrfs, of the worktree root).
+    let btrfs = || {
+        if pinned.btrfs_meta_gb.is_some() || pinned.btrfs_unalloc_gb.is_some() {
+            return Some(BtrfsSpace::pinned(pinned.btrfs_meta_gb.unwrap_or(1000.0), pinned.btrfs_unalloc_gb.unwrap_or(1000.0)));
+        }
+        btrfs_space(Path::new(disk_root)).or_else(|| {
+            let wt = Path::new(&cfg.repo.repo.worktree_root);
+            (!cfg.repo.repo.worktree_root.is_empty() && wt.exists()).then(|| btrfs_space(wt)).flatten()
+        })
+    };
     Resources {
         ram_avail_gb: pinned.ram_avail_gb.or_else(available_ram_gb),
         disk_free_gb: pinned.disk_free_gb.or_else(disk),
@@ -145,6 +162,7 @@ pub fn live_resources(cfg: &ConfigSet) -> Resources {
         psi_some_avg60: pinned.psi_some_avg60.or_else(|| if adm { memory_psi_some_avg60() } else { None }),
         slice_high_gb: pinned.slice_high_gb.or(slice.high_gb),
         slice_anon_gb: pinned.slice_anon_gb.or(slice.anon_gb),
+        btrfs: btrfs(),
     }
 }
 
@@ -185,6 +203,9 @@ mod tests {
         );
         let adm = parse_resource_override("psi=2.5,slice_high=16,slice_anon=11.7").unwrap();
         assert_eq!((adm.psi_some_avg60, adm.slice_high_gb, adm.slice_anon_gb), (Some(2.5), Some(16.0), Some(11.7)));
+        let b = parse_resource_override("btrfs_meta=0.5,btrfs_unalloc=0").unwrap();
+        assert_eq!((b.btrfs_meta_gb, b.btrfs_unalloc_gb), (Some(0.5), Some(0.0)));
+        assert!(parse_resource_override("btrfs_meta=-1").is_err());
         let on = parse_resource_override("gaming=1,ram=6.5,disk=40").unwrap();
         assert_eq!(on.gaming, Some(true));
         assert_eq!(on.ram_avail_gb, Some(6.5));

@@ -415,6 +415,39 @@ fn disk_floor_covers_need() {
     assert_eq!(started(&plan), vec![("D".to_string(), "U1".to_string())]);
 }
 
+// D-163: on btrfs, metadata headroom or unallocated space under its floor stops every start (with
+// plenty of statvfs free space); not btrfs passes; floors of 0 are off.
+#[test]
+fn btrfs_floor_holds_starts_while_statvfs_shows_room() {
+    use kads_quota::resources::BtrfsSpace;
+    let cfg = config_with(&lane("D", "fix", "any", ""), "", "disk_floor_gb = 40.0", "");
+    let mut w = base_world(vec![unit("U1", UnitStatus::Queued)]);
+    w.resources.disk_free_gb = Some(67.0);
+    // The 2026-11-24 incident: 67 GB "free", ~0 unallocated, metadata nearly full.
+    w.resources.btrfs = Some(BtrfsSpace::pinned(0.5, 0.0));
+    let plan = evaluate(&cfg, &w);
+    let r = refused(&plan, "D", "btrfs_floor");
+    assert!(r.reason.contains("metadata headroom under 2 GB") && r.reason.contains("unallocated under 5 GB"), "{}", r.reason);
+    assert!(r.fix_hint.contains("sudo btrfs balance start -dusage=50 -dlimit=10"), "{}", r.fix_hint);
+    assert_eq!(r.evidence["unallocated_floor_gb"], json!(5.0));
+
+    // Only unallocated low: still held, the reason names that floor alone.
+    w.resources.btrfs = Some(BtrfsSpace::pinned(30.0, 1.0));
+    let r = refused(&evaluate(&cfg, &w), "D", "btrfs_floor");
+    assert!(!r.reason.contains("metadata headroom under") && r.reason.contains("unallocated under 5 GB"), "{}", r.reason);
+
+    // Healthy btrfs, and not btrfs at all: the lane starts.
+    w.resources.btrfs = Some(BtrfsSpace::pinned(30.0, 100.0));
+    assert_eq!(started(&evaluate(&cfg, &w)), vec![("D".to_string(), "U1".to_string())]);
+    w.resources.btrfs = None;
+    assert_eq!(started(&evaluate(&cfg, &w)), vec![("D".to_string(), "U1".to_string())]);
+
+    // Floors of 0 turn the gate off.
+    let off = config_with(&lane("D", "fix", "any", ""), "", "btrfs_metadata_floor_gb = 0.0\nbtrfs_unallocated_floor_gb = 0.0", "");
+    w.resources.btrfs = Some(BtrfsSpace::pinned(0.0, 0.0));
+    assert_eq!(started(&evaluate(&off, &w)), vec![("D".to_string(), "U1".to_string())]);
+}
+
 // (11) policy holds: a block policy stops lanes it scopes to, unless exempt; features_on = false
 // stops feature lanes only; lane.when must hold; an expired or disabled policy does nothing.
 #[test]

@@ -68,6 +68,7 @@ pub const GATES: &[&str] = &[
     "ram_floor",
     "disk_budget",
     "disk_floor",
+    "btrfs_floor",
     "start_gap",
 ];
 
@@ -87,6 +88,7 @@ pub const CAPACITY_GATES: &[&str] = &[
     "ram_floor",
     "disk_budget",
     "disk_floor",
+    "btrfs_floor",
     "start_gap",
 ];
 
@@ -520,6 +522,7 @@ fn run_gate(gate: &str, ctx: &Ctx<'_>) -> GateOutcome {
         "schedule_block" => gate_schedule_block(ctx),
         "ram_floor" => gate_ram_floor(ctx),
         "disk_floor" => gate_disk_floor(ctx),
+        "btrfs_floor" => gate_btrfs_floor(ctx),
         "account_cap" => gate_account_cap(ctx),
         "outside_ceiling" => gate_outside_ceiling(ctx),
         "band_floor" => gate_band_floor(ctx),
@@ -1511,6 +1514,30 @@ fn gate_disk_floor(ctx: &Ctx<'_>) -> GateOutcome {
         ));
     }
     Ok(())
+}
+
+/// D-163: on btrfs, metadata headroom or unallocated space below its `[resources]` floor stops every
+/// new start (statvfs can show tens of GB free while metadata cannot grow). Not btrfs, or sysfs
+/// unreadable: passes (`disk_floor` / `disk_budget` still hold).
+fn gate_btrfs_floor(ctx: &Ctx<'_>) -> GateOutcome {
+    let Some(space) = &ctx.w.resources.btrfs else { return Ok(()) };
+    let res = &ctx.cfg.repo.resources;
+    let Some(reason) = kads_quota::resources::btrfs::floor_reason(space, res) else { return Ok(()) };
+    Err(block(
+        reason,
+        json!({
+            "btrfs_mount": space.mount,
+            "unallocated_gb": space.unallocated_gb(),
+            "metadata_headroom_gb": space.metadata_headroom_gb(),
+            "data_free_gb": space.data_free_gb(),
+            "metadata_floor_gb": res.btrfs_metadata_floor_gb,
+            "unallocated_floor_gb": res.btrfs_unallocated_floor_gb,
+        }),
+        format!(
+            "{} (gives unallocated space back); repo.toml [resources] btrfs_metadata_floor_gb, btrfs_unallocated_floor_gb",
+            kads_quota::resources::btrfs::balance_hint(&space.mount)
+        ),
+    ))
 }
 
 /// The providers a lane's sessions start on: those of its runner models (solo, or both sides of a

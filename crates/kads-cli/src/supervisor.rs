@@ -635,7 +635,8 @@ fn sweep_kicked(store: &Store, job: &JobCfg, last: Option<DateTime<Utc>>) -> boo
 }
 
 /// True for a `worktree-gc` job (D-104) when free disk is under `[resources] disk_floor_gb` plus
-/// `[worktree_gc] pressure_margin_gb` and its last run is at least `pressure_every` ago. The job
+/// `[worktree_gc] pressure_margin_gb`, or a btrfs floor is broken (D-163), and its last run is at
+/// least `pressure_every` ago. The job
 /// then runs before this cycle's dispatch, so a `disk_floor` stall frees space within one cycle;
 /// `pressure_every` bounds how often (the job's own `last_run` is the limiter).
 fn gc_pressure_kicked(set: &ConfigSet, job: &JobCfg, last: Option<DateTime<Utc>>, now: DateTime<Utc>) -> bool {
@@ -646,7 +647,7 @@ fn gc_pressure_kicked(set: &ConfigSet, job: &JobCfg, last: Option<DateTime<Utc>>
     if last.is_some_and(|l| now - l < every) {
         return false;
     }
-    kads_train::worktree_gc::under_pressure(set, disk_free(set))
+    kads_train::worktree_gc::under_pressure(set, disk_free(set)) || kads_train::worktree_gc::btrfs_pressure(set)
 }
 
 /// The `worktree-gc` task (D-104): one collector run, in pressure mode when free disk is under the
@@ -656,7 +657,7 @@ fn worktree_gc_job(store: &Store, set: &ConfigSet, now: DateTime<Utc>) -> Result
         return Ok("skipped: [worktree_gc] enabled = false".into());
     }
     let before = disk_free(set);
-    let pressure = kads_train::worktree_gc::under_pressure(set, before);
+    let pressure = kads_train::worktree_gc::under_pressure(set, before) || kads_train::worktree_gc::btrfs_pressure(set);
     let report = kads_train::worktree_gc::run(store, set, kads_train::worktree_gc::Opts { now, dry_run: false, pressure })?;
     let after = disk_free(set);
     let fmt = |v: Option<f64>| v.map_or_else(|| "?".to_string(), |g| format!("{g:.1} GB"));

@@ -66,6 +66,7 @@ pub fn full_health(ctx: &Ctx, now_arg: Option<&str>) -> Result<Health> {
                 text: format!("config on disk rejected: {}", text.lines().next().unwrap_or("")),
                 fix: "kads config check; fix the file it names".into(),
                 notify: true,
+                detail: String::new(),
             });
         }
     }
@@ -77,6 +78,7 @@ pub fn full_health(ctx: &Ctx, now_arg: Option<&str>) -> Result<Health> {
             text: format!("store integrity check failed: {problems}"),
             fix: "stop the service; restore the newest state/backups/kads-db-*.db over state/kads.db".into(),
             notify: true,
+            detail: String::new(),
         }),
         Err(e) => h.checks.push(Check {
             name: "store".into(),
@@ -84,6 +86,7 @@ pub fn full_health(ctx: &Ctx, now_arg: Option<&str>) -> Result<Health> {
             text: format!("store integrity check could not run: {e}"),
             fix: "check that the store is readable and not locked by a stuck process".into(),
             notify: true,
+            detail: String::new(),
         }),
     }
     Ok(h)

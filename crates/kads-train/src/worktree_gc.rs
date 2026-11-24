@@ -26,7 +26,8 @@
 //!   not verify) keeps the worktree.
 //!
 //! Every action is an audit event (`housekeeping`, actor `worktree-gc`) with the bytes freed. A dry
-//! run plans the same and writes nothing.
+//! run plans the same and writes nothing. Each run also prunes the run folders of final units
+//! ([`crate::runs_gc`], D-164).
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
@@ -157,6 +158,8 @@ pub struct Report {
     pub freed: u64,
     /// Notes that are not about one directory (an unreadable root, a skipped run).
     pub notes: Vec<String>,
+    /// Run-folder retention (D-164), set by [`run`]; `freed` includes its bytes.
+    pub runs: Option<crate::runs_gc::RunsReport>,
 }
 
 impl Report {
@@ -179,6 +182,9 @@ impl Report {
         }
         for n in &self.notes {
             line.push_str(&format!("; {n}"));
+        }
+        if let Some(r) = &self.runs {
+            line.push_str(&format!("; {}", r.summary()));
         }
         line
     }
@@ -624,7 +630,7 @@ pub fn plan(store: &Store, cfg: &ConfigSet, o: Opts) -> Result<Report> {
     let gc = &cfg.repo.worktree_gc;
     let repo = kads_job::brief::repo_path(cfg);
     let root = kads_job::run::worktree_root(cfg, &repo);
-    let mut report = Report { root: root.clone(), dry_run: o.dry_run, pressure: o.pressure, items: Vec::new(), freed: 0, notes: Vec::new() };
+    let mut report = Report { root: root.clone(), dry_run: o.dry_run, pressure: o.pressure, items: Vec::new(), freed: 0, notes: Vec::new(), runs: None };
     if !root.is_dir() {
         report.notes.push(format!("worktree root {} is not a directory", root.display()));
         return Ok(report);
@@ -791,10 +797,15 @@ fn decide(
 /// process (and a live session) right before, and write one audit event per action.
 pub fn run(store: &Store, cfg: &ConfigSet, o: Opts) -> Result<Report> {
     let mut report = plan(store, cfg, o)?;
+    // D-164: run folders of final units, after the worktrees (a plan error above stops both).
+    let runs = crate::runs_gc::prune(store, cfg, o.now, o.dry_run, &process_cwds())?;
+    let runs_freed = runs.freed;
+    report.runs = Some(runs);
     if o.dry_run {
-        report.freed = report.items.iter().map(|i| i.bytes).sum();
+        report.freed = report.items.iter().map(|i| i.bytes).sum::<u64>() + runs_freed;
         return Ok(report);
     }
+    report.freed += runs_freed;
     let gc = &cfg.repo.worktree_gc;
     let repo = kads_job::brief::repo_path(cfg);
     for item in report.items.iter_mut().filter(|i| i.action != Action::Keep) {
@@ -856,6 +867,14 @@ pub fn run(store: &Store, cfg: &ConfigSet, o: Opts) -> Result<Report> {
 /// Whether free disk (`free_gb`) is below the floor plus the collector's margin.
 pub fn under_pressure(cfg: &ConfigSet, free_gb: Option<f64>) -> bool {
     free_gb.is_some_and(|f| f < cfg.repo.resources.disk_floor_gb + cfg.repo.worktree_gc.pressure_margin_gb)
+}
+
+/// D-163: the disk path (the repository when unset) is on btrfs and its metadata headroom or
+/// unallocated space is under its `[resources]` floor. Counts as disk pressure for the collector.
+pub fn btrfs_pressure(cfg: &ConfigSet) -> bool {
+    let res = &cfg.repo.resources;
+    let root = if res.disk_path.trim().is_empty() { kads_job::brief::repo_path(cfg) } else { PathBuf::from(res.disk_path.trim()) };
+    kads_quota::resources::btrfs_space(&root).is_some_and(|s| !kads_quota::resources::btrfs::floors_broken(&s, res).is_empty())
 }
 
 #[cfg(test)]

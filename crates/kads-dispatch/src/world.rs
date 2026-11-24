@@ -24,6 +24,8 @@ pub struct Resources {
     pub slice_high_gb: Option<f64>,
     /// The sessions slice's anonymous memory (`memory.stat` `anon`) in GiB (D-135). None: unreadable.
     pub slice_anon_gb: Option<f64>,
+    /// The btrfs chunk allocation of the disk path (D-163). None: not btrfs, or sysfs unreadable.
+    pub btrfs: Option<kads_quota::resources::BtrfsSpace>,
 }
 
 /// One finished session's measured memory peak (`sessions.memory_peak`), for learned reserves (D-135).

@@ -65,6 +65,7 @@ pub fn clears_text_at(r: &GateResult, now: DateTime<Utc>) -> String {
         "memory_budget" => "when a running session ends or memory frees up",
         "memory_pressure" => "when memory pressure falls below the threshold",
         "disk_budget" => "when disk frees up or a session ends",
+        "btrfs_floor" => "when a btrfs balance gives unallocated space back or metadata frees up",
         "account_cap" => "when a session on the account ends",
         "outside_ceiling" => "when the running session of that kind ends",
         "band_floor" => "when the other band starts or loses its work, or memory frees up",

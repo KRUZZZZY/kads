@@ -20,8 +20,30 @@ pub fn available_ram_gb() -> Option<f64> {
     Some(kib * 1024.0 / GIB)
 }
 
-/// Free space available to unprivileged users on the filesystem holding `path`, in GiB.
+pub mod btrfs;
+
+pub use btrfs::BtrfsSpace;
+
+/// Free space a new session can count on at `path`, in GiB: `statvfs` free space, and on btrfs
+/// the lower of that and the data space the chunk allocation still allows (D-163: `statvfs` counts
+/// space btrfs cannot allocate once every byte of the device belongs to a chunk). Any other
+/// filesystem reads exactly [`statvfs_free_gb`].
 pub fn free_disk_gb(path: &Path) -> Option<f64> {
+    let raw = statvfs_free_gb(path)?;
+    Some(match btrfs::space(path) {
+        Some(s) => raw.min(s.data_free_gb()),
+        None => raw,
+    })
+}
+
+/// The btrfs allocation of the filesystem holding `path` (D-163); None when it is not btrfs or
+/// sysfs cannot be read.
+pub fn btrfs_space(path: &Path) -> Option<BtrfsSpace> {
+    btrfs::space(path)
+}
+
+/// Free space available to unprivileged users on the filesystem holding `path`, in GiB (`statvfs`).
+pub fn statvfs_free_gb(path: &Path) -> Option<f64> {
     let c_path = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
     // SAFETY: statvfs fills the zeroed struct on success; the path is NUL-terminated.
     let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
