@@ -487,6 +487,14 @@ impl Checker<'_> {
                     self.err(PROVIDERS, &n, format!("model '{}': strength_by_effort: {e}", m.id));
                 }
             }
+            for effort in m.coding_index_by_effort.keys() {
+                if let Err(e) = Effort::from_str(effort) {
+                    self.err(PROVIDERS, &n, format!("model '{}': coding_index_by_effort: {e}", m.id));
+                }
+            }
+            if m.coding_index_by_effort.values().any(|s| !s.is_finite() || *s < 0.0 || *s > 100.0) {
+                self.err(PROVIDERS, &n, format!("model '{}': coding_index_by_effort must be a number from 0 to 100", m.id));
+            }
             let scores = m.strength.iter().chain(m.strength_by_effort.values());
             if scores.into_iter().any(|s| !s.is_finite() || *s < 0.0) {
                 self.err(PROVIDERS, &n, format!("model '{}': strength must be a number of 0 or more", m.id));
@@ -3410,6 +3418,20 @@ why = \"owner 2026-11-22\"
 
     fn has(msgs: &[String], needle: &str) -> bool {
         msgs.iter().any(|m| m.contains(needle))
+    }
+
+    #[test]
+    fn coding_index_by_effort_is_checked_and_does_not_change_strength() {
+        let base = solo_providers();
+        let ok = base.replace("strength_by_effort = {{ medium = 31.0, high = 42.0 }}".replace("{{", "{").replace("}}", "}").as_str(),
+            "strength_by_effort = { medium = 31.0, high = 42.0 }\ncoding_index_by_effort = { max = 56.3 }");
+        assert_ne!(ok, base, "the fixture line was not found");
+        let msgs = provider_messages(&ok);
+        assert!(!has(&msgs, "coding_index_by_effort"), "{msgs:?}");
+        let bad_effort = ok.replace("coding_index_by_effort = { max = 56.3 }", "coding_index_by_effort = { maxx = 56.3 }");
+        assert!(has(&provider_messages(&bad_effort), "coding_index_by_effort"));
+        let bad_range = ok.replace("coding_index_by_effort = { max = 56.3 }", "coding_index_by_effort = { max = 563.0 }");
+        assert!(has(&provider_messages(&bad_range), "from 0 to 100"));
     }
 
     #[test]

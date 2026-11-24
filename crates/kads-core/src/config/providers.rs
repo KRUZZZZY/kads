@@ -249,6 +249,11 @@ pub struct ModelCfg {
     /// Per-effort strength (`{ medium = 61.0, xhigh = 66.0 }`); an effort not listed uses `strength`.
     #[serde(default)]
     pub strength_by_effort: BTreeMap<String, f64>,
+    /// Artificial Analysis Coding Agent Index per effort (`{ high = 58.2, max = 55.7 }`), the
+    /// harness-specific coding score next to the general `strength`. Reference only: routing and
+    /// promotion still read `strength` / `strength_by_effort`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub coding_index_by_effort: BTreeMap<String, f64>,
     /// `false`: the model never drives a fix lane (D-122): it may only be a subagent. Haiku is marked
     /// so on the Zene instance (its price rises past 100K context, so it is good only in a fresh
     /// subagent context). Unset means true.
