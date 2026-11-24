@@ -412,6 +412,11 @@ pub fn health(cfg: &ConfigSet, store: &Store, world: &World, now: DateTime<Utc>,
     // 5. Nothing stuck.
     stuck_checks(cfg, store, world, now, &mut checks);
 
+    // 5b. The post-promotion command (D-166): amber while the current fix base's run did not succeed.
+    if let Some(check) = after_promote_check(cfg, store) {
+        checks.push(check);
+    }
+
     // 6. Quota numbers that gate work.
     for w in &cfg.quotas.window {
         let enabled_lanes = cfg.lanes.lane.iter().any(|l| l.enabled && l.account.as_deref() == Some(w.account.as_str()));
@@ -486,6 +491,38 @@ pub fn health(cfg: &ConfigSet, store: &Store, world: &World, now: DateTime<Utc>,
     }
 
     Health { checks, drain }
+}
+
+/// `[train] after_promote` against the current fix base (D-166): ok when its run succeeded, a warning
+/// when it failed, timed out, or did not run for that base. None when no command is configured or
+/// no train has promoted.
+pub fn after_promote_check(cfg: &ConfigSet, store: &Store) -> Option<Check> {
+    use kads_train::integrated::{hook_state, HookState};
+    const NAME: &str = "after_promote";
+    let fix = "kads why --train; read the command's log, fix the cause and run the command by hand (the next promotion runs it again)";
+    match hook_state(store, &cfg.repo) {
+        HookState::Off | HookState::NoBase => None,
+        HookState::Ok(r) => Some(Check::ok(NAME, format!("ran for {} at {}", r.base, r.finished_at))),
+        HookState::Failed(r) => Some(Check::warn(
+            NAME,
+            format!(
+                "after_promote for {} {} at {}; log {}",
+                r.base,
+                if r.timed_out { "timed out".to_string() } else { format!("failed (rc {})", r.rc) },
+                r.finished_at,
+                r.log
+            ),
+            fix,
+        )),
+        HookState::NotRun { base, last } => Some(Check::warn(
+            NAME,
+            format!(
+                "after_promote has not run for the current fix base {base}{}",
+                last.map(|r| format!(" (last run: {} rc {})", r.base, r.rc)).unwrap_or_default()
+            ),
+            fix,
+        )),
+    }
 }
 
 /// How many of the lane's newest finished sessions failed in a row.

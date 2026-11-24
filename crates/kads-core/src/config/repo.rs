@@ -468,7 +468,20 @@ pub struct TrainCfg {
     /// (registries) where both sides' added lines are kept. Given to git as `core.attributesFile`
     /// for the train's merges only; the repository's own attributes are not changed (stream/train).
     pub union_files: Vec<String>,
+    /// Command run once after a train promotes (D-166), as an argv list (no shell), in the train
+    /// worktree while the promoted build tree is still there: e.g. installing the promoted build.
+    /// Placeholders `{base}` (the promoted branch, e.g. `050/m0-train-52`), `{sha}` (its commit) and
+    /// `{worktree}` (the train worktree). None (absent): nothing runs. Its outcome never undoes or
+    /// fails the promotion; a failure or timeout is an event and one notice, and `kads health` warns
+    /// while the current fix base's run did not succeed.
+    #[serde(default)]
+    pub after_promote: Option<Vec<String>>,
+    /// How long `after_promote` may run before its process group is killed (a duration, e.g. `30m`).
+    pub after_promote_timeout: String,
 }
+
+/// The placeholders `[train] after_promote` may use (D-166).
+pub const AFTER_PROMOTE_PLACEHOLDERS: &[&str] = &["base", "sha", "worktree"];
 
 /// `[train.freshness]`: thresholds of the conflict forecast (kads-train `forecast`).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -630,6 +643,35 @@ impl TrainCfg {
     }
 }
 
+impl TrainCfg {
+    /// `after_promote_timeout` as a duration; the 30-minute default when it does not parse or is not
+    /// above zero (`kads config check` refuses both).
+    pub fn after_promote_timeout(&self) -> std::time::Duration {
+        crate::timeutil::parse_duration(&self.after_promote_timeout)
+            .ok()
+            .and_then(|d| d.to_std().ok())
+            .filter(|d| !d.is_zero())
+            .unwrap_or(std::time::Duration::from_secs(30 * 60))
+    }
+}
+
+/// The `{name}` placeholders in `text` (the text between a `{` and the next `}`).
+pub fn placeholders(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut rest = text;
+    while let Some(i) = rest.find('{') {
+        let after = &rest[i + 1..];
+        match after.find('}') {
+            Some(j) => {
+                out.push(after[..j].to_string());
+                rest = &after[j + 1..];
+            }
+            None => break,
+        }
+    }
+    out
+}
+
 /// A train list file's path: `value` (trimmed) as is when absolute, else under `repo_path`.
 pub fn resolve_list_file(repo_path: &std::path::Path, value: &str) -> std::path::PathBuf {
     repo_path.join(value.trim())
@@ -667,6 +709,8 @@ impl Default for TrainCfg {
             scan_factor: 3,
             max_bar_runs: 3,
             union_files: Vec::new(),
+            after_promote: None,
+            after_promote_timeout: "30m".into(),
         }
     }
 }

@@ -95,6 +95,9 @@ const CONFIG_FIELDS: &[&str] = &[
     "max_port_attempts",
     "scan_factor",
     "union_files",
+    // D-166
+    "after_promote",
+    "after_promote_timeout",
     "review_step",
     "max_review_rounds",
     "triage_step",

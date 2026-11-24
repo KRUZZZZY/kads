@@ -747,6 +747,7 @@ dependencies = [
  "kads-job",
  "kads-quota",
  "kads-store",
+ "libc",
  "regex",
  "serde",
  "serde_json",

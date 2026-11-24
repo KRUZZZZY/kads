@@ -575,6 +575,13 @@ fn run_locked(repo: &RepoFile, store: &mut Store, o: Opts<'_>, w: &mut Work) -> 
     store.kv_set("fix_base.source", "kads", wall(o.now))?;
     // After the fix base write (the commit point): a crash before this leaves the repairs pending.
     repair::mark_promoted(store, &base_commit, &name, &applied_repairs, o.now)?;
+    // D-166: the post-promotion command, after the commit point (its outcome never undoes the
+    // promotion) and before the sweep gate, whose preflight wants the build it installs.
+    match crate::integrated::run_hook(store, repo, &wt, &name, &sha, &w.logs.join("after-promote.log"), o.now) {
+        Ok(Some(r)) if !r.ok() => w.notes.push(format!("after_promote rc {} (log {})", r.rc, r.log)),
+        Ok(_) => {}
+        Err(e) => w.notes.push(format!("after_promote result not recorded: {e:#}")),
+    }
     if let Some(cfg) = o.sweep.filter(|c| c.enabled) {
         activate_sweep_gate(store, cfg, &name, o.now)?;
     }
@@ -2367,6 +2374,7 @@ pub fn why_train(
     out.extend(ci_why_lines(store, policy, ci_active));
     out.extend(crate::ci_gate::why_line(store, policy, now));
     out.extend(sweep_why_lines(store, repo, &policy.sweep_gate));
+    out.push(crate::integrated::hook_why_line(store, repo));
     out.join("\n")
 }
 

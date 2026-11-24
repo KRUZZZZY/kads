@@ -629,3 +629,34 @@ fn a_heartbeat_that_never_happened_reads_never_and_is_not_stale() {
     assert!(line.contains("never (nothing recorded yet; not stale)"), "{line}");
     assert!(!line.contains("STALE"), "{line}");
 }
+
+/// D-166: `kads health` warns while the current fix base's `[train] after_promote` run did not
+/// succeed (failed, or never ran for that base), and is ok once it did.
+#[test]
+fn health_warns_when_the_fix_base_has_no_successful_after_promote() {
+    let (mut cfg, store, world, _) = fixture();
+    let check = |cfg: &ConfigSet, store: &Store| {
+        kads_ui::health::health(cfg, store, &world, now(), None).checks.into_iter().find(|c| c.name == "after_promote")
+    };
+    assert!(check(&cfg, &store).is_none(), "no command configured: no check");
+    cfg.repo.train.after_promote = Some(vec!["pin".into(), "{base}".into()]);
+    store.kv_set("fix_base", "050/m0-train-52", now()).unwrap();
+    let c = check(&cfg, &store).expect("check");
+    assert_eq!(c.level, "warn");
+    assert!(c.text.contains("has not run for the current fix base 050/m0-train-52"), "{}", c.text);
+
+    let rec = |rc: i32| {
+        json!({
+            "base": "050/m0-train-52", "sha": "abc", "rc": rc, "timed_out": false,
+            "started_at": "2026-11-16T11:00:00Z", "finished_at": "2026-11-16T11:01:00Z",
+            "argv": ["pin", "050/m0-train-52"], "log": "/runs/after-promote.log"
+        })
+        .to_string()
+    };
+    store.kv_set(kads_train::integrated::HOOK_KEY, &rec(2), now()).unwrap();
+    let c = check(&cfg, &store).expect("check");
+    assert_eq!((c.level, c.text.contains("failed (rc 2)")), ("warn", true), "{}", c.text);
+
+    store.kv_set(kads_train::integrated::HOOK_KEY, &rec(0), now()).unwrap();
+    assert_eq!(check(&cfg, &store).expect("check").level, "ok");
+}
