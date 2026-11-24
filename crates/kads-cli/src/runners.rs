@@ -170,7 +170,15 @@ impl SessionRunner for ProfileRunner {
         if self.effort.is_some() {
             shaped.effort = self.effort;
         }
+        // The runner's caps, except a supervise step's heartbeat (D-47), which is its session's quiet
+        // limit. Before D-158 the provider's `quiet_s` overwrote it here, so `[role.supervise]
+        // heartbeat` had no effect (the zene Sol sessions ran under openai-codex's 1500 s, not 10m).
+        let heartbeat = req.caps.heartbeat_s;
         shaped.caps = self.caps.clone();
+        if heartbeat > 0 {
+            shaped.caps.quiet_s = heartbeat;
+            shaped.caps.heartbeat_s = heartbeat;
+        }
         if shaped.command.is_empty() {
             shaped.command = self.command.clone();
         }
@@ -402,13 +410,33 @@ pub fn solo_runner(cfg: &ConfigSet, lane: &Lane, inner: Box<dyn SessionRunner>) 
         .filter(|r| r.pairing.is_none())
         .and_then(|r| r.model.clone())
         .ok_or_else(|| anyhow!("{who}: subagents need a solo driver (runner.model)"))?;
+    solo_runner_with(cfg, lane, inner, driver_model, false)
+}
+
+/// The runner of an agent (generic roles) on `lane` (D-158): wrapped as a solo driver when the lane
+/// has no runner of its own and names `[[lane.subagent]]` (the train supervisor's Terra workers);
+/// every session of its step then gets the delegates. Otherwise [`build_agent_runner`].
+pub fn build_agent_runner_on(cfg: &ConfigSet, agent: &Agent, lane: Option<&Lane>, who: &str) -> Result<(Box<dyn SessionRunner>, String, Caps)> {
+    let (inner, label, caps) = build_agent_runner(cfg, agent, who)?;
+    let Some(lane) = lane.filter(|l| l.runner.is_none() && !l.subagent.is_empty()) else {
+        return Ok((inner, label, caps));
+    };
+    let Some(model) = agent.runner.model.clone().filter(|_| agent.runner.pairing.is_none()) else {
+        return Ok((inner, label, caps));
+    };
+    Ok((Box::new(solo_runner_with(cfg, lane, inner, model, true)?), label, caps))
+}
+
+fn solo_runner_with(cfg: &ConfigSet, lane: &Lane, inner: Box<dyn SessionRunner>, driver_model: String, all_sessions: bool) -> Result<SoloRunner> {
+    let who = format!("lane '{}'", lane.name);
     let provider = cfg
         .model_provider(&driver_model)
         .ok_or_else(|| anyhow!("{who}: model '{driver_model}' has no provider"))?;
     let kind = match provider.adapter.as_str() {
         "claude" => DriverKind::Claude,
         "opencode" => DriverKind::Opencode,
-        other => bail!("{who}: subagents need a claude or opencode driver, not adapter '{other}'"),
+        "codex" => DriverKind::Codex,
+        other => bail!("{who}: subagents need a claude, opencode or codex driver, not adapter '{other}'"),
     };
     let read = |path: &str| -> Result<String> {
         std::fs::read_to_string(cfg.dir.join(path)).map_err(|e| anyhow!("{who}: {path}: {e}"))
@@ -422,7 +450,7 @@ pub fn solo_runner(cfg: &ConfigSet, lane: &Lane, inner: Box<dyn SessionRunner>) 
         // driver, and a Claude driver's subagent whose model is not on an Anthropic (claude adapter)
         // provider (D-150). A Claude driver's Claude subagents run inside its session.
         let delegate = match kind {
-            DriverKind::Opencode => true,
+            DriverKind::Opencode | DriverKind::Codex => true,
             DriverKind::Claude => cfg.model_provider(&model).is_some_and(|p| p.adapter != "claude"),
         };
         let account = if delegate {
@@ -510,6 +538,7 @@ pub fn solo_runner(cfg: &ConfigSet, lane: &Lane, inner: Box<dyn SessionRunner>) 
         opencode_config: provider.env.get("OPENCODE_CONFIG_CONTENT").cloned(),
         cost_cap_usd,
         driver_quiet_s: provider.quiet_s,
+        all_sessions,
     })
 }
 

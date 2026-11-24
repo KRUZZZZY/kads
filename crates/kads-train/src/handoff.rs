@@ -20,7 +20,7 @@ use anyhow::Result;
 use chrono::{DateTime, Utc};
 use kads_core::config::repo::{HandoffCfg, RepoFile};
 use kads_core::config::ConfigSet;
-use kads_core::model::EventKind;
+use kads_core::model::{EventKind, StepState};
 use kads_job::pipeline;
 use kads_store::{EventFilter, Store};
 use regex::Regex;
@@ -126,10 +126,53 @@ pub fn postponed(
     Ok(Some(id))
 }
 
-/// Creates the hand-off unit at the configured step. The trigger's own `step` is replaced by
+/// kv key of the open hand-off unit of a train (D-156).
+fn open_key(train: &str) -> String {
+    format!("train.handoff.open.{train}")
+}
+
+/// The hand-off unit of `train` that is still open: at the hand-off step, waiting for or running its
+/// supervise session (a held, finished or dropped unit is not open).
+fn open_unit(store: &Store, handoff: &HandoffCfg, train: &str) -> Result<Option<String>> {
+    let Some(id) = store.kv_get(&open_key(train))? else { return Ok(None) };
+    let Some(unit) = store.get_unit(&id)? else { return Ok(None) };
+    let open = unit.step.as_deref() == Some(handoff.step.as_str())
+        && matches!(unit.state, Some(StepState::Pending | StepState::Waiting | StepState::Running));
+    Ok(open.then_some(id))
+}
+
+/// Creates the hand-off unit at the configured step, or, D-156, gives the hand-off to the train's open
+/// unit: one supervise session per train. Every hand-off of a train (its failure, each culprit, a CI
+/// failure of its candidate, a rejected repair of it, a postponement) while the train's unit is waiting
+/// or running is added to that unit as one more case (`kads_job::agent_run::supervise_case_key`); the
+/// session sees it in its next prompt, or in a follow-up session right after its answer. A case that
+/// arrives after the session has closed (it answered and found no new case) and that this call wins
+/// the claim of goes to a new unit instead. The trigger's own `step` is replaced by
 /// `[train.handoff].step`.
 fn submit(store: &mut Store, cfg: &ConfigSet, handoff: &HandoffCfg, target: &str, data: Value, now: DateTime<Utc>) -> Result<String> {
-    pipeline::submit_at(store, cfg, TRIGGER_KIND, target, now, data, Some(&handoff.step))
+    use kads_job::agent_run::{supervise_case_key, supervise_cases, supervise_claim_key, supervise_closed_key};
+    if let Some(open) = open_unit(store, handoff, target)? {
+        let n = supervise_cases(store, &open)?.last().map_or(1, |(n, _)| n + 1);
+        store.kv_set(&supervise_case_key(&open, n), &data.to_string(), now)?;
+        let closed = store.kv_get(&supervise_closed_key(&open))?.is_some();
+        if !(closed && store.kv_insert_new(&supervise_claim_key(&open, n), "handoff", now)?) {
+            let job = data.get("job").and_then(Value::as_str).unwrap_or("?");
+            store.append_event(
+                &kads_core::records::EventRecord::new(
+                    EventKind::Train,
+                    "train",
+                    format!("hand-off ({job}) of {target} given to its open supervise unit {open} as case {} (one session per train, D-156)", n + 1),
+                )
+                .at(now)
+                .unit(open.as_str())
+                .data(json!({"train": target, "job": job, "case": n + 1})),
+            )?;
+            return Ok(open);
+        }
+    }
+    let id = pipeline::submit_at(store, cfg, TRIGGER_KIND, target, now, data, Some(&handoff.step))?;
+    store.kv_set(&open_key(target), &id, now)?;
+    Ok(id)
 }
 
 /// The brief data of a failure: the Python `brief()` inputs (`why`, `log`, `error_excerpt`,
@@ -281,6 +324,11 @@ pub struct Culprit {
 /// kv key of the once-per-(unit, head) dedupe of a culprit hand-off.
 fn culprit_key(unit: &str, head: &str) -> String {
     format!("train.handoff.culprit.{unit}.{head}")
+}
+
+/// Whether this head of the culprit unit has been handed to the supervise step already (D-140).
+pub fn culprit_handed_off(store: &Store, unit: &str, head: &str) -> Result<bool> {
+    Ok(store.kv_get(&culprit_key(unit, head))?.is_some())
 }
 
 /// kv key that links a repair's `source_head` (the culprit's merge commit) to the culprit it repairs.

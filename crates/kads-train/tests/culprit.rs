@@ -188,7 +188,10 @@ fn a_test_pinned_culprit_is_handed_off_once_per_head_with_its_repair_checkout() 
 
     let (train, merged) = promoted(run(&repo, &set, &mut store, now));
     assert_eq!(merged, vec!["u-a".to_string()], "the culprit is off the train");
-    assert_eq!(status(&store, "u-b"), UnitStatus::Rework, "a port culprit is rebased in place, as before");
+    // D-159: a culprit the supervisor takes is not also sent to the fix queue (no port job, no rebase
+    // rework): it waits, port-pending, for its repair.
+    assert_eq!(status(&store, "u-b"), UnitStatus::PortPending, "the supervisor has it; the fix queue does not");
+    assert!(store.get_unit("u-b-port").unwrap().is_none(), "no port job");
 
     let units = culprit_units(&store);
     assert_eq!(units.len(), 1, "exactly one culprit hand-off");
@@ -222,6 +225,7 @@ fn a_test_pinned_culprit_is_handed_off_once_per_head_with_its_repair_checkout() 
     let (_, merged) = promoted(run(&repo, &set, &mut store, now + Duration::hours(3)));
     assert_eq!(merged, vec!["u-c".to_string()]);
     assert_eq!(culprit_units(&store).len(), 1, "no second hand-off for the same head");
+    assert_eq!(status(&store, "u-b"), UnitStatus::Rework, "a head pinned again after its hand-off goes to the fix queue, as before");
 }
 
 #[test]

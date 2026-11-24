@@ -1053,7 +1053,7 @@ pub(crate) fn settle_uncounted(store: &Store, cfg: &ConfigSet, u: &Uncounted, no
 /// it), each limit one hit settled as a session limit of its account and model, and an event naming
 /// what ran.
 #[allow(clippy::too_many_arguments)]
-fn record_subagents(
+pub(crate) fn record_subagents(
     store: &Store,
     cfg: &ConfigSet,
     report: &crate::solo::SoloReport,
@@ -1075,7 +1075,8 @@ fn record_subagents(
                 purpose: format!("{}{}", crate::solo::SUBAGENT_PURPOSE, sub.name),
                 account: sub.account.clone(),
                 model: sub.model.clone(),
-                adapter: "claude".to_string(),
+                // The subagent's own harness (a delegate runs on its provider's adapter: codex, vibe, ...).
+                adapter: cfg.model_provider(&sub.model).map_or_else(|| "claude".to_string(), |p| p.adapter.clone()),
                 started: result.started,
                 finished: None,
                 state: "running".to_string(),

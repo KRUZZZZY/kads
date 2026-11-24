@@ -943,7 +943,23 @@ fn drop_merge(
         }
     }
     let base = w.base.clone();
-    port_pending(store, w.map.as_ref(), &victim.unit, reason, &base, o.now, &mut w.notes)?;
+    // D-159: a test-pinned culprit that goes to the train supervisor (D-140) is not also queued as a
+    // port job: the supervisor repairs it at once, and a fix lane redoing the same branch spent queue
+    // capacity on work the repair makes void (2026-11-23/24: new-p10-89-port, Q050-305-port, ...). It
+    // waits as port-pending until its repair brings it back. A head already handed off once (pinned
+    // again after its repair) goes to its port job as before.
+    let to_supervisor = o.cfg.is_some()
+        && repo.train.handoff.enabled
+        && repo.train.handoff.culprits
+        && reason.starts_with("pinned by test ")
+        && !handoff::culprit_handed_off(store, &victim.unit, &victim.head)?;
+    if to_supervisor && store.get_unit(&victim.unit)?.is_some() {
+        let why = format!("{reason}; handed to the train supervisor, no port job (D-159)");
+        set_unit_status(store, w.map.as_ref(), &victim.unit, UnitStatus::PortPending, &why, o.now)?;
+        w.notes.push(format!("{}: handed to the train supervisor, no port job", victim.unit));
+    } else {
+        port_pending(store, w.map.as_ref(), &victim.unit, reason, &base, o.now, &mut w.notes)?;
+    }
     w.notes.push(format!("took {} off the train: {reason}", victim.branch));
     // The prevention job groups recurring culprit reasons (STRUCTURE.md item b).
     record_event(
@@ -1896,6 +1912,11 @@ fn hand_off_culprits(store: &mut Store, repo: &RepoFile, cfg: Option<&ConfigSet>
     for c in &w.culprits {
         if let Err(e) = handoff::culprit(store, cfg, repo, c, &train, &w.base, &base, &merges, &w.wt, now) {
             record_event(store, now, &format!("culprit hand-off of {} failed: {e:#}", c.unit), json!({"culprit": c.unit, "train": train}))?;
+            // D-159: the culprit was kept out of the port queue for the supervisor; with no hand-off it
+            // goes to its port job after all, so it is never left with nobody on it.
+            let mut notes = Vec::new();
+            let reason = format!("pinned by test {}", c.tests.join(", "));
+            port_pending(store, w.map.as_ref(), &c.unit, &reason, &base, now, &mut notes)?;
         }
     }
     Ok(())

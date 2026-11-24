@@ -398,3 +398,152 @@ fn spend_beyond_the_daily_ceiling_holds_before_the_next_session() {
     assert_eq!(fake.calls().len(), 1, "the ceiling is checked before the next session starts");
     assert_eq!(ceiling_notices(&store), 1);
 }
+
+// ---- D-156: one supervise session per train; D-157: a limit keeps the digest ---------------------
+
+/// The case prompt shows which hand-off it renders.
+const CASE_PROMPT: &str = "Supervise {{ unit.id }}: {{ unit.data.job }} {{ unit.data.culprit_unit | default('-') }}.\n";
+
+/// Adds one more hand-off of the same train to the unit while the first session runs, as
+/// `kads-train/src/handoff.rs` does from the train process (its own store connection).
+struct AddsCaseWhileRunning {
+    inner: FakeAdapter,
+    db: PathBuf,
+    unit: String,
+    added: std::sync::atomic::AtomicBool,
+}
+
+impl kads_job::run::SessionRunner for AddsCaseWhileRunning {
+    fn run(&self, req: &kads_adapters::SessionRequest, cancel: &CancelToken) -> Result<kads_adapters::SessionResult, kads_adapters::AdapterError> {
+        if !self.added.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            let other = Store::open(&self.db).unwrap();
+            let case = serde_json::json!({"job": "culprit", "train": "050/m0-train-52", "culprit_unit": "Q050-305"});
+            other.kv_set(&kads_job::agent_run::supervise_case_key(&self.unit, 1), &case.to_string(), t0()).unwrap();
+        }
+        self.inner.run_fake(req, cancel)
+    }
+
+    fn name(&self) -> String {
+        "fake".to_string()
+    }
+}
+
+/// The prompt of each session of the unit's last step run, in order.
+fn session_prompts(store: &Store, unit: &str) -> Vec<String> {
+    let runs = store.runs_for_unit(unit).unwrap();
+    let parent = runs.iter().filter(|r| r.parent_run.is_none() && r.step == "boss").last().expect("parent run");
+    store
+        .run_children(parent.id)
+        .unwrap()
+        .iter()
+        .map(|c| store.get_run(c.child_run).unwrap().expect("child run"))
+        .map(|k| fs::read_to_string(PathBuf::from(k.run_dir.unwrap()).join("prompt.md")).unwrap())
+        .collect()
+}
+
+fn restarts_today(store: &Store) -> u32 {
+    store.kv_get("supervise.restarts.boss.2026-11-16").unwrap().and_then(|v| v.parse().ok()).unwrap_or(0)
+}
+
+#[test]
+fn every_case_of_the_train_so_far_is_in_the_first_prompt_and_the_notice_names_them_all() {
+    let (env, cfg) = Env::new(Policy::default());
+    env.write("prompts/boss.md", CASE_PROMPT);
+    let mut store = Store::open_in_memory().unwrap();
+    place_handoff(&mut store, &cfg, "tw", "failure");
+    let case = serde_json::json!({"job": "culprit", "train": "050/m0-train-36", "culprit_unit": "new-p10-89"});
+    store.kv_set(&kads_job::agent_run::supervise_case_key("tw", 1), &case.to_string(), t0()).unwrap();
+    let fake = FakeAdapter::new(vec![answer(Some(r#"{"outcome":"done","summary":"Both fixed."}"#), Usage::default())]);
+
+    let out = run(&env, &mut store, &cfg, &fake, "tw", "boss");
+    assert!(matches!(&out, StepOutcome::Routed { outcome, .. } if outcome == "done"), "{out:?}");
+    assert_eq!(fake.calls().len(), 1, "one session for both hand-offs");
+    let prompt = &session_prompts(&store, "tw")[0];
+    assert!(prompt.contains("Supervise tw: failure -."), "{prompt}");
+    assert!(prompt.contains("## Case 2 of this train"), "{prompt}");
+    assert!(prompt.contains("Supervise tw: culprit new-p10-89."), "{prompt}");
+    let notices = pipeline_notices(&store);
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    assert!(notices[0].contains("train 050/m0-train-36, 2 cases (failure, culprit new-p10-89). Sol: Both fixed."), "{}", notices[0]);
+    assert!(store.kv_get(&kads_job::agent_run::supervise_closed_key("tw")).unwrap().is_some(), "the step closed");
+}
+
+#[test]
+fn a_hand_off_that_arrives_while_the_session_runs_gets_a_follow_up_not_a_restart() {
+    let (env, cfg) = Env::new(Policy::default());
+    env.write("prompts/boss.md", CASE_PROMPT);
+    let db = env.path().join("kads.db");
+    let mut store = Store::open(&db).unwrap();
+    place_handoff(&mut store, &cfg, "tw", "culprit");
+    let runner = AddsCaseWhileRunning {
+        inner: FakeAdapter::new(vec![
+            answer(Some(r#"{"outcome":"done","summary":"First culprit repaired."}"#), Usage::default()),
+            answer(Some(r#"{"outcome":"done","summary":"Second culprit repaired."}"#), Usage::default()),
+        ]),
+        db: db.clone(),
+        unit: "tw".to_string(),
+        added: std::sync::atomic::AtomicBool::new(false),
+    };
+    let out = run_step(StepJob {
+        cfg: &cfg,
+        store: &mut store,
+        runner: &runner,
+        runs_root: env.runs(),
+        unit: "tw".to_string(),
+        step: "boss".to_string(),
+        lane: Some("lane-1".to_string()),
+        agent: "agent-a".to_string(),
+        model: "m".to_string(),
+        account: None,
+        caps: Caps::default(),
+        now: t0(),
+        cancel: CancelToken::default(),
+    })
+    .unwrap();
+    assert!(matches!(&out, StepOutcome::Routed { outcome, .. } if outcome == "done"), "{out:?}");
+    assert_eq!(runner.inner.calls().len(), 2, "the new hand-off went to a follow-up session of the same unit");
+    let calls = session_prompts(&store, "tw");
+    assert!(calls[1].contains("\nFollow-up in the same supervise session of this train"), "{}", calls[1]);
+    assert!(calls[1].contains("Supervise tw: culprit Q050-305."), "{}", calls[1]);
+    assert!(calls[1].contains("First culprit repaired."), "the digest of the first answer: {}", calls[1]);
+    assert!(!calls[1].contains("Supervise tw: culprit -."), "the answered case is not repeated: {}", calls[1]);
+    assert_eq!(restarts_today(&store), 0, "a follow-up is not a restart");
+    let notices = pipeline_notices(&store);
+    assert_eq!(notices.len(), 2, "one notice per answer: {notices:?}");
+    assert!(notices[1].contains("1 cases (culprit Q050-305). Sol: Second culprit repaired."), "{}", notices[1]);
+    assert_eq!(
+        store.kv_get(&kads_job::agent_run::supervise_claim_key("tw", 1)).unwrap().as_deref(),
+        Some("session"),
+        "the case that arrived during the session was claimed by it when it closed"
+    );
+}
+
+#[test]
+fn a_limit_keeps_the_digest_for_the_next_dispatch_and_is_not_a_restart() {
+    let (env, cfg) = Env::new(Policy::default());
+    let mut store = Store::open_in_memory().unwrap();
+    place_handoff(&mut store, &cfg, "tw", "failure");
+    let fake = FakeAdapter::new(vec![
+        answer(Some(r#"{"outcome":"continue","summary":"Built the tree; NoteCanvasComplexityGate fails at CCN 11."}"#), Usage::default()),
+        FakeStep {
+            outcome: Some("limit".to_string()),
+            until: Some(Utc.with_ymd_and_hms(2026, 11, 16, 15, 45, 0).unwrap()),
+            report: Some("Extracted the staging write; ctest still to run.".to_string()),
+            ..FakeStep::default()
+        },
+    ]);
+    let out = run(&env, &mut store, &cfg, &fake, "tw", "boss");
+    assert!(matches!(&out, StepOutcome::NotAnAttempt { reason } if reason == "limit"), "{out:?}");
+    assert_eq!(restarts_today(&store), 1, "only the continue restarted; the limit did not count");
+    let resume = store.kv_get(&kads_job::agent_run::supervise_resume_key("tw")).unwrap().expect("a resume digest");
+    assert!(resume.contains("Supervisor digest: session 2 ended (limit)"), "{resume}");
+
+    // The next dispatch starts from the brief and that digest, not from nothing.
+    let next = FakeAdapter::new(vec![answer(Some(r#"{"outcome":"done","summary":"ok"}"#), Usage::default())]);
+    let out = run(&env, &mut store, &cfg, &next, "tw", "boss");
+    assert!(matches!(&out, StepOutcome::Routed { outcome, .. } if outcome == "done"), "{out:?}");
+    let first = &session_prompts(&store, "tw")[0];
+    assert!(first.contains("Supervisor digest: session 2 ended (limit)"), "{first}");
+    let left = store.kv_get(&kads_job::agent_run::supervise_resume_key("tw")).unwrap();
+    assert!(left.is_none(), "used once: {left:?} {:?}", session_prompts(&store, "tw").len());
+}

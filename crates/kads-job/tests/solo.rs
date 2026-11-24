@@ -201,6 +201,7 @@ fn claude_solo(inner: Box<dyn SessionRunner>, subs: Vec<SoloSub>, unavailable: O
         opencode_config: None,
         cost_cap_usd: Some(40.0),
         driver_quiet_s: 0,
+        all_sessions: false,
     }
 }
 
@@ -506,6 +507,7 @@ fn an_opencode_driver_delegates_through_the_broker_and_goes_on_alone_after_a_lim
         opencode_config: Some(r#"{"permission":{"*":"allow","task":"deny"}}"#.to_string()),
         cost_cap_usd: None,
         driver_quiet_s: 0,
+        all_sessions: false,
     };
     let mut req = request(&fx, &run_dir);
     req.model = "opencode-go/deepseek".into();
@@ -678,6 +680,7 @@ fn opencode_solo(inner: Box<dyn SessionRunner>, delegate: Box<dyn SessionRunner>
         opencode_config: None,
         cost_cap_usd: None,
         driver_quiet_s: 0,
+        all_sessions: false,
     }
 }
 
@@ -973,6 +976,7 @@ fn an_opencode_delegate_moves_to_an_available_failover_account() {
             opencode_config: Some(r#"{"permission":{"*":"allow","task":"deny"}}"#.to_string()),
             cost_cap_usd: None,
             driver_quiet_s: 0,
+            all_sessions: false,
         };
         let mut req = request(&fx, &run_dir);
         req.model = "opencode-go/deepseek".into();
@@ -1185,4 +1189,128 @@ fn a_claude_drivers_delegate_on_a_limited_account_moves_to_its_failover() {
     assert!(!got.extra_args.contains(&"--agents".to_string()), "no native subagent, no Agent tool: {:?}", got.extra_args);
     let report = read_report(&run_dir).unwrap();
     assert!(report.notes.iter().any(|n| n.contains("runs on failover account opencode-go")), "{:?}", report.notes);
+}
+
+/// Plays a Codex driver (D-158): reads the `-c mcp_servers.kads_delegate.*` overrides, asks the broker
+/// for its tools through the socket they name (with the long-path helper, as the relay does), and calls
+/// `delegate_terra` once.
+struct CodexSim {
+    seen: Arc<Mutex<Option<SessionRequest>>>,
+    answers: Arc<Mutex<Vec<Value>>>,
+}
+
+impl SessionRunner for CodexSim {
+    fn run(&self, req: &SessionRequest, _cancel: &CancelToken) -> Result<SessionResult, AdapterError> {
+        *self.seen.lock().unwrap() = Some(req.clone());
+        let args = req.extra_args.join("\n");
+        let socket = args
+            .lines()
+            .find_map(|l| l.strip_prefix("mcp_servers.kads_delegate.args=[\"delegate-relay\", \"--socket\", \""))
+            .and_then(|rest| rest.strip_suffix("\"]"))
+            .expect("the relay's socket is in the overrides")
+            .to_string();
+        let ask_long = |msg: &Value| -> Value {
+            let mut conn = kads_core::unix_socket::connect(Path::new(&socket)).unwrap();
+            writeln!(conn, "{msg}").unwrap();
+            let mut line = String::new();
+            BufReader::new(&conn).read_line(&mut line).unwrap();
+            serde_json::from_str(&line).unwrap()
+        };
+        let mut answers = self.answers.lock().unwrap();
+        answers.push(ask_long(&json!({"op": "list"})));
+        answers.push(ask_long(&json!({"op": "call", "name": "delegate_terra", "arguments": {"task": "summarise the bar log"}})));
+        Ok(SessionResult {
+            outcome: Outcome::Completed { rc: 0 },
+            usage: Usage { input: 100, output: 10, ..Usage::default() },
+            session_id: None,
+            text: "{\"outcome\":\"done\",\"summary\":\"ok\"}".into(),
+            log_path: req.run_dir.join("session.log"),
+            started: Utc::now(),
+            finished: Utc::now(),
+            account_proof: None,
+        })
+    }
+
+    fn name(&self) -> String {
+        "codex".to_string()
+    }
+}
+
+/// D-158: the train supervisor (a Codex driver on a runner-less supervise lane) gets its Terra
+/// delegate in a supervise session (not an implementation run, not a write session), at a run
+/// directory deeper than sun_path, and Codex is told to wait for the call.
+#[test]
+fn a_codex_supervise_driver_delegates_to_terra_through_the_broker_at_a_long_run_dir() {
+    let fx = fixture();
+    let deep = fx.dir.path().join("state/runs/train-watch-20261124045218-3cb5/01-train-watch/children/01-session");
+    assert!(deep.join("delegate.sock").as_os_str().len() > 108, "{}", deep.display());
+    let delegate = FakeAdapter::new(vec![FakeStep {
+        report: Some("the bar failed in NoteCanvasComplexityGate".to_string()),
+        usage: Usage { input: 900, output: 80, cache_read: 5000, ..Usage::default() },
+        ..FakeStep::default()
+    }]);
+    let delegate_seen = Arc::new(Mutex::new(None));
+    let delegate = Seen { inner: delegate, last: Arc::clone(&delegate_seen) };
+    let terra = SoloSub {
+        name: "terra".to_string(),
+        model: "gpt-6.1-terra".to_string(),
+        effort: Some(kads_core::model::Effort::Medium),
+        description: "GPT 6.1 Terra (medium): legwork".to_string(),
+        prompt: "You are a worker of the train supervisor.".to_string(),
+        tools: Vec::new(),
+        max_calls: 8,
+        timeout_s: 1200,
+        account: Some(AccountSpec { name: "codex".into(), ..personal(&fx) }),
+        delegate: true,
+        failover: Vec::new(),
+    };
+    let seen = Arc::new(Mutex::new(None));
+    let answers = Arc::new(Mutex::new(Vec::new()));
+    let solo = SoloRunner {
+        inner: Box::new(CodexSim { seen: Arc::clone(&seen), answers: Arc::clone(&answers) }),
+        kind: DriverKind::Codex,
+        driver_model: "gpt-6.2-sol".to_string(),
+        subs: vec![terra],
+        delegates: vec![Box::new(delegate)],
+        driver_prompt: "## Workers\n\n{subagents}".to_string(),
+        availability: Box::new(|_, _| None),
+        kads_bin: PathBuf::from("/bin/kads"),
+        opencode_config: None,
+        cost_cap_usd: None,
+        driver_quiet_s: 1500,
+        all_sessions: true,
+    };
+    let mut req = request(&fx, &deep);
+    req.env.insert("KADS_SESSION".into(), "sol-token".into());
+    req.env.insert("KADS_CODEX_MCP_CONFIG".into(), "/run/codex-config.toml".into());
+    req.env.insert("MAKEFLAGS".into(), "-j4".into());
+    req.purpose = "train-watch".into();
+    req.write = false;
+    req.model = "gpt-6.2-sol".into();
+    req.caps = Caps { quiet_s: 1800, heartbeat_s: 1800, ..Caps::default() };
+    let result = solo.run(&req, &CancelToken::default()).unwrap();
+    assert_eq!(result.outcome, Outcome::Completed { rc: 0 });
+
+    let got = seen.lock().unwrap().clone().unwrap();
+    assert!(got.extra_args.contains(&"mcp_servers.kads_delegate.command=\"/bin/kads\"".to_string()), "{:?}", got.extra_args);
+    assert!(got.extra_args.contains(&"mcp_servers.kads_delegate.tool_timeout_sec=1320".to_string()), "{:?}", got.extra_args);
+    assert_eq!(got.env["KADS_BIN"], "/bin/kads", "the jail mounts the relay binary");
+    assert!(got.prompt.contains("## Workers"), "{}", got.prompt);
+    assert!(got.prompt.contains("- tool `delegate_terra`: gpt-6.1-terra at medium effort, at most 8 calls this session."), "{}", got.prompt);
+
+    let answers = answers.lock().unwrap();
+    assert_eq!(answers[0]["tools"][0]["name"], "delegate_terra");
+    assert_eq!(answers[1]["is_error"], false, "{}", answers[1]);
+    assert!(answers[1]["text"].as_str().unwrap().starts_with("the bar failed in NoteCanvasComplexityGate"), "{}", answers[1]);
+    let report = read_report(&deep).unwrap();
+    let t = &report.subagents[0];
+    assert_eq!((t.name.as_str(), t.calls, t.account.as_deref()), ("terra", 1, Some("codex")));
+    assert_eq!((t.usage.input, t.usage.output, t.usage.cache_read), (900, 80, 5000), "the worker's tokens are recorded");
+    let calls = fs::read_to_string(deep.join("delegate/calls.jsonl")).unwrap();
+    assert!(calls.contains("\"model\":\"gpt-6.1-terra\""), "{calls}");
+    assert!(!deep.join("delegate.sock").exists(), "the socket is removed after the session");
+    let d = delegate_seen.lock().unwrap().clone().unwrap();
+    assert!(!d.env.contains_key("KADS_SESSION") && !d.env.contains_key("KADS_CODEX_MCP_CONFIG"), "a worker never gets its driver's MCP session: {:?}", d.env);
+    assert_eq!(d.env["MAKEFLAGS"], "-j4", "the build environment is passed on");
+    assert!(d.write, "the worker may edit the repair checkout");
 }

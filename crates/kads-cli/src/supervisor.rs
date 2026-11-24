@@ -48,7 +48,7 @@ use crate::ctx::{format_errors, Ctx};
 use crate::dispatch_cmds::{parse_now, tick_with};
 use crate::doctor::{self, Severity};
 use crate::reliability;
-use crate::runners::{account_spec, build_agent_runner, build_runner, BuildEnvRunner};
+use crate::runners::{account_spec, build_agent_runner_on, build_runner, BuildEnvRunner};
 use crate::session_unit::{self, LaunchSpec, UnitCtl, UnitState};
 
 /// Pid file, inside the state directory.
@@ -1912,7 +1912,8 @@ fn generic_pick(set: &ConfigSet, world: &World, start: &Start) -> Result<(Built,
     let agent = select_agent(set, role, unit, lane, world)
         .ok_or_else(|| anyhow!("role '{}' names no agent that fits unit {}", role.name, unit.id))?;
     let view = set.agent_view(&agent).ok_or_else(|| anyhow!("agent '{agent}' is not declared in agents.toml"))?;
-    let built = build_agent_runner(set, &view, &format!("agent '{agent}'"))?;
+    // D-158: a runner-less lane with [[lane.subagent]] makes the agent a solo driver.
+    let built = build_agent_runner_on(set, &view, lane, &format!("agent '{agent}'"))?;
     // The start's account is the engine's pick (D-56). Without one, the agent's own resolution.
     let account = start
         .account

@@ -37,7 +37,7 @@ use kads_store::Store;
 use serde::{Deserialize, Serialize};
 
 use crate::ctx::Ctx;
-use crate::runners::{build_agent_runner, build_runner, BuildEnvRunner};
+use crate::runners::{build_agent_runner_on, build_runner, BuildEnvRunner};
 use crate::supervisor::{self, Built, GenericPick};
 
 /// The launch spec format this binary writes and reads.
@@ -455,7 +455,7 @@ pub fn session_run(ctx: &Ctx, id: &str) -> Result<i32> {
         Some(p) => set
             .agent_view(&p.agent)
             .ok_or_else(|| anyhow!("agent '{}' is not declared in agents.toml", p.agent))
-            .and_then(|view| build_agent_runner(&set, &view, &format!("agent '{}'", p.agent))),
+            .and_then(|view| build_agent_runner_on(&set, &view, set.lane(&spec.lane), &format!("agent '{}'", p.agent))),
         None => set
             .lane(&spec.lane)
             .ok_or_else(|| anyhow!("no lane '{}' in lanes.toml", spec.lane))

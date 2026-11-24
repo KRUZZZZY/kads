@@ -937,6 +937,16 @@ impl Store {
         Ok(())
     }
 
+    /// Set `key` only when it is not set yet: true when this call set it (D-156: one writer wins a
+    /// claim between two processes, in one statement).
+    pub fn kv_insert_new(&self, key: &str, value: &str, now: DateTime<Utc>) -> Result<bool> {
+        let n = self.conn.execute(
+            "INSERT INTO kv (key, value, updated_at) VALUES (?1,?2,?3) ON CONFLICT(key) DO NOTHING",
+            params![key, value, ts(&now)],
+        )?;
+        Ok(n == 1)
+    }
+
     /// Every kv entry whose key starts with `prefix`, in key order, as (key, value).
     pub fn kv_prefix(&self, prefix: &str) -> Result<Vec<(String, String)>> {
         query_rows(

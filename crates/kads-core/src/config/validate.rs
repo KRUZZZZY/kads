@@ -909,21 +909,57 @@ impl Checker<'_> {
             }
             return;
         }
-        let solo = lane.runner.as_ref().filter(|r| r.pairing.is_none()).and_then(|r| r.model.clone());
-        let Some(driver_model) = solo else {
+        // D-158: a runner-less lane that serves only supervise roles drives through their one agent
+        // model (the train supervisor); its heartbeat is the driver's quiet limit.
+        let roles: Vec<&crate::config::Role> = set.lane_roles(lane).iter().filter_map(|r| set.role(r)).collect();
+        let supervise_only = !roles.is_empty() && roles.iter().all(|r| r.kind == RoleKind::Supervise);
+        let solo = lane.runner.as_ref().filter(|r| r.pairing.is_none()).and_then(|r| r.model.clone().map(|m| (m, r.effort)));
+        let solo = match (solo, lane.runner.is_none() && supervise_only) {
+            (Some(d), _) => Some(d),
+            (None, true) => {
+                let mut drivers: Vec<(String, Option<Effort>)> = Vec::new();
+                for agent in roles.iter().flat_map(|r| r.agents.iter()).filter_map(|a| set.agent(a)) {
+                    match (&agent.runner.model, &agent.runner.pairing) {
+                        (Some(m), None) if !drivers.iter().any(|(d, e)| d == m && *e == agent.runner.effort) => {
+                            drivers.push((m.clone(), agent.runner.effort));
+                        }
+                        (Some(_), None) => {}
+                        _ => drivers.push((String::new(), None)),
+                    }
+                }
+                match drivers.as_slice() {
+                    [(m, e)] if !m.is_empty() => Some((m.clone(), *e)),
+                    _ => {
+                        self.err(
+                            LANES,
+                            &n,
+                            format!("{who}: [[lane.subagent]] on a lane with no runner needs its supervise roles to run exactly one agent model, not a pairing (D-158)"),
+                        );
+                        return;
+                    }
+                }
+            }
+            (None, false) => None,
+        };
+        let Some((driver_model, driver_effort)) = solo else {
             self.err(LANES, &n, format!("{who}: [[lane.subagent]] needs a solo driver (runner = {{ model = ... }}), not a pairing or no runner (D-122)"));
             return;
         };
-        if !serves_work {
-            self.err(LANES, &n, format!("{who}: [[lane.subagent]] is only for lanes that serve a work role (fix sessions)"));
+        if !serves_work && !supervise_only {
+            self.err(LANES, &n, format!("{who}: [[lane.subagent]] is only for lanes that serve a work role (fix sessions) or only supervise roles (D-158)"));
         }
-        let driver_effort = lane.runner.as_ref().and_then(|r| r.effort);
+        // The driver's quiet limit: a supervise role's heartbeat (D-47, D-158), else its provider's quiet_s.
+        let heartbeat = roles
+            .iter()
+            .filter_map(|r| r.supervise.as_ref())
+            .map(|sup| u64::try_from(sup.heartbeat().num_seconds()).unwrap_or(0))
+            .min();
         let driver_adapter = set.model_provider(&driver_model).map(|p| p.adapter.clone()).unwrap_or_default();
-        if !driver_adapter.is_empty() && driver_adapter != "claude" && driver_adapter != "opencode" {
+        if !driver_adapter.is_empty() && !["claude", "opencode", "codex"].contains(&driver_adapter.as_str()) {
             self.err(
                 LANES,
                 &n,
-                format!("{who}: subagents need a claude or opencode driver; '{driver_model}' runs on adapter '{driver_adapter}' (D-124)"),
+                format!("{who}: subagents need a claude, opencode or codex driver; '{driver_model}' runs on adapter '{driver_adapter}' (D-124, D-158)"),
             );
         }
         if let Some(path) = &lane.driver_prompt {
@@ -949,11 +985,11 @@ impl Checker<'_> {
             }
             // A Claude driver's subagent on a non-Anthropic provider is a delegate (D-150).
             let sub_adapter = sub.runner.model.as_deref().and_then(|m| set.model_provider(m)).map(|p| p.adapter.clone()).unwrap_or_default();
-            let claude_delegate = driver_adapter == "claude" && !sub_adapter.is_empty() && sub_adapter != "claude";
+            let claude_delegate = (driver_adapter == "claude" && !sub_adapter.is_empty() && sub_adapter != "claude") || driver_adapter == "codex";
             // A driver prints nothing while it waits on a delegate: the call must end well before the
             // driver's quiet watchdog stops the session.
             if driver_adapter == "opencode" || claude_delegate {
-                let quiet = set.model_provider(&driver_model).map_or(0, |p| p.quiet_s);
+                let quiet = heartbeat.unwrap_or_else(|| set.model_provider(&driver_model).map_or(0, |p| p.quiet_s));
                 if quiet > 0 && sub.timeout_s.saturating_add(DELEGATE_QUIET_MARGIN_S) > quiet {
                     self.err(
                         LANES,
@@ -982,7 +1018,7 @@ impl Checker<'_> {
                 self.err(LANES, &sn, format!("{sw}: model '{model}' is not defined in providers.toml (or has no provider)"));
                 continue;
             };
-            if driver_adapter == "claude" && provider.adapter != "claude" {
+            if (driver_adapter == "claude" && provider.adapter != "claude") || driver_adapter == "codex" {
                 // D-150: a delegate tool of the Claude driver, run as its own session by the broker.
                 if !DELEGATE_ADAPTERS.contains(&provider.adapter.as_str()) {
                     self.err(
@@ -3479,6 +3515,60 @@ why = \"owner 2026-11-22\"
         // Only session adapters that edit a worktree.
         let command = providers.replace("name = \"opencode\"\nadapter = \"opencode\"", "name = \"opencode\"\nadapter = \"command\"");
         assert!(has(&run(&command, "account = \"og\"\n"), "a Claude driver's delegate runs on opencode, vibe, codex (D-150)"));
+    }
+
+    /// D-158: a runner-less lane that serves only a supervise role may name delegates; its driver is
+    /// the role's one agent model (Sol on codex), and a call must end before the role's heartbeat.
+    #[test]
+    fn a_supervise_lane_with_a_codex_agent_may_have_codex_delegates_inside_its_heartbeat() {
+        let providers = format!(
+            "{}\n[[provider]]\nname = \"openai-codex\"\nadapter = \"codex\"\ndefault_account = \"codex\"\nquiet_s = 1500\n\n\
+             [[model]]\nid = \"sol\"\nprovider = \"openai-codex\"\nstrength = 57.0\n\n\
+             [[model]]\nid = \"terra\"\nprovider = \"openai-codex\"\nstrength = 51.0\nstrength_by_effort = {{ high = 42.0 }}\n",
+            solo_providers()
+        );
+        let accounts = format!("{ACCOUNTS}\n[[account]]\nname = \"codex\"\nprovider = \"openai-codex\"\n");
+        let agents = "[[agent]]\nname = \"sol-train\"\nrunner = { model = \"sol\", effort = \"low\" }\naccount = \"codex\"\n";
+        let roles = |beat: &str| {
+            format!("[[role]]\nname = \"train-supervise\"\nkind = \"supervise\"\nagents = [\"sol-train\"]\noutcomes = [\"done\", \"continue\"]\n\n[role.supervise]\nheartbeat = \"{beat}\"\n")
+        };
+        let run = |beat: &str, sub: &str| -> Vec<String> {
+            let lanes = solo_lanes(&format!(
+                "[[lane]]\nname = \"train-sol\"\nkind = \"any\"\nroles = [\"train-supervise\"]\nmax_open = 1\n\n\
+                 [[lane.subagent]]\nname = \"terra\"\nrunner = {{ model = \"terra\", effort = \"medium\" }}\n{sub}"
+            ));
+            let roles = roles(beat);
+            match load(&[
+                ("providers.toml", providers.as_str()),
+                ("accounts.toml", accounts.as_str()),
+                ("agents.toml", agents),
+                ("roles.toml", roles.as_str()),
+                ("pipeline.toml", pipeline_for("train-supervise").as_str()),
+                ("lanes.toml", lanes.as_str()),
+            ]) {
+                Ok(_) => Vec::new(),
+                Err(errs) => errs.into_iter().map(|e| e.message).collect(),
+            }
+        };
+        let ok = run("30m", "timeout_s = 1200\n");
+        assert!(ok.is_empty(), "{ok:?}");
+        // The heartbeat, not the provider's 1500 s, bounds a call: 1200 + 180 > 10m.
+        assert!(has(&run("10m", "timeout_s = 1200\n"), "too close to the driver provider's quiet_s 600"), "{:?}", run("10m", "timeout_s = 1200\n"));
+        // Still strictly weaker than the driver.
+        assert!(has(&run("30m", "timeout_s = 600\nexception = \"nope\"\n"), "exception 'nope' is not a [[subagent_exception]]"));
+        // A delegate as strong as Sol is refused (the D-123 rule holds for a codex driver too).
+        let as_strong = providers.replace("strength = 51.0\nstrength_by_effort = { high = 42.0 }", "strength = 57.0");
+        let lanes = solo_lanes("[[lane]]\nname = \"train-sol\"\nkind = \"any\"\nroles = [\"train-supervise\"]\nmax_open = 1\n\n[[lane.subagent]]\nname = \"terra\"\nrunner = { model = \"terra\" }\ntimeout_s = 600\n");
+        let errs = load(&[
+            ("providers.toml", as_strong.as_str()),
+            ("accounts.toml", accounts.as_str()),
+            ("agents.toml", agents),
+            ("roles.toml", roles("30m").as_str()),
+            ("pipeline.toml", pipeline_for("train-supervise").as_str()),
+            ("lanes.toml", lanes.as_str()),
+        ])
+        .expect_err("as strong as the driver");
+        assert!(errs.iter().any(|e| e.message.contains("strictly weaker")), "{errs:?}");
     }
 
     #[test]

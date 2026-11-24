@@ -6,6 +6,18 @@
 //! (category `ceiling`). Any other declared outcome routes the unit as an ordinary step does. An
 //! answer with an `owner_decision` is sent as one pipeline notice; the answer to a failed train's
 //! hand-off (`data.job` "failure") is relayed as one pipeline notice even without one.
+//!
+//! D-156, one session per train: every later hand-off of the same train while its unit is open is added
+//! to the unit as one more case (kv `supervise.case.<unit>.<NNN>`, written by `kads-train/src/handoff.rs`).
+//! A session's prompt carries every case added so far; cases that arrive while it runs are given to it
+//! in a follow-up session right after its answer (a new case, not a restart: it does not count against
+//! `max_restarts_per_day`), with a digest of what it did. Only when an answer finds no new case does
+//! the step close (kv `supervise.closed.<unit>`); a case that arrives after that is claimed by exactly one
+//! side (`kv_insert_new`): the session (a follow-up) or the hand-off (a new unit).
+//!
+//! D-157: a session that does not count (a usage limit, a rate limit) leaves its digest (kv
+//! `supervise.resume.<unit>`), and the next dispatch's first session starts from it rather than from
+//! nothing; a limit never counts as a restart.
 
 use std::fs;
 use std::path::Path;
@@ -40,6 +52,93 @@ const JOB_CULPRIT: &str = "culprit";
 const NOTICE_REASON_CHARS: usize = 200;
 /// Characters of the queued repair's summary carried into the relayed notice.
 const NOTICE_REPAIR_CHARS: usize = 200;
+
+/// kv key of extra case `n` (1-based after the unit's own case) of a supervise unit (D-156).
+pub fn supervise_case_key(unit: &str, n: u32) -> String {
+    format!("supervise.case.{unit}.{n:03}")
+}
+
+/// kv key set when a supervise unit's session answered and found no new case (D-156).
+pub fn supervise_closed_key(unit: &str) -> String {
+    format!("supervise.closed.{unit}")
+}
+
+/// kv key of the claim of extra case `n` after the step closed: "session" or "handoff" (D-156).
+pub fn supervise_claim_key(unit: &str, n: u32) -> String {
+    format!("supervise.claim.{unit}.{n:03}")
+}
+
+/// kv key of the digest a session that did not count left for the next dispatch (D-157).
+pub fn supervise_resume_key(unit: &str) -> String {
+    format!("supervise.resume.{unit}")
+}
+
+/// The extra cases of a supervise unit, in order, as (n, brief data).
+pub fn supervise_cases(store: &Store, unit: &str) -> Result<Vec<(u32, Value)>> {
+    let prefix = format!("supervise.case.{unit}.");
+    let mut out = Vec::new();
+    for (key, value) in store.kv_prefix(&prefix)? {
+        let Some(n) = key.strip_prefix(&prefix).and_then(|n| n.parse::<u32>().ok()) else { continue };
+        out.push((n, serde_json::from_str(&value).unwrap_or(Value::Null)));
+    }
+    Ok(out)
+}
+
+/// Renders the step's prompt for one case's brief data (the role's brief with `unit.data` replaced).
+pub(super) type RenderCase<'a> = dyn Fn(&Store, &Value) -> Result<String> + 'a;
+
+/// Longest resume digest kept across dispatches, in characters (its newest end is kept).
+const RESUME_CHARS: usize = 6000;
+
+/// The extra cases whose claim the hand-off won after the step closed: another unit has them.
+fn handed_off(store: &Store, unit: &str) -> Result<Vec<u32>> {
+    let prefix = format!("supervise.claim.{unit}.");
+    Ok(store
+        .kv_prefix(&prefix)?
+        .into_iter()
+        .filter(|(_, v)| v == "handoff")
+        .filter_map(|(k, _)| k.strip_prefix(&prefix).and_then(|n| n.parse().ok()))
+        .collect())
+}
+
+/// The prompt text of the unit's extra cases numbered above `after`: one section each. Returns the text,
+/// the highest case number seen and the cases' data.
+fn cases_section(store: &Store, unit: &str, after: u32, skip: &[u32], render: &RenderCase) -> Result<(String, u32, Vec<Value>)> {
+    let mut text = String::new();
+    let mut last = after;
+    let mut datas = Vec::new();
+    for (n, data) in supervise_cases(store, unit)? {
+        last = last.max(n);
+        if n <= after || skip.contains(&n) {
+            continue;
+        }
+        text.push_str(&format!(
+            "\n\n---\n\n## Case {} of this train (one more hand-off of the same train; one session handles them all)\n\n{}",
+            n + 1,
+            render(store, &data)?.trim()
+        ));
+        datas.push(data);
+    }
+    Ok((text, last, datas))
+}
+
+/// The notice relaying an answer that covered extra cases of the train too (D-156).
+fn train_notice(unit_id: &str, data: &Value, with_base: bool, extra: &[Value], output: Option<&Value>, summary: &str) -> String {
+    let train = data.get("train").and_then(Value::as_str).unwrap_or("?");
+    let case = |d: &Value| match d.get("job").and_then(Value::as_str).unwrap_or("?") {
+        JOB_CULPRIT => format!("culprit {}", d.get("culprit_unit").and_then(Value::as_str).unwrap_or("?")),
+        job => job.to_string(),
+    };
+    let cases: Vec<String> = with_base.then_some(data).into_iter().chain(extra.iter()).map(case).collect();
+    let summary = summary.trim();
+    let summary = if summary.is_empty() { "Sol gave no summary".to_string() } else { format!("Sol: {summary}") };
+    let mut text = format!("{unit_id}: train {train}, {} cases ({}). {summary}", cases.len(), cases.join(", "));
+    if let Some(repair) = output.and_then(|o| o.get("repair")).filter(|r| r.is_object()) {
+        let what = head_chars(repair.get("summary").and_then(Value::as_str).unwrap_or_default(), NOTICE_REPAIR_CHARS);
+        text.push_str(&if what.is_empty() { " Repair queued.".to_string() } else { format!(" Repair queued: {what}") });
+    }
+    text
+}
 
 /// What one session led to, once its answer is known.
 enum Verdict {
@@ -226,6 +325,7 @@ pub(super) fn run_supervised(
     wt: &Path,
     wrapper: Option<&Wrapper>,
     rendered: &Rendered,
+    render_case: &RenderCase,
 ) -> Result<StepOutcome> {
     let cfg = ctx.cfg;
     let now = ctx.now;
@@ -234,7 +334,15 @@ pub(super) fn run_supervised(
     let unit_now = reload(&*store, unit_id)?;
     let attempt = dossier::step_round(&unit_now, step);
     let pipeline_name = unit_now.pipeline.clone().unwrap_or_default();
-    let mut prompt = rendered.text.clone();
+    // D-156: the train's other hand-offs so far; D-157: what a session a limit stopped had done.
+    let (extra_text, mut shown, mut session_cases) = cases_section(&*store, unit_id, 0, &handed_off(&*store, unit_id)?, render_case)?;
+    let carried = store.kv_get(&supervise_resume_key(unit_id))?;
+    let mut prompt = format!("{}{extra_text}", rendered.text);
+    if let Some(text) = &carried {
+        prompt.push_str(&format!("\n\n{text}"));
+    }
+    // The unit's own case (its data) is in the current session's prompt; a follow-up has only new ones.
+    let mut base_covered = true;
     let mut session_no = 0u32;
 
     loop {
@@ -259,7 +367,7 @@ pub(super) fn run_supervised(
             now,
         )?;
         run.add_child(&*store, &child, &format!("session {session_no}"), "supervise", step)?;
-        let shown = if session_no == 1 {
+        let shown_prompt = if session_no == 1 && prompt == rendered.text {
             Rendered {
                 text: rendered.text.clone(),
                 sha256: rendered.sha256.clone(),
@@ -269,7 +377,7 @@ pub(super) fn run_supervised(
         } else {
             Rendered { text: prompt.clone(), sha256: dossier::sha256_hex(prompt.as_bytes()), sources: rendered.sources.clone(), variant: None }
         };
-        child.write_prompt(&shown)?;
+        child.write_prompt(&shown_prompt)?;
 
         let mut session_prompt = prompt.clone();
         let mut resume: Option<String> = None;
@@ -325,6 +433,12 @@ pub(super) fn run_supervised(
             };
             if stopped.is_none() && !result.outcome.counts_as_attempt() {
                 child.finish(&*store, state, Some(state), now)?;
+                // D-157: the next dispatch starts from what this session did, not from nothing.
+                let mut text = digest(&*store, child.run_id, session_no, state, &raw)?;
+                if let Some(earlier) = &carried {
+                    text = format!("{earlier}\n\n{text}");
+                }
+                store.kv_set(&supervise_resume_key(unit_id), &tail_chars(&text, RESUME_CHARS), now)?;
                 run.finish(&*store, state, Some(state), now)?;
                 settle_uncounted(
                     &*store,
@@ -382,6 +496,9 @@ pub(super) fn run_supervised(
             Verdict::Answer { outcome, output, fallback_route } => (None, outcome, output, fallback_route),
         };
 
+        if carried.is_some() {
+            store.kv_delete(&supervise_resume_key(unit_id))?;
+        }
         if let Some(reason) = replace {
             child.finish(&*store, "done", Some(&format!("restart: {reason}")), now)?;
             if let Some(hold_reason) = ceiling(&*store, role, sup, now, true)? {
@@ -399,7 +516,67 @@ pub(super) fn run_supervised(
                 .unit(unit_id)
                 .data(json!({"step": step, "session": session_no, "reason": reason, "restarts_today": restarts})),
             )?;
-            prompt = format!("{}\n\n{}", rendered.text, digest(&*store, child.run_id, session_no, &reason, &last_text)?);
+            // D-156: the restarted session sees every case of the train so far.
+            let (extra_text, last, datas) = cases_section(&*store, unit_id, 0, &handed_off(&*store, unit_id)?, render_case)?;
+            shown = last;
+            session_cases = datas;
+            base_covered = true;
+            prompt = format!("{}{extra_text}\n\n{}", rendered.text, digest(&*store, child.run_id, session_no, &reason, &last_text)?);
+            continue;
+        }
+
+        // D-156: before the step closes, any case of the train that arrived while this session ran is
+        // given to a follow-up session. Closing first, then claiming, means a case is taken by exactly
+        // one side: this session, or the hand-off (which then makes a new unit for it).
+        store.kv_set(&supervise_closed_key(unit_id), "1", now)?;
+        let mut claimed: Vec<u32> = Vec::new();
+        for (n, _) in supervise_cases(&*store, unit_id)? {
+            if n > shown && store.kv_insert_new(&supervise_claim_key(unit_id, n), "session", now)? {
+                claimed.push(n);
+            }
+        }
+        if !claimed.is_empty() {
+            store.kv_delete(&supervise_closed_key(unit_id))?;
+            child.finish(&*store, "done", Some(&format!("{outcome}; follow-up: {} new case(s)", claimed.len())), now)?;
+            let summary = output.as_ref().and_then(|o| o.get("summary")).and_then(Value::as_str).unwrap_or_default().to_string();
+            let unit = reload(&*store, unit_id)?;
+            let text = if base_covered && session_cases.is_empty() {
+                match unit.data.get("job").and_then(Value::as_str) {
+                    Some(JOB_CULPRIT) => culprit_notice(unit_id, &unit.data, output.as_ref(), &summary),
+                    _ => failure_notice(unit_id, &unit.data, output.as_ref(), &summary),
+                }
+            } else {
+                train_notice(unit_id, &unit.data, base_covered, &session_cases, output.as_ref(), &summary)
+            };
+            store.append_event(
+                &EventRecord::new(EventKind::Notify, "supervisor", text)
+                    .at(now)
+                    .unit(unit_id)
+                    .data(json!({ "severity": Severity::Pipeline.as_str(), "category": "pipeline" })),
+            )?;
+            let skip: Vec<u32> = supervise_cases(&*store, unit_id)?.iter().map(|(n, _)| *n).filter(|n| *n > shown && !claimed.contains(n)).collect();
+            let (cases_text, _, datas) = cases_section(&*store, unit_id, shown, &skip, render_case)?;
+            shown = claimed.iter().copied().max().unwrap_or(shown).max(shown);
+            session_cases = datas;
+            base_covered = false;
+            store.append_event(
+                &EventRecord::new(
+                    EventKind::Supervisor,
+                    "agent",
+                    format!("{unit_id} at {step}: session {session_no} answered {outcome}; {} more hand-off(s) of this train arrived: follow-up session (not a restart)", claimed.len()),
+                )
+                .at(now)
+                .unit(unit_id)
+                .data(json!({"step": step, "session": session_no, "follow_up_cases": claimed})),
+            )?;
+            prompt = format!(
+                "Follow-up in the same supervise session of this train: you answered its earlier case(s) ({outcome}: {}). \
+                 {} more hand-off(s) of the same train arrived while you worked; deal with them now. Your previous \
+                 session's digest is at the end.{cases_text}\n\n{}",
+                head_chars(&summary, NOTICE_REPAIR_CHARS),
+                claimed.len(),
+                digest(&*store, child.run_id, session_no, "answered; follow-up", &last_text)?
+            );
             continue;
         }
 
@@ -446,6 +623,7 @@ pub(super) fn run_supervised(
                     .data(json!({ "severity": Severity::Pipeline.as_str(), "category": "pipeline" })),
             )?;
         } else if let Some(text) = match unit.data.get("job").and_then(Value::as_str) {
+            _ if !base_covered || !session_cases.is_empty() => Some(train_notice(unit_id, &unit.data, base_covered, &session_cases, output.as_ref(), summary)),
             Some(JOB_FAILURE) => Some(failure_notice(unit_id, &unit.data, output.as_ref(), summary)),
             Some(JOB_CULPRIT) => Some(culprit_notice(unit_id, &unit.data, output.as_ref(), summary)),
             _ => None,

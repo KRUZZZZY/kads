@@ -34,6 +34,7 @@ use serde::Serialize;
 use serde_json::{json, Value};
 
 mod supervise;
+pub use supervise::{supervise_case_key, supervise_cases, supervise_claim_key, supervise_closed_key, supervise_resume_key};
 
 use crate::brief;
 use crate::check_run;
@@ -119,7 +120,8 @@ pub fn run_step(job: StepJob<'_>) -> Result<StepOutcome> {
     // A supervise step's watchdog is its heartbeat: a session silent for that long is stopped (D-47).
     let caps = match role.supervise.as_ref() {
         Some(sup) if role.kind == RoleKind::Supervise => {
-            Caps { quiet_s: u64::try_from(sup.heartbeat().num_seconds()).unwrap_or(0).max(1), ..caps }
+            let beat = u64::try_from(sup.heartbeat().num_seconds()).unwrap_or(0).max(1);
+            Caps { quiet_s: beat, heartbeat_s: beat, ..caps }
         }
         _ => caps,
     };
@@ -434,10 +436,18 @@ fn attempt_in(store: &mut Store, ctx: &Ctx, role: &Role, lease: &mut Option<Leas
     // session's MCP server needs the kads binary, which is bound read-only for the adapters that take an
     // MCP config.
     let runner_name = ctx.runner.name();
-    let git_write = match profile {
+    let mut git_write = match profile {
         Some(p) if has_tree && p.backend == "bwrap" && writes_worktree(p) => git_write_paths(&wt),
         _ => Vec::new(),
     };
+    // D-156: one supervise session handles every hand-off of its train, and each hand-off has its own
+    // repair checkout under `[repair] trees_dir`; a session working in one of them may write them all
+    // (only supervisor checkouts live there).
+    if role.kind == RoleKind::Supervise && !git_write.is_empty() {
+        if let Some(trees) = repair_trees_root(cfg).filter(|root| wt.starts_with(root)) {
+            git_write.push(trees);
+        }
+    }
     // R6b: with the git paths bound, the repository's own config is visible too (read-only).
     let git_config = if git_write.is_empty() { None } else { git_config_path(&wt) };
     let mut extra_ro: Vec<PathBuf> = if MCP_ADAPTERS.contains(&runner_name.as_str()) {
@@ -500,7 +510,15 @@ fn attempt_in(store: &mut Store, ctx: &Ctx, role: &Role, lease: &mut Option<Leas
     writer.write_prompt(&rendered)?;
     // A supervise step runs its sessions as child runs of this one (see `supervise`).
     if let (RoleKind::Supervise, Some(sup)) = (role.kind, role.supervise.as_ref()) {
-        return supervise::run_supervised(store, ctx, role, sup, &mut writer, &wt, wrapper.as_ref(), &rendered);
+        // D-156: a later hand-off of the same train is rendered with the same prompt, its brief data in
+        // place of the unit's.
+        let render_case = |store: &Store, data: &Value| -> Result<String> {
+            let mut case_unit = unit.clone();
+            case_unit.data = data.clone();
+            let case_ctx = dossier::prompt_context(store, cfg, &case_unit, &role.name, step, &ctx.agent)?;
+            Ok(render_composition_in(&composition, &case_ctx, Some(&cfg.dir)).map_err(|e| anyhow!(e))?.text)
+        };
+        return supervise::run_supervised(store, ctx, role, sup, &mut writer, &wt, wrapper.as_ref(), &rendered, &render_case);
     }
 
     let base_prompt = rendered.text.clone();
@@ -981,6 +999,11 @@ fn run_turn(store: &mut Store, ctx: &Ctx, lane_role: LaneRole, turn: &Turn) -> R
             })),
     )?;
 
+    // D-158: a solo driver's delegates (the train supervisor's Terra workers) get their own session
+    // rows, with their tokens, and a limit one hit rests its model, as in a fix session (D-127).
+    if let Some(report) = crate::solo::read_report(turn.run_dir) {
+        crate::run::record_subagents(&*store, ctx.cfg, &report, &lane, unit_id, &run_dir_text, &result, sid, account_name.as_deref())?;
+    }
     if let Outcome::DriverError { reason } = &result.outcome {
         ledger::finish(&*store, lid, None, true, json!({"outcome": "driver-error"}))?;
         return Ok(Ran::Driver { reason: reason.clone() });
@@ -1021,6 +1044,12 @@ fn supervisor_tree(cfg: &ConfigSet, unit: &Unit) -> Option<PathBuf> {
     let path = std::fs::canonicalize(text).ok()?;
     let root = std::fs::canonicalize(trees).ok()?;
     (path.starts_with(&root) && path != root && path.is_dir()).then_some(path)
+}
+
+/// `[repair] trees_dir`, resolved, when it is set and exists.
+fn repair_trees_root(cfg: &ConfigSet) -> Option<PathBuf> {
+    let trees = cfg.repo.repair.trees_dir.trim();
+    (!trees.is_empty()).then(|| std::fs::canonicalize(trees).ok()).flatten()
 }
 
 fn sandbox_profile<'a>(cfg: &'a ConfigSet, agent: &str) -> Option<&'a Sandbox> {

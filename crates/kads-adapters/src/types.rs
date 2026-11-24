@@ -35,6 +35,9 @@ pub struct Caps {
     pub wall_s: u64,
     /// The log-content loop detector (D-68). Disabled by default.
     pub loop_guard: kads_core::config::policy::LoopGuardCfg,
+    /// A supervise step's heartbeat (D-47), in seconds: when non-zero it is the session's `quiet_s`
+    /// whatever its runner's provider sets (D-158). 0: the runner's own `quiet_s`.
+    pub heartbeat_s: u64,
 }
 
 impl Default for Caps {
@@ -48,6 +51,7 @@ impl Default for Caps {
             refuse_window_s: 30,
             wall_s: 0,
             loop_guard: kads_core::config::policy::LoopGuardCfg::default(),
+            heartbeat_s: 0,
         }
     }
 }

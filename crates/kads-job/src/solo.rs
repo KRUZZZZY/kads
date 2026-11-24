@@ -24,6 +24,12 @@
 //!   `mcp__kads_delegate__delegate_<name>` allowed with `--allowedTools=`). Its Claude subagents stay
 //!   native.
 //!
+//! * A **Codex** driver (D-158: the train supervisor, Sol on `codex exec`) gets delegate tools too:
+//!   the same broker, and the relay given to `codex` as `-c mcp_servers.kads_delegate.*` overrides
+//!   (command, args, and `tool_timeout_sec`, since Codex's own default is 60 s). Its subagents are all
+//!   delegates. A runner-less lane serving a supervise role may name subagents: the driver is the
+//!   role's agent, and every session of the step gets the delegates, not only an implementation run.
+//!
 //! A subagent or delegate that hits a usage limit never fails the driver's session: the driver goes
 //! on alone, the delegate tool answers "<model> unavailable until <time>, do the work yourself", and
 //! the limit is reported for the caller to rest that model only. Everything the caller needs (per
@@ -72,8 +78,6 @@ pub const DELEGATE_SERVER: &str = "kads_delegate";
 pub const DELEGATE_MCP_FILE: &str = "delegate-mcp.json";
 /// Longest delegate answer handed back to the driver, in characters.
 const ANSWER_CHARS: usize = 12_000;
-/// A unix socket path longer than this cannot be bound (sun_path is 108 bytes with its NUL).
-const SOCKET_PATH_MAX: usize = 100;
 
 /// Which tool surface a driver gets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -82,6 +86,8 @@ pub enum DriverKind {
     Claude,
     /// OpenCode: one KADS delegate tool per subagent.
     Opencode,
+    /// Codex (D-158): one KADS delegate tool per subagent, given as `-c mcp_servers.*` overrides.
+    Codex,
 }
 
 /// One subagent as the session uses it, resolved from `[[lane.subagent]]`.
@@ -235,8 +241,12 @@ pub struct SoloRunner {
     /// itself stops a session (subagents included) at that spend.
     pub cost_cap_usd: Option<f64>,
     /// The driver provider's `quiet_s` (OpenCode drivers): a delegate call that could keep the silent
-    /// driver past it is refused. 0: no check.
+    /// driver past it is refused. 0: no check. A request whose caps set `quiet_s` (a supervise step's
+    /// heartbeat) uses that instead.
     pub driver_quiet_s: u64,
+    /// D-158: every session gets the subagents (a supervise step's driver), not only a fix session's
+    /// implementation run.
+    pub all_sessions: bool,
 }
 
 impl SessionRunner for SoloRunner {
@@ -245,7 +255,7 @@ impl SessionRunner for SoloRunner {
         let _ = fs::remove_file(req.run_dir.join(REPORT_FILE));
         // Subagents only in a fix session's implementation run: a diagnostic or read-only session on a
         // solo lane runs the driver alone, with its own tools and write mode (D-127).
-        if !req.write || req.purpose != IMPLEMENTATION {
+        if !self.all_sessions && (!req.write || req.purpose != IMPLEMENTATION) {
             return self.inner.run(req, cancel);
         }
         let mut unavailable: Vec<(usize, String)> = Vec::new();
@@ -289,7 +299,7 @@ impl SessionRunner for SoloRunner {
         fs::create_dir_all(&req.run_dir).map_err(|e| AdapterError::Other(format!("run dir {}: {e}", req.run_dir.display())))?;
         match self.kind {
             DriverKind::Claude => self.run_claude(req, cancel, &unavailable, &subs, notes),
-            DriverKind::Opencode => self.run_opencode(req, cancel, &unavailable, &subs, notes),
+            DriverKind::Opencode | DriverKind::Codex => self.run_opencode(req, cancel, &unavailable, &subs, notes),
         }
     }
 
@@ -302,23 +312,20 @@ impl SoloRunner {
     /// Whether `s` runs through the delegate broker: every subagent of an OpenCode driver, and a
     /// Claude driver's non-Anthropic subagent (D-150).
     pub fn is_delegate(&self, s: &SoloSub) -> bool {
-        self.kind == DriverKind::Opencode || s.delegate
+        matches!(self.kind, DriverKind::Opencode | DriverKind::Codex) || s.delegate
     }
 
     /// Binds the delegate socket in the run directory. `None` (with a note) when it cannot be bound.
     fn bind_delegate_socket(req: &SessionRequest, notes: &mut Vec<String>) -> (PathBuf, Option<UnixListener>) {
         let socket = req.run_dir.join("delegate.sock");
         let _ = fs::remove_file(&socket);
-        let listener = if socket.as_os_str().len() > SOCKET_PATH_MAX {
-            notes.push(format!("delegate socket path too long ({} bytes): no delegates this session", socket.as_os_str().len()));
-            None
-        } else {
-            match UnixListener::bind(&socket) {
-                Ok(l) => Some(l),
-                Err(e) => {
-                    notes.push(format!("delegate socket {}: {e}: no delegates this session", socket.display()));
-                    None
-                }
+        // D-155: a run directory deeper than sun_path binds through its open directory (a train-sol
+        // session's `.../children/NN-session/delegate.sock` is 124 bytes).
+        let listener = match kads_core::unix_socket::bind(&socket) {
+            Ok(l) => Some(l),
+            Err(e) => {
+                notes.push(format!("delegate socket {}: {e}: no delegates this session", socket.display()));
+                None
             }
         };
         (socket, listener)
@@ -347,7 +354,7 @@ impl SoloRunner {
             state: Mutex::new(BrokerState::new(dsubs.len(), gone)),
             busy: AtomicBool::new(false),
             cancel: CancelToken::default(),
-            quiet_s: self.driver_quiet_s,
+            quiet_s: if req.caps.heartbeat_s > 0 { req.caps.heartbeat_s } else { self.driver_quiet_s },
             log: req.run_dir.join("session.log"),
         };
         let stop = AtomicBool::new(false);
@@ -392,7 +399,7 @@ impl SoloRunner {
                     s.max_calls,
                     s.describe()
                 ),
-                (DriverKind::Opencode, _) => format!(
+                (DriverKind::Opencode | DriverKind::Codex, _) => format!(
                     "- tool `{}`: {} at {} effort, at most {} calls this session. {}",
                     s.tool_name(),
                     s.model,
@@ -591,9 +598,13 @@ impl SoloRunner {
         let mut shaped = req.clone();
         shaped.prompt.push_str(&self.prompt_section(&gone));
         if listener.is_some() {
-            let timeout_ms = subs.iter().map(|s| s.timeout_s).max().unwrap_or(1800).saturating_add(120).saturating_mul(1000);
-            let config = opencode_config_with_delegate(self.opencode_config.as_deref(), &self.kads_bin, &socket, timeout_ms);
-            shaped.env.insert("OPENCODE_CONFIG_CONTENT".to_string(), config);
+            let timeout_s = subs.iter().map(|s| s.timeout_s).max().unwrap_or(1800).saturating_add(120);
+            if self.kind == DriverKind::Codex {
+                shaped.extra_args.extend(codex_delegate_args(&self.kads_bin, &socket, timeout_s));
+            } else {
+                let config = opencode_config_with_delegate(self.opencode_config.as_deref(), &self.kads_bin, &socket, timeout_s.saturating_mul(1000));
+                shaped.env.insert("OPENCODE_CONFIG_CONTENT".to_string(), config);
+            }
             shaped.env.insert("KADS_BIN".to_string(), self.kads_bin.display().to_string());
         }
         let (ran, st) = self.with_broker(req, cancel, subs, &self.delegates, &gone, listener.as_ref(), &socket, || self.inner.run(&shaped, cancel));
@@ -786,6 +797,25 @@ pub fn opencode_config_with_delegate(base: Option<&str>, kads_bin: &Path, socket
     }
     config["mcp"]["kads_delegate"] = server;
     config.to_string()
+}
+
+/// The `-c` overrides that give a Codex driver the delegate relay (D-158): a stdio server
+/// `kads_delegate` running `kads delegate-relay --socket <socket>`, with `tool_timeout_sec` (Codex
+/// waits 60 s for a tool call by default) and `startup_timeout_sec`. Values are TOML (JSON strings
+/// are TOML basic strings).
+pub fn codex_delegate_args(kads_bin: &Path, socket: &Path, timeout_s: u64) -> Vec<String> {
+    let q = |s: String| Value::String(s).to_string();
+    let server = format!("mcp_servers.{DELEGATE_SERVER}");
+    vec![
+        "-c".to_string(),
+        format!("{server}.command={}", q(kads_bin.display().to_string())),
+        "-c".to_string(),
+        format!("{server}.args=[{}, {}, {}]", q("delegate-relay".into()), q("--socket".into()), q(socket.display().to_string())),
+        "-c".to_string(),
+        format!("{server}.tool_timeout_sec={timeout_s}"),
+        "-c".to_string(),
+        format!("{server}.startup_timeout_sec=30"),
+    ]
 }
 
 /// What the stream log of a Claude solo session says about its subagents.
@@ -1162,8 +1192,10 @@ impl Broker<'_> {
             account: sub.account.clone(),
             caps: kads_adapters::Caps::default(),
             // The session's own environment (the build pool's MAKEFLAGS and CMAKE_BUILD_PARALLEL_LEVEL);
-            // the delegate's provider adds its own keys and its jail filters the rest.
-            env: self.req.env.clone(),
+            // the delegate's provider adds its own keys and its jail filters the rest. Never the driver's
+            // KADS MCP session (D-158): a delegate gets no token, so it cannot act as its driver (a
+            // supervisor's train actions).
+            env: delegate_env(&self.req.env),
             command: Vec::new(),
             tools: Some(sub.tools()),
             extra_args: Vec::new(),
@@ -1238,6 +1270,13 @@ impl Broker<'_> {
         }
         (answer, is_error)
     }
+}
+
+/// The driver's environment without its KADS MCP session: the token and the files and settings
+/// that point a CLI at the driver's MCP server (`kads-adapters/src/mcp_config.rs`).
+pub fn delegate_env(env: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+    const DRIVER_ONLY: &[&str] = &["KADS_SESSION", "KADS_CODEX_MCP_CONFIG", "KADS_MCP_CONFIG", "OPENCODE_CONFIG"];
+    env.iter().filter(|(k, _)| !DRIVER_ONLY.contains(&k.as_str())).map(|(k, v)| (k.clone(), v.clone())).collect()
 }
 
 fn tool_def(s: &SoloSub) -> Value {

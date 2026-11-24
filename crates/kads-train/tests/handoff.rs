@@ -524,3 +524,51 @@ fn inline_configure_args_give_the_same_configure_line_as_the_file() {
     assert!(line.starts_with("cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE:STRING=RelWithDebInfo "), "line: {line}");
     assert!(line.ends_with(" -DWANT_WASM=OFF"), "line: {line}");
 }
+
+// ---- D-156: one supervise unit per train ---------------------------------------------------------
+
+fn failure_of(f: &Fixture, train: &str, id: i64) -> Failure {
+    Failure {
+        train: train.into(),
+        base: "fix".into(),
+        reason: format!("bar exited rc 1 (attempt {id})"),
+        failure_id: id,
+        attempt: 1,
+        bar_log: String::new(),
+        merges: vec![],
+        wt: f.repo_dir.clone(),
+    }
+}
+
+#[test]
+fn every_hand_off_of_an_open_train_joins_its_unit_and_one_after_close_makes_a_new_one() {
+    use kads_job::agent_run::{supervise_cases, supervise_claim_key, supervise_closed_key};
+    let f = fixture();
+    let repo = repo_cfg(&f, FAILING_BAR);
+    let set = instance();
+    let mut store = Store::open_in_memory().unwrap();
+    let now = Utc::now();
+    let first = handoff::failure(&mut store, &set, &repo, &failure_of(&f, "050/m0-train-52", 1), now).unwrap().expect("unit");
+    let second = handoff::failure(&mut store, &set, &repo, &failure_of(&f, "050/m0-train-52", 2), now).unwrap().expect("given");
+    assert_eq!(second, first, "the second hand-off of the train joins the open unit");
+    let cases = supervise_cases(&store, &first).unwrap();
+    assert_eq!(cases.len(), 1);
+    assert_eq!(cases[0].1["failure_id"], 2);
+    let units = store.list_units().unwrap().len();
+    assert_eq!(units, 1, "no second unit");
+    // Another train has its own unit.
+    let other = handoff::failure(&mut store, &set, &repo, &failure_of(&f, "050/m0-train-53", 1), now).unwrap().expect("unit");
+    assert_ne!(other, first);
+
+    // The session answered and closed; a case it had already claimed stays with it...
+    store.kv_set(&supervise_closed_key(&first), "1", now).unwrap();
+    store.kv_set(&supervise_claim_key(&first, 2), "session", now).unwrap();
+    let third = handoff::failure(&mut store, &set, &repo, &failure_of(&f, "050/m0-train-52", 3), now).unwrap().expect("given");
+    assert_eq!(third, first, "the session claimed case 2 first: it is the session's");
+    // ...and one nobody has claimed goes to a new unit (the hand-off wins the claim).
+    let fourth = handoff::failure(&mut store, &set, &repo, &failure_of(&f, "050/m0-train-52", 4), now).unwrap().expect("new unit");
+    assert_ne!(fourth, first, "after the step closed, an unclaimed case makes a new unit");
+    assert_eq!(store.kv_get(&supervise_claim_key(&first, 3)).unwrap().as_deref(), Some("handoff"));
+    let later = handoff::failure(&mut store, &set, &repo, &failure_of(&f, "050/m0-train-52", 5), now).unwrap().expect("given");
+    assert_eq!(later, fourth, "the new unit is now the train's open unit");
+}
