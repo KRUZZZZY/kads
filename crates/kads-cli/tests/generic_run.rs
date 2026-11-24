@@ -117,6 +117,8 @@ test_command = ""
 [resources]
 ram_floor_gb = 0.0
 disk_floor_gb = 0.0
+btrfs_metadata_floor_gb = 0.0
+btrfs_unallocated_floor_gb = 0.0
 "#,
             repo.display(),
             root.join("worktrees").display()

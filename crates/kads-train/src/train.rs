@@ -283,6 +283,19 @@ fn run_locked(repo: &RepoFile, store: &mut Store, o: Opts<'_>, w: &mut Work) -> 
         }
     }
 
+    // 4b. Btrfs chunk allocation (D-163): a train writes refs and build trees; with metadata unable
+    // to grow those writes fail with ENOSPC however much `df` shows.
+    if let Some(set) = o.cfg {
+        let res = &repo.resources;
+        let root = if res.disk_path.trim().is_empty() { kads_job::brief::repo_path(set) } else { PathBuf::from(res.disk_path.trim()) };
+        if let Some(reason) = kads_quota::resources::btrfs_space(&root).and_then(|s| kads_quota::resources::btrfs::floor_reason(&s, res)) {
+            return Ok(TrainVerdict::Postponed {
+                reason,
+                clears: "btrfs metadata headroom and unallocated space above their [resources] floors (btrfs balance)".into(),
+            });
+        }
+    }
+
     // 5. Dry run: each candidate against the fix base, not against the running train. The scan looks
     // at up to `scan_factor` x `max_merges` candidates, so a train fills its slots with branches that
     // merge cleanly instead of stopping at the first `max_merges` (stream/train).

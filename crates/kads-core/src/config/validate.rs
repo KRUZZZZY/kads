@@ -219,6 +219,7 @@ pub fn validate(set: &ConfigSet) -> Result<Vec<String>, Vec<ConfigError>> {
     c.repo();
     c.build_pool();
     c.worktree_gc();
+    c.btrfs_floors();
     c.providers();
     c.accounts();
     c.quotas();
@@ -1804,6 +1805,17 @@ impl Checker<'_> {
         }
     }
 
+    /// `[resources]` btrfs floors (D-163): finite and not negative (0 turns one off).
+    fn btrfs_floors(&mut self) {
+        let r = &self.set.repo.resources;
+        let n = lit("[resources]");
+        for (key, v) in [("btrfs_metadata_floor_gb", r.btrfs_metadata_floor_gb), ("btrfs_unallocated_floor_gb", r.btrfs_unallocated_floor_gb)] {
+            if !(v.is_finite() && v >= 0.0) {
+                self.err(REPO, &n, format!("resources.{key} must be a finite number of 0 or more (0 turns it off)"));
+            }
+        }
+    }
+
     /// `[worktree_gc]` (D-104): the ages, margin and build directory.
     fn worktree_gc(&mut self) {
         let g = &self.set.repo.worktree_gc;
@@ -1813,6 +1825,9 @@ impl Checker<'_> {
         }
         if !(g.pressure_margin_gb.is_finite() && g.pressure_margin_gb >= 0.0) {
             self.err(REPO, &n, "worktree_gc.pressure_margin_gb must be a finite number of 0 or more");
+        }
+        if !(g.runs_keep_days.is_finite() && g.runs_keep_days >= 0.0) {
+            self.err(REPO, &n, "worktree_gc.runs_keep_days must be a finite number of 0 or more");
         }
         if let Err(e) = parse_duration(&g.pressure_every) {
             self.err(REPO, &n, format!("worktree_gc.pressure_every: {e}"));

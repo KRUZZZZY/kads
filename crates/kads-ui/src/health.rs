@@ -52,17 +52,20 @@ pub struct Check {
     pub fix: String,
     /// A person must act: the supervisor sends one notice for it.
     pub notify: bool,
+    /// Numbers that change while the condition lasts (D-163): shown by `kads health`, left out of
+    /// the notice line so one episode is told once.
+    pub detail: String,
 }
 
 impl Check {
     fn ok(name: &str, text: impl Into<String>) -> Check {
-        Check { name: name.into(), level: "ok", text: text.into(), fix: String::new(), notify: false }
+        Check { name: name.into(), level: "ok", text: text.into(), fix: String::new(), notify: false, detail: String::new() }
     }
     fn warn(name: &str, text: impl Into<String>, fix: impl Into<String>) -> Check {
-        Check { name: name.into(), level: "warn", text: text.into(), fix: fix.into(), notify: false }
+        Check { name: name.into(), level: "warn", text: text.into(), fix: fix.into(), notify: false, detail: String::new() }
     }
     fn bad(name: &str, text: impl Into<String>, fix: impl Into<String>, notify: bool) -> Check {
-        Check { name: name.into(), level: "bad", text: text.into(), fix: fix.into(), notify }
+        Check { name: name.into(), level: "bad", text: text.into(), fix: fix.into(), notify, detail: String::new() }
     }
 }
 
@@ -142,7 +145,7 @@ impl Health {
             "state": self.state(),
             "line": self.line(),
             "checks": self.checks.iter().map(|c| json!({
-                "name": c.name, "level": c.level, "text": c.text, "fix": c.fix, "notify": c.notify,
+                "name": c.name, "level": c.level, "text": c.text, "fix": c.fix, "notify": c.notify, "detail": c.detail,
             })).collect::<Vec<_>>(),
         })
     }
@@ -433,6 +436,26 @@ pub fn health(cfg: &ConfigSet, store: &Store, world: &World, now: DateTime<Utc>,
         }
     }
 
+    // 7. Btrfs chunk allocation (D-163): metadata headroom or unallocated space under its floor.
+    if let Some(space) = &world.resources.btrfs {
+        let broken = kads_quota::resources::btrfs::floors_broken(space, &cfg.repo.resources);
+        if broken.is_empty() {
+            checks.push(Check::ok("btrfs", space.describe()));
+        } else {
+            let mut c = Check::bad(
+                "btrfs",
+                format!("btrfs {}: {}; no new fix, review or train starts", space.mount.display(), broken.join(", ")),
+                format!(
+                    "{} (rewrites data chunks at most half full and gives their space back; repeat with -dusage=75 if unallocated stays low)",
+                    kads_quota::resources::btrfs::balance_hint(&space.mount)
+                ),
+                true,
+            );
+            c.detail = space.describe();
+            checks.push(c);
+        }
+    }
+
     // The drain itself, first: amber while it runs, red past the limit.
     if let Some(d) = &drain {
         let took = now - d.since;
@@ -553,6 +576,9 @@ pub fn render_health(h: &Health) -> String {
     let _ = writeln!(out, "health: {}", h.line());
     for c in h.checks.iter().filter(|c| c.level != "ok") {
         let _ = writeln!(out, "  [{}] {}", c.level, c.text);
+        if !c.detail.is_empty() {
+            let _ = writeln!(out, "        {}", c.detail);
+        }
         if !c.fix.is_empty() {
             let _ = writeln!(out, "        fix: {}", c.fix);
         }

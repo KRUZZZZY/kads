@@ -136,6 +136,8 @@ const CONFIG_FIELDS: &[&str] = &[
     "gaming_command",
     "disk_floor_gb",
     "disk_path",
+    "btrfs_metadata_floor_gb",
+    "btrfs_unallocated_floor_gb",
     "state_dir",
     "runs_dir",
     "prompts_dir",
@@ -484,6 +486,7 @@ const CONFIG_FIELDS: &[&str] = &[
     "build_dir",
     "pressure_margin_gb",
     "pressure_every",
+    "runs_keep_days",
 ];
 
 /// True when `word` occurs in `doc` as a whole identifier (not as part of a longer one).

@@ -13,6 +13,7 @@ kads-adapters.workspace = true
 kads-core.workspace = true
 kads-dispatch.workspace = true
 kads-job.workspace = true
+kads-quota.workspace = true
 kads-store.workspace = true
 regex.workspace = true
 serde.workspace = true

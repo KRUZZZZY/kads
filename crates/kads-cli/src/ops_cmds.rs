@@ -581,7 +581,7 @@ pub fn worktree(ctx: &Ctx, now_arg: Option<&str>, cmd: WorktreeCmd) -> Result<i3
         return Ok(1);
     }
     let before = disk_free_gb(&set);
-    let pressure = pressure || kads_train::worktree_gc::under_pressure(&set, before);
+    let pressure = pressure || kads_train::worktree_gc::under_pressure(&set, before) || kads_train::worktree_gc::btrfs_pressure(&set);
     let report = kads_train::worktree_gc::run(&store, &set, kads_train::worktree_gc::Opts { now, dry_run, pressure })?;
     if json {
         println!("{}", serde_json::to_string_pretty(&report)?);
@@ -607,13 +607,32 @@ pub fn worktree(ctx: &Ctx, now_arg: Option<&str>, cmd: WorktreeCmd) -> Result<i3
         if !rows.is_empty() {
             print!("{}", table(&["DIR", "UNITS", "CLASS", "ACTION", "SIZE", "OUTCOME", "REASON"], &rows));
         }
+        if let Some(runs) = report.runs.as_ref().filter(|r| !r.items.is_empty()) {
+            let rows: Vec<Vec<String>> = runs
+                .items
+                .iter()
+                .map(|i| {
+                    vec![
+                        i.dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
+                        i.unit.clone(),
+                        i.status.clone(),
+                        i.files.to_string(),
+                        gb(i.bytes),
+                        i.outcome.clone(),
+                    ]
+                })
+                .collect();
+            println!("run folders {} (final units, older than {} d)", runs.root.display(), runs.keep_days);
+            print!("{}", table(&["RUN", "UNIT", "STATUS", "FILES", "SIZE", "OUTCOME"], &rows));
+        }
         let fmt = |v: Option<f64>| v.map_or_else(|| "?".to_string(), |g| format!("{g:.1} GB"));
         println!("{}; free disk {} -> {}", report.summary(), fmt(before), fmt(disk_free_gb(&set)));
     }
     if !dry_run {
         store.append_event(&operator(now, format!("worktree gc by operator: {}", report.summary())))?;
     }
-    Ok(i32::from(report.items.iter().any(|i| i.outcome.starts_with("failed"))))
+    let runs_failed = report.runs.as_ref().is_some_and(|r| r.items.iter().any(|i| i.outcome.starts_with("failed")));
+    Ok(i32::from(runs_failed || report.items.iter().any(|i| i.outcome.starts_with("failed"))))
 }
 
 // ---------------------------------------------------------------------------------------------

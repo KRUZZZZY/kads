@@ -1063,7 +1063,8 @@ fn worktree_key(path: &Path) -> String {
 }
 
 /// Why a new worktree must not be made now: the free space at `repo.resources.disk_path` (the
-/// repository when unset, as the live status reads it) is below the disk floor, or cannot be read.
+/// repository when unset, as the live status reads it) is below the disk floor, or cannot be read,
+/// or (btrfs, D-163) its metadata headroom or unallocated space is below its floor.
 /// `None` when it may be made.
 fn disk_floor_reason(cfg: &ConfigSet) -> Option<String> {
     let floor = cfg.repo.resources.disk_floor_gb;
@@ -1071,6 +1072,10 @@ fn disk_floor_reason(cfg: &ConfigSet) -> Option<String> {
     let root = if configured.is_empty() { brief::repo_path(cfg) } else { PathBuf::from(configured) };
     // The nearest existing ancestor: the root may not exist yet.
     let dir = root.ancestors().find(|p| p.exists()).unwrap_or(Path::new("/"));
+    // D-163: on btrfs, metadata headroom or unallocated space under its floor holds the unit too.
+    if let Some(reason) = kads_quota::resources::btrfs_space(dir).and_then(|s| kads_quota::resources::btrfs::floor_reason(&s, &cfg.repo.resources)) {
+        return Some(reason);
+    }
     match free_disk_gb(dir) {
         Some(free) if free >= floor => None,
         Some(free) => Some(format!("disk floor: {free:.1} GB free at {}, floor {floor} GB", dir.display())),

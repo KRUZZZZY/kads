@@ -61,7 +61,7 @@ fn fixture(prepare: &str, schedule_extra: &str) -> Fixture {
         &format!(
             "[repo]\nname = \"fixture\"\npath = \"{}\"\nbase_branch = \"main\"\nfix_base = \"main\"\nworktree_root = \"{}\"\n\n\
 [report]\ndir = \"reports\"\n\n[negctl]\nproduct_globs = [\"src/**\"]\nnot_product_globs = [\"tests/**\", \"reports/**\"]\n\
-test_globs = [\"tests/**\"]\ntest_command = \"sh tests/t.sh\"\n\n[resources]\nram_floor_gb = 0.0\ndisk_floor_gb = 0.0\n{commands}",
+test_globs = [\"tests/**\"]\ntest_command = \"sh tests/t.sh\"\n\n[resources]\nram_floor_gb = 0.0\ndisk_floor_gb = 0.0\nbtrfs_metadata_floor_gb = 0.0\nbtrfs_unallocated_floor_gb = 0.0\n{commands}",
             repo.display(),
             worktrees.display()
         ),
@@ -310,6 +310,42 @@ fn health_is_green_after_a_cycle_and_red_when_the_tick_is_old() {
     let checks = v["checks"].as_array().unwrap();
     assert!(checks.iter().any(|c| c["name"] == "supervisor" && c["level"] == "bad"), "{v}");
     assert!(checks.iter().any(|c| c["name"] == "job dispatch" && c["level"] == "bad"), "a late job is named: {v}");
+}
+
+/// D-163: a btrfs reading under its floors turns health red with the balance command, keeps the
+/// changing numbers out of the notice text, and `kads why` names the `btrfs_floor` gate.
+#[test]
+fn btrfs_floors_turn_health_red_and_hold_starts() {
+    let fx = fixture("", "");
+    let repo_toml = fx.home.join("repo.toml");
+    let toml = fs::read_to_string(&repo_toml).unwrap();
+    write(&repo_toml, &toml.replace("btrfs_metadata_floor_gb = 0.0", "btrfs_metadata_floor_gb = 2.0").replace("btrfs_unallocated_floor_gb = 0.0", "btrfs_unallocated_floor_gb = 5.0"));
+    let run = |args: &[&str], pins: &str| {
+        Command::new(env!("CARGO_BIN_EXE_kads")).arg("--home").arg(&fx.home).args(["--now", T0]).args(args).env("KADS_RESOURCES", pins).output().unwrap()
+    };
+    let low = "ram=64,disk=500,gaming=0,btrfs_meta=0.5,btrfs_unalloc=0";
+    add_b1(&fx);
+    let out = run(&["run", "--once"], low);
+    assert_eq!(code(&out), 0, "{}{}", text(&out.stdout), text(&out.stderr));
+    let out = run(&["health", "--json"], low);
+    let v: Value = serde_json::from_str(&text(&out.stdout)).unwrap();
+    let c = v["checks"].as_array().unwrap().iter().find(|c| c["name"] == "btrfs").cloned().unwrap_or_else(|| panic!("no btrfs check: {v}"));
+    assert_eq!(c["level"], json!("bad"), "{c}");
+    assert_eq!(c["notify"], json!(true), "{c}");
+    assert!(c["fix"].as_str().unwrap().contains("sudo btrfs balance start -dusage=50 -dlimit=10 /"), "{c}");
+    assert!(c["text"].as_str().unwrap().contains("metadata headroom under 2 GB, unallocated under 5 GB"), "{c}");
+    assert!(!c["text"].as_str().unwrap().contains("0.5"), "numbers stay out of the notice text: {c}");
+    assert!(c["detail"].as_str().unwrap().contains("metadata headroom 0.5 GB"), "{c}");
+    let out = run(&["why", "fixer"], low);
+    let why = text(&out.stdout);
+    assert!(why.contains("BLOCKED at btrfs_floor") && why.contains("sudo btrfs balance start -dusage=50 -dlimit=10"), "{why}");
+    let store = Store::open(&fx.home.join("state/kads.db")).unwrap();
+    assert!(store.running_sessions().unwrap().is_empty(), "nothing started under the btrfs floor");
+
+    let ok = "ram=64,disk=500,gaming=0,btrfs_meta=30,btrfs_unalloc=100";
+    let out = run(&["health", "--json"], ok);
+    let v: Value = serde_json::from_str(&text(&out.stdout)).unwrap();
+    assert!(v["checks"].as_array().unwrap().iter().any(|c| c["name"] == "btrfs" && c["level"] == "ok"), "{v}");
 }
 
 #[test]

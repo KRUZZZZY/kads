@@ -115,7 +115,7 @@ fn write_config(fx: &Fixture) {
         &format!(
             "[repo]\nname = \"fixture\"\npath = \"{}\"\nbase_branch = \"main\"\nfix_base = \"main\"\nworktree_root = \"{}\"\n\n\
              [report]\ndir = \"reports\"\n\n[negctl]\nproduct_globs = [\"src/**\"]\nnot_product_globs = [\"tests/**\", \"reports/**\"]\n\
-             test_globs = [\"tests/**\"]\ntest_command = \"sh tests/t.sh\"\n\n[resources]\nram_floor_gb = 0.0\ndisk_floor_gb = 0.0\n",
+             test_globs = [\"tests/**\"]\ntest_command = \"sh tests/t.sh\"\n\n[resources]\nram_floor_gb = 0.0\ndisk_floor_gb = 0.0\nbtrfs_metadata_floor_gb = 0.0\nbtrfs_unallocated_floor_gb = 0.0\n",
             fx.repo.display(),
             fx.home.parent().unwrap().join("worktrees").display()
         ),

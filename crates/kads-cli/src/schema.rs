@@ -288,6 +288,7 @@ const WORKTREE_GC_KEYS: &[Key] = &[
     k("build_dir", "string"),
     k("pressure_margin_gb", "number"),
     k("pressure_every", "string"),
+    k("runs_keep_days", "number"),
 ];
 
 const PAIRING_PROFILE: &[Key] = &[
