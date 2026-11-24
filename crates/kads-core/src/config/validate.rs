@@ -91,6 +91,9 @@ fn fmt_score(s: f64) -> String {
     }
 }
 
+/// D-154: the largest start gap a config may set (the dispatch world reads an hour of starts).
+pub const MAX_START_GAP_S: u64 = 3600;
+
 fn kv(key: &str, value: &str) -> Vec<String> {
     vec![format!("{key} = \"{value}\""), format!("{key}=\"{value}\""), format!("\"{value}\"")]
 }
@@ -392,6 +395,9 @@ impl Checker<'_> {
         self.unique(PROVIDERS, "model id", "id", f.model.iter().map(|m| m.id.as_str()));
         for p in &f.provider {
             let n = kv("name", &p.name);
+            if p.start_gap_s.is_some_and(|g| g > MAX_START_GAP_S) {
+                self.err(PROVIDERS, &n, format!("provider '{}': start_gap_s is above {MAX_START_GAP_S} s", p.name));
+            }
             if !ADAPTERS.contains(&p.adapter.as_str()) {
                 self.err(
                     PROVIDERS,
@@ -1140,6 +1146,14 @@ impl Checker<'_> {
         self.unique(POLICY, "policy name", "name", f.policy.iter().map(|p| p.name.as_str()));
         if let Err(e) = parse_duration(&f.global.tick) {
             self.err(POLICY, &kv("tick", &f.global.tick), format!("global.tick: {e}"));
+        }
+        // D-154: a start gap is seconds, at most an hour (the world reads an hour of starts).
+        if f.global.provider_start_gap_s > MAX_START_GAP_S {
+            self.err(
+                POLICY,
+                &[format!("provider_start_gap_s = {}", f.global.provider_start_gap_s)],
+                format!("global.provider_start_gap_s: {} is above {MAX_START_GAP_S} s", f.global.provider_start_gap_s),
+            );
         }
         let rel = &f.reliability;
         let durations = [
@@ -2918,6 +2932,17 @@ net = \"deny\"
         assert_eq!(set.policy.ci.submit_after_fixes_mode, "any");
         let bad = "[ci]\nenabled = false\nsubmit_after_fixes_mode = \"some\"\n";
         assert_error(&errors(&[("policy.toml", bad)]), "policy.toml", "submit_after_fixes_mode");
+    }
+
+    #[test]
+    fn provider_start_gap_is_off_by_default_has_a_per_provider_override_and_a_ceiling() {
+        let set = load(&[("policy.toml", "[global]\n")]).unwrap_or_else(|e| panic!("{e:#?}"));
+        assert_eq!(set.policy.global.provider_start_gap_s, 0, "off by default");
+        let set = load(&[("policy.toml", "[global]\nprovider_start_gap_s = 30\n")]).unwrap_or_else(|e| panic!("{e:#?}"));
+        assert_eq!(set.policy.global.provider_start_gap_s, 30);
+        assert_eq!(set.provider_start_gap("no-such-provider").0, 30, "the global value without an override");
+        let errs = errors(&[("policy.toml", "[global]\nprovider_start_gap_s = 7200\n")]);
+        assert_error(&errs, "policy.toml", "provider_start_gap_s");
     }
 
     #[test]

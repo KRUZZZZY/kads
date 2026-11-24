@@ -70,12 +70,13 @@ fn event_due(state: &StallState, now: DateTime<Utc>, every: chrono::Duration) ->
     now - state.last_event.unwrap_or(state.since) >= every
 }
 
-/// A refusal that is a wait by design: the owner's pause, or (while sessions run) every slot or the
-/// admission budget in use (D-135). A memory budget that refuses with nothing running is not: it
+/// A refusal that is a wait by design: the owner's pause, a provider's start gap (D-154: a session
+/// started on it moments ago, and the gap clears by itself), or (while sessions run) every slot or
+/// the admission budget in use (D-135). A memory budget that refuses with nothing running is not: it
 /// can never admit, which is a stall worth a notice.
 fn waits_by_design(gate: &str, running: usize) -> bool {
     match gate {
-        "pause_window" => true,
+        "pause_window" | "start_gap" => true,
         "global_cap" | "band_capacity" | "memory_budget" | "memory_pressure" | "account_cap" | "outside_ceiling"
         | "band_floor" => running > 0 || gate == "global_cap" || gate == "band_capacity",
         _ => false,
@@ -964,6 +965,7 @@ mod tests {
         assert!(!waits_by_design("memory_budget", 0), "a budget that admits nothing at all is a stall");
         assert!(waits_by_design("global_cap", 0));
         assert!(waits_by_design("pause_window", 0));
+        assert!(waits_by_design("start_gap", 0), "D-154: a provider start gap clears by itself");
         assert!(!waits_by_design("quota_window", 5));
     }
 

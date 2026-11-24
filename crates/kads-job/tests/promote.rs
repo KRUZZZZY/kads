@@ -120,6 +120,7 @@ fn world(units: Vec<Unit>) -> World {
         lane_runtime: BTreeMap::new(),
         build_trains: 0,
         mem_peaks: Vec::new(),
+        recent_starts: Vec::new(),
     }
 }
 

@@ -89,6 +89,20 @@ impl IntoIterator for Units {
     }
 }
 
+/// One session start the `start_gap` gate (D-154) reads: a `sessions` row of the last
+/// [`START_LOOKBACK_S`] seconds, running or finished (a session the provider refused at once still
+/// started). Subagent rows are left out: they are not dispatch starts.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RecentStart {
+    pub lane: String,
+    pub unit: String,
+    pub model: String,
+    pub started: DateTime<Utc>,
+}
+
+/// How far back `World::load` reads session starts for the start gap (the largest gap config allows).
+pub const START_LOOKBACK_S: i64 = 3600;
+
 #[derive(Debug, Clone)]
 pub struct World {
     pub now: DateTime<Utc>,
@@ -105,6 +119,11 @@ pub struct World {
     pub build_trains: usize,
     /// Measured session memory peaks of the last [`PEAK_LOOKBACK_DAYS`] days (D-135), newest first.
     pub mem_peaks: Vec<MemPeak>,
+    /// Session starts of the last [`START_LOOKBACK_S`] seconds, newest first (D-154). With
+    /// `running` (in-flight starts) and `lane_runtime` (`last_dispatch`, written in the dispatch tick
+    /// before the session row exists) it says when each provider last started a session, across a
+    /// supervisor restart.
+    pub recent_starts: Vec<RecentStart>,
 }
 
 /// How far back `World::load` reads memory peaks; `[admission] learn_days` narrows it further.
@@ -127,7 +146,20 @@ impl World {
         let signals = load_signals(store)?;
         let lane_runtime = load_lane_runtime(store)?;
         let mem_peaks = load_mem_peaks(store, now)?;
-        Ok(World { now, units, running, quota, rests, signals, resources, lane_runtime, build_trains: 0, mem_peaks })
+        let recent_starts = load_recent_starts(store, now)?;
+        Ok(World {
+            now,
+            units,
+            running,
+            quota,
+            rests,
+            signals,
+            resources,
+            lane_runtime,
+            build_trains: 0,
+            mem_peaks,
+            recent_starts,
+        })
     }
 }
 
@@ -167,6 +199,25 @@ fn load_mem_peaks(store: &Store, now: DateTime<Utc>) -> Result<Vec<MemPeak>> {
         let Ok(role) = role.parse::<kads_core::model::LaneRole>() else { continue };
         let Ok(started) = parse_ts(&started) else { continue };
         out.push(MemPeak { lane, model, role, started, peak_gb: peak as f64 / (1024.0 * 1024.0 * 1024.0) });
+    }
+    Ok(out)
+}
+
+/// Session starts of the last [`START_LOOKBACK_S`] seconds (D-154), newest first; subagent rows left out.
+fn load_recent_starts(store: &Store, now: DateTime<Utc>) -> Result<Vec<RecentStart>> {
+    let since = (now - chrono::Duration::seconds(START_LOOKBACK_S)).to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let mut stmt = store.conn().prepare(
+        "SELECT lane, unit, model, started FROM sessions \
+         WHERE started >= ?1 AND purpose NOT LIKE 'subagent:%' ORDER BY started DESC LIMIT 2000",
+    )?;
+    let rows = stmt.query_map([since], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?))
+    })?;
+    let mut out = Vec::new();
+    for row in rows {
+        let (lane, unit, model, started) = row?;
+        let Ok(started) = parse_ts(&started) else { continue };
+        out.push(RecentStart { lane, unit, model, started });
     }
     Ok(out)
 }

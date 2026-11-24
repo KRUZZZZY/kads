@@ -203,6 +203,7 @@ fn fixture() -> (ConfigSet, Store, World, kads_dispatch::Plan) {
         lane_runtime: Default::default(),
         build_trains: 0,
         mem_peaks: Vec::new(),
+        recent_starts: Vec::new(),
     };
     let plan = evaluate(&cfg, &world);
     (cfg, store, world, plan)
@@ -388,6 +389,7 @@ fn vm_of(cfg: &ConfigSet, store: &Store) -> Value {
         lane_runtime: Default::default(),
         build_trains: 0,
         mem_peaks: Vec::new(),
+        recent_starts: Vec::new(),
     };
     let plan = evaluate(cfg, &world);
     build(cfg, store, &world, &plan, now())

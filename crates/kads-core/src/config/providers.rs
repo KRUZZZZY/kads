@@ -82,6 +82,10 @@ pub struct Provider {
     /// Adapter `clef` only: allow a non-loopback host. Absent: false.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allow_remote: Option<bool>,
+    /// D-154: seconds between two session starts on this provider (gate `start_gap`). Unset: the
+    /// global `[global].provider_start_gap_s`. 0 turns the gap off for this provider.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_gap_s: Option<u64>,
 }
 
 /// Defaults of the `clef` adapter, as PY `patrol/clef_client.py` (HOST, retries=4, timeout=300) and
@@ -173,6 +177,7 @@ impl Default for Provider {
             timeout_s: None,
             check_model: None,
             allow_remote: None,
+            start_gap_s: None,
         }
     }
 }

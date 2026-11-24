@@ -83,6 +83,7 @@ fn world_with(
         lane_runtime,
         build_trains: 0,
         mem_peaks: Vec::new(),
+        recent_starts: Vec::new(),
     }
 }
 

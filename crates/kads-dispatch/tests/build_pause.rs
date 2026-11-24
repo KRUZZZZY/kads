@@ -66,6 +66,7 @@ fn world_at(at: DateTime<Utc>, units: Vec<Unit>, running: Vec<SessionRecord>, bu
         lane_runtime: BTreeMap::new(),
         build_trains,
         mem_peaks: Vec::new(),
+        recent_starts: Vec::new(),
     }
 }
 

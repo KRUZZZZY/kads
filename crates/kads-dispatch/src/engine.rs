@@ -67,6 +67,7 @@ pub const GATES: &[&str] = &[
     "ram_floor",
     "disk_budget",
     "disk_floor",
+    "start_gap",
 ];
 
 /// The gates about room shared by every lane (slots, memory, disk, builds). A band or review probe
@@ -85,6 +86,7 @@ pub const CAPACITY_GATES: &[&str] = &[
     "ram_floor",
     "disk_budget",
     "disk_floor",
+    "start_gap",
 ];
 
 /// A session the tick plans to start.
@@ -524,6 +526,7 @@ fn run_gate(gate: &str, ctx: &Ctx<'_>) -> GateOutcome {
         "disk_budget" => gate_disk_budget(ctx),
         "queue_has_work_for_tiers" => gate_queue_has_work(ctx),
         "claim_conflict" => gate_claim_conflict(ctx),
+        "start_gap" => gate_start_gap(ctx),
         other => unreachable!("gate '{other}' is listed in GATES but has no implementation"),
     }
 }
@@ -1488,6 +1491,99 @@ fn gate_disk_floor(ctx: &Ctx<'_>) -> GateOutcome {
     Ok(())
 }
 
+/// The providers a lane's sessions start on: those of its runner models (solo, or both sides of a
+/// pairing; an agent lane's agents and subagents), each once.
+fn lane_providers(cfg: &ConfigSet, lane: &Lane) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for (_, model, _) in cfg.lane_models(lane) {
+        if let Some(m) = cfg.model(&model) {
+            if !out.contains(&m.provider) {
+                out.push(m.provider.clone());
+            }
+        }
+    }
+    out
+}
+
+/// The last session start on `provider` the world and this tick know of: (when, lane, unit). The
+/// sources are the starts planned earlier this tick (at `now`: the same-tick burst), the running and
+/// in-flight sessions, the session rows of the last hour, and each lane's `last_dispatch` (written in
+/// the dispatch tick, before the session row exists), so a restart does not reset it.
+fn last_provider_start(ctx: &Ctx<'_>, provider: &str) -> Option<(DateTime<Utc>, String, String)> {
+    let cfg = ctx.cfg;
+    let w = ctx.w;
+    let on = |model: &str| cfg.model(model).is_some_and(|m| m.provider == provider);
+    let mut best: Option<(DateTime<Utc>, String, String)> = None;
+    let mut take = |at: DateTime<Utc>, lane: &str, unit: &str| {
+        if best.as_ref().is_none_or(|(t, _, _)| at > *t) {
+            best = Some((at, lane.to_string(), unit.to_string()));
+        }
+    };
+    for s in ctx.tick.starts.iter().filter(|s| s.models.iter().any(|m| on(m))) {
+        take(w.now, &s.lane, &s.unit);
+    }
+    for s in w.running.iter().filter(|s| on(&s.model)) {
+        take(s.started, &s.lane, &s.unit);
+    }
+    for s in w.recent_starts.iter().filter(|s| on(&s.model)) {
+        take(s.started, &s.lane, &s.unit);
+    }
+    for (lane, (last, _)) in &w.lane_runtime {
+        let Some(at) = last else { continue };
+        if now_minus_lookback(w) > *at {
+            continue;
+        }
+        let Some(l) = cfg.lanes.lane.iter().find(|l| &l.name == lane) else { continue };
+        if lane_providers(cfg, l).iter().any(|p| p == provider) {
+            take(*at, lane, "");
+        }
+    }
+    best
+}
+
+fn now_minus_lookback(w: &World) -> DateTime<Utc> {
+    w.now - Duration::seconds(crate::world::START_LOOKBACK_S)
+}
+
+/// `start_gap` (D-154): two sessions on the same provider never start within the provider's gap
+/// (`[[provider]].start_gap_s`, else `[global].provider_start_gap_s`; 0 is off). A burst of starts
+/// on one provider (four reviews in one tick) drew 429s and hours of rest. A wait, not a fault: no
+/// rest, no failure, and it clears by itself at the `until` it names.
+fn gate_start_gap(ctx: &Ctx<'_>) -> GateOutcome {
+    for provider in lane_providers(ctx.cfg, ctx.lane) {
+        let (gap, key) = ctx.cfg.provider_start_gap(&provider);
+        if gap == 0 {
+            continue;
+        }
+        let Some((at, lane, unit)) = last_provider_start(ctx, &provider) else { continue };
+        let gap_d = Duration::seconds(gap as i64);
+        let ago = (ctx.w.now - at).max(Duration::zero());
+        if ago >= gap_d {
+            continue;
+        }
+        let left = gap_d - ago;
+        let what = if unit.is_empty() { format!("a session on lane {lane}") } else { format!("{unit} (lane {lane})") };
+        return Err(block_until(
+            format!(
+                "provider {provider} started {what} {}s ago; next start allowed in {}s ({key})",
+                ago.num_seconds(),
+                (left.num_milliseconds() + 999) / 1000
+            ),
+            at + gap_d,
+            json!({
+                "provider": provider,
+                "gap_s": gap,
+                "last_start": at,
+                "last_lane": lane,
+                "last_unit": unit,
+                "ago_s": ago.num_seconds(),
+            }),
+            key,
+        ));
+    }
+    Ok(())
+}
+
 /// The unit the selection picked, if any.
 fn picked_unit<'a>(ctx: &Ctx<'a>) -> Option<&'a Unit> {
     match &ctx.sel.outcome {
@@ -2266,7 +2362,7 @@ fn probe_skips(cfg: &ConfigSet) -> &'static [&'static str] {
     if cfg.policy.admission.enabled {
         CAPACITY_GATES
     } else {
-        &["global_cap", "band_capacity"]
+        &["global_cap", "band_capacity", "start_gap"]
     }
 }
 

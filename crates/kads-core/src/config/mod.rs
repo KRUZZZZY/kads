@@ -576,6 +576,18 @@ impl ConfigSet {
         self.model(model_id).and_then(|m| self.provider(&m.provider))
     }
 
+    /// D-154: the start gap of a provider in seconds and the key it comes from: its own
+    /// `[[provider]].start_gap_s` when set, else `[global].provider_start_gap_s`. 0: no gap.
+    pub fn provider_start_gap(&self, provider: &str) -> (u64, String) {
+        match self.provider(provider).and_then(|p| p.start_gap_s) {
+            Some(gap) => (gap, format!("providers.toml [[provider]] '{provider}' start_gap_s = {gap}")),
+            None => {
+                let gap = self.policy.global.provider_start_gap_s;
+                (gap, format!("policy.toml [global].provider_start_gap_s = {gap}"))
+            }
+        }
+    }
+
     pub fn role(&self, name: &str) -> Option<&Role> {
         self.roles.role.iter().find(|r| r.name == name)
     }

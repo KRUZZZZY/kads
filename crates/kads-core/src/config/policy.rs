@@ -341,6 +341,9 @@ pub struct Global {
     pub feature_max_rounds: u32,
     pub features_on: bool,
     pub tick: String,
+    /// D-154: seconds that must pass between two session starts on the same `[[provider]]` (gate
+    /// `start_gap`). 0: off. `[[provider]].start_gap_s` overrides it per provider.
+    pub provider_start_gap_s: u64,
 }
 
 impl Default for Global {
@@ -353,6 +356,7 @@ impl Default for Global {
             feature_max_rounds: 2,
             features_on: true,
             tick: "15s".into(),
+            provider_start_gap_s: 0,
         }
     }
 }
