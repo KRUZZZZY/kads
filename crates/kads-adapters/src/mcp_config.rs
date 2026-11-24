@@ -34,6 +34,20 @@ pub fn write_mcp_config(
     kads_bin: &Path,
     token: &str,
 ) -> Result<McpConfig, String> {
+    write_mcp_config_relay(adapter, sandbox_dir, kads_bin, token, None)
+}
+
+/// [`write_mcp_config`], with the server the CLI starts given as `kads mcp --relay <socket>` when
+/// `relay` is set (D-155): a relay that holds no config or store and passes each message over the unix
+/// socket to the MCP server the session's KADS process runs outside the session's jail. Without it, the
+/// server is `kads mcp --stdio`, which needs the instance's config and store inside the jail.
+pub fn write_mcp_config_relay(
+    adapter: &str,
+    sandbox_dir: &Path,
+    kads_bin: &Path,
+    token: &str,
+    relay: Option<&Path>,
+) -> Result<McpConfig, String> {
     if token.is_empty() {
         return Err("session token is empty".into());
     }
@@ -43,26 +57,41 @@ pub fn write_mcp_config(
     }
     fs::create_dir_all(sandbox_dir)
         .map_err(|e| format!("cannot create sandbox {}: {e}", sandbox_dir.display()))?;
+    let args = server_args(relay);
     match adapter {
-        "claude" => claude(sandbox_dir, &bin, token),
-        "opencode" => opencode(sandbox_dir, &bin, token),
-        "codex" => codex(sandbox_dir, &bin, token),
-        "command" => command(sandbox_dir, &bin, token),
+        "claude" => claude(sandbox_dir, &bin, &args, token),
+        "opencode" => opencode(sandbox_dir, &bin, &args, token),
+        "codex" => codex(sandbox_dir, &bin, &args, token),
+        "command" => command(sandbox_dir, &bin, &args, token),
         other => Err(format!("no MCP config writer for adapter `{other}`")),
     }
 }
+
+/// The arguments of the server the CLI starts: `mcp --relay <socket>` or `mcp --stdio`.
+fn server_args(relay: Option<&Path>) -> Vec<String> {
+    match relay {
+        Some(socket) => vec!["mcp".into(), "--relay".into(), socket.display().to_string()],
+        None => vec!["mcp".into(), "--stdio".into()],
+    }
+}
+
+/// Seconds Codex waits for one call of the KADS server (D-155). Codex's own default is 60 s, and a
+/// `repair-queue` train action runs the repair's build and test checks before it answers.
+pub const CODEX_TOOL_TIMEOUT_S: u64 = 3600;
+/// Seconds Codex waits for the KADS server to start.
+pub const CODEX_STARTUP_TIMEOUT_S: u64 = 30;
 
 /// Claude Code: `.mcp.json` in the sandbox, passed with `--mcp-config`.
 ///
 /// UNVERIFIED (D-33): from memory, Claude Code reads a `mcpServers` map from a `.mcp.json` file and
 /// `--mcp-config <file>` adds such a file for one run. Not checked against the real CLI.
-fn claude(sandbox_dir: &Path, bin: &str, token: &str) -> Result<McpConfig, String> {
+fn claude(sandbox_dir: &Path, bin: &str, args: &[String], token: &str) -> Result<McpConfig, String> {
     let path = sandbox_dir.join(".mcp.json");
     let doc = json!({
         "mcpServers": {
             "kads": {
                 "command": bin,
-                "args": ["mcp", "--stdio"],
+                "args": args,
                 "env": {"KADS_SESSION": token},
             }
         }
@@ -80,13 +109,15 @@ fn claude(sandbox_dir: &Path, bin: &str, token: &str) -> Result<McpConfig, Strin
 /// UNVERIFIED (D-33): from memory, OpenCode reads an `mcp` map whose entries have `type: "local"`,
 /// a `command` array, an `environment` map and `enabled`. The `OPENCODE_CONFIG` variable as the way
 /// to point it at a file outside the project is also from memory.
-fn opencode(sandbox_dir: &Path, bin: &str, token: &str) -> Result<McpConfig, String> {
+fn opencode(sandbox_dir: &Path, bin: &str, args: &[String], token: &str) -> Result<McpConfig, String> {
     let path = sandbox_dir.join("opencode.json");
+    let mut command = vec![bin.to_string()];
+    command.extend(args.iter().cloned());
     let doc = json!({
         "mcp": {
             "kads": {
                 "type": "local",
-                "command": [bin, "mcp", "--stdio"],
+                "command": command,
                 "environment": {"KADS_SESSION": token},
                 "enabled": true,
             }
@@ -107,15 +138,20 @@ fn opencode(sandbox_dir: &Path, bin: &str, token: &str) -> Result<McpConfig, Str
 ///
 /// UNVERIFIED (D-33): from memory, Codex reads `[mcp_servers.<name>]` tables with `command`, `args`
 /// and an inline `env` table. Nothing reads `KADS_CODEX_MCP_CONFIG` yet; the wrapper must do that.
-fn codex(sandbox_dir: &Path, bin: &str, token: &str) -> Result<McpConfig, String> {
+fn codex(sandbox_dir: &Path, bin: &str, args: &[String], token: &str) -> Result<McpConfig, String> {
     let path = sandbox_dir.join("codex-config.toml");
+    let args: Vec<String> = args.iter().map(|a| toml_string(a)).collect();
+    // codex-cli 0.170.0 reads these keys (`kads_train_action` reached the server, 2026-11-24 logs);
+    // the two timeouts are D-155.
     let text = format!(
-        "# UNVERIFIED (D-33): written from memory of the Codex config format.\n\
-         [mcp_servers.kads]\n\
+        "[mcp_servers.kads]\n\
          command = {}\n\
-         args = [\"mcp\", \"--stdio\"]\n\
-         env = {{ KADS_SESSION = {} }}\n",
+         args = [{}]\n\
+         env = {{ KADS_SESSION = {} }}\n\
+         startup_timeout_sec = {CODEX_STARTUP_TIMEOUT_S}\n\
+         tool_timeout_sec = {CODEX_TOOL_TIMEOUT_S}\n",
         toml_string(bin),
+        args.join(", "),
         toml_string(token),
     );
     write_private(&path, &text)?;
@@ -136,11 +172,11 @@ fn codex(sandbox_dir: &Path, bin: &str, token: &str) -> Result<McpConfig, String
 /// is also in `KADS_SESSION`, for a wrapper that prefers the environment.
 ///
 /// UNVERIFIED: the contract is this module's own, not a CLI's. No wrapper has been checked against it.
-fn command(sandbox_dir: &Path, bin: &str, token: &str) -> Result<McpConfig, String> {
+fn command(sandbox_dir: &Path, bin: &str, args: &[String], token: &str) -> Result<McpConfig, String> {
     let path = sandbox_dir.join("kads-mcp.json");
     let doc = json!({
         "command": bin,
-        "args": ["mcp", "--stdio"],
+        "args": args,
         "env": {"KADS_SESSION": token},
     });
     write_private(&path, &pretty(&doc)?)?;

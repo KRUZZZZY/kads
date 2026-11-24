@@ -6,7 +6,7 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
-use kads_adapters::write_mcp_config;
+use kads_adapters::{write_mcp_config, write_mcp_config_relay};
 use serde_json::Value;
 
 const TOKEN: &str = "ab12cd34ef56ab12cd34ef56ab12cd34ef56ab12cd34ef56ab12cd34ef56ab12";
@@ -196,4 +196,31 @@ fn an_empty_token_is_refused() {
     let l = layout();
     assert!(write_mcp_config("claude", &l.sandbox, Path::new(BIN), "").is_err());
     assert!(tree(&l.sandbox).is_empty());
+}
+
+/// D-155: with a relay socket the CLI starts `kads mcp --relay <socket>` (no config or store needed in
+/// the jail), and Codex is given timeouts long enough for a train action.
+#[test]
+fn a_relay_socket_makes_every_cli_start_the_relay_and_codex_waits_for_long_calls() {
+    let l = layout();
+    let sock = l.sandbox.join("kads-mcp.sock");
+    let cfg = write_mcp_config_relay("codex", &l.sandbox, Path::new(BIN), TOKEN, Some(&sock)).unwrap();
+    let doc: toml::Table = toml::from_str(&fs::read_to_string(&cfg.files[0]).unwrap()).unwrap();
+    let kads = doc["mcp_servers"]["kads"].as_table().unwrap();
+    let args: Vec<&str> = kads["args"].as_array().unwrap().iter().map(|a| a.as_str().unwrap()).collect();
+    assert_eq!(args, vec!["mcp", "--relay", sock.to_str().unwrap()]);
+    assert_eq!(kads["tool_timeout_sec"].as_integer(), Some(3600), "codex's own 60 s would cut a repair-queue call");
+    assert_eq!(kads["startup_timeout_sec"].as_integer(), Some(30));
+
+    let cfg = write_mcp_config_relay("claude", &l.sandbox, Path::new(BIN), TOKEN, Some(&sock)).unwrap();
+    let doc: serde_json::Value = serde_json::from_str(&fs::read_to_string(&cfg.files[0]).unwrap()).unwrap();
+    assert_eq!(doc["mcpServers"]["kads"]["args"], serde_json::json!(["mcp", "--relay", sock.to_str().unwrap()]));
+    let cfg = write_mcp_config_relay("opencode", &l.sandbox, Path::new(BIN), TOKEN, Some(&sock)).unwrap();
+    let doc: serde_json::Value = serde_json::from_str(&fs::read_to_string(&cfg.files[0]).unwrap()).unwrap();
+    assert_eq!(doc["mcp"]["kads"]["command"], serde_json::json!([BIN, "mcp", "--relay", sock.to_str().unwrap()]));
+    // Without a socket: the stdio server, as before.
+    let cfg = write_mcp_config("command", &l.sandbox, Path::new(BIN), TOKEN).unwrap();
+    let doc: serde_json::Value = serde_json::from_str(&fs::read_to_string(&cfg.files[0]).unwrap()).unwrap();
+    assert_eq!(doc["args"], serde_json::json!(["mcp", "--stdio"]));
+    assert_nothing_outside_sandbox(&l);
 }

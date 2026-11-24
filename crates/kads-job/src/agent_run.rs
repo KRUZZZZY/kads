@@ -18,7 +18,7 @@ use kads_adapters::sandbox::{
     git_config_path, git_write_paths, scan_violations, wrap as wrap_sandbox, wrap_read_only_worktree, writes_worktree, SandboxCtx,
     Wrapper,
 };
-use kads_adapters::{write_mcp_config, AccountSpec, AdapterError, Caps, CancelToken, DuetInput, Outcome, SessionRequest, SessionResult, Usage};
+use kads_adapters::{write_mcp_config_relay, AccountSpec, AdapterError, Caps, CancelToken, DuetInput, Outcome, SessionRequest, SessionResult, Usage};
 use kads_core::config::sandboxes::Sandbox;
 use kads_core::config::{ConfigSet, OnInvalid, Role, RoleKind};
 use kads_core::jsonschema;
@@ -998,11 +998,13 @@ struct SessionMcp {
     config_files: Vec<String>,
     /// Arguments the CLI's MCP config asks for. They reach the CLI as `SessionRequest::extra_args`.
     args: Vec<String>,
+    /// The session's socket server (D-155), alive while this value is.
+    server: Option<SocketServer>,
 }
 
 impl SessionMcp {
     fn describe(&self) -> Value {
-        json!({"config_files": self.config_files, "args": self.args})
+        json!({"config_files": self.config_files, "args": self.args, "relay": self.server.as_ref().map(|s| s.socket.display().to_string())})
     }
 }
 
@@ -1195,6 +1197,10 @@ fn issue_session(store: &Store, ctx: &Ctx, turn: &Turn) -> Result<SessionMcp> {
     let role = generic_role(ctx.cfg, &ctx.step).ok_or_else(|| anyhow!("step '{}' has no generic role", ctx.step))?;
     let timeout = kads_core::timeutil::parse_duration(&role.timeout).unwrap_or_else(|_| chrono::Duration::minutes(45));
     let ttl = (timeout + token_grace()).to_std().map_err(|e| anyhow!("session token ttl: {e}"))?;
+    // The token is issued at the step's clock, which a supervise step keeps for every session of its
+    // chain: the wall time since then is added, so a later session's token is not already old (D-155).
+    let late = (Utc::now() - ctx.now).num_seconds().clamp(0, 86_400) as u64;
+    let ttl = ttl + std::time::Duration::from_secs(late);
     let token = token::issue(store, turn.run_id, &ctx.unit, &ctx.step, &role.name, &ctx.agent, ttl, ctx.now)?;
     let fail = |e: anyhow::Error| -> anyhow::Error {
         let _ = token::revoke(store, &token);
@@ -1208,7 +1214,14 @@ fn issue_session(store: &Store, ctx: &Ctx, turn: &Turn) -> Result<SessionMcp> {
     env.insert("KADS_HOME".to_string(), ctx.cfg.dir.display().to_string());
     env.insert("KADS_BIN".to_string(), kads_bin.display().to_string());
     env.insert("KADS_NOW".to_string(), ctx.now.to_rfc3339());
-    let (config_files, args) = match write_mcp_config(&runner, turn.run_dir, &kads_bin, &token) {
+    // D-155: the server runs here, outside the session's jail, on a socket in the run directory; the
+    // CLI starts `kads mcp --relay <socket>` in the jail. A jail has neither the instance's config
+    // nor its store, so the `kads mcp --stdio` server the CLI used to start there could not start at
+    // all ("repo.toml missing", every jailed session since the cutover). Without the socket server
+    // (it cannot start, or this process is a test harness, not `kads`), the stdio server as before.
+    let server = if MCP_ADAPTERS.contains(&runner.as_str()) { SocketServer::start(&kads_bin, &ctx.cfg.dir, turn.run_dir) } else { None };
+    let relay = server.as_ref().map(|s| s.socket.clone());
+    let (config_files, args) = match write_mcp_config_relay(&runner, turn.run_dir, &kads_bin, &token, relay.as_deref()) {
         Ok(written) => {
             for (key, value) in written.env {
                 env.entry(key).or_insert(value);
@@ -1219,7 +1232,62 @@ fn issue_session(store: &Store, ctx: &Ctx, turn: &Turn) -> Result<SessionMcp> {
         Err(e) if e.starts_with("no MCP config writer") => (Vec::new(), Vec::new()),
         Err(e) => return Err(fail(anyhow!("MCP config for {runner}: {e}"))),
     };
-    Ok(SessionMcp { token, env, config_files, args })
+    Ok(SessionMcp { token, env, config_files, args, server })
+}
+
+/// The MCP server of one session (D-155): `kads --home <home> mcp --socket <run>/kads-mcp.sock`, a child
+/// of this process, stopped when the session's MCP state is dropped.
+struct SocketServer {
+    child: std::process::Child,
+    socket: PathBuf,
+}
+
+/// How long the socket server may take to listen before the session falls back to the stdio server.
+const SOCKET_SERVER_START: std::time::Duration = std::time::Duration::from_secs(10);
+
+impl SocketServer {
+    fn start(kads_bin: &Path, home: &Path, run_dir: &Path) -> Option<SocketServer> {
+        use std::os::unix::fs::FileTypeExt;
+        // A test harness's own executable is not `kads` and has no `mcp` command.
+        if kads_bin.file_name().and_then(|n| n.to_str()) != Some("kads") {
+            return None;
+        }
+        let socket = run_dir.join("kads-mcp.sock");
+        let _ = fs::remove_file(&socket);
+        let log = fs::File::create(run_dir.join("kads-mcp.log")).ok()?;
+        let mut child = std::process::Command::new(kads_bin)
+            .arg("--home")
+            .arg(home)
+            .arg("mcp")
+            .arg("--socket")
+            .arg(&socket)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(log)
+            .spawn()
+            .ok()?;
+        let t0 = std::time::Instant::now();
+        while t0.elapsed() < SOCKET_SERVER_START {
+            if fs::symlink_metadata(&socket).is_ok_and(|m| m.file_type().is_socket()) {
+                return Some(SocketServer { child, socket });
+            }
+            if matches!(child.try_wait(), Ok(Some(_))) {
+                return None;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+        None
+    }
+}
+
+impl Drop for SocketServer {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let _ = fs::remove_file(&self.socket);
+    }
 }
 
 /// The adapters that take an MCP config from `write_mcp_config` (kads-adapters). Keep in step with it.

@@ -14,7 +14,7 @@ use chrono::{DateTime, TimeZone, Utc};
 use kads_core::config::{from_sources, ConfigSet};
 use kads_core::model::{EventKind, StepState, UnitKind, UnitStatus};
 use kads_core::records::{EventRecord, RunRecord, Unit};
-use kads_mcp::{issue, revoke, serve_listener, Server};
+use kads_mcp::{issue, relay_session, revoke, serve_listener, serve_socket, Server};
 use kads_store::{EventFilter, Store};
 use serde_json::{json, Value};
 use tempfile::TempDir;
@@ -787,6 +787,63 @@ fn socket_round_trip_handshake_then_messages() {
     reader.read_line(&mut line).unwrap();
     let reply: Value = serde_json::from_str(&line).unwrap();
     assert_eq!(reply["error"]["code"], -32001);
+}
+
+/// D-155: the session side of the socket. `kads mcp --relay` (`relay_session`) runs in the jail with
+/// only the token: it sends the handshake, passes the CLI's lines to the server outside the jail and
+/// its replies back, at a run-directory depth past sun_path.
+#[test]
+fn a_relay_carries_a_session_to_the_server_over_a_long_socket_path() {
+    let f = fixture();
+    let now = t0();
+    let token = token_for(&f, "scanner", Duration::from_secs(3600), now);
+    let deep = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join("state/runs/train-watch-20261124045218-3cb5/01-train-watch/children/01-session-relay-test");
+    fs::create_dir_all(&deep).unwrap();
+    let path = deep.join("kads-mcp.sock");
+    assert!(path.as_os_str().len() > 108, "{}", path.display());
+    let _ = fs::remove_file(&path);
+    let srv = Arc::new(server(&f, now));
+    let at = path.clone();
+    std::thread::spawn(move || {
+        let _ = serve_socket(srv, &at);
+    });
+    for _ in 0..100 {
+        if path.exists() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let input = format!(
+        "{}\n{}\n",
+        json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05"}}),
+        json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
+    );
+    let out = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+    struct Sink(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+    impl Write for Sink {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(b);
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    relay_session(&path, &token, input.as_bytes(), Sink(out.clone())).unwrap();
+    let text = String::from_utf8(out.lock().unwrap().clone()).unwrap();
+    let replies: Vec<Value> = text.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    assert_eq!(replies.len(), 2, "{text}");
+    assert_eq!(replies[0]["id"], 1);
+    assert_eq!(replies[1]["id"], 2);
+    assert_eq!(tool_names(&replies[1]).len(), 9);
+
+    // A forged token gets the handshake refusal back through the relay, and nothing else.
+    let out = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+    relay_session(&path, "forged", input.as_bytes(), Sink(out.clone())).unwrap();
+    let text = String::from_utf8(out.lock().unwrap().clone()).unwrap();
+    let first: Value = serde_json::from_str(text.lines().next().unwrap()).unwrap();
+    assert_eq!(first["error"]["code"], -32001);
 }
 
 #[test]

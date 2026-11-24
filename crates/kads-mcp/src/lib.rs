@@ -16,4 +16,4 @@ pub mod transport;
 pub use server::{Clock, Failure, Server, SubagentHook, TrainHook, RATE_LIMIT_PER_RUN};
 pub use token::{issue, resolve, revoke, Scope};
 pub use tools::OWNED_KEYS;
-pub use transport::{serve_lines, serve_listener, serve_socket, serve_stdio};
+pub use transport::{relay_session, serve_lines, serve_listener, serve_socket, serve_stdio};

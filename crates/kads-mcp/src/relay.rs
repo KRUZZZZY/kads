@@ -4,7 +4,6 @@
 //! session (`kads_job::solo`), which answers with one line. Everything else is answered here.
 
 use std::io::{self, BufRead, BufReader, Write};
-use std::os::unix::net::UnixStream;
 use std::path::Path;
 
 use serde_json::{json, Value};
@@ -13,7 +12,7 @@ use crate::protocol::{self, INVALID_REQUEST, METHOD_NOT_FOUND, PROTOCOL_VERSION}
 
 /// Ask the broker one question. Each request is its own connection.
 pub fn ask(socket: &Path, request: &Value) -> Result<Value, String> {
-    let mut conn = UnixStream::connect(socket).map_err(|e| format!("delegate broker {}: {e}", socket.display()))?;
+    let mut conn = kads_core::unix_socket::connect(socket).map_err(|e| format!("delegate broker {}: {e}", socket.display()))?;
     writeln!(conn, "{request}").map_err(|e| format!("delegate broker: {e}"))?;
     let mut line = String::new();
     BufReader::new(&conn).read_line(&mut line).map_err(|e| format!("delegate broker: {e}"))?;

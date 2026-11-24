@@ -29,8 +29,12 @@ pub const DEFAULT_DOC: &str = "spec/mcp-tools.md";
 #[derive(Debug, Args)]
 pub struct McpArgs {
     /// Serve one session on stdin and stdout. The session token is read from `KADS_SESSION`.
-    #[arg(long, conflicts_with = "socket")]
+    #[arg(long, conflicts_with_all = ["socket", "relay"])]
     pub stdio: bool,
+    /// D-155: relay one session (token in `KADS_SESSION`) on stdin and stdout to the server listening
+    /// on the unix socket PATH, outside the session's jail. Needs no config or store.
+    #[arg(long, value_name = "PATH", conflicts_with = "socket")]
+    pub relay: Option<PathBuf>,
     /// Serve supervisors on a unix socket. Each connection starts with the line `{"token": "..."}`.
     #[arg(long, value_name = "PATH", conflicts_with = "stdio")]
     pub socket: Option<PathBuf>,
@@ -52,6 +56,19 @@ pub enum McpCmd {
 /// Run `kads mcp`. Returns the exit code; serving only returns when the transport ends. `now` is the
 /// global `--now` clock, for a session whose token was issued under a fixed clock.
 pub fn run(ctx: &Ctx, args: McpArgs, now: Option<&str>) -> Result<i32> {
+    if let Some(socket) = &args.relay {
+        if args.command.is_some() {
+            bail!("`kads mcp tools` takes no --relay");
+        }
+        let token = std::env::var("KADS_SESSION")
+            .ok()
+            .filter(|t| !t.is_empty())
+            .ok_or_else(|| anyhow!("KADS_SESSION is not set: --relay carries one session and needs its token"))?;
+        let stdin = std::io::stdin();
+        kads_mcp::relay_session(socket, &token, stdin.lock(), std::io::stdout())
+            .with_context(|| format!("relaying MCP to {}", socket.display()))?;
+        return Ok(0);
+    }
     match args.command {
         Some(McpCmd::Tools { write_doc }) => {
             if args.stdio || args.socket.is_some() {

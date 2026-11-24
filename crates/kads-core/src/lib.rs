@@ -11,3 +11,4 @@ pub mod prompt;
 pub mod prove;
 pub mod records;
 pub mod timeutil;
+pub mod unix_socket;

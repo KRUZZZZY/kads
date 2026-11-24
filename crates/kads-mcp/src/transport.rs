@@ -56,7 +56,8 @@ pub fn serve_socket(server: Arc<Server>, path: &Path) -> io::Result<()> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
         Err(e) => return Err(e),
     }
-    serve_listener(server, UnixListener::bind(path)?)
+    // D-155: a session's run directory is often deeper than sun_path allows.
+    serve_listener(server, kads_core::unix_socket::bind(path)?)
 }
 
 /// Serve connections on an already bound listener, one thread per connection.
@@ -70,6 +71,43 @@ pub fn serve_listener(server: Arc<Server>, listener: UnixListener) -> io::Result
         });
     }
     Ok(())
+}
+
+/// D-155: the session side of the socket transport, `kads mcp --relay <socket>`. The CLI starts it
+/// inside the session's jail as its MCP server; it holds no config or store. It connects to the
+/// socket the session's KADS process serves outside the jail, sends the handshake with `token`, then
+/// passes each line of `input` to the socket and each line from the socket to `output`, until the
+/// input ends (the CLI closed the server) or the socket closes.
+pub fn relay_session<R, W>(socket: &Path, token: &str, input: R, output: W) -> io::Result<()>
+where
+    R: BufRead,
+    W: Write + Send + 'static,
+{
+    let conn = kads_core::unix_socket::connect(socket)?;
+    let mut to_server = conn.try_clone()?;
+    writeln!(to_server, "{}", serde_json::json!({ "token": token }))?;
+    let from_server = conn.try_clone()?;
+    let back = thread::spawn(move || -> io::Result<()> {
+        let mut output = output;
+        for line in BufReader::new(from_server).lines() {
+            let line = line?;
+            output.write_all(line.as_bytes())?;
+            output.write_all(b"\n")?;
+            output.flush()?;
+        }
+        Ok(())
+    });
+    for line in input.lines() {
+        let line = line?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        if writeln!(to_server, "{line}").is_err() {
+            break;
+        }
+    }
+    let _ = conn.shutdown(std::net::Shutdown::Write);
+    back.join().unwrap_or(Ok(()))
 }
 
 fn serve_connection(server: &Server, stream: UnixStream) -> io::Result<()> {

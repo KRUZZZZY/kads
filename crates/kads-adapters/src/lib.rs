@@ -35,7 +35,7 @@ pub use claude::ClaudeAdapter;
 pub use clef::{ClefAdapter, ClefSettings};
 pub use codex::CodexAdapter;
 pub use fake::{CallRecord, FakeAdapter, FakeStep};
-pub use mcp_config::{write_mcp_config, McpConfig};
+pub use mcp_config::{write_mcp_config, write_mcp_config_relay, McpConfig};
 pub use opencode::OpencodeAdapter;
 pub use sandbox::{SandboxCtx, Violation, Wrapper};
 pub use script::ScriptAdapter;

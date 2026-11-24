@@ -159,6 +159,17 @@ impl Client {
     fn spawn(home: &Path, token: Option<&str>) -> Client {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_kads"));
         cmd.arg("--home").arg(home).args(["mcp", "--stdio"]);
+        Client::start(cmd, token)
+    }
+
+    /// D-155: `kads mcp --relay <socket>`, run with no home at all (as in a jail that has none).
+    fn relay(socket: &Path, token: &str) -> Client {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_kads"));
+        cmd.arg("--home").arg("/definitely/not/a/kads/home").arg("mcp").arg("--relay").arg(socket);
+        Client::start(cmd, Some(token))
+    }
+
+    fn start(mut cmd: Command, token: Option<&str>) -> Client {
         cmd.env_remove("KADS_SESSION");
         if let Some(t) = token {
             cmd.env("KADS_SESSION", t);
@@ -255,6 +266,45 @@ fn a_session_initializes_lists_its_tools_and_reads_its_task() {
 
     let status = client.finish();
     assert!(status.success(), "kads mcp exits 0 when the session ends: {status}");
+}
+
+/// D-155: the server listens outside the jail (`kads mcp --socket`, at a run-directory depth past
+/// sun_path) and the CLI's relay (`kads mcp --relay`) needs no home: the session works through it.
+#[test]
+fn a_relay_with_no_home_reaches_the_socket_server_of_the_session() {
+    let (home, run) = home_with_session("relay");
+    let token = issue_token(&home, run);
+    let deep = home.join("state/runs/train-watch-20261124045218-3cb5/01-train-watch/children/01-session");
+    fs::create_dir_all(&deep).unwrap();
+    let socket = deep.join("kads-mcp.sock");
+    assert!(socket.as_os_str().len() > 108, "{}", socket.display());
+    let mut server = Command::new(env!("CARGO_BIN_EXE_kads"))
+        .arg("--home")
+        .arg(&home)
+        .arg("mcp")
+        .arg("--socket")
+        .arg(&socket)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn kads mcp --socket");
+    for _ in 0..400 {
+        if socket.exists() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(socket.exists(), "the socket server listens");
+    let mut client = Client::relay(&socket, &token);
+    let init = client.call(1, "initialize", json!({}));
+    assert_eq!(init["result"]["serverInfo"]["name"], "kads", "{init}");
+    let got = client.call(2, "tools/call", json!({"name": "kads_task_get", "arguments": {}}));
+    assert_eq!(got["result"]["isError"], false, "{got}");
+    let status = client.finish();
+    assert!(status.success(), "the relay exits 0 when the CLI closes it: {status}");
+    let _ = server.kill();
+    let _ = server.wait();
 }
 
 #[test]
