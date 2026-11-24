@@ -1,0 +1,422 @@
+# Zene instance lanes.toml, proposal 2026-11-22 (solo drivers, D-122..D-127), on top of the
+# 2026-11-21 split (WP-D, D-120: enabled lanes here, disabled lanes in lanes.d/disabled.toml).
+#
+# Changes against spec/instance-proposals/2026-11-21/lanes.toml:
+#  - Owner 2026-11-22: duets are replaced by solo drivers that start their own, strictly weaker
+#    subagents. New: solo-top-opus, solo-mid-sonnet, solo-low-deepseek (the three bands), solo-ci-opus and
+#    solo-port-sonnet (CI and port, the leads of their old pairings). Every duet-* lane and the old
+#    ci-deepseek / port-deepseek lanes move, unchanged but enabled = false, to lanes.d/disabled.toml for
+#    rollback.
+#  - Review, triage and supervision lanes are unchanged.
+#  - Each driver keeps its old lead's model and effort: Opus medium (opus-medium), Sonnet high
+#    (sonnet-high), DeepSeek V4.1 Flash (deepseek-flash, no effort).
+#
+# ---- review, patrol, triage and supervision lanes -------------------------------------
+
+[[lane]]
+name = "luna-qa"
+# Luna (GPT 6 Luna, Codex) reviews units waiting in review (LUNA-CAP qa=3). Replaces the Python QA loop.
+# No cost_rank or any_tier: review selection is not tier-filtered and is not ranked.
+role = "review"
+kind = "any"
+enabled = true
+runner = { model = "gpt-6-luna", effort = "max" }
+account = "codex"
+max_open = 0
+# Owner 2026-11-24: Sol (sol-qa, lanes.d/disabled.toml) is the main reviewer after the A/B (Sol low used
+# ~15% less weekly codex per review, 3x faster). Luna is the overflow reviewer: only reviews Sol cannot take.
+priority = 20
+flags = ["overflow"]
+holds_slot_in_review = false
+needs = { ram_gb = 1.5 }
+
+[[lane]]
+name = "train-sol"
+# Serves the train-supervise role (the persistent Sol train supervisor). No runner: agent from the role.
+kind = "any"
+enabled = true
+roles = ["train-supervise"]
+max_open = 0
+holds_slot_in_review = false
+note = "Sol train supervisor. Not reachable by submit yet: pipeline.toml declares no train-watch trigger, and submit enters at entry[0] (patrol)."
+# Owner 2026-11-24: Sol's workers are GPT 6.1 Terra at medium (no more Luna). D-158: a runner-less
+# supervise lane may name delegates; Sol (codex) gets the tool delegate_terra through the KADS broker,
+# each call a Terra session in Sol's repair checkout, on the codex account, in the openai-codex
+# provider jail (codex-session). Calls are logged in <run>/delegate/calls.jsonl and as sessions rows
+# (purpose subagent:terra) with their tokens. Replaces qwen/luna-task (broken in the jail since the
+# cutover: tools/luna/luna-exec is outside sol-repair's fs.read). timeout_s + 180 must stay under the
+# train-supervise heartbeat (roles.toml).
+driver_prompt = "prompts/train-sol-workers.md"
+
+[[lane.subagent]]
+name = "terra"
+runner = { model = "gpt-6.1-terra", effort = "medium" }
+description = "GPT 6.1 Terra (medium effort): the train supervisor's worker. One bounded, fully specified job per call in your repair checkout: read and summarise a long log, bisect, run sol-test or a targeted build and report exit codes, search the tree (file:line), or draft a repair edit (never a commit). It has no memory: the task must carry every path, command and fact."
+prompt = "prompts/train-sol-terra.md"
+account = "codex"
+max_calls = 8
+timeout_s = 1800
+
+[[lane]]
+name = "deepseek-qa"
+# DeepSeek reviews units waiting in review while luna-qa is off.
+role = "review"
+kind = "any"
+enabled = true
+runner = { model = "deepseek-v4.1-flash", effort = "high" }
+account = "opencode-go"
+max_open = 0
+# Owner 2026-11-23: overflow reviewer; takes only reviews Luna cannot (codex limit, family rule, slots).
+flags = ["overflow"]
+holds_slot_in_review = false
+needs = { ram_gb = 1.5 }
+
+[[lane]]
+name = "glm-qa"
+# GLM 5.3 (OpenCode Go, the deepseek-qa harness and account) reviews units waiting in review. Under the
+# family rule (D-107) deepseek-qa cannot review DeepSeek-fixed units and every enabled fix lane but
+# duet-top-opus-haiku and duet-mid-sonnet-haiku runs DeepSeek, so without this lane luna-qa (capped) was
+# the only reviewer for them (D-119). Same shape as deepseek-qa.
+role = "review"
+kind = "any"
+enabled = true
+runner = { model = "glm-5.3", effort = "high" }
+account = "opencode-go"
+max_open = 1
+# Owner 2026-11-23: overflow reviewer; takes only reviews Luna cannot (codex limit, family rule, slots).
+flags = ["overflow"]
+holds_slot_in_review = false
+needs = { ram_gb = 1.5 }
+
+# ---- stream/train ----
+[[lane]]
+name = "ci-triage"
+# Serves the ci-triage role: the agent comes from the role.
+role = "review"
+kind = "ci"
+enabled = true
+roles = ["ci-triage"]
+max_open = 0
+holds_slot_in_review = false
+note = "Hosted CI failure triage (stream/train)."
+
+[[lane]]
+name = "repair-review"
+# Serves the repair-review role: the agent comes from the role.
+role = "review"
+kind = "any"
+enabled = true
+roles = ["repair-review"]
+max_open = 0
+holds_slot_in_review = false
+note = "Review of Sol's repairs (stream/train)."
+
+# ---- solo drivers (D-122..D-127, owner 2026-11-22) --------------------------------------------------
+# One driver per lane; it may hand bounded work to strictly weaker subagents itself (providers.toml
+# strength at the two efforts, D-123). Claude drivers start Claude Code subagents (Agent tool); the
+# DeepSeek driver gets a delegate_haiku tool that KADS runs as `claude -p` on the personal login (D-124).
+# Haiku never drives (providers.toml driver = false). Strengths (AA index per effort, D-123): Opus medium 48,
+# Sonnet high 42, DeepSeek 33; subagents Sonnet high 42, Haiku high 30. A lane's strength is its driver's
+# (D-125), so promotion runs bottom (33) -> medium (42) -> top (48).
+# Bands and shares are in policy.toml [[band]] (unchanged). Capacity: every solo lane starts at max_open 1
+# (top and medium had two duet lanes each); raise top and medium to 2 once the first sessions look right.
+# RAM: a Claude driver with background subagents runs up to three Claude processes; ram_gb 5.
+
+[[lane]]
+name = "solo-top-opus"
+# Top band: Opus drives; Sonnet high and Haiku high are its subagents.
+# Owner 2026-11-24: ladder DeepSeek x2 -> Sonnet high (42) -> Opus HIGH (52) -> Fable low (54); was medium (48).
+kind = "any"
+enabled = true
+runner = { model = "claude-opus-5-5", effort = "high" }
+account = "personal"
+band = "top"
+cost_rank = 3
+max_open = 0
+# Owner 2026-11-24: stronger rungs first (fable/ci 10, opus 20, sonnet 30, vibe 40, opencode 45).
+priority = 20
+holds_slot_in_review = false
+needs = { ram_gb = 5.0 }
+driver_prompt = "prompts/solo-driver-opus.md"
+
+[[lane.subagent]]
+name = "sonnet"
+runner = { model = "claude-sonnet-5-5", effort = "high" }
+description = "Sonnet 5.5 at high effort: a capable worker for a well-specified multi-file change, a test you designed, or a focused investigation."
+prompt = "prompts/solo-subagent.md"
+
+[[lane.subagent]]
+name = "haiku"
+runner = { model = "claude-haiku-5-5", effort = "high" }
+description = "Haiku 5.5 at high effort: cheap and fast for mechanical edits, searches (every call site as file:line), reading a long log for one fact, running a command and summarising it. Keep its task small: it works best well under 100K tokens of context."
+prompt = "prompts/solo-subagent.md"
+
+
+[[lane.subagent]]
+name = "deepseek"
+# Owner 2026-11-24: every lower model is a subagent. DeepSeek V4.1 Flash on the Vibe plan, as a delegate
+# tool through the KADS broker (D-150; Claude Code's own subagents can only be Claude models).
+runner = { model = "deepseek-v4-1-flash-1017", effort = "high" }
+description = "DeepSeek V4.1 Flash (high): the cheapest worker. Bounded, fully specified jobs: a mechanical edit across files, a build or test run reported as exit code plus failing names, a code search answered as file:line. Give it the whole task in one request."
+prompt = "prompts/solo-subagent.md"
+account = "mistral-vibe"
+max_calls = 5
+timeout_s = 1200
+[[lane]]
+name = "solo-top-fable"
+# Owner 2026-11-24: the top rung of the fix ladder (DeepSeek x2 -> Sonnet high -> Opus high -> Fable low).
+# Takes only units promoted off Opus (floor 52; Fable low 54, providers.toml). Every lower model is a
+# subagent: Opus high, Sonnet high, Haiku high (DeepSeek once Claude drivers get delegates, D-150).
+kind = "any"
+# 2026-11-24 01:43: OFF. Fable 5.2 needs paid Claude usage credits (API 429 "Fable 5.2 requires usage
+# credits"), not the plan. Enable only if the owner turns on usage credits.
+enabled = false
+runner = { model = "claude-fable-5-2", effort = "low" }
+account = "personal"
+band = "fable"
+cost_rank = 4
+max_open = 0
+# Owner 2026-11-24: stronger rungs first (fable/ci 10, opus 20, sonnet 30, vibe 40, opencode 45).
+priority = 10
+holds_slot_in_review = false
+needs = { ram_gb = 5.0 }
+driver_prompt = "prompts/solo-driver-fable.md"
+
+[[lane.subagent]]
+name = "opus"
+runner = { model = "claude-opus-5-5", effort = "high" }
+description = "Opus 5.5 at high effort: a senior engineer for a subtle fix you designed (threading, lifetime, realtime, undo), an independent check of your diagnosis, or a deep investigation that needs judgement."
+prompt = "prompts/solo-subagent.md"
+
+[[lane.subagent]]
+name = "sonnet"
+runner = { model = "claude-sonnet-5-5", effort = "high" }
+description = "Sonnet 5.5 at high effort: a capable worker for a well-specified multi-file change, a test you designed, or a focused investigation."
+prompt = "prompts/solo-subagent.md"
+
+[[lane.subagent]]
+name = "haiku"
+runner = { model = "claude-haiku-5-5", effort = "high" }
+description = "Haiku 5.5 at high effort: cheap and fast for mechanical edits, searches (every call site as file:line), reading a long log for one fact, running a command and summarising it. Keep its task small: it works best well under 100K tokens of context."
+prompt = "prompts/solo-subagent.md"
+
+
+[[lane.subagent]]
+name = "deepseek"
+# Owner 2026-11-24: every lower model is a subagent. DeepSeek V4.1 Flash on the Vibe plan, as a delegate
+# tool through the KADS broker (D-150; Claude Code's own subagents can only be Claude models).
+runner = { model = "deepseek-v4-1-flash-1017", effort = "high" }
+description = "DeepSeek V4.1 Flash (high): the cheapest worker. Bounded, fully specified jobs: a mechanical edit across files, a build or test run reported as exit code plus failing names, a code search answered as file:line. Give it the whole task in one request."
+prompt = "prompts/solo-subagent.md"
+account = "mistral-vibe"
+max_calls = 5
+timeout_s = 1200
+[[lane]]
+name = "solo-mid-sonnet"
+# Medium band: Sonnet high drives; Haiku high is its subagent.
+kind = "any"
+enabled = true
+runner = { model = "claude-sonnet-5-5", effort = "high" }
+account = "personal"
+band = "medium"
+cost_rank = 2
+max_open = 0
+# Owner 2026-11-24: stronger rungs first (fable/ci 10, opus 20, sonnet 30, vibe 40, opencode 45).
+priority = 30
+holds_slot_in_review = false
+needs = { ram_gb = 5.0 }
+driver_prompt = "prompts/solo-driver-sonnet.md"
+
+[[lane.subagent]]
+name = "haiku"
+runner = { model = "claude-haiku-5-5", effort = "high" }
+description = "Haiku 5.5 at high effort: cheap and fast for mechanical edits, searches (every call site as file:line), reading a long log for one fact, running a command and summarising it. Keep its task small: it works best well under 100K tokens of context."
+prompt = "prompts/solo-subagent.md"
+
+
+[[lane.subagent]]
+name = "deepseek"
+# Owner 2026-11-24: every lower model is a subagent. DeepSeek V4.1 Flash on the Vibe plan, as a delegate
+# tool through the KADS broker (D-150; Claude Code's own subagents can only be Claude models).
+runner = { model = "deepseek-v4-1-flash-1017", effort = "high" }
+description = "DeepSeek V4.1 Flash (high): the cheapest worker. Bounded, fully specified jobs: a mechanical edit across files, a build or test run reported as exit code plus failing names, a code search answered as file:line. Give it the whole task in one request."
+prompt = "prompts/solo-subagent.md"
+account = "mistral-vibe"
+max_calls = 5
+timeout_s = 1200
+[[lane]]
+name = "solo-low-deepseek"
+# Bottom band: DeepSeek V4.1 Flash drives on OpenCode Go; Haiku high is its delegate (the owner's
+# exception, providers.toml [[subagent_exception]] deepseek-haiku), run as `claude -p` on the personal
+# login in the same worktree, at most 8 calls a session. The lane runs on the opencode-go account, so it
+# keeps working while personal is limited; the delegate then answers "unavailable until <time>".
+kind = "any"
+enabled = true
+runner = { model = "deepseek-v4.1-flash", effort = "high" }
+account = "opencode-go"
+band = "bottom"
+cost_rank = 1
+# Owner 2026-11-23: uncapped (0). Admission (memory budget, fix ceiling 8, band_floor/review_floor,
+# D-136) bounds it and keeps room for promoted units in the medium and top bands.
+max_open = 0
+# Owner 2026-11-24: stronger rungs first (fable/ci 10, opus 20, sonnet 30, vibe 40, opencode 45).
+priority = 45
+holds_slot_in_review = false
+needs = { ram_gb = 5.0 }
+# 2026-11-24: Codex harness; KADS solo subagents need a claude or opencode driver (D-124), so no Haiku delegate.
+
+
+[[lane]]
+name = "solo-low-glm"
+# Owner 2026-11-23: GLM 5.3 stands in for DeepSeek while DeepSeek's peak-hour blocks stop it
+# (providers.toml: Mon-Fri 01:00-04:00 and 06:00-10:00 UTC, new starts stop 45 min before each).
+# time.* is the host's local clock (Europe/London): equal to UTC in winter, one hour ahead in BST,
+# so move these hours back by one while BST is in force. Same band, account and brief as DeepSeek.
+kind = "any"
+enabled = true
+runner = { model = "glm-5.3", effort = "high" }
+account = "opencode-go"
+band = "bottom"
+cost_rank = 1
+max_open = 2
+# Owner 2026-11-24: stronger rungs first (fable/ci 10, opus 20, sonnet 30, vibe 40, opencode 45).
+priority = 45
+holds_slot_in_review = false
+needs = { ram_gb = 5.0 }
+# scheduled: held outside its hours on purpose, so not listed under Needs attention.
+flags = ["scheduled"]
+when = "time.weekday in [\"Mon\", \"Tue\", \"Wed\", \"Thu\", \"Fri\"] and (time.hour < 4 or (time.hour >= 5 and time.hour < 10))"
+# 2026-11-24: Codex harness; KADS solo subagents need a claude or opencode driver (D-124), so no Haiku delegate.
+
+
+[[lane]]
+name = "solo-ci-opus"
+# Replaces ci-deepseek (pairing opus-deepseek, lead Opus medium): fixes hosted CI failures once triage says
+# they are product failures. Kind ci and tier ci-urgent; top band, outside the band slots (band_exempt).
+kind = "ci"
+# Owner 2026-11-24: off; CI fixes go through the regular ladder (DeepSeek first).
+enabled = false
+runner = { model = "claude-opus-5-5", effort = "medium" }
+account = "personal"
+tiers = ["ci-urgent"]
+cost_rank = 3
+max_open = 0
+# Owner 2026-11-24: stronger rungs first (fable/ci 10, opus 20, sonnet 30, vibe 40, opencode 45).
+priority = 10
+band = "top"
+flags = ["band_exempt"]
+holds_slot_in_review = false
+needs = { ram_gb = 5.0 }
+note = "CI failure fixes (stream/train); solo Opus since 2026-11-22."
+driver_prompt = "prompts/solo-driver-opus.md"
+
+[[lane.subagent]]
+name = "sonnet"
+runner = { model = "claude-sonnet-5-5", effort = "high" }
+description = "Sonnet 5.5 at high effort: a capable worker for a well-specified multi-file change, a test you designed, or a focused investigation."
+prompt = "prompts/solo-subagent.md"
+
+[[lane.subagent]]
+name = "haiku"
+runner = { model = "claude-haiku-5-5", effort = "high" }
+description = "Haiku 5.5 at high effort: cheap and fast for mechanical edits, searches (every call site as file:line), reading a long log for one fact, running a command and summarising it. Keep its task small: it works best well under 100K tokens of context."
+prompt = "prompts/solo-subagent.md"
+
+
+[[lane.subagent]]
+name = "deepseek"
+# Owner 2026-11-24: every lower model is a subagent. DeepSeek V4.1 Flash on the Vibe plan, as a delegate
+# tool through the KADS broker (D-150; Claude Code's own subagents can only be Claude models).
+runner = { model = "deepseek-v4-1-flash-1017", effort = "high" }
+description = "DeepSeek V4.1 Flash (high): the cheapest worker. Bounded, fully specified jobs: a mechanical edit across files, a build or test run reported as exit code plus failing names, a code search answered as file:line. Give it the whole task in one request."
+prompt = "prompts/solo-subagent.md"
+account = "mistral-vibe"
+max_calls = 5
+timeout_s = 1200
+[[lane]]
+name = "solo-port-sonnet"
+# Replaces port-deepseek (pairing sonnet-deepseek, lead Sonnet high): rebases a branch the train found
+# conflicting onto the current fix base. Medium band, outside the band slots (band_exempt).
+kind = "integration"
+enabled = true
+runner = { model = "claude-sonnet-5-5", effort = "high" }
+account = "personal"
+cost_rank = 2
+max_open = 0
+# Owner 2026-11-24: stronger rungs first (fable/ci 10, opus 20, sonnet 30, vibe 40, opencode 45).
+priority = 30
+band = "medium"
+flags = ["band_exempt"]
+holds_slot_in_review = false
+needs = { ram_gb = 5.0 }
+note = "Port (rebase) jobs from train conflicts (stream/train); solo Sonnet since 2026-11-22."
+driver_prompt = "prompts/solo-driver-sonnet.md"
+
+[[lane.subagent]]
+name = "haiku"
+runner = { model = "claude-haiku-5-5", effort = "high" }
+description = "Haiku 5.5 at high effort: cheap and fast for mechanical edits, searches (every call site as file:line), reading a long log for one fact, running a command and summarising it. Keep its task small: it works best well under 100K tokens of context."
+prompt = "prompts/solo-subagent.md"
+
+[[lane.subagent]]
+name = "deepseek"
+# Owner 2026-11-24: every lower model is a subagent. DeepSeek V4.1 Flash on the Vibe plan, as a delegate
+# tool through the KADS broker (D-150; Claude Code's own subagents can only be Claude models).
+runner = { model = "deepseek-v4-1-flash-1017", effort = "high" }
+description = "DeepSeek V4.1 Flash (high): the cheapest worker. Bounded, fully specified jobs: a mechanical edit across files, a build or test run reported as exit code plus failing names, a code search answered as file:line. Give it the whole task in one request."
+prompt = "prompts/solo-subagent.md"
+account = "mistral-vibe"
+max_calls = 5
+timeout_s = 1200
+
+# ---- append to lanes.toml (2026-11-23-vibe) ----------------------------------------------------
+
+[[lane]]
+name = "vibe-qa"
+# DeepSeek V4.1 Flash on the Mistral Vibe plan reviews units waiting in review. Overflow, like deepseek-qa
+# and glm-qa. Family "deepseek" (D-107): it cannot review units a DeepSeek lane fixed (solo-low-deepseek,
+# solo-low-vibe), only units fixed by other families. Read-only: the adapter drops write_file and edit,
+# and the jail binds the worktree read-only.
+role = "review"
+kind = "any"
+enabled = true
+runner = { model = "deepseek-v4-1-flash-1017", effort = "high" }
+account = "mistral-vibe"
+max_open = 0
+flags = ["overflow"]
+holds_slot_in_review = false
+needs = { ram_gb = 1.5 }
+
+[[lane]]
+name = "solo-low-vibe"
+# Bottom band: DeepSeek V4.1 Flash on the Mistral Vibe plan (monthly allowance, separate from OpenCode
+# Go), no subagents (the vibe adapter is not a solo driver, D-124). No `when`: Mistral's DeepSeek has none
+# of OpenCode Go's peak-hour blocks. No driver_prompt: it is used only with [[lane.subagent]].
+kind = "any"
+enabled = true
+runner = { model = "deepseek-v4-1-flash-1017", effort = "high" }
+account = "mistral-vibe"
+band = "bottom"
+cost_rank = 1
+max_open = 0
+# Owner 2026-11-24: stronger rungs first (fable/ci 10, opus 20, sonnet 30, vibe 40, opencode 45).
+priority = 40
+holds_slot_in_review = false
+needs = { ram_gb = 5.0 }
+
+[[lane]]
+name = "solo-low-deepseek-free"
+# Owner 2026-11-24 ("no reason to stop it"): free DeepSeek V4.1 Flash on OpenCode Zen, bottom rung beside
+# Vibe and OpenCode Go (strength 33, so a failure here promotes to Sonnet like the others). Priority 38:
+# free, so it takes bottom units before Vibe (40) and Go (45). No subagent: the deepseek-haiku exception
+# names the Go model only. No peak-hour block is documented for the free route.
+kind = "any"
+enabled = true
+runner = { model = "opencode/deepseek-v4.1-flash-free" }
+account = "opencode-zen"
+band = "bottom"
+cost_rank = 1
+max_open = 0
+priority = 38
+holds_slot_in_review = false
+needs = { ram_gb = 5.0 }

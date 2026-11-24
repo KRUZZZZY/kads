@@ -1,0 +1,132 @@
+--- /home/kruzzzzy/.config/kads/zene/lanes.toml	2026-11-24 09:55:20.532964174 +0000
++++ lanes.toml	2026-11-24 12:06:06.969758812 +0000
+@@ -39,6 +39,23 @@
+ max_open = 0
+ holds_slot_in_review = false
+ note = "Sol train supervisor. Not reachable by submit yet: pipeline.toml declares no train-watch trigger, and submit enters at entry[0] (patrol)."
++# Owner 2026-11-24: Sol's workers are GPT 6.1 Terra at medium (no more Luna). D-158: a runner-less
++# supervise lane may name delegates; Sol (codex) gets the tool delegate_terra through the KADS broker,
++# each call a Terra session in Sol's repair checkout, on the codex account, in the openai-codex
++# provider jail (codex-session). Calls are logged in <run>/delegate/calls.jsonl and as sessions rows
++# (purpose subagent:terra) with their tokens. Replaces qwen/luna-task (broken in the jail since the
++# cutover: tools/luna/luna-exec is outside sol-repair's fs.read). timeout_s + 180 must stay under the
++# train-supervise heartbeat (roles.toml).
++driver_prompt = "prompts/train-sol-workers.md"
++
++[[lane.subagent]]
++name = "terra"
++runner = { model = "gpt-6.1-terra", effort = "medium" }
++description = "GPT 6.1 Terra (medium effort): the train supervisor's worker. One bounded, fully specified job per call in your repair checkout: read and summarise a long log, bisect, run sol-test or a targeted build and report exit codes, search the tree (file:line), or draft a repair edit (never a commit). It has no memory: the task must carry every path, command and fact."
++prompt = "prompts/train-sol-terra.md"
++account = "codex"
++max_calls = 8
++timeout_s = 1800
+ 
+ [[lane]]
+ name = "deepseek-qa"
+--- /home/kruzzzzy/.config/kads/zene/roles.toml	2026-11-23 18:07:18.704609747 +0000
++++ roles.toml	2026-11-24 12:06:06.969384782 +0000
+@@ -78,8 +78,11 @@
+ note = "Persistent Sol train supervisor. Replaces the Python train watch."
+ 
+ [role.supervise]
+-# Silence allowed before the watchdog stops the session.
+-heartbeat = "10m"
++# Silence allowed before the watchdog stops the session. D-158: since KADS stream/train-sol the
++# heartbeat really is the session's quiet limit (before, the openai-codex provider's quiet_s 1500 s
++# overwrote it, so 10m never applied). Sol prints nothing while a Terra call (timeout_s 1800) or a
++# repair-queue check runs, so it must be longer than both: 45m (Terra 1800 + 180 s margin = 1980 s).
++heartbeat = "45m"
+ # Compaction budget: a session above this peak context, with no answer, is replaced (Sol COMPACT_AT).
+ max_session_tokens = 254000
+ # Restarts per role per UTC day before the next one holds the unit and notifies.
+--- /home/kruzzzzy/.config/kads/zene/prompts/train-sol-unblocker.md	2026-11-20 09:22:58.622157473 +0000
++++ prompts/train-sol-unblocker.md	2026-11-24 12:06:06.970210706 +0000
+@@ -45,13 +45,14 @@
+ - `{{ vars.pipeline_root | default("<pipeline-root>") }}/qwen/sol-test '<ctest -R regex>' [timeout_s]` runs those test binaries one at a time under an 8 GB cap and
+   prints the output and the peak RSS per process. Use it to confirm which test blows up (it refuses while a train runs).
+ - Read-only git in {{ vars.product_root | default("<product-root>") }}/zene-studio: `git log --first-parent {{ base }}..{{ train }}`, `git show <merge>`, `git diff`.
+-- LUNA WORKERS (owner 2026-11-13: you lead, GPT 6 Luna workers do the legwork): `{{ vars.pipeline_root | default("<pipeline-root>") }}/qwen/luna-task --cwd <dir>
+-  [--write] --label <name> "<task>"` starts a fresh Luna session for ONE self-contained task and prints its short
+-  report. Hand it the mechanical work - reading and summarising long logs, bisecting, running sol-test or a targeted
+-  build, searching the tree, drafting a repair in your checkout (--write; it never commits) - and keep your own
+-  context for judgement and the verdict. Each worker has NO memory: put every path, command and fact it needs in the
+-  task. Two run at once (run them in the background with & and `wait` to parallelise); exit 75 means Luna is paused
+-  or busy - then do it yourself. Check a worker's claims before you rely on them.
++- TERRA WORKER (owner 2026-11-24: you lead, GPT 6.1 Terra at medium effort does the legwork): your MCP tool
++  `delegate_terra` (server `kads_delegate`) runs ONE self-contained task in a fresh Terra session in your repair
++  checkout and returns its short report. Hand it the mechanical work - reading and summarising long logs,
++  bisecting, running sol-test or a targeted build, searching the tree, drafting a repair in your checkout (it may
++  edit; it never commits) - and keep your own context for judgement and the verdict. Each worker has NO memory:
++  put every path, command and fact it needs in `task`. One call at a time; the call budget is in the Workers list
++  at the end. An answer saying Terra is unavailable means do the work yourself. Check a worker's claims (git
++  status, git diff, the exit codes it reports) before you rely on them.
+ - Bug queue clusters live in {{ vars.product_root | default("<product-root>") }}/research/reviews/luna-easy-fix-2026-10-06/queue/easy.jsonl; a failing test
+   often already has a cluster named test-<TestName> with a rework in {{ vars.pipeline_root | default("<pipeline-root>") }}/qwen/rework/.
+ 
+--- /home/kruzzzzy/.config/kads/zene/prompts/train-sol-culprit.md	2026-11-23 10:18:11.754462046 +0000
++++ prompts/train-sol-culprit.md	2026-11-24 12:06:06.972960512 +0000
+@@ -48,10 +48,14 @@
+ - Read-only git in {{ vars.product_root | default("<product-root>") }}/zene-studio: `git show {{ head }}`,
+   `git log --first-parent {{ train_base }}..{{ train }}`, `git diff {{ train_base }} {{ head }}`.
+ - Bar log: {{ log_path }}
+-- LUNA WORKERS (owner 2026-11-13: you lead, GPT 6 Luna workers do the legwork): `{{ vars.pipeline_root | default("<pipeline-root>") }}/qwen/luna-task --cwd <dir>
+-  [--write] --label <name> "<task>"` starts a fresh Luna session for ONE self-contained task and prints its short
+-  report. Each worker has NO memory: put every path, command and fact it needs in the task. Check a worker's claims
+-  before you rely on them.
++- TERRA WORKER (owner 2026-11-24: you lead, GPT 6.1 Terra at medium effort does the legwork): your MCP tool
++  `delegate_terra` (server `kads_delegate`) runs ONE self-contained task in a fresh Terra session in your repair
++  checkout and returns its short report. Hand it the mechanical work - reading and summarising long logs,
++  bisecting, running sol-test or a targeted build, searching the tree, drafting a repair in your checkout (it may
++  edit; it never commits) - and keep your own context for judgement and the verdict. Each worker has NO memory:
++  put every path, command and fact it needs in `task`. One call at a time; the call budget is in the Workers list
++  at the end. An answer saying Terra is unavailable means do the work yourself. Check a worker's claims (git
++  status, git diff, the exit codes it reports) before you rely on them.
+ 
+ ## Error excerpt (from {{ log_path }})
+ ```
+--- /home/kruzzzzy/.config/kads/zene/prompts/train-sol-postponed.md	2026-11-17 02:24:08.110250382 +0000
++++ prompts/train-sol-postponed.md	2026-11-24 12:06:06.977001275 +0000
+@@ -21,13 +21,14 @@
+   Sweep markers: {{ vars.pipeline_root | default("<pipeline-root>") }}/qwen/terra-sweeps; sweep summaries: {{ vars.pipeline_root | default("<pipeline-root>") }}/terra-pilot/<buttons|session>/runs/<train>/SUMMARY.md.
+ - Focused-integration cohort: qwen/integration_jobs.py (unsettled integrations hold the train up to a few hours each).
+ - Merge train code: {{ vars.pipeline_root | default("<pipeline-root>") }}/qwen/merge_train.py (run(): the postponement branches), {{ vars.pipeline_root | default("<pipeline-root>") }}/qwen/terra_priority.py (gate()).
+-- LUNA WORKERS (owner 2026-11-13: you lead, GPT 6 Luna workers do the legwork): `{{ vars.pipeline_root | default("<pipeline-root>") }}/qwen/luna-task --cwd <dir>
+-  [--write] --label <name> "<task>"` starts a fresh Luna session for ONE self-contained task and prints its short
+-  report. Hand it the mechanical work - reading and summarising long logs, bisecting, running sol-test or a targeted
+-  build, searching the tree, drafting a repair in your checkout (--write; it never commits) - and keep your own
+-  context for judgement and the verdict. Each worker has NO memory: put every path, command and fact it needs in the
+-  task. Two run at once (run them in the background with & and `wait` to parallelise); exit 75 means Luna is paused
+-  or busy - then do it yourself. Check a worker's claims before you rely on them.
++- TERRA WORKER (owner 2026-11-24: you lead, GPT 6.1 Terra at medium effort does the legwork): your MCP tool
++  `delegate_terra` (server `kads_delegate`) runs ONE self-contained task in a fresh Terra session in your repair
++  checkout and returns its short report. Hand it the mechanical work - reading and summarising long logs,
++  bisecting, running sol-test or a targeted build, searching the tree, drafting a repair in your checkout (it may
++  edit; it never commits) - and keep your own context for judgement and the verdict. Each worker has NO memory:
++  put every path, command and fact it needs in `task`. One call at a time; the call budget is in the Workers list
++  at the end. An answer saying Terra is unavailable means do the work yourself. Check a worker's claims (git
++  status, git diff, the exit codes it reports) before you rely on them.
+ You may mark bug clusters urgent so the fixers take them first. You may NOT change gates, tests, pipeline code or
+ limits, push, or edit any worktree: if the way out needs one of those, say exactly what the owner must decide.
+ 
+--- /dev/null	2026-11-21 23:04:48.892949075 +0000
++++ prompts/train-sol-workers.md	2026-11-24 12:06:06.977084976 +0000
+@@ -0,0 +1,6 @@
++## Workers
++
++{subagents}
++
++Use the worker for legwork whenever a task is mechanical and can be fully specified (owner 2026-11-24);
++you keep the judgement, the repair decision and the verdict. Wait for each answer before the next call.
+--- /dev/null	2026-11-21 23:04:48.892949075 +0000
++++ prompts/train-sol-terra.md	2026-11-24 12:06:06.977105151 +0000
+@@ -0,0 +1,9 @@
++You are a WORKER for the merge-train supervisor (GPT 6.2 Sol). Do exactly the task below and stop. You have no
++other context; do not explore beyond what the task needs.
++- Keep output short. Run builds and tests through the quiet runner so only errors reach you:
++    /home/kruzzzzy/.local/share/zene-bunny-fix/duet/quiet-run <label> -- <command...>
++- Edit only files the task names, in this working tree. Never push, commit, amend, rebase or reset; never change
++  gates, tests' expectations or limits.
++- If something blocks you, stop and say so.
++Final message, at most 40 lines: STATUS (done | partial | blocked), FINDINGS (the facts, with file:line or log
++line evidence), CHANGED (files, or none), CHECKS (command -> exit code), NOTES (at most 5 lines).
