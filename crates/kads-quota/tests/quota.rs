@@ -1058,3 +1058,55 @@ fn a_dead_probe_on_a_braked_window_reads_as_limited_and_notices_once() {
     let v = QuotaView::load(&store).unwrap();
     assert_eq!(admit(&cfg, &v, "work", false, plus(t, 51 * 60)), Admit::Ok);
 }
+
+// D-160: a plan limit with no window ("try again at Nov 29th", Codex) clears when the window it
+// waits for resets early; it does not clear on another window, or on a sample merely below 100%.
+fn windowless_plan_block(account: &str, until: DateTime<Utc>, set_at: DateTime<Utc>) -> AccountBlock {
+    AccountBlock {
+        reason: "ERROR: You've hit your usage limit. Try again at Nov 29th, 2026 9:54 PM.".to_string(),
+        source: "review".to_string(),
+        ..block(account, BlockKind::Limit, None, Some(until), set_at)
+    }
+}
+
+#[test]
+fn windowless_plan_block_clears_when_its_window_resets_early() {
+    let cfg = config();
+    let t0 = now();
+    let weekly_end = plus(t0, 5 * 86400);
+    let mut store = Store::open_in_memory().unwrap();
+    // Before the block: weekly at 74%, resetting at the block's end (the provider refused below 100%).
+    apply_sample(&mut store, &cfg, &sample("personal", WindowKind::SevenDay, 74.0, plus(t0, -600), Some(plus(weekly_end, -60))), plus(t0, -600)).unwrap();
+    store.set_block(&windowless_plan_block("personal", weekly_end, t0)).unwrap();
+
+    // Same window, still below 100% and the same reset: the block holds.
+    let events = apply_sample(&mut store, &cfg, &sample("personal", WindowKind::SevenDay, 75.0, plus(t0, 600), Some(plus(weekly_end, -60))), plus(t0, 600)).unwrap();
+    assert!(!events.iter().any(|e| e.summary.starts_with("limit cleared")), "{events:?}");
+    assert_eq!(store.blocks().unwrap().len(), 1);
+
+    // The owner resets the week early: 0%, a reset two days past the block's end. The block clears.
+    let t1 = plus(t0, 3600);
+    let events = apply_sample(&mut store, &cfg, &sample("personal", WindowKind::SevenDay, 0.0, t1, Some(plus(weekly_end, 2 * 86400))), t1).unwrap();
+    let cleared: Vec<_> = events.iter().filter(|e| e.summary.starts_with("limit cleared")).collect();
+    assert_eq!(cleared.len(), 1, "{events:?}");
+    assert!(cleared[0].summary.contains("reset early"), "{}", cleared[0].summary);
+    assert!(store.blocks().unwrap().is_empty());
+}
+
+#[test]
+fn windowless_plan_block_ignores_a_window_it_does_not_wait_for() {
+    let cfg = config();
+    let t0 = now();
+    let five_end = plus(t0, 2 * 3600);
+    let mut store = Store::open_in_memory().unwrap();
+    // The five-hour window is what ran out; the weekly is low and resets days later.
+    apply_sample(&mut store, &cfg, &sample("personal", WindowKind::FiveHour, 98.0, plus(t0, -600), Some(five_end)), plus(t0, -600)).unwrap();
+    apply_sample(&mut store, &cfg, &sample("personal", WindowKind::SevenDay, 20.0, plus(t0, -600), Some(plus(t0, 4 * 86400))), plus(t0, -600)).unwrap();
+    store.set_block(&windowless_plan_block("personal", five_end, t0)).unwrap();
+
+    // A newer weekly sample (low, reset well past the block's end) must not clear a five-hour block.
+    let t1 = plus(t0, 600);
+    let events = apply_sample(&mut store, &cfg, &sample("personal", WindowKind::SevenDay, 21.0, t1, Some(plus(t0, 4 * 86400))), t1).unwrap();
+    assert!(!events.iter().any(|e| e.summary.starts_with("limit cleared")), "{events:?}");
+    assert_eq!(store.blocks().unwrap().len(), 1);
+}

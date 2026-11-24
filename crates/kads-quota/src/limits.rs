@@ -167,7 +167,11 @@ pub fn clear_limits(store: &mut Store, cfg: &ConfigSet, now: DateTime<Utc>) -> R
     let samples = store.latest_samples()?;
     let mut events = Vec::new();
     for b in blocks.iter().filter(|b| b.kind == BlockKind::Limit) {
-        let Some(reason) = clear_reason(cfg, b, &samples, now) else {
+        let reason = match clear_reason(cfg, b, &samples, now) {
+            Some(r) => Some(r),
+            None => early_reset_reason(store, cfg, b, &samples)?,
+        };
+        let Some(reason) = reason else {
             continue;
         };
         store.clear_block(&b.account, BlockKind::Limit, b.window)?;
@@ -220,6 +224,53 @@ fn transient_clear_reason(cfg: &ConfigSet, b: &AccountBlock, samples: &[QuotaSam
         parts.push(format!("{w} {}%", latest.used_pct));
     }
     Some(format!("fresh sample shows every window below its limit: {}", parts.join(", ")))
+}
+
+/// Slack when matching a block's end to a window's reset time: a provider's "try again at 9:54 PM"
+/// and the probed `resets_at` differ by seconds to a minute.
+const RESET_MATCH_S: i64 = 15 * 60;
+
+/// D-160: a plan-limit block whose message named no window ("try again at Nov 29th, 2026 9:54 PM",
+/// Codex) clears once the window it waits for has reset early. The block's window is the one whose
+/// last sample before the block reset within [`RESET_MATCH_S`] of the block's end; it has reset when
+/// a sample newer than the block moves that window's reset well past the block's end and shows it
+/// below its limit (an owner-pressed or provider reset). A sample merely below the limit is not
+/// enough: providers refuse below 100% (Codex refused at a 74% weekly sample on 2026-11-24).
+fn early_reset_reason(
+    store: &Store,
+    cfg: &ConfigSet,
+    b: &AccountBlock,
+    samples: &[QuotaSample],
+) -> Result<Option<String>> {
+    if b.window.is_some() || crate::rate_limit::is_transient(&b.reason) {
+        return Ok(None);
+    }
+    let Some(until) = b.until else {
+        return Ok(None);
+    };
+    let slack = chrono::Duration::seconds(RESET_MATCH_S);
+    for latest in samples.iter().filter(|s| s.account == b.account && s.observed_at > b.set_at) {
+        let Some(new_reset) = latest.resets_at else {
+            continue;
+        };
+        if new_reset <= until + slack || latest.used_pct >= limit_for(cfg, &b.account, latest.window) {
+            continue;
+        }
+        let Some(before) = store.sample_before(&b.account, latest.window, b.set_at + chrono::Duration::seconds(1))? else {
+            continue;
+        };
+        let matched = before.resets_at.is_some_and(|r| (r - until).num_seconds().abs() <= RESET_MATCH_S);
+        if matched {
+            return Ok(Some(format!(
+                "{} reset early: now {}%, resets {} (the block waited for {})",
+                latest.window,
+                latest.used_pct,
+                new_reset.format("%m-%d %H:%M UTC"),
+                until.format("%m-%d %H:%M UTC")
+            )));
+        }
+    }
+    Ok(None)
 }
 
 /// kv prefix of a window whose probe is dead and has been reported (D-112).
