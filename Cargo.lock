@@ -746,6 +746,7 @@ dependencies = [
  "kads-dispatch",
  "kads-job",
  "kads-store",
+ "libc",
  "regex",
  "serde",
  "serde_json",

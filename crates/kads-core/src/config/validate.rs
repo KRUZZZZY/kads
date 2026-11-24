@@ -334,6 +334,42 @@ impl Checker<'_> {
         }
         self.repair_sandbox();
         self.handoff_configure();
+        self.after_promote();
+    }
+
+    /// `[train] after_promote` (D-166): when set, a non-empty argv whose program is not blank and
+    /// whose placeholders are all known; `after_promote_timeout` a duration above zero.
+    fn after_promote(&mut self) {
+        let set = self.set;
+        let t = &set.repo.train;
+        if let Some(argv) = &t.after_promote {
+            let needles = lit("after_promote");
+            if argv.is_empty() {
+                self.err(REPO, &needles, "[train] after_promote must not be an empty list (leave it out to run nothing)");
+            } else if argv[0].trim().is_empty() {
+                self.err(REPO, &needles, "[train] after_promote: the first entry (the program) must not be empty");
+            }
+            for arg in argv {
+                for name in super::repo::placeholders(arg) {
+                    if !super::repo::AFTER_PROMOTE_PLACEHOLDERS.contains(&name.as_str()) {
+                        let known: Vec<String> = super::repo::AFTER_PROMOTE_PLACEHOLDERS.iter().map(|p| format!("{{{p}}}")).collect();
+                        self.err(
+                            REPO,
+                            &needles,
+                            format!("[train] after_promote: unknown placeholder '{{{name}}}' in '{arg}' (known: {})", known.join(", ")),
+                        );
+                    }
+                }
+            }
+        }
+        let needles = kv("after_promote_timeout", &t.after_promote_timeout);
+        match parse_duration(&t.after_promote_timeout) {
+            Err(e) => self.err(REPO, &needles, format!("[train] after_promote_timeout: {e}")),
+            Ok(d) if d <= chrono::Duration::zero() => {
+                self.err(REPO, &needles, "[train] after_promote_timeout must be above zero")
+            }
+            Ok(_) => {}
+        }
     }
 
     /// `[train.handoff]` configure options: `configure_file` or inline `configure_args`, not both. An
@@ -2820,6 +2856,22 @@ backend = \"bwrap\"
 fs.write = [\"{worktree}\", \"{run_dir}\", \"{tmp}\"]
 net = \"deny\"
 ";
+
+    #[test]
+    fn after_promote_is_validated() {
+        let ok = format!("{REPO}\n[train]\nafter_promote = [\"pin\", \"--train\", \"{{base}}\", \"{{sha}}\", \"{{worktree}}\"]\nafter_promote_timeout = \"10m\"\n");
+        assert!(load(&[("repo.toml", &ok)]).is_ok(), "{:?}", errors(&[("repo.toml", &ok)]));
+        let empty = format!("{REPO}\n[train]\nafter_promote = []\n");
+        assert_error(&errors(&[("repo.toml", &empty)]), "repo.toml", "must not be an empty list");
+        let blank = format!("{REPO}\n[train]\nafter_promote = [\" \", \"x\"]\n");
+        assert_error(&errors(&[("repo.toml", &blank)]), "repo.toml", "the program");
+        let unknown = format!("{REPO}\n[train]\nafter_promote = [\"pin\", \"{{train}}\"]\n");
+        assert_error(&errors(&[("repo.toml", &unknown)]), "repo.toml", "unknown placeholder '{train}'");
+        let zero = format!("{REPO}\n[train]\nafter_promote_timeout = \"0s\"\n");
+        assert_error(&errors(&[("repo.toml", &zero)]), "repo.toml", "must be above zero");
+        let bad = format!("{REPO}\n[train]\nafter_promote_timeout = \"soon\"\n");
+        assert_error(&errors(&[("repo.toml", &bad)]), "repo.toml", "after_promote_timeout");
+    }
 
     #[test]
     fn repair_enabled_without_a_sandbox_is_an_error() {
