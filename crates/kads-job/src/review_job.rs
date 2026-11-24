@@ -775,7 +775,7 @@ fn verify_fix(cfg: &ConfigSet, wt: &Path, head_after: &str) -> Result<Result<(),
         .parse::<u32>()
         .unwrap_or(u32::MAX);
     let diff = git(wt, &["diff", range.as_str()])?;
-    let found = weakening(&diff);
+    let found = weakening(&diff, &cfg.repo.negctl.test_globs);
     Ok(verify_small_fix(&changes, commits, &found, &cfg.policy.review.small_fix))
 }
 

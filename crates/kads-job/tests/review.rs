@@ -1,7 +1,7 @@
 use kads_core::config::policy::{ReviewCfg, SmallFix};
 use kads_core::model::{BlockCategory, Verdict};
 use kads_job::review::{
-    allowed, decide, founded, parse_answer, verify_small_fix, weakening, BlockingEntry, FileChange,
+    allowed, decide, founded, is_test_source, parse_answer, verify_small_fix, weakening, BlockingEntry, FileChange,
     ReviewAnswer, ReviewAttempts, ReviewDecision, ReviewInput, ReviewKind,
 };
 use regex::Regex;
@@ -391,15 +391,116 @@ fn default_evidence_regex_matches_expected_forms() {
 
 #[test]
 fn weakening_flags_removed_assertion_and_added_skip() {
-    let diff = "--- a/assert.cpp\n+++ b/assert.cpp\n@@ -1,2 +1,2 @@\n\
+    let diff = "--- a/tests/assert.cpp\n+++ b/tests/assert.cpp\n@@ -1,2 +1,2 @@\n\
                 -    ASSERT_EQ(a, b);\n\
                 +    GTEST_SKIP();\n\
                  unchanged ASSERT_TRUE(x);\n";
-    let found = weakening(diff);
+    let found = weakening(diff, &globs());
     assert_eq!(found.len(), 2, "{found:?}");
     assert!(found[0].starts_with("removed assertion:"));
     assert!(found[0].contains("ASSERT_EQ"));
     assert!(found[1].starts_with("added skip:"));
+}
+
+fn globs() -> Vec<String> {
+    vec!["tests/**".to_string()]
+}
+
+/// D-149, live 2026-11-24 (unit new-p15-193): the reviewer edited a Markdown report, removing
+/// prose lines with the word "asserted"; the check reported "removed assertion" and dropped the fix.
+#[test]
+fn removed_prose_lines_in_a_markdown_report_are_not_weakening() {
+    let diff = "diff --git a/docs/qwen-fixes-2026-10/cluster-new-p15-193.md b/docs/qwen-fixes-2026-10/cluster-new-p15-193.md\n\
+                index 1111111..2222222 100644\n\
+                --- a/docs/qwen-fixes-2026-10/cluster-new-p15-193.md\n\
+                +++ b/docs/qwen-fixes-2026-10/cluster-new-p15-193.md\n\
+                @@ -3,4 +3,2 @@\n\
+                -The reviewer asserted that the clip gain is clamped.\n\
+                -- asserted: no allocation on the audio path\n\
+                +The clip gain is clamped.\n\
+                 unchanged\n";
+    assert!(weakening(diff, &globs()).is_empty(), "{:?}", weakening(diff, &globs()));
+    // Prose under tests/ is still prose.
+    let notes = diff.replace("docs/qwen-fixes-2026-10/", "tests/notes/");
+    assert!(weakening(&notes, &globs()).is_empty(), "{:?}", weakening(&notes, &globs()));
+}
+
+#[test]
+fn a_real_test_assertion_removed_beside_a_markdown_edit_is_still_flagged() {
+    let diff = "diff --git a/docs/report.md b/docs/report.md\n\
+                --- a/docs/report.md\n\
+                +++ b/docs/report.md\n\
+                @@ -1,1 +1,0 @@\n\
+                -We asserted ASSERT_EQ is fine.\n\
+                diff --git a/tests/src/core/ClipTest.cpp b/tests/src/core/ClipTest.cpp\n\
+                --- a/tests/src/core/ClipTest.cpp\n\
+                +++ b/tests/src/core/ClipTest.cpp\n\
+                @@ -10,3 +10,2 @@\n\
+                -    QCOMPARE(clip.gain(), 1.0f);\n\
+                     clip.reset();\n\
+                diff --git a/plugins/x/test_render.py b/plugins/x/test_render.py\n\
+                --- a/plugins/x/test_render.py\n\
+                +++ b/plugins/x/test_render.py\n\
+                @@ -1,2 +1,2 @@\n\
+                -    assert out == ref\n\
+                +    pytest.skip(\"flaky\")\n\
+                diff --git a/src/core/Clip.cpp b/src/core/Clip.cpp\n\
+                --- a/src/core/Clip.cpp\n\
+                +++ b/src/core/Clip.cpp\n\
+                @@ -1,1 +1,1 @@\n\
+                -    assert(gain >= 0);\n";
+    let found = weakening(diff, &globs());
+    assert_eq!(
+        found,
+        vec![
+            "removed assertion: QCOMPARE(clip.gain(), 1.0f);".to_string(),
+            "removed assertion: assert out == ref".to_string(),
+            "added skip: pytest.skip(\"flaky\")".to_string(),
+        ],
+        "only test sources: not the report, not product code"
+    );
+}
+
+#[test]
+fn a_deleted_test_file_is_still_read() {
+    let diff = "diff --git a/tests/a_test.cpp b/tests/a_test.cpp\n\
+                deleted file mode 100644\n\
+                --- a/tests/a_test.cpp\n\
+                +++ /dev/null\n\
+                @@ -1,1 +0,0 @@\n\
+                -    EXPECT_TRUE(ok);\n";
+    assert_eq!(weakening(diff, &globs()), vec!["removed assertion: EXPECT_TRUE(ok);".to_string()]);
+}
+
+#[test]
+fn test_sources_are_test_globs_and_test_file_names_never_prose() {
+    let g = globs();
+    for p in [
+        "tests/src/core/ClipTest.cpp",
+        "tests/CMakeLists.txt",
+        "tests/control_socket_harness.py",
+        "src/tests/CMakeLists.txt",
+        "plugins/x/test_render.py",
+        "plugins/x/render_test.py",
+        "plugins/x/conftest.py",
+        "src/core/MixerTest.cpp",
+        "src/core/tst_mixer.cpp",
+        "crates/x/src/thing_test.rs",
+    ] {
+        assert!(is_test_source(p, &g), "{p}");
+    }
+    for p in [
+        "docs/qwen-fixes-2026-10/cluster-new-p15-193.md",
+        "tests/README.md",
+        "tests/notes.txt",
+        "tests/fixtures/data.json",
+        "src/core/Clip.cpp",
+        "CMakeLists.txt",
+        "src/CMakeLists.txt",
+        "src/core/Contest.cpp",
+    ] {
+        assert!(!is_test_source(p, &g), "{p}");
+    }
 }
 
 // ---- verify_small_fix ----

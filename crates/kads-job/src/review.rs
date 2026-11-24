@@ -460,8 +460,70 @@ pub fn verify_small_fix(
     Ok(())
 }
 
-/// Scans a unified diff for weakened checks: removed assertions and added skips.
-pub fn weakening(diff_text: &str) -> Vec<String> {
+/// File extensions that are never test source, whatever their path (D-149): prose and data.
+const NOT_TEST_EXTENSIONS: &[&str] = &["md", "markdown", "txt", "rst", "adoc", "html", "json", "jsonl", "csv", "log", "yaml", "yml", "toml"];
+
+/// Test sources outside `test_globs`, by file name (D-149): Python (`test_*.py`, `*_test.py`,
+/// `conftest.py`), C++ and C (`*_test.cpp`, `*Test.cpp`, `*Tests.cpp`, `tst_*.cpp`, and the same for
+/// `.cc`/`.cxx`/`.c`/`.h`/`.hpp`), Rust (`*_test.rs`, `tests.rs`), and a `CMakeLists.txt` or
+/// `*.cmake` inside a `test`/`tests` directory (CTest registrations).
+fn test_by_name(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    let in_test_dir = path.split('/').rev().skip(1).any(|d| matches!(d, "test" | "tests" | "testing" | "unittests"));
+    if name == "CMakeLists.txt" || name.ends_with(".cmake") {
+        return in_test_dir;
+    }
+    let Some((stem, ext)) = name.rsplit_once('.') else {
+        return false;
+    };
+    match ext {
+        "py" => stem.starts_with("test_") || stem.ends_with("_test") || stem == "conftest",
+        "cpp" | "cc" | "cxx" | "c" | "h" | "hpp" | "hh" => {
+            stem.ends_with("_test")
+                || stem.ends_with("Test")
+                || stem.ends_with("Tests")
+                || stem.starts_with("tst_")
+                || stem.starts_with("test_")
+        }
+        "rs" => stem.ends_with("_test") || stem == "tests",
+        _ => false,
+    }
+}
+
+/// Whether the weakening check reads `path` (D-149): a test source, never prose. Test sources are
+/// the repo's `[negctl].test_globs` (`tests/**` for Zene) and the usual test file names
+/// ([`test_by_name`]); a Markdown, text or data file is never one, even under `tests/`.
+pub fn is_test_source(path: &str, test_globs: &[String]) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    if name != "CMakeLists.txt" {
+        if let Some((_, ext)) = name.rsplit_once('.') {
+            if NOT_TEST_EXTENSIONS.contains(&ext.to_ascii_lowercase().as_str()) {
+                return false;
+            }
+        }
+    }
+    crate::glob::any_match(test_globs, path) || test_by_name(path)
+}
+
+/// The path a file header line names: `diff --git a/x b/y` (y), `--- a/x` (x), `+++ b/y` (y).
+/// `/dev/null` (an added or deleted file's missing side) names nothing.
+fn header_path(line: &str) -> Option<String> {
+    if let Some(rest) = line.strip_prefix("diff --git ") {
+        return rest.rsplit_once(" b/").map(|(_, b)| b.to_string());
+    }
+    let rest = line.strip_prefix("--- ").or_else(|| line.strip_prefix("+++ "))?;
+    let rest = rest.split('\t').next().unwrap_or(rest).trim();
+    if rest == "/dev/null" {
+        return None;
+    }
+    Some(rest.strip_prefix("a/").or_else(|| rest.strip_prefix("b/")).unwrap_or(rest).to_string())
+}
+
+/// Scans a unified diff for weakened checks: removed assertions and added skips, in test sources
+/// only (D-149, [`is_test_source`] over `test_globs`). A removed line of prose that says
+/// "asserted" in a Markdown report is not a weakened test. Lines before any file header (a bare
+/// hunk) are scanned, as before.
+pub fn weakening(diff_text: &str, test_globs: &[String]) -> Vec<String> {
     static RE: OnceLock<(Regex, Regex)> = OnceLock::new();
     let (assert_re, skip_re) = RE.get_or_init(|| {
         (
@@ -476,7 +538,30 @@ pub fn weakening(diff_text: &str) -> Vec<String> {
         )
     });
     let mut out = Vec::new();
+    // Inside a file's header block (from `diff --git` or the start, to the first `@@`), `---` and
+    // `+++` lines name the file; inside a hunk they are content.
+    let mut in_header = true;
+    let mut scan = true;
     for line in diff_text.lines() {
+        if line.starts_with("diff --git ") {
+            in_header = true;
+            scan = header_path(line).is_some_and(|p| is_test_source(&p, test_globs));
+            continue;
+        }
+        if line.starts_with("@@") {
+            in_header = false;
+            continue;
+        }
+        if in_header && (line.starts_with("--- ") || line.starts_with("+++ ")) {
+            // `+++ /dev/null` (a deleted file) keeps the verdict of its `---` side.
+            if let Some(p) = header_path(line) {
+                scan = is_test_source(&p, test_globs);
+            }
+            continue;
+        }
+        if !scan {
+            continue;
+        }
         if let Some(body) = line.strip_prefix('-') {
             if !line.starts_with("---") && assert_re.is_match(body) {
                 out.push(format!("removed assertion: {}", body.trim()));
