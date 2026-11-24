@@ -455,7 +455,8 @@ fn run_locked(repo: &RepoFile, store: &mut Store, o: Opts<'_>, w: &mut Work) -> 
             match rev_parse(&wt, "HEAD") {
                 Ok(sha) if sha != pushed => {
                     let state = w.logs.join("ci");
-                    if let Some(line) = ci::push_candidate(&*store, repo, set, &state, o.now, &name, &sha) {
+                    let merged_units: Vec<String> = w.merged.iter().map(|m| m.unit.clone()).collect();
+                    if let Some(line) = ci::push_candidate(&*store, repo, set, &state, o.now, &name, &sha, &merged_units) {
                         w.notes.push(line);
                     }
                     pushed = sha;
@@ -2330,6 +2331,7 @@ pub fn why_train(
     }
     out.extend(doctor::describe(store, repo));
     out.extend(ci_why_lines(store, policy, ci_active));
+    out.extend(crate::ci_gate::why_line(store, policy, now));
     out.extend(sweep_why_lines(store, repo, &policy.sweep_gate));
     out.join("\n")
 }

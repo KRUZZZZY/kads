@@ -1589,6 +1589,21 @@ impl Checker<'_> {
                 self.err(POLICY, &kv("push_on", w), format!("[ci].push_on: {w:?} is not \"promoted\" or \"candidate\""));
             }
         }
+        // D-152: the wait past which open CI fixes no longer hold a submit back must be a duration
+        // above zero (checked whether or not the gate is on, so turning it on cannot break the file).
+        match parse_duration(&ci.submit_after_fixes_max_wait) {
+            Ok(d) if d > chrono::Duration::zero() => {}
+            Ok(_) => self.err(
+                POLICY,
+                &kv("submit_after_fixes_max_wait", &ci.submit_after_fixes_max_wait),
+                "[ci].submit_after_fixes_max_wait must be above zero".to_string(),
+            ),
+            Err(e) => self.err(
+                POLICY,
+                &kv("submit_after_fixes_max_wait", &ci.submit_after_fixes_max_wait),
+                format!("[ci].submit_after_fixes_max_wait: {e}"),
+            ),
+        }
         // The push guard (D-82), checked with sample values: the ref_template rendered for a sample
         // train and sha, and the command with the same values. A refused push cannot run at all.
         let sample_sha = "0123456789abcdef0123456789abcdef01234567";
@@ -2869,6 +2884,21 @@ net = \"deny\"
         let good = "[ci]\nenabled = false\npush_on = [\"promoted\", \"candidate\"]\nremote = \"product\"\n".to_string();
         let set = load(&[("policy.toml", &good)]).unwrap_or_else(|e| panic!("{e:#?}"));
         assert_eq!(set.policy.ci.push_on, vec!["promoted", "candidate"]);
+    }
+
+    #[test]
+    fn ci_submit_after_fixes_parses_and_its_max_wait_must_be_a_positive_duration() {
+        let set = load(&[("policy.toml", "[ci]\nenabled = false\n")]).unwrap_or_else(|e| panic!("{e:#?}"));
+        assert!(!set.policy.ci.submit_after_fixes, "off by default");
+        assert_eq!(set.policy.ci.submit_after_fixes_max_wait, "24h");
+        let good = "[ci]\nenabled = false\nsubmit_after_fixes = true\nsubmit_after_fixes_max_wait = \"2d\"\n";
+        let set = load(&[("policy.toml", good)]).unwrap_or_else(|e| panic!("{e:#?}"));
+        assert!(set.policy.ci.submit_after_fixes);
+        assert_eq!(set.policy.ci.submit_after_fixes_max_wait, "2d");
+        let bad = "[ci]\nenabled = false\nsubmit_after_fixes = true\nsubmit_after_fixes_max_wait = \"soon\"\n";
+        assert_error(&errors(&[("policy.toml", bad)]), "policy.toml", "submit_after_fixes_max_wait");
+        let zero = "[ci]\nenabled = false\nsubmit_after_fixes_max_wait = \"0h\"\n";
+        assert_error(&errors(&[("policy.toml", zero)]), "policy.toml", "submit_after_fixes_max_wait must be above zero");
     }
 
     #[test]

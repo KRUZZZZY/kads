@@ -111,9 +111,11 @@ pub struct CiRecord {
     pub candidate: bool,
 }
 
-/// The candidate push the train makes after its merges and repairs (D-82). Returns the step as one
+/// The candidate push the train makes after its merges and repairs (D-82). `merged` are the units the
+/// candidate merged (for `[ci] submit_after_fixes`, D-152). Returns the step as one
 /// line for the train's notes, or None when CI is off or `push_on` has no "candidate" (no CI
 /// world is read then). It never fails the train: a read or a push error is reported in the line.
+#[allow(clippy::too_many_arguments)]
 pub fn push_candidate(
     store: &Store,
     repo: &RepoFile,
@@ -122,6 +124,7 @@ pub fn push_candidate(
     now: DateTime<Utc>,
     train: &str,
     sha: &str,
+    merged: &[String],
 ) -> Option<String> {
     if !set.policy.ci.enabled || !set.policy.ci.push_on.iter().any(|w| w == "candidate") {
         return None;
@@ -132,7 +135,7 @@ pub fn push_candidate(
     };
     let active = policy_active(set, &world);
     let env = CiEnv { repo, policy: &set.policy, active: &active, state_dir, now };
-    Some(format!("hosted CI candidate: {}", describe(submit_candidate(store, &env, train, sha))))
+    Some(format!("hosted CI candidate: {}", describe(submit_candidate_merged(store, &env, train, sha, merged))))
 }
 
 /// The result of one step. `Skipped` names the policy or precondition that stopped it.
@@ -307,6 +310,10 @@ pub fn submit(store: &Store, env: &CiEnv) -> Result<Step, String> {
     if store.kv_get(LOCK_KEY).map_err(s)?.is_some() {
         return Ok(Step::Skipped("a train holds the lock; nothing is submitted while a train runs".into()));
     }
+    // D-152: with `[ci] submit_after_fixes`, the previous round's CI fixes go in first.
+    if let Some(why) = crate::ci_gate::hold(store, env, &sha, &[], "promoted")? {
+        return Ok(Step::Skipped(why));
+    }
     push_for(store, env, &train, &sha, false)
 }
 
@@ -314,6 +321,13 @@ pub fn submit(store: &Store, env: &CiEnv) -> Result<Step, String> {
 /// train has just built from its merges and repairs. The train calls this while it holds the lock,
 /// so the lock is not checked here. Once per (train, sha), with the same memory as [`submit`].
 pub fn submit_candidate(store: &Store, env: &CiEnv, train: &str, sha: &str) -> Result<Step, String> {
+    submit_candidate_merged(store, env, train, sha, &[])
+}
+
+/// [`submit_candidate`] for a candidate that merged `merged` (unit ids): with `[ci] submit_after_fixes`
+/// (D-152) a CI failure unit the candidate merged counts as in, since its fix is in the pushed sha.
+/// A skip is a line in the train's notes; the train goes on either way.
+pub fn submit_candidate_merged(store: &Store, env: &CiEnv, train: &str, sha: &str, merged: &[String]) -> Result<Step, String> {
     if let Err(why) = ci_allowed(env.policy, env.active) {
         return Ok(Step::Skipped(why));
     }
@@ -324,6 +338,9 @@ pub fn submit_candidate(store: &Store, env: &CiEnv, train: &str, sha: &str) -> R
         if prev.train == train && prev.sha == sha {
             return Ok(Step::Skipped(format!("already attempted for this train and sha: {}", prev.status)));
         }
+    }
+    if let Some(why) = crate::ci_gate::hold(store, env, sha, merged, "candidate")? {
+        return Ok(Step::Skipped(why));
     }
     push_for(store, env, train, sha, true)
 }

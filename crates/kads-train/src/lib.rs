@@ -3,13 +3,14 @@
 //! Autopilot rules (area 05 §4) are in [`autopilot`]. The merge train (area 05 §1, simplified)
 //! is in [`train`], the gate runner and regression comparison in [`gate`], and the verdict type
 //! in [`verdict`]. The conflict forecast and freshness gate are in [`forecast`]. Port jobs are in [`port`],
-//! the train doctor in [`doctor`], the CI gate and submission in [`ci`], the CI watch in
+//! the train doctor in [`doctor`], the CI gate and submission in [`ci`], the "fixes first" submit gate (D-152) in [`ci_gate`], the CI watch in
 //! [`ci_watch`], accepted CI repairs in [`ci_repair`], and the local backup with its secret scan in
 //! [`backup`]. The worktree garbage collector (D-104) is in [`worktree_gc`].
 
 pub mod autopilot;
 pub mod backup;
 pub mod ci;
+pub mod ci_gate;
 pub mod ci_repair;
 pub mod ci_watch;
 pub mod doctor;

@@ -611,6 +611,13 @@ pub struct CiCfg {
     /// A product CI failure is also handed to the supervise step (`[train.handoff]`, Sol), once per
     /// failing run name and sha.
     pub handoff_sol: bool,
+    /// D-152: a submit (promoted and candidate) is skipped while a CI failure unit filed from an
+    /// earlier CI record is still open: its fix is not yet merged into the base being submitted, and
+    /// it has not reached a final or person-only state. False (the default): submit as before.
+    pub submit_after_fixes: bool,
+    /// D-152: an open CI failure unit filed longer ago than this no longer holds a submit back; the
+    /// submit that proceeds past it records a train event naming it. A duration (`24h`, `2d`).
+    pub submit_after_fixes_max_wait: String,
 }
 
 impl Default for CiCfg {
@@ -638,6 +645,8 @@ impl Default for CiCfg {
             rerun_command: Vec::new(),
             max_reruns: 2,
             handoff_sol: false,
+            submit_after_fixes: false,
+            submit_after_fixes_max_wait: "24h".into(),
         }
     }
 }

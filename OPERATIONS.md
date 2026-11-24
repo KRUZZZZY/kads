@@ -157,6 +157,9 @@ nothing else. Without a restart, `/proc/<pid>/task/<pid>/stat` (fields 14+15, CP
 CI is on (owner 2026-11-17): the `ci` schedule job (`ci-watch`, every 5m) submits the promoted fix base,
 pushes each train candidate when `[ci] push_on` lists `candidate`, and polls the runs. Pushes go only to
 `ci/*` branches and `v*-test*` tags on the `product` remote (`[ci] remote`), never `main`, `origin` or a force.
+With `[ci] submit_after_fixes = true` (D-152, off by default) neither push is made while a CI failure unit
+from an earlier run is still open; the `ci-watch` line then reads `submit: skipped: waiting for N CI fix(es)
+from <sha12> to merge: ...` and `kads why --train` shows a `ci fixes first:` line. Trains run as before.
 
 **Cutover:** the Python `zene-train-ci.timer` and `zene-train-backup.timer` must be stopped at cutover so two
 pushers do not race. Do not stop them here; stop them in the cutover step only.
