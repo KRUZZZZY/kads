@@ -1604,6 +1604,14 @@ impl Checker<'_> {
                 format!("[ci].submit_after_fixes_max_wait: {e}"),
             ),
         }
+        // D-153: the gate's mode.
+        if !["all", "any"].contains(&ci.submit_after_fixes_mode.as_str()) {
+            self.err(
+                POLICY,
+                &kv("submit_after_fixes_mode", &ci.submit_after_fixes_mode),
+                format!("[ci].submit_after_fixes_mode: {:?} is not \"all\" or \"any\"", ci.submit_after_fixes_mode),
+            );
+        }
         // The push guard (D-82), checked with sample values: the ref_template rendered for a sample
         // train and sha, and the command with the same values. A refused push cannot run at all.
         let sample_sha = "0123456789abcdef0123456789abcdef01234567";
@@ -2899,6 +2907,17 @@ net = \"deny\"
         assert_error(&errors(&[("policy.toml", bad)]), "policy.toml", "submit_after_fixes_max_wait");
         let zero = "[ci]\nenabled = false\nsubmit_after_fixes_max_wait = \"0h\"\n";
         assert_error(&errors(&[("policy.toml", zero)]), "policy.toml", "submit_after_fixes_max_wait must be above zero");
+    }
+
+    #[test]
+    fn ci_submit_after_fixes_mode_is_all_or_any() {
+        let set = load(&[("policy.toml", "[ci]\nenabled = false\n")]).unwrap_or_else(|e| panic!("{e:#?}"));
+        assert_eq!(set.policy.ci.submit_after_fixes_mode, "all", "all by default");
+        let any = "[ci]\nenabled = false\nsubmit_after_fixes = true\nsubmit_after_fixes_mode = \"any\"\n";
+        let set = load(&[("policy.toml", any)]).unwrap_or_else(|e| panic!("{e:#?}"));
+        assert_eq!(set.policy.ci.submit_after_fixes_mode, "any");
+        let bad = "[ci]\nenabled = false\nsubmit_after_fixes_mode = \"some\"\n";
+        assert_error(&errors(&[("policy.toml", bad)]), "policy.toml", "submit_after_fixes_mode");
     }
 
     #[test]

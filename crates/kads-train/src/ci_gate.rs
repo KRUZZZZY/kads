@@ -19,6 +19,14 @@
 //! budget-exhausted, deferred, ...) is open. An open unit filed longer ago than
 //! `[ci] submit_after_fixes_max_wait` no longer holds a submit back; the submit that proceeds past
 //! one records a train event naming it.
+//!
+//! `[ci] submit_after_fixes_mode = "any"` (D-153) narrows the rule to the latest round: L is the
+//! `ci_source_sha` of the newest CI failure unit (by `created_at`) from another sha than the one
+//! pushed. The submit is clear when one of L's units is fixed in (`integrated`, merged by the
+//! candidate, or `port-pending` with its port fixed in), or when none of L's units is open any more
+//! (all settled, with or without a fix). A unit that ended without a fix or waits on a person is not
+//! progress, but it is not waited for either. Older rounds' units are not read. The max wait applies
+//! to L's open units as in "all".
 
 use crate::ci::{short, CiEnv};
 use chrono::{DateTime, Duration, Utc};
@@ -48,8 +56,11 @@ pub struct OpenFix {
 pub enum FixGate {
     /// The key is off, or no CI failure unit is open.
     Clear,
-    /// Open CI fixes inside the max wait hold the submit back.
+    /// Open CI fixes inside the max wait hold the submit back ("all": every one must be in).
     Wait(Vec<OpenFix>),
+    /// D-153, mode "any": none of the latest round's `round` CI fixes is in yet, and these are still
+    /// open inside the max wait. One of them merged clears it.
+    WaitAny { open: Vec<OpenFix>, round: usize },
     /// Every open CI fix is past the max wait: the submit proceeds, and these are named in an event.
     Overdue(Vec<OpenFix>),
 }
@@ -65,19 +76,59 @@ pub fn settled(status: UnitStatus) -> bool {
         )
 }
 
+/// Whether a unit's fix is in the base being pushed: `integrated`, merged by the candidate, or
+/// `port-pending` with its port fixed in by the same test.
+fn fixed_in(u: &Unit, merged: &BTreeSet<&str>, by_id: &HashMap<&str, &Unit>) -> bool {
+    let direct = |u: &Unit| merged.contains(u.id.as_str()) || u.status == UnitStatus::Integrated;
+    direct(u)
+        || (u.status == UnitStatus::PortPending
+            && u.data.get("port_unit").and_then(Value::as_str).is_some_and(|p| merged.contains(p) || by_id.get(p).is_some_and(|p| direct(p))))
+}
+
+/// The source sha of a CI failure unit, when it is one.
+fn source_of(u: &Unit) -> Option<&str> {
+    u.data.get("ci_source_sha").and_then(Value::as_str).filter(|s| !s.is_empty())
+}
+
+/// D-153 ("any"): the latest round's verdict. `None` is clear; `Some((open, round))` names L's open
+/// units and how many units L filed.
+pub fn latest_round(store: &Store, sha: &str, merged: &[String]) -> Result<Option<(Vec<OpenFix>, usize)>, String> {
+    let units = store.list_units().map_err(|e| e.to_string())?;
+    let by_id: HashMap<&str, &Unit> = units.iter().map(|u| (u.id.as_str(), u)).collect();
+    let merged: BTreeSet<&str> = merged.iter().map(String::as_str).collect();
+    let failures: Vec<&Unit> = units.iter().filter(|u| source_of(u).is_some_and(|s| s != sha)).collect();
+    let Some(newest) = failures.iter().max_by(|a, b| a.created_at.cmp(&b.created_at).then_with(|| a.id.cmp(&b.id))) else {
+        return Ok(None);
+    };
+    let latest = source_of(newest).unwrap_or_default().to_string();
+    let round: Vec<&Unit> = failures.into_iter().filter(|u| source_of(u) == Some(latest.as_str())).collect();
+    if round.iter().any(|u| fixed_in(u, &merged, &by_id)) {
+        return Ok(None);
+    }
+    let open = open_fixes_in(&round, &merged, &by_id);
+    if open.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some((open, round.len())))
+}
+
 /// The CI failure units filed from a CI record other than `sha` that are still open. `merged` are the
 /// units the candidate being submitted merged (empty for the promoted fix base).
 pub fn open_fixes(store: &Store, sha: &str, merged: &[String]) -> Result<Vec<OpenFix>, String> {
     let units = store.list_units().map_err(|e| e.to_string())?;
     let by_id: HashMap<&str, &Unit> = units.iter().map(|u| (u.id.as_str(), u)).collect();
     let merged: BTreeSet<&str> = merged.iter().map(String::as_str).collect();
+    let failures: Vec<&Unit> = units.iter().filter(|u| source_of(u).is_some_and(|s| s != sha)).collect();
+    Ok(open_fixes_in(&failures, &merged, &by_id))
+}
+
+/// The open units among `failures` (CI failure units), oldest first.
+fn open_fixes_in(failures: &[&Unit], merged: &BTreeSet<&str>, by_id: &HashMap<&str, &Unit>) -> Vec<OpenFix> {
     let resolved = |u: &Unit| merged.contains(u.id.as_str()) || settled(u.status);
     let mut out = Vec::new();
-    for u in &units {
-        let Some(source) = u.data.get("ci_source_sha").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
-            continue;
-        };
-        if source == sha || resolved(u) {
+    for u in failures.iter().copied() {
+        let source = source_of(u).unwrap_or_default();
+        if resolved(u) {
             continue;
         }
         if u.status == UnitStatus::PortPending {
@@ -89,7 +140,7 @@ pub fn open_fixes(store: &Store, sha: &str, merged: &[String]) -> Result<Vec<Ope
         out.push(OpenFix { unit: u.id.clone(), status: u.status, source_sha: source.to_string(), filed: u.created_at });
     }
     out.sort_by(|a, b| a.filed.cmp(&b.filed).then_with(|| a.unit.cmp(&b.unit)));
-    Ok(out)
+    out
 }
 
 /// The max wait, `[ci] submit_after_fixes_max_wait`. Config check refuses a bad one; here it falls
@@ -106,13 +157,47 @@ pub fn judge(store: &Store, policy: &PolicyFile, now: DateTime<Utc>, sha: &str, 
     if !policy.ci.submit_after_fixes {
         return Ok(FixGate::Clear);
     }
-    let open = open_fixes(store, sha, merged)?;
+    let (open, round) = if any_mode(policy) {
+        match latest_round(store, sha, merged)? {
+            Some((open, round)) => (open, Some(round)),
+            None => return Ok(FixGate::Clear),
+        }
+    } else {
+        (open_fixes(store, sha, merged)?, None)
+    };
     if open.is_empty() {
         return Ok(FixGate::Clear);
     }
     let limit = now - max_wait(policy);
     let (overdue, fresh): (Vec<OpenFix>, Vec<OpenFix>) = open.into_iter().partition(|f| f.filed <= limit);
-    Ok(if fresh.is_empty() { FixGate::Overdue(overdue) } else { FixGate::Wait(fresh) })
+    Ok(match (fresh.is_empty(), round) {
+        (true, _) => FixGate::Overdue(overdue),
+        (false, Some(round)) => FixGate::WaitAny { open: fresh, round },
+        (false, None) => FixGate::Wait(fresh),
+    })
+}
+
+/// `[ci] submit_after_fixes_mode = "any"` (D-153). Anything else is the default "all".
+pub fn any_mode(policy: &PolicyFile) -> bool {
+    policy.ci.submit_after_fixes_mode.trim() == "any"
+}
+
+/// The skip reason in mode "any": `waiting for 1 of N CI fix(es) from <sha12> to merge: <open ids>`.
+pub fn wait_any_line(open: &[OpenFix], round: usize, wait: &str) -> String {
+    let sha = open.first().map(|f| short(&f.source_sha)).unwrap_or_default();
+    format!(
+        "waiting for 1 of {round} CI fix(es) from {sha} to merge: {} ([ci] submit_after_fixes, mode any; max wait {wait})",
+        list(open)
+    )
+}
+
+/// The skip reason for a waiting verdict, either mode.
+fn held_line(gate: &FixGate, wait: &str) -> Option<String> {
+    match gate {
+        FixGate::Wait(open) => Some(wait_line(open, wait)),
+        FixGate::WaitAny { open, round } => Some(wait_any_line(open, *round, wait)),
+        _ => None,
+    }
 }
 
 /// The skip reason: `waiting for N CI fix(es) from <sha12> to merge: <ids>`. `wait` is the max wait
@@ -148,7 +233,7 @@ fn list(open: &[OpenFix]) -> String {
 pub fn hold(store: &Store, env: &CiEnv, sha: &str, merged: &[String], what: &str) -> Result<Option<String>, String> {
     match judge(store, env.policy, env.now, sha, merged) {
         Ok(FixGate::Clear) => Ok(None),
-        Ok(FixGate::Wait(open)) => Ok(Some(wait_line(&open, &fmt_duration(max_wait(env.policy))))),
+        Ok(gate @ (FixGate::Wait(_) | FixGate::WaitAny { .. })) => Ok(held_line(&gate, &fmt_duration(max_wait(env.policy)))),
         Ok(FixGate::Overdue(open)) => {
             let text = format!(
                 "hosted CI {what} submit of {} proceeds past [ci] submit_after_fixes_max_wait ({}): {} CI fix(es) still open: {}",
@@ -173,8 +258,13 @@ pub fn why_line(store: &Store, policy: &PolicyFile, now: DateTime<Utc>) -> Optio
     }
     let wait = fmt_duration(max_wait(policy));
     Some(match judge(store, policy, now, "", &[]) {
+        Ok(FixGate::Clear) if any_mode(policy) => {
+            format!("ci fixes first (mode any): a fix of the latest CI round is in, or none is open; submit not held (max wait {wait})")
+        }
         Ok(FixGate::Clear) => format!("ci fixes first: no CI fix open; submit not held (max wait {wait})"),
-        Ok(FixGate::Wait(open)) => format!("ci fixes first: submit held, {}", wait_line(&open, &wait)),
+        Ok(gate @ (FixGate::Wait(_) | FixGate::WaitAny { .. })) => {
+            format!("ci fixes first: submit held, {}", held_line(&gate, &wait).unwrap_or_default())
+        }
         Ok(FixGate::Overdue(open)) => format!(
             "ci fixes first: {} open CI fix(es) are past the max wait {wait}; submit not held: {}",
             open.len(),

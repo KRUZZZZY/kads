@@ -160,6 +160,8 @@ pushes each train candidate when `[ci] push_on` lists `candidate`, and polls the
 With `[ci] submit_after_fixes = true` (D-152, off by default) neither push is made while a CI failure unit
 from an earlier run is still open; the `ci-watch` line then reads `submit: skipped: waiting for N CI fix(es)
 from <sha12> to merge: ...` and `kads why --train` shows a `ci fixes first:` line. Trains run as before.
+`[ci] submit_after_fixes_mode = "any"` (D-153) re-runs CI as soon as one fix of the latest failing round is
+merged (`waiting for 1 of N CI fix(es) ...` until then).
 
 **Cutover:** the Python `zene-train-ci.timer` and `zene-train-backup.timer` must be stopped at cutover so two
 pushers do not race. Do not stop them here; stop them in the cutover step only.

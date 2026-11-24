@@ -618,6 +618,9 @@ pub struct CiCfg {
     /// D-152: an open CI failure unit filed longer ago than this no longer holds a submit back; the
     /// submit that proceeds past it records a train event naming it. A duration (`24h`, `2d`).
     pub submit_after_fixes_max_wait: String,
+    /// D-153: `"all"` (the default): every open CI fix from an earlier record holds the submit.
+    /// `"any"`: only the latest round's fixes count, and one of them merged is enough.
+    pub submit_after_fixes_mode: String,
 }
 
 impl Default for CiCfg {
@@ -647,6 +650,7 @@ impl Default for CiCfg {
             handoff_sol: false,
             submit_after_fixes: false,
             submit_after_fixes_max_wait: "24h".into(),
+            submit_after_fixes_mode: "all".into(),
         }
     }
 }

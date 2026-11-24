@@ -1058,3 +1058,124 @@ fn fixes_first_why_line_names_the_held_fixes() {
     assert!(line.starts_with("ci fixes first: submit held, waiting for 1 CI fix(es) from f00df00df00d"), "{line}");
     assert!(line.contains("ci-00000000000000aa (rework)"), "{line}");
 }
+
+// ----- D-153: [ci] submit_after_fixes_mode = "any": one fix of the latest round is enough ------
+
+/// The sha of the latest hosted run that filed CI units (newer than [`EARLIER`]).
+const LATEST: &str = "beefbeefbeefbeefbeefbeefbeefbeefbeefbeef";
+
+fn ci_fix_from(store: &Store, id: &str, status: UnitStatus, age_h: i64, source: &str) -> Unit {
+    let mut u = ci_fix(store, id, status, age_h);
+    u.data["ci_source_sha"] = json!(source);
+    store.upsert_unit(&u).unwrap();
+    u
+}
+
+fn any_mode(l: &mut Lab) {
+    fixes_first(l);
+    l.policy.ci.submit_after_fixes_mode = "any".into();
+}
+
+#[test]
+fn any_mode_skips_while_no_fix_of_the_latest_round_is_in() {
+    let mut l = lab();
+    any_mode(&mut l);
+    l.policy.ci.push_on = vec!["promoted".into(), "candidate".into()];
+    ci_fix_from(&l.store, "ci-00000000000000aa", UnitStatus::Queued, 1, LATEST);
+    ci_fix_from(&l.store, "ci-00000000000000bb", UnitStatus::Fixing, 1, LATEST);
+    let active = only_push_active;
+    let env = l.env(&active);
+    let why = skipped(ci::submit(&l.store, &env).unwrap());
+    assert!(why.starts_with("waiting for 1 of 2 CI fix(es) from beefbeefbeef to merge: "), "{why}");
+    assert!(why.contains("ci-00000000000000aa (queued)") && why.contains("mode any"), "{why}");
+    let why = skipped(ci::submit_candidate(&l.store, &env, TRAIN, &l.candidate).unwrap());
+    assert!(why.starts_with("waiting for 1 of 2"), "{why}");
+    assert_eq!(l.count("scan") + l.count("push"), 0);
+    let line = kads_train::ci_gate::why_line(&l.store, &l.policy, now()).unwrap();
+    assert!(line.starts_with("ci fixes first: submit held, waiting for 1 of 2"), "{line}");
+}
+
+#[test]
+fn any_mode_submits_when_one_fix_of_the_latest_round_is_integrated() {
+    let mut l = lab();
+    any_mode(&mut l);
+    ci_fix_from(&l.store, "ci-00000000000000aa", UnitStatus::Integrated, 1, LATEST);
+    ci_fix_from(&l.store, "ci-00000000000000bb", UnitStatus::Queued, 1, LATEST);
+    let active = only_push_active;
+    let env = l.env(&active);
+    assert!(matches!(ci::submit(&l.store, &env).unwrap(), Step::Ran(_)));
+    assert_eq!(l.count("push"), 1);
+    let line = kads_train::ci_gate::why_line(&l.store, &l.policy, now()).unwrap();
+    assert!(line.starts_with("ci fixes first (mode any):"), "{line}");
+}
+
+#[test]
+fn any_mode_submits_a_candidate_that_merged_one_fix_of_the_latest_round() {
+    let mut l = lab();
+    any_mode(&mut l);
+    l.policy.ci.push_on = vec!["candidate".into()];
+    ci_fix_from(&l.store, "ci-00000000000000aa", UnitStatus::Accepted, 1, LATEST);
+    ci_fix_from(&l.store, "ci-00000000000000bb", UnitStatus::Queued, 1, LATEST);
+    let active = only_push_active;
+    let env = l.env(&active);
+    assert!(matches!(ci::submit_candidate(&l.store, &env, TRAIN, &l.candidate).unwrap(), Step::Skipped(_)));
+    let step = ci::submit_candidate_merged(&l.store, &env, TRAIN, &l.candidate, &["ci-00000000000000aa".into()]).unwrap();
+    assert!(matches!(step, Step::Ran(_)), "{step:?}");
+    assert_eq!(l.count("push"), 1);
+}
+
+#[test]
+fn any_mode_does_not_count_a_fixless_end_as_progress_but_does_not_wait_when_all_are_settled() {
+    let mut l = lab();
+    any_mode(&mut l);
+    ci_fix_from(&l.store, "ci-00000000000000aa", UnitStatus::Dropped, 1, LATEST);
+    ci_fix_from(&l.store, "ci-00000000000000bb", UnitStatus::Queued, 1, LATEST);
+    let active = only_push_active;
+    let env = l.env(&active);
+    let why = skipped(ci::submit(&l.store, &env).unwrap());
+    assert!(why.starts_with("waiting for 1 of 2") && why.contains("ci-00000000000000bb") && !why.contains("ci-00000000000000aa"), "{why}");
+
+    // Every unit of the round settled without a fix: nothing is left to wait for.
+    let mut b = l.store.get_unit("ci-00000000000000bb").unwrap().unwrap();
+    b.status = UnitStatus::BlockedDiagnostic;
+    l.store.upsert_unit(&b).unwrap();
+    assert!(matches!(ci::submit(&l.store, &env).unwrap(), Step::Ran(_)));
+    assert_eq!(l.count("push"), 1);
+}
+
+#[test]
+fn any_mode_reads_only_the_latest_round_and_all_mode_still_waits_for_every_round() {
+    let mut l = lab();
+    any_mode(&mut l);
+    ci_fix_from(&l.store, "ci-00000000000000a0", UnitStatus::Queued, 5, EARLIER);
+    ci_fix_from(&l.store, "ci-00000000000000b1", UnitStatus::Integrated, 1, LATEST);
+    let active = only_push_active;
+    // Mode "all" (the default) on the same store: the earlier round's open fix holds the submit.
+    let mut all = l.policy.clone();
+    all.ci.submit_after_fixes_mode = "all".into();
+    let env_all = CiEnv { repo: &l.repo_cfg, policy: &all, active: &active, state_dir: &l.state, now: now() };
+    let why = skipped(ci::submit(&l.store, &env_all).unwrap());
+    assert!(why.starts_with("waiting for 1 CI fix(es) from f00df00df00d"), "{why}");
+    // Mode "any": the latest round has a fix in; the older round is not read.
+    let env = l.env(&active);
+    assert!(matches!(ci::submit(&l.store, &env).unwrap(), Step::Ran(_)));
+    assert_eq!(l.count("push"), 1);
+}
+
+#[test]
+fn any_mode_proceeds_past_the_max_wait_with_an_event() {
+    let mut l = lab();
+    any_mode(&mut l);
+    ci_fix_from(&l.store, "ci-00000000000000aa", UnitStatus::BlockedBuild, 25, LATEST);
+    let active = only_push_active;
+    let env = l.env(&active);
+    assert!(matches!(ci::submit(&l.store, &env).unwrap(), Step::Ran(_)));
+    assert_eq!(l.count("push"), 1);
+    assert!(
+        train_events(&l.store)
+            .iter()
+            .any(|e| e.contains("proceeds past [ci] submit_after_fixes_max_wait") && e.contains("ci-00000000000000aa")),
+        "{:?}",
+        train_events(&l.store)
+    );
+}
