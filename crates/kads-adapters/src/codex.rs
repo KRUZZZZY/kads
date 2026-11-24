@@ -6,7 +6,14 @@
 //! Limits of this harness: sessions cannot be resumed (`resumable()` is false), and the
 //! wrapper gives no per-request stream, so `context_cap` and `max_requests` cannot be
 //! enforced (`enforces_caps()` is false). Callers must refuse profiles that set them.
-//! Token usage is only printed at the end of the log; `usage_from_log` reads it.
+//!
+//! Token usage (D-157): the CLI's log ends with one number, `tokens used N`, which is the session's
+//! total *less its cached input* and has no output share, so every Codex session used to record
+//! `output_tokens = 0` and no cache reads. After the session, [`CodexAdapter::after_exit`] reads the
+//! session's rollout file instead (`$CODEX_HOME/sessions/YYYY/MM/DD/rollout-*-<session id>.jsonl`,
+//! the session id is printed in the log header): its last `token_count` event has the whole split
+//! (`input_tokens`, `cached_input_tokens`, `output_tokens`), and the largest `last_token_usage` is the
+//! peak context. Without a rollout, `usage_from_log` (the log's number, all as input) is the fallback.
 
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
@@ -102,6 +109,21 @@ impl Adapter for CodexAdapter {
         None
     }
 
+    /// D-157: the session's usage from its rollout file, with the input, cache and output split.
+    fn after_exit(&self, req: &SessionRequest, _rc: i32, st: &mut StreamState) {
+        let Ok(log) = std::fs::read_to_string(req.run_dir.join("session.log")) else { return };
+        let Some(id) = session_id_of(&log) else { return };
+        if st.session_id.is_none() {
+            st.session_id = Some(id.clone());
+        }
+        let home = codex_home(req);
+        let Some(path) = find_rollout(&home, &id, chrono::Utc::now()) else { return };
+        let Ok(text) = std::fs::read_to_string(&path) else { return };
+        if let Some(usage) = usage_from_rollout(&text) {
+            st.usage = usage;
+        }
+    }
+
     fn detect_limit(
         &self,
         rc: i32,
@@ -119,13 +141,13 @@ impl Adapter for CodexAdapter {
         // D-109: the whole message, so its reset ("try again at Nov 22nd, 2026 9:54 PM") is kept.
         if let Some(m) = limit_re().find(window) {
             let said = around(window, m.start(), m.end(), 300).trim();
-            return Some(plan_limit(said.chars().take(300).collect(), said));
+            return Some(minute_reset(plan_limit(said.chars().take(300).collect(), said), chrono::Utc::now()));
         }
         // An error line about a rate limit or an overload, with no plan words.
         let err = error_line_re().find_iter(window).last()?;
         let said = err.as_str().trim();
         match kads_core::limit_text::classify(said)? {
-            LimitKind::Plan => Some(plan_limit(said.chars().take(300).collect(), said)),
+            LimitKind::Plan => Some(minute_reset(plan_limit(said.chars().take(300).collect(), said), chrono::Utc::now())),
             LimitKind::RateLimit => Some(Outcome::Limit {
                 reason: format!("rate limited: {}", said.chars().take(200).collect::<String>()),
                 until: kads_core::limit_text::retry_after(said).map(|d| chrono::Utc::now() + d),
@@ -143,6 +165,105 @@ impl Adapter for CodexAdapter {
         }
         auth_re().find(last_chars(log_tail, LIMIT_WINDOW_CHARS)).map(|m| m.as_str().to_string())
     }
+}
+
+/// Seconds added to a Codex reset time: the CLI names it to the minute ("try again at 10:45 AM").
+const RESET_SLACK_S: i64 = 60;
+/// Least rest after a Codex limit whose named reset has already come: the window has not turned yet.
+const PAST_RESET_REST_S: i64 = 90;
+
+/// D-157: the reset of a Codex plan limit, made safe to wait for. The CLI names it to the minute, and
+/// at a window's turn it still refuses for some seconds after hh:mm:00 (2026-11-24 10:45: refused at
+/// 10:45:09 and 10:45:25, served at 10:45:41). Read as given, a refusal after hh:mm:00 got a block that
+/// had already expired, so the next dispatch tick started another session that was refused again.
+/// The reset is moved to the end of its minute, and a reset that is not at least a minute away
+/// becomes `now` + 90 s.
+pub fn minute_reset(outcome: Outcome, now: chrono::DateTime<chrono::Utc>) -> Outcome {
+    match outcome {
+        Outcome::Limit { reason, until: Some(t), window } => {
+            let until = if t <= now + chrono::Duration::seconds(RESET_SLACK_S) {
+                now + chrono::Duration::seconds(PAST_RESET_REST_S)
+            } else {
+                t + chrono::Duration::seconds(RESET_SLACK_S)
+            };
+            Outcome::Limit { reason, until: Some(until), window }
+        }
+        other => other,
+    }
+}
+
+/// The session id the CLI prints in its log header (`session id: <uuid>`).
+pub fn session_id_of(log: &str) -> Option<String> {
+    log.lines().take(40).find_map(|l| {
+        let id = l.trim().strip_prefix("session id:")?.trim();
+        (!id.is_empty() && id.chars().all(|c| c.is_ascii_hexdigit() || c == '-')).then(|| id.to_string())
+    })
+}
+
+/// The Codex home of a session: the account's directory, else `CODEX_HOME` in its environment, else
+/// `~/.codex`.
+fn codex_home(req: &SessionRequest) -> std::path::PathBuf {
+    if let Some(acc) = req.account.as_ref().filter(|a| !a.config_dir.as_os_str().is_empty()) {
+        return acc.config_dir.clone();
+    }
+    if let Some(home) = req.env.get("CODEX_HOME").filter(|h| !h.is_empty()) {
+        return std::path::PathBuf::from(home);
+    }
+    std::env::var_os("HOME").map(std::path::PathBuf::from).unwrap_or_default().join(".codex")
+}
+
+/// The rollout file of session `id` under `home`: `sessions/YYYY/MM/DD/rollout-*-<id>.jsonl`, looked
+/// for in the day folders from two days before `now` to the day after (the CLI names the folder by
+/// its local date when the session started).
+pub fn find_rollout(home: &std::path::Path, id: &str, now: chrono::DateTime<chrono::Utc>) -> Option<std::path::PathBuf> {
+    let suffix = format!("-{id}.jsonl");
+    (-2..=1).rev().find_map(|days| {
+        let day = (now + chrono::Duration::days(days)).date_naive();
+        let dir = home.join("sessions").join(day.format("%Y/%m/%d").to_string());
+        std::fs::read_dir(dir).ok()?.flatten().map(|e| e.path()).find(|p| {
+            p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("rollout-") && n.ends_with(&suffix))
+        })
+    })
+}
+
+/// Usage from a rollout's `token_count` events: the last `total_token_usage` (input less its cached
+/// part, the cached part as cache reads, output), the largest `last_token_usage` as the peak context,
+/// and one request per event that moved the total. `None` when the rollout has no counted event.
+pub fn usage_from_rollout(text: &str) -> Option<Usage> {
+    let mut last_total: Option<serde_json::Value> = None;
+    let mut last_seen_total = None;
+    let mut requests = 0u32;
+    let mut peak = 0u64;
+    for line in text.lines() {
+        if !line.contains("\"token_count\"") {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else { continue };
+        let Some(info) = v.pointer("/payload/info").filter(|i| i.is_object()) else { continue };
+        let num = |o: Option<&serde_json::Value>, k: &str| o.and_then(|o| o.get(k)).and_then(serde_json::Value::as_u64).unwrap_or(0);
+        let last = info.get("last_token_usage");
+        peak = peak.max(num(last, "input_tokens") + num(last, "output_tokens"));
+        if let Some(total) = info.get("total_token_usage").filter(|t| t.is_object()) {
+            let sum = num(Some(total), "total_tokens");
+            if last_seen_total != Some(sum) {
+                requests += 1;
+                last_seen_total = Some(sum);
+            }
+            last_total = Some(total.clone());
+        }
+    }
+    let total = last_total?;
+    let num = |k: &str| total.get(k).and_then(serde_json::Value::as_u64).unwrap_or(0);
+    let cached = num("cached_input_tokens");
+    Some(Usage {
+        requests,
+        input: num("input_tokens").saturating_sub(cached),
+        output: num("output_tokens"),
+        cache_read: cached,
+        cache_write: num("cache_write_input_tokens"),
+        peak_ctx: peak,
+        cost_usd: 0.0,
+    })
 }
 
 /// `-c` overrides for every key of the `[mcp_servers.*]` tables in the Codex MCP file at `path`, each
@@ -247,6 +368,92 @@ mod usage_tests {
         );
         assert!(mcp_overrides("/definitely/not/here.toml").is_empty());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_codex_reset_that_has_come_is_waited_for_not_retried_at_once() {
+        use chrono::TimeZone;
+        let now = chrono::Utc.with_ymd_and_hms(2026, 11, 24, 10, 45, 9).unwrap();
+        let limit = |until| Outcome::Limit { reason: "hit your usage limit".into(), until, window: None };
+        // "try again at 10:45 AM", refused at 10:45:09: wait 90 s, not 0.
+        let got = minute_reset(limit(Some(chrono::Utc.with_ymd_and_hms(2026, 11, 24, 10, 45, 0).unwrap())), now);
+        assert!(matches!(got, Outcome::Limit { until: Some(u), .. } if u == now + chrono::Duration::seconds(90)), "{got:?}");
+        // A reset hours away: the end of its minute.
+        let later = chrono::Utc.with_ymd_and_hms(2026, 11, 24, 15, 45, 0).unwrap();
+        let got = minute_reset(limit(Some(later)), now);
+        assert!(matches!(got, Outcome::Limit { until: Some(u), .. } if u == later + chrono::Duration::seconds(60)), "{got:?}");
+        // No reset named, or not a limit: unchanged.
+        assert!(matches!(minute_reset(limit(None), now), Outcome::Limit { until: None, .. }));
+        assert!(matches!(minute_reset(Outcome::Completed { rc: 0 }, now), Outcome::Completed { rc: 0 }));
+    }
+
+    /// D-157: two token_count events as codex-cli 0.170.0 writes them (the second is the 2026-11-24
+    /// train-sol session 1474, whose log said only "tokens used 111,671").
+    const ROLLOUT: &str = concat!(
+        "{\"type\":\"session_meta\",\"payload\":{\"id\":\"01a20d29-955a-72a2-8dd9-c5feac370138\"}}\n",
+        "{\"type\":\"event_msg\",\"payload\":{\"type\":\"token_count\",\"info\":null}}\n",
+        "{\"type\":\"event_msg\",\"payload\":{\"type\":\"token_count\",\"info\":{\"total_token_usage\":{\"input_tokens\":3251456,\"cached_input_tokens\":3151744,\"cache_write_input_tokens\":0,\"output_tokens\":11411,\"reasoning_output_tokens\":2461,\"total_tokens\":3262867},\"last_token_usage\":{\"input_tokens\":96000,\"cached_input_tokens\":95000,\"output_tokens\":300,\"total_tokens\":96300}}}}\n",
+        "{\"type\":\"event_msg\",\"payload\":{\"type\":\"token_count\",\"info\":{\"total_token_usage\":{\"input_tokens\":3345714,\"cached_input_tokens\":3245568,\"cache_write_input_tokens\":0,\"output_tokens\":11525,\"reasoning_output_tokens\":2461,\"total_tokens\":3357239},\"last_token_usage\":{\"input_tokens\":94258,\"cached_input_tokens\":93824,\"output_tokens\":114,\"total_tokens\":94372}}}}\n",
+        "{\"type\":\"event_msg\",\"payload\":{\"type\":\"token_count\",\"info\":{\"total_token_usage\":{\"input_tokens\":3345714,\"cached_input_tokens\":3245568,\"cache_write_input_tokens\":0,\"output_tokens\":11525,\"reasoning_output_tokens\":2461,\"total_tokens\":3357239},\"last_token_usage\":{\"input_tokens\":94258,\"cached_input_tokens\":93824,\"output_tokens\":114,\"total_tokens\":94372}}}}\n",
+    );
+
+    #[test]
+    fn the_rollout_gives_the_input_cache_and_output_split() {
+        let u = usage_from_rollout(ROLLOUT).expect("usage");
+        // input less its cached part + output = the number the log printed (111,671).
+        assert_eq!(u.input + u.output, 111_671);
+        assert_eq!(u.input, 100_146);
+        assert_eq!(u.output, 11_525, "output tokens are no longer 0");
+        assert_eq!(u.cache_read, 3_245_568);
+        assert_eq!(u.peak_ctx, 96_300, "the largest single request is the peak context");
+        assert_eq!(u.requests, 2, "a repeated total is not another request");
+        assert_eq!(usage_from_rollout("{\"type\":\"event_msg\",\"payload\":{\"type\":\"token_count\",\"info\":null}}"), None);
+    }
+
+    #[test]
+    fn after_exit_reads_the_rollout_of_the_session_the_log_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let run = dir.path().join("run");
+        let home = dir.path().join("codex-home");
+        std::fs::create_dir_all(&run).unwrap();
+        let id = "01a20d29-955a-72a2-8dd9-c5feac370138";
+        std::fs::write(run.join("session.log"), format!("OpenAI Codex v0.170.0\n--------\nmodel: gpt-6.2-sol\nsession id: {id}\n--------\ntokens used\n111,671\n")).unwrap();
+        let day = home.join("sessions").join(chrono::Utc::now().date_naive().format("%Y/%m/%d").to_string());
+        std::fs::create_dir_all(&day).unwrap();
+        std::fs::write(day.join(format!("rollout-2026-11-24T10-45-58-{id}.jsonl")), ROLLOUT).unwrap();
+        let mut req = crate::types::SessionRequest {
+            unit: "u".into(),
+            lane: "l".into(),
+            role: kads_core::model::LaneRole::Fix,
+            purpose: "p".into(),
+            model: "gpt-6.2-sol".into(),
+            effort: None,
+            prompt: String::new(),
+            cwd: run.clone(),
+            run_dir: run.clone(),
+            write: false,
+            resume: None,
+            account: None,
+            caps: Caps::default(),
+            env: BTreeMap::new(),
+            command: Vec::new(),
+            tools: None,
+            extra_args: Vec::new(),
+            sandbox_prefix: Vec::new(),
+            env_allow: None,
+            duet: None,
+        };
+        req.env.insert("CODEX_HOME".into(), home.display().to_string());
+        let mut st = StreamState::default();
+        CodexAdapter.after_exit(&req, 0, &mut st);
+        assert_eq!(st.usage.output, 11_525);
+        assert_eq!(st.session_id.as_deref(), Some(id));
+        // No rollout: nothing is set, and the log fallback (runners.rs CodexUsage) applies.
+        let mut st = StreamState::default();
+        req.env.insert("CODEX_HOME".into(), dir.path().join("none").display().to_string());
+        CodexAdapter.after_exit(&req, 0, &mut st);
+        assert_eq!(st.usage, Usage::default());
+        assert_eq!(session_id_of("no header"), None);
     }
 
     #[test]

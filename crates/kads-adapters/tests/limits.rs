@@ -74,7 +74,15 @@ fn codex_usage_limit_keeps_its_reset() {
     let Some(Outcome::Limit { reason, until, .. }) = got else { panic!("{got:?}") };
     assert!(reason.contains("try again at Nov 22nd, 2026 9:54 PM"), "{reason}");
     let until = until.expect("reset parsed");
-    assert!((until - at("2026-11-22T21:54:00Z")).num_hours().abs() <= 14, "{until}");
+    // D-157: the named reset (Nov 22nd 9:54 PM, local time) moves to the end of its minute; once it
+    // has passed (this test runs after it), the limit waits 90 s rather than expiring at once.
+    let named = at("2026-11-22T21:54:00Z");
+    let now = chrono::Utc::now();
+    if now < named - chrono::Duration::hours(14) {
+        assert!((until - named).num_hours().abs() <= 14, "{until}");
+    } else {
+        assert!(until > now + chrono::Duration::seconds(60) && until <= now + chrono::Duration::seconds(95), "{until}");
+    }
     // A build log that mentions rate limits is still not a limit.
     assert_eq!(CodexAdapter.detect_limit(1, &st, "compiling rate_limit.rs\nok", 1, &Caps::default()), None);
     // An error line with a plain 429 is a transient rate limit.
