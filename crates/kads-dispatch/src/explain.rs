@@ -259,6 +259,11 @@ pub fn render_unit_opts(cfg: &ConfigSet, w: &World, plan: &Plan, unit_id: &str, 
     // dispatcher reads. A classic unit keeps the status line and its note.
     let pipeline = u.step.is_some();
     let (step, state) = position(cfg, u);
+    // D-148: the promoted unit's next rung, judged with the engine's availability.
+    let rung = u.min_strength.and_then(|floor| {
+        crate::strength::next_rung(cfg, u, floor, |l| crate::engine::lane_unavailable(cfg, w, l, u))
+    });
+    let rung = rung.as_ref();
     if pipeline {
         let name = u
             .pipeline
@@ -315,7 +320,11 @@ pub fn render_unit_opts(cfg: &ConfigSet, w: &World, plan: &Plan, unit_id: &str, 
         let failed = crate::strength::last_promotion(u)
             .map(|(l, s)| format!(" (failed on {l} at {})", crate::strength::score(s)))
             .unwrap_or_default();
-        row(&mut out, "strength floor", &format!("{}{failed}: only a stronger lane may take it", crate::strength::score(floor)));
+        let next = match rung {
+            Some(r) if !r.all_unavailable => format!(", the next rung: {}", r.lane_list(cfg)),
+            _ => String::new(),
+        };
+        row(&mut out, "strength floor", &format!("{}{failed}: only a stronger lane may take it{next}", crate::strength::score(floor)));
     }
     let fixed_by = crate::strength::fix_families(cfg, u);
     if !fixed_by.is_empty() {
@@ -343,7 +352,7 @@ pub fn render_unit_opts(cfg: &ConfigSet, w: &World, plan: &Plan, unit_id: &str, 
         .lanes
         .lane
         .iter()
-        .filter(|l| l.enabled && (!pipeline || serves_step(cfg, l, &step)) && take_refusal(cfg, l, u).is_none())
+        .filter(|l| l.enabled && (!pipeline || serves_step(cfg, l, &step)) && take_refusal(cfg, l, u, rung).is_none())
     {
         any = true;
         out.push_str(&format!("  {:<width$}  {}\n", lane.name, verdict_for(plan, &lane.name, &u.id), width = name_pad(cfg)));
@@ -355,9 +364,9 @@ pub fn render_unit_opts(cfg: &ConfigSet, w: &World, plan: &Plan, unit_id: &str, 
     }
     if !any {
         out.push_str("  (none)\n");
-        out.push_str(&no_taker_reasons(cfg, u));
+        out.push_str(&no_taker_reasons(cfg, u, rung));
     }
-    if let Some(text) = waiting_text(cfg, plan, u) {
+    if let Some(text) = waiting_text(cfg, w, plan, u) {
         out.push_str(&format!("  {text}\n"));
     }
     if let Some(t) = u.tier.as_deref() {
@@ -372,14 +381,15 @@ pub fn render_unit_opts(cfg: &ConfigSet, w: &World, plan: &Plan, unit_id: &str, 
     out
 }
 
-/// D-106 / D-107: what a promoted or freshly fixed unit waits for, when no start this tick takes
-/// it. A promoted unit waits for a lane stronger than its floor (disabled or quota-blocked ones do
-/// not count); a unit in QA with no independent enabled review lane waits for one.
-pub fn waiting_text(cfg: &ConfigSet, plan: &Plan, u: &Unit) -> Option<String> {
+/// D-106 / D-107 / D-148: what a promoted or freshly fixed unit waits for, when no start this tick
+/// takes it. A promoted unit waits for the next rung above its floor (disabled lanes do not count;
+/// a rung whose lanes are all quota-blocked or outside their `when` is passed over, and the text
+/// names it); a unit in QA with no independent enabled review lane waits for one.
+pub fn waiting_text(cfg: &ConfigSet, w: &World, plan: &Plan, u: &Unit) -> Option<String> {
     if plan.starts.iter().any(|s| s.unit == u.id) {
         return None;
     }
-    crate::strength::unit_wait_text(cfg, u)
+    crate::strength::unit_wait_text_with(cfg, u, |l| crate::engine::lane_unavailable(cfg, w, l, u))
 }
 
 fn row(out: &mut String, label: &str, value: &str) {
@@ -414,7 +424,7 @@ struct Refusal {
 /// a unit at a review-kind step is judged review-style (kind only), and any other unit fix-style
 /// (held by another existing lane, kind, tier, urgent_only, max_pct). The tier rule is
 /// `engine::tier_admits`.
-fn take_refusal(cfg: &ConfigSet, lane: &Lane, u: &Unit) -> Option<Refusal> {
+fn take_refusal(cfg: &ConfigSet, lane: &Lane, u: &Unit, rung: Option<&crate::strength::Rung<'_>>) -> Option<Refusal> {
     let refuse = |on_kind: bool, text: String| Some(Refusal { on_kind, text });
     if !waiting_at_served_step(cfg, lane, u) {
         if u.step.is_some() {
@@ -458,6 +468,19 @@ fn take_refusal(cfg: &ConfigSet, lane: &Lane, u: &Unit) -> Option<Refusal> {
         let floor = u.min_strength.map_or_else(|| "-".to_string(), crate::strength::score);
         return refuse(false, format!("lane strength {s} is not above the unit's floor {floor} (D-106)"));
     }
+    if let Some(floor) = u.min_strength.filter(|_| !held_here) {
+        if !rung.is_some_and(|r| r.admits(lane)) {
+            let s = cfg.lane_strength(lane).map_or_else(|| "unknown".to_string(), crate::strength::score);
+            let next = rung.map_or_else(|| "-".to_string(), |r| r.lane_list(cfg));
+            return refuse(
+                false,
+                format!(
+                    "lane strength {s} is above the floor {} but not on the next rung: {next} (D-148)",
+                    crate::strength::score(floor)
+                ),
+            );
+        }
+    }
     let single = crate::queue::single(cfg);
     let untiered_ok = single && u.tier.is_none();
     if !held_here && !untiered_ok && !tier_admits(lane, u.tier.as_deref()) && !any_tier_takes(cfg, lane, u) {
@@ -486,7 +509,7 @@ fn kind_text(u: &Unit, lane: &Lane) -> String {
 /// Why no enabled lane takes a unit: one line per enabled lane that serves the unit's step, naming
 /// its first failing filter, then one summary line. A unit not waiting at a served step gets the
 /// status line instead.
-fn no_taker_reasons(cfg: &ConfigSet, u: &Unit) -> String {
+fn no_taker_reasons(cfg: &ConfigSet, u: &Unit, rung: Option<&crate::strength::Rung<'_>>) -> String {
     let (step, state) = position(cfg, u);
     let served = state == StepState::Waiting && cfg.lanes.lane.iter().any(|l| serves_step(cfg, l, &step));
     if !served {
@@ -504,7 +527,7 @@ fn no_taker_reasons(cfg: &ConfigSet, u: &Unit) -> String {
     let mut out = String::new();
     let mut all_on_kind = true;
     for lane in &lanes {
-        if let Some(r) = take_refusal(cfg, lane, u) {
+        if let Some(r) = take_refusal(cfg, lane, u, rung) {
             all_on_kind &= r.on_kind;
             out.push_str(&format!("  {}: no — {}\n", lane.name, r.text));
         }

@@ -193,6 +193,8 @@ struct Funnel {
     same_family: usize,
     /// Fix candidates whose strength floor this lane does not clear (D-106).
     below_floor: usize,
+    /// Promoted fix candidates above whose floor this lane is, but not on their next rung (D-148).
+    not_next_rung: usize,
     /// Units of another band that this banded lane may not take (D-95).
     other_band: usize,
     claimed: usize,
@@ -214,6 +216,7 @@ impl Funnel {
         self.filtered_policies.extend(other.filtered_policies);
         self.same_family += other.same_family;
         self.below_floor += other.below_floor;
+        self.not_next_rung += other.not_next_rung;
         self.other_band += other.other_band;
         self.claimed += other.claimed;
     }
@@ -244,7 +247,12 @@ struct Tick {
     /// Each unit's ranking keys, by unit id, computed once per tick (D-105): the keys depend only on
     /// the config and the unit, and every fix lane ranks largely the same units.
     sort_keys: std::cell::RefCell<std::collections::HashMap<String, Keyed>>,
+    /// Each promoted unit's next rung (D-148), by unit id, computed once per tick.
+    rungs: RungCache,
 }
+
+/// unit id -> the lane names of its next rung (D-148); None: no enabled lane is stronger.
+type RungCache = std::cell::RefCell<std::collections::HashMap<String, Option<Vec<String>>>>;
 
 /// Units whose status is running, by `canonical_unit` of their id, each list in world order (D-105).
 /// [`alias_holder`] scanned every world unit for every candidate it was asked about: with 6,000
@@ -1522,6 +1530,9 @@ fn gate_queue_has_work(ctx: &Ctx<'_>) -> GateOutcome {
         let strength = ctx.cfg.lane_strength(ctx.lane).map_or_else(|| "unknown".to_string(), crate::strength::score);
         band_note.push_str(&format!(", promoted past this lane's strength {strength}: {}", f.below_floor));
     }
+    if f.not_next_rung > 0 {
+        band_note.push_str(&format!(", promoted and waiting for a lower rung (D-148): {}", f.not_next_rung));
+    }
     Err(block(
         format!(
             "queue has {} ready units, {} match tiers [{}] (kind ok {}, tier {}, urgent {}, pct {}, deps blocked {}, packet not ready {}, held by other lanes {}, filtered by policy {}{band_note}){policy_note}",
@@ -1549,6 +1560,7 @@ fn gate_queue_has_work(ctx: &Ctx<'_>) -> GateOutcome {
             "filtered_by_policy": f.filtered_by_policy,
             "other_band": f.other_band,
             "below_floor": f.below_floor,
+            "not_next_rung": f.not_next_rung,
             "claimed": f.claimed,
         }),
         format!("lanes.toml: lane '{lane}' tiers, kind, urgent_only or max_pct"),
@@ -1775,6 +1787,69 @@ fn merge_selections(fix: Selection, review: Selection) -> Selection {
     Selection { outcome, funnel }
 }
 
+/// D-148: whether `lane` is on the unit's next rung. A unit with no floor, and a unit the lane
+/// already holds (its own rework after it took the promotion), always is. The caller has checked
+/// the floor itself ([`crate::strength::floor_admits`]).
+fn on_next_rung(cfg: &ConfigSet, w: &World, lane: &Lane, u: &Unit, rungs: &RungCache) -> bool {
+    let Some(floor) = u.min_strength else {
+        return true;
+    };
+    if u.lane.as_deref() == Some(lane.name.as_str()) {
+        return true;
+    }
+    if let Some(names) = rungs.borrow().get(&u.id) {
+        return names.as_ref().is_some_and(|n| n.contains(&lane.name));
+    }
+    let names = crate::strength::next_rung(cfg, u, floor, |l| lane_unavailable(cfg, w, l, u))
+        .map(|r| r.lanes.iter().map(|l| l.name.clone()).collect::<Vec<_>>());
+    let admits = names.as_ref().is_some_and(|n| n.contains(&lane.name));
+    rungs.borrow_mut().insert(u.id.clone(), names);
+    admits
+}
+
+/// D-148: why `lane` cannot take `u` for a while, for the rung rule; None when it could (full,
+/// busy, short of memory or resting still count as available: the unit waits for them). Unavailable:
+/// the lane's `when` is false (or does not parse), or an account a session of it would run on
+/// for `u` (its own or the unit's agent's, after failover; its subagents' accounts) is refused for
+/// any reason other than a transient rate limit.
+pub fn lane_unavailable(cfg: &ConfigSet, w: &World, lane: &Lane, u: &Unit) -> Option<String> {
+    if !lane.when.trim().is_empty() {
+        let eval = EvalCtx { cfg, world: w, lane: Some(lane), unit: None, depth: 0, facts: None };
+        match Expr::parse(&lane.when) {
+            Ok(expr) if expr.eval_bool(&eval) => {}
+            Ok(_) => return Some(format!("outside its when ({})", lane.when)),
+            Err(e) => return Some(format!("its when does not parse ({e})")),
+        }
+    }
+    let wall = cfg.lane_wall(lane).unwrap_or_else(kads_quota::protect::default_wall);
+    let blocked = |a: &Admit| !a.is_ok() && !matches!(a, Admit::Limit { window: None, reason, .. } if kads_quota::rate_limit::is_transient(reason));
+    let primary = if lane.account.is_some() {
+        cfg.resolve_session_account(lane, None)
+    } else {
+        let agent = picked_agent(cfg, w, lane, u);
+        cfg.resolve_session_account(lane, agent.as_deref())
+    };
+    let mut judged: Vec<String> = Vec::new();
+    if let Some(p) = primary {
+        let choice = choose_account_session(cfg, &w.quota, &p.account, lane.urgent_only, w.now, wall);
+        if blocked(&choice.admit) {
+            return Some(choice.admit.explain_with(&choice.account, &w.quota, w.now));
+        }
+        judged.push(choice.primary);
+        judged.push(choice.account);
+    }
+    for account in side_accounts(cfg, lane, judged.first().map(String::as_str)) {
+        if judged.contains(&account) {
+            continue;
+        }
+        let verdict = admit_session(cfg, &w.quota, &account, lane.urgent_only, w.now, wall);
+        if blocked(&verdict) {
+            return Some(verdict.explain_with(&account, &w.quota, w.now));
+        }
+    }
+    None
+}
+
 /// The fix-style candidates a lane may take, before claims: each with its class, and the funnel
 /// counts up to the policy filters.
 fn fix_survivors<'a>(
@@ -1783,6 +1858,7 @@ fn fix_survivors<'a>(
     index: &Index<'_>,
     lane: &Lane,
     takeover: &[bool],
+    rungs: &RungCache,
 ) -> (Vec<(Class, &'a Unit)>, Funnel) {
     let mut f = Funnel { tiers: tier_list(lane), ..Funnel::default() };
     let mut survivors: Vec<(Class, &Unit)> = Vec::new();
@@ -1810,6 +1886,11 @@ fn fix_survivors<'a>(
         // and band filters, so none of them (lending and takeover included) can take it past this.
         if !crate::strength::floor_admits(cfg, lane, u) {
             f.below_floor += 1;
+            continue;
+        }
+        // D-148: and only to the next rung above the floor.
+        if !on_next_rung(cfg, w, lane, u, rungs) {
+            f.not_next_rung += 1;
             continue;
         }
         let single = crate::queue::single(cfg);
@@ -1870,7 +1951,7 @@ fn fix_survivors<'a>(
 
 fn select_fix(cfg: &ConfigSet, w: &World, index: &Index<'_>, lane: &Lane, tick: &Tick) -> Selection {
     let takeover = tick.bands.as_ref().map(|b| b.takeover.as_slice()).unwrap_or(&[]);
-    let (survivors, mut f) = fix_survivors(cfg, w, index, lane, takeover);
+    let (survivors, mut f) = fix_survivors(cfg, w, index, lane, takeover, &tick.rungs);
     f.claimed = survivors.iter().filter(|(_, u)| claimed_now(w, tick, u)).count();
     let outcome = pick_fix(cfg, w, &survivors, tick);
     Selection { outcome, funnel: f }
@@ -1933,7 +2014,7 @@ pub struct Candidate {
 pub fn ranked_candidates(cfg: &ConfigSet, w: &World, lane: &Lane) -> (Vec<Candidate>, Vec<Spec>) {
     let index: Index = w.units.iter().map(|u| (u.id.as_str(), u)).collect();
     let takeover = if cfg.bands_on() { band_state(cfg, w, &index).takeover } else { Vec::new() };
-    let (survivors, _) = fix_survivors(cfg, w, &index, lane, &takeover);
+    let (survivors, _) = fix_survivors(cfg, w, &index, lane, &takeover, &RungCache::default());
     let specs = rank::specs(cfg);
     let mut out = Vec::new();
     for (class, ranked) in rank_by_class(cfg, &specs, &survivors) {

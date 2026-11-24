@@ -76,7 +76,9 @@ fn original_tier(store: &Store, unit: &Unit) -> Result<Option<String>> {
 /// Move `unit_id` up and return its new rung's name.
 ///
 /// Strength first (D-106): when the lane that holds the unit has a strength, the unit is promoted:
-/// its floor becomes that strength (or stays higher), and only a strictly stronger lane may take it.
+/// its floor becomes that strength (or stays higher), and only a strictly stronger lane may take it:
+/// the lanes of the next rung (D-148, `strength::next_rung`; the decision records them as
+/// `next_rung`, and the dispatcher re-judges the rung every tick).
 /// If no enabled lane is stronger (D-139: a disabled one does not count; a quota-blocked enabled one
 /// does), it goes to the ladder's terminal rung.
 /// Its tier still steps up the ladder while a non-terminal rung is left, for placement and bands.
@@ -124,6 +126,12 @@ pub fn escalate(
             }
             unit.min_strength = Some(floor);
             let names: Vec<&str> = stronger.iter().map(|l| l.name.as_str()).collect();
+            // D-148: the rung it waits for, as the config sees it (the dispatcher re-judges it
+            // every tick and passes over a rung whose lanes are all quota-blocked or resting).
+            let rung = strength::next_rung(cfg, &unit, floor, |_| None);
+            let rung_names: Vec<&str> =
+                rung.as_ref().map(|r| r.lanes.iter().map(|l| l.name.as_str()).collect()).unwrap_or_default();
+            let rung_text = rung.as_ref().map_or_else(String::new, |r| r.lane_list(cfg));
             promotion = Some(json!({
                 "at": now.to_rfc3339(),
                 "from_lane": lane,
@@ -132,10 +140,11 @@ pub fn escalate(
                 "rung_round": unit.rung_round(),
                 "round": unit.round,
                 "stronger_lanes": names,
+                "next_rung": rung_names,
                 "reason": reason,
             }));
             reason = format!(
-                "{reason}; promoted: waiting for a lane stronger than {} (failed on {lane} at {})",
+                "{reason}; promoted: waiting for {rung_text}, the next rung above {} (failed on {lane} at {})",
                 strength::score(floor),
                 strength::score(s)
             );

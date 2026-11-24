@@ -627,7 +627,7 @@ profiles and tiers refer to models by their `id`.
 | `[[model]]`.lead_min | u32 | `0` | Minutes before a block window at which new starts stop (gate `schedule_block`). |
 | `[[model]]`.retired | bool | `false` | `true` refuses every lane that runs this model (gate `provider_resting`). |
 | `[[model]]`.family | string | derived | Model family, for example `anthropic` or `openai`. A reviewer is never of the family of any model that fixed the unit (D-107, `kads-dispatch/src/strength.rs`). Empty: derived from the id (`providers.rs` `derive_family`): the route prefix up to the last `/` is dropped, then `gpt-*` is `openai`, anything else its first dash-separated token (`opencode-go/deepseek-v4.1-flash` and `opencode/deepseek-v4.1-flash-free` are `deepseek`, `claude-*` is `claude`, `glm-5.3` is `glm`). Set it when two ids of one vendor must count as one family under another name (the Zene instance writes `anthropic`). |
-| `[[model]]`.strength | f64 | unset | Strength score (D-106), for example the Artificial Analysis Intelligence Index. A unit promoted off a lane (its review rounds, retries or checks ran out there) is taken only by a lane whose strength is strictly greater. Unset: unknown; a lane with no known strength takes only un-promoted units, and `kads config check` warns about it. At least 0. |
+| `[[model]]`.strength | f64 | unset | Strength score (D-106), for example the Artificial Analysis Intelligence Index. A unit promoted off a lane (its review rounds, retries or checks ran out there) is taken only by a lane whose strength is strictly greater, and only by the next rung of those (D-148). Unset: unknown; a lane with no known strength takes only un-promoted units, and `kads config check` warns about it. At least 0. |
 | `[[model]]`.strength_by_effort | table | `{}` | Per-effort strength, for example `{ medium = 61.0, xhigh = 66.0 }`. Keys are efforts (`low` `medium` `high` `xhigh` `max`). An effort not listed uses `strength`. |
 | `[[model]]`.driver | bool | `true` | D-122. `false`: the model never drives an enabled fix lane (a solo `model` or a pairing's lead); it may only be a subagent (`[[lane.subagent]]`) or a duet worker, or review. The Zene instance marks Haiku so: past 100K context its price rises, so it is used only in a fresh subagent context. |
 
@@ -982,8 +982,13 @@ takeover do not bypass the floor (bands do not hold a promoted unit back at all:
 the lanes). The tier still steps up while a non-terminal rung is left. If no enabled lane is
 stronger (a disabled lane does not count, D-139), the unit goes to the ladder's terminal rung
 (`defer` for bugs, `human` for features) with the reason ("no enabled lane is stronger than F").
-If an enabled stronger lane exists but is quota-blocked, outside its `when` or full, the unit
-waits ("waiting for a lane stronger than F (failed on L at S)"); a unit already promoted whose
+Only the next rung may take it (D-148): the enabled work lanes at the lowest strength above the
+floor that take the unit's kind. A full or busy rung (max_open, memory) makes the unit wait
+("waiting for solo-mid-sonnet (42), the next rung above 29 (failed on solo-low-vibe at 29)"); a
+rung is passed over only when every lane in it is unavailable for a while (its account is
+quota-blocked, after failover, or the lane is outside its `when`), and the wait text names the
+rungs passed over. With every rung unavailable, the first stronger lane back takes it. A lane that
+already holds the promoted unit keeps its rework. A unit already promoted whose
 stronger lane is disabled later also waits, until the floor is cleared or a lane is enabled. A lane with no strength
 steps the ladder as before. A move never goes down the ladder: a unit whose tier is not on it (a
 port) stands on its original's rung, else the highest rung its history reached.

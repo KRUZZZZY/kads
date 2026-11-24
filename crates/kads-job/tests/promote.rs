@@ -137,7 +137,7 @@ fn promotion_sets_the_floor_resets_the_rung_and_records_a_decision() {
     assert_eq!(u.lane, None);
     assert_eq!(u.tier.as_deref(), Some("bug"), "the tier still steps up for placement");
     assert!(
-        u.status_reason.contains("waiting for a lane stronger than 50 (failed on duet-ds at 50)"),
+        u.status_reason.contains("waiting for duet-sd (60), the next rung above 50 (failed on duet-ds at 50)"),
         "{}",
         u.status_reason
     );
@@ -147,6 +147,7 @@ fn promotion_sets_the_floor_resets_the_rung_and_records_a_decision() {
     assert_eq!(d[0].applied["from_lane"], "duet-ds");
     assert_eq!(d[0].applied["from_strength"], json!(50.0));
     assert_eq!(d[0].applied["floor"], json!(50.0));
+    assert_eq!(d[0].applied["next_rung"], json!(["duet-sd"]));
 
     // The same-strength lane no longer takes it; the stronger one does.
     let plan = evaluate(&cfg, &world(vec![u]));

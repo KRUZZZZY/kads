@@ -5,6 +5,10 @@
 //!   ([`ConfigSet::lane_strength`]) is strictly greater may take it. A lane with no strength takes
 //!   only units with no floor. `any_tier`, bands, band lending and takeover never bypass this: the
 //!   engine applies it before every one of them.
+//! * D-148: among those, only the lowest rung may take it: the lanes at the lowest strength above
+//!   the floor ([`next_rung`]). A rung is passed over only when every lane in it is unavailable for
+//!   a reason that does not clear soon (account quota-blocked, outside its `when`); full or busy
+//!   lanes make the unit wait. A lane that already holds the unit (its own rework) keeps it.
 //! * A review lane never shares a model family with any model that ran a fix session on the unit's
 //!   current branch (`data.fix_models`, every round, both sides of a duet). There is no fallback to a
 //!   same-family reviewer: the unit waits in QA.
@@ -39,6 +43,117 @@ pub fn stronger_lanes<'a>(cfg: &'a ConfigSet, u: &Unit, floor: f64) -> Vec<&'a L
         .filter(|l| crate::queue::lane_takes_kind(cfg, l, u))
         .filter(|l| cfg.lane_strength(l).is_some_and(|s| s > floor))
         .collect()
+}
+
+/// One rung of the promotion ladder (D-148): the lanes a promoted unit may go to now.
+#[derive(Debug, Clone)]
+pub struct Rung<'a> {
+    /// The rung's strength: the lowest strength among `lanes`.
+    pub strength: f64,
+    /// The lanes of the rung (every one at `strength`), or, when `all_unavailable`, every stronger
+    /// lane.
+    pub lanes: Vec<&'a Lane>,
+    /// Lower rungs passed over because every lane in them is unavailable for a reason that does
+    /// not clear soon: (lane, its strength, why).
+    pub skipped: Vec<(String, f64, String)>,
+    /// Every rung above the floor is unavailable: any stronger lane may take the unit, and the
+    /// lowest one that comes back is the next rung again at the next tick.
+    pub all_unavailable: bool,
+}
+
+impl Rung<'_> {
+    pub fn admits(&self, lane: &Lane) -> bool {
+        self.lanes.iter().any(|l| l.name == lane.name)
+    }
+
+    /// "solo-mid-sonnet (42)" or "a (42), b (42)".
+    pub fn lane_list(&self, cfg: &ConfigSet) -> String {
+        self.lanes
+            .iter()
+            .map(|l| match cfg.lane_strength(l) {
+                Some(s) => format!("{} ({})", l.name, score(s)),
+                None => l.name.clone(),
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+}
+
+/// The next rung above `floor` for this unit (D-148). The rungs are the distinct strengths of
+/// [`stronger_lanes`], lowest first; a promoted unit may go only to the lanes of the lowest rung.
+/// A rung is passed over only when `unavailable` says so for every lane in it (the engine's
+/// predicate: the lane's account is quota-blocked or the lane is outside its `when`; a full or
+/// busy lane is available, so the unit waits for it). None: no enabled lane is stronger.
+pub fn next_rung<'a>(
+    cfg: &'a ConfigSet,
+    u: &Unit,
+    floor: f64,
+    unavailable: impl Fn(&Lane) -> Option<String>,
+) -> Option<Rung<'a>> {
+    let mut stronger: Vec<(&Lane, f64)> =
+        stronger_lanes(cfg, u, floor).into_iter().filter_map(|l| cfg.lane_strength(l).map(|s| (l, s))).collect();
+    if stronger.is_empty() {
+        return None;
+    }
+    stronger.sort_by(|a, b| a.1.total_cmp(&b.1));
+    let mut skipped = Vec::new();
+    let mut i = 0;
+    while i < stronger.len() {
+        let s = stronger[i].1;
+        let rung: Vec<&Lane> = stronger[i..].iter().take_while(|(_, t)| *t == s).map(|(l, _)| *l).collect();
+        i += rung.len();
+        let why: Vec<Option<String>> = rung.iter().map(|l| unavailable(l)).collect();
+        if why.iter().all(Option::is_some) {
+            for (l, w) in rung.iter().zip(why) {
+                skipped.push((l.name.clone(), s, w.unwrap_or_default()));
+            }
+            continue;
+        }
+        return Some(Rung { strength: s, lanes: rung, skipped, all_unavailable: false });
+    }
+    Some(Rung {
+        strength: stronger[0].1,
+        lanes: stronger.iter().map(|(l, _)| *l).collect(),
+        skipped,
+        all_unavailable: true,
+    })
+}
+
+/// The next rung read from the config alone: every lane counts as available.
+pub fn config_rung<'a>(cfg: &'a ConfigSet, u: &Unit) -> Option<Rung<'a>> {
+    next_rung(cfg, u, u.min_strength?, |_| None)
+}
+
+/// "waiting for solo-mid-sonnet (42), the next rung above 29 (failed on solo-low-vibe at 29)"
+/// for a promoted unit (D-148), with the rungs passed over and why. Without a stronger enabled
+/// lane, [`floor_wait_text`].
+pub fn rung_wait_text(cfg: &ConfigSet, u: &Unit, rung: Option<&Rung<'_>>) -> Option<String> {
+    let floor = u.min_strength?;
+    let Some(rung) = rung else {
+        return floor_wait_text(u);
+    };
+    let failed = match last_promotion(u) {
+        Some((lane, s)) => format!(" (failed on {lane} at {})", score(s)),
+        None => String::new(),
+    };
+    let skipped = if rung.skipped.is_empty() {
+        String::new()
+    } else {
+        let parts: Vec<String> =
+            rung.skipped.iter().map(|(l, s, why)| format!("{l} ({}): {why}", score(*s))).collect();
+        format!("; passed over: {}", parts.join("; "))
+    };
+    if rung.all_unavailable {
+        return Some(format!(
+            "waiting for a lane stronger than {}{failed}: every rung above it is unavailable, the first to come back takes it{skipped}",
+            score(floor)
+        ));
+    }
+    Some(format!(
+        "waiting for {}, the next rung above {}{failed}{skipped}",
+        rung.lane_list(cfg),
+        score(floor)
+    ))
 }
 
 /// The last promotion recorded on the unit: (lane it failed on, that lane's strength).
@@ -123,10 +238,17 @@ pub fn independent_wait_text(cfg: &ConfigSet, u: &Unit) -> String {
     format!("waiting for an independent reviewer (fixed by: {})", fixed_by.join(", "))
 }
 
-/// What a waiting unit waits for under D-106 / D-107, read from the config alone: a unit waiting at
-/// a review step whose enabled reviewers are all of a fixer's family waits for an independent
-/// reviewer; a unit waiting at a work step with a floor waits for a stronger lane. `None` otherwise.
+/// What a waiting unit waits for under D-106 / D-107 / D-148, read from the config alone: a unit
+/// waiting at a review step whose enabled reviewers are all of a fixer's family waits for an
+/// independent reviewer; a unit waiting at a work step with a floor waits for the next rung (every
+/// lane counted available; `kads why` passes the engine's availability through
+/// [`unit_wait_text_with`]). `None` otherwise.
 pub fn unit_wait_text(cfg: &ConfigSet, u: &Unit) -> Option<String> {
+    unit_wait_text_with(cfg, u, |_| None)
+}
+
+/// [`unit_wait_text`] with the engine's availability predicate for the rung (D-148).
+pub fn unit_wait_text_with(cfg: &ConfigSet, u: &Unit, unavailable: impl Fn(&Lane) -> Option<String>) -> Option<String> {
     use kads_core::config::roles::RoleKind;
     use kads_core::model::StepState;
 
@@ -148,5 +270,6 @@ pub fn unit_wait_text(cfg: &ConfigSet, u: &Unit) -> Option<String> {
         }
         return None;
     }
-    floor_wait_text(u)
+    let rung = u.min_strength.and_then(|floor| next_rung(cfg, u, floor, unavailable));
+    rung_wait_text(cfg, u, rung.as_ref())
 }
