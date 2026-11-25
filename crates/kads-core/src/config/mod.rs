@@ -690,11 +690,18 @@ impl ConfigSet {
     /// default account of the provider that serves the agent's model (a pairing's lead model).
     /// `agent` is any name [`ConfigSet::agent_view`] resolves. None means the lane's own runner, the
     /// implicit agent `lane:<name>`. None: the session runs under no account at all.
+    ///
+    /// D-173: the lane's account wins only for a model its provider serves. A role agent on another
+    /// provider (a review lane on codex taking a CI-triage step whose agent runs on OpenCode Zen)
+    /// runs, and is charged, on the agent's own account or its provider's default: otherwise a limit
+    /// of the agent's provider blocks the lane's account and stalls every lane on it.
     pub fn resolve_session_account(&self, lane: &Lane, agent: Option<&str>) -> Option<SessionAccount> {
-        if let Some(account) = &lane.account {
-            return Some(SessionAccount { account: account.clone(), source: AccountSource::Lane });
-        }
         let name = agent.map_or_else(|| format!("lane:{}", lane.name), str::to_string);
+        if let Some(account) = &lane.account {
+            if agent.is_none() || self.lane_account_serves(account, &name) {
+                return Some(SessionAccount { account: account.clone(), source: AccountSource::Lane });
+            }
+        }
         let view = self.agent_view(&name)?;
         if let Some(account) = &view.account {
             return Some(SessionAccount { account: account.clone(), source: AccountSource::Agent(name) });
@@ -706,6 +713,16 @@ impl ConfigSet {
             account,
             source: AccountSource::Provider { provider: provider.name.clone(), model },
         })
+    }
+
+    /// False only when the agent's model is known to be served by a provider other than the
+    /// account's (D-173). An agent, model or account the config cannot place keeps the lane's
+    /// account, as before.
+    fn lane_account_serves(&self, account: &str, agent: &str) -> bool {
+        let Some(acc) = self.account(account) else { return true };
+        let Some(model) = self.agent_view(agent).and_then(|v| self.runner_model(&v.runner)) else { return true };
+        let Some(provider) = self.model_provider(&model) else { return true };
+        provider.name == acc.provider
     }
 
     /// The account name of [`ConfigSet::resolve_session_account`], without its source.

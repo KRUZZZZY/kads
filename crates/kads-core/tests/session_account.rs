@@ -102,13 +102,31 @@ fn config() -> ConfigSet {
 }
 
 #[test]
-fn the_lane_account_wins_over_the_agent_and_the_provider() {
+fn the_lane_account_wins_for_a_model_on_its_provider() {
     let cfg = config();
     let lane = cfg.lane("owned").unwrap();
-    // The agent names codex and its provider's default is codex, yet the lane's own account is work.
+    // The agent's model is on anthropic, the lane's account's provider: the lane's account wins.
     let r = cfg.resolve_session_account(lane, Some("with-account")).unwrap();
     assert_eq!((r.account.as_str(), &r.source), ("work", &AccountSource::Lane));
-    assert_eq!(cfg.session_account(lane, Some("provider-default")).as_deref(), Some("work"));
+    assert_eq!(cfg.session_account(lane, Some("no-account")).as_deref(), Some("work"));
+    // The lane's own runner has no agent to judge: the lane's account, as before.
+    assert_eq!(cfg.session_account(lane, None).as_deref(), Some("work"));
+}
+
+#[test]
+fn an_agent_on_another_provider_runs_on_its_own_account_not_the_lanes() {
+    // D-173: live 2026-11-25, a review lane on codex ran a CI-triage agent on OpenCode Zen; the
+    // Zen free-tier limit was charged to codex and stalled every codex reviewer for hours.
+    let cfg = config();
+    let lane = cfg.lane("owned").unwrap();
+    let r = cfg.resolve_session_account(lane, Some("provider-default")).unwrap();
+    assert_eq!(r.account, "codex");
+    assert_eq!(
+        r.source,
+        AccountSource::Provider { provider: "openai".to_string(), model: "gpt-x".to_string() }
+    );
+    // A pairing agent is judged by its lead model (gpt-x on openai).
+    assert_eq!(cfg.session_account(lane, Some("pair-agent")).as_deref(), Some("codex"));
 }
 
 #[test]

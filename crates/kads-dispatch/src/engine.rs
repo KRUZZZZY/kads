@@ -10,7 +10,7 @@ use kads_core::config::lanes::Lane;
 use kads_core::config::policy::{Policy, SweepGateCfg, SWEEP_EXCLUSIVE_SIGNAL};
 use kads_core::config::roles::RoleKind;
 use kads_core::config::{active_pause, PauseTarget};
-use kads_core::config::{ConfigSet, SessionAccount};
+use kads_core::config::{AccountSource, ConfigSet, SessionAccount};
 use kads_core::expr::Expr;
 use kads_core::model::{LaneKind, LaneRole, PacketVerdict, UnitStatus};
 use kads_core::records::{GateResult, Unit};
@@ -205,6 +205,10 @@ struct Funnel {
     /// Review candidates awaiting a spot check by another lane (D-170), and those lanes.
     spot_check_other: usize,
     spot_check_by: BTreeSet<String>,
+    /// Review candidates whose agent runs on another provider's account that is refused now
+    /// (D-173), and those accounts.
+    agent_account_refused: usize,
+    refused_accounts: BTreeSet<String>,
     /// Fix candidates whose strength floor this lane does not clear (D-106).
     below_floor: usize,
     /// Promoted fix candidates above whose floor this lane is, but not on their next rung (D-148).
@@ -235,6 +239,8 @@ impl Funnel {
         self.routed_to.extend(other.routed_to);
         self.spot_check_other += other.spot_check_other;
         self.spot_check_by.extend(other.spot_check_by);
+        self.agent_account_refused += other.agent_account_refused;
+        self.refused_accounts.extend(other.refused_accounts);
         self.below_floor += other.below_floor;
         self.not_next_rung += other.not_next_rung;
         self.other_band += other.other_band;
@@ -1000,7 +1006,9 @@ fn gate_review_backlog(ctx: &Ctx<'_>) -> GateOutcome {
 /// refusal on any of them holds the lane).
 fn account_verdicts(ctx: &Ctx<'_>) -> Vec<(String, Admit)> {
     let mut out: Vec<(String, Admit)> = Vec::new();
-    let unit = if ctx.lane.account.is_none() { picked_unit(ctx) } else { None };
+    // D-173: a lane with its own account is judged on the picked unit's account too, since a role
+    // agent on another provider runs on that provider's account.
+    let unit = picked_unit(ctx);
     let primary = lane_choice(ctx, unit);
     if let Some(choice) = &primary {
         out.push((choice.account.clone(), choice.admit.clone()));
@@ -1033,12 +1041,13 @@ fn lane_wall(ctx: &Ctx<'_>) -> Duration {
 }
 
 /// The account a session of the lane runs under for `unit` (D-56), with its source. The lane's own
-/// account wins. Without one, a unit's session runs as the agent its role selects for the unit, and
-/// that agent's account (or its provider's default) is the account. None: no account, or no unit to
-/// resolve it for.
+/// account wins for a model its provider serves (D-173). Otherwise a unit's session runs as the
+/// agent its role selects for the unit, and that agent's account (or its provider's default) is
+/// the account. None: no account, or no unit to resolve it for.
 fn lane_primary(ctx: &Ctx<'_>, unit: Option<&Unit>) -> Option<SessionAccount> {
     if ctx.lane.account.is_some() {
-        return ctx.cfg.resolve_session_account(ctx.lane, None);
+        let agent = unit.and_then(|u| picked_agent(ctx.cfg, ctx.w, ctx.lane, u));
+        return ctx.cfg.resolve_session_account(ctx.lane, agent.as_deref());
     }
     let agent = picked_agent(ctx.cfg, ctx.w, ctx.lane, unit?);
     ctx.cfg.resolve_session_account(ctx.lane, agent.as_deref())
@@ -1071,10 +1080,8 @@ fn lane_choice(ctx: &Ctx<'_>, unit: Option<&Unit>) -> Option<AccountChoice> {
 /// and where it came from (D-56). Empty for a lane with its own account, so their reasons are
 /// unchanged.
 fn account_source_note(ctx: &Ctx<'_>, account: &str) -> String {
-    if ctx.lane.account.is_some() {
-        return String::new();
-    }
-    match lane_primary(ctx, picked_unit(ctx)).filter(|p| p.account == account) {
+    let own = ctx.lane.account.is_some();
+    match lane_primary(ctx, picked_unit(ctx)).filter(|p| p.account == account && !(own && p.source == AccountSource::Lane)) {
         Some(p) => format!(" (account {account} from {})", p.source),
         None => String::new(),
     }
@@ -1138,7 +1145,7 @@ fn protect_gate(ctx: &Ctx<'_>, pick: fn(&Admit) -> bool, hint: &str) -> GateOutc
     }
     // The lane's own account is quota-blocked and its failover target refuses under this gate: the
     // lane waits for whichever lifts first, and the reason names both.
-    let unit = if ctx.lane.account.is_none() { picked_unit(ctx) } else { None };
+    let unit = picked_unit(ctx);
     let Some(choice) = lane_choice(ctx, unit).filter(|c| !c.via_failover && !c.primary_admit.is_ok()) else {
         return Ok(());
     };
@@ -1682,6 +1689,10 @@ fn gate_queue_has_work(ctx: &Ctx<'_>) -> GateOutcome {
             let by: Vec<&str> = f.spot_check_by.iter().map(String::as_str).collect();
             family_note.push_str(&format!(", {} awaiting spot check by {} (D-170)", f.spot_check_other, by.join(", ")));
         }
+        if f.agent_account_refused > 0 {
+            let accts: Vec<&str> = f.refused_accounts.iter().map(String::as_str).collect();
+            family_note.push_str(&format!(", {} passed over: their agent's account {} is refused (D-173)", f.agent_account_refused, accts.join(", ")));
+        }
         return Err(block(
             format!(
                 "review queue has {} units awaiting review, {} match kind {}{family_note}{policy_note}",
@@ -1695,6 +1706,7 @@ fn gate_queue_has_work(ctx: &Ctx<'_>) -> GateOutcome {
                 "routed_away": f.routed_away,
                 "routed_to": f.routed_to,
                 "spot_check_other": f.spot_check_other,
+                "agent_account_refused": f.agent_account_refused,
                 "filtered_by_policy": f.filtered_by_policy,
                 "claimed": f.claimed,
             }),
@@ -1999,12 +2011,9 @@ pub fn lane_unavailable(cfg: &ConfigSet, w: &World, lane: &Lane, u: &Unit) -> Op
     }
     let wall = cfg.lane_wall(lane).unwrap_or_else(kads_quota::protect::default_wall);
     let blocked = |a: &Admit| !a.is_ok() && !matches!(a, Admit::Limit { window: None, reason, .. } if kads_quota::rate_limit::is_transient(reason));
-    let primary = if lane.account.is_some() {
-        cfg.resolve_session_account(lane, None)
-    } else {
-        let agent = picked_agent(cfg, w, lane, u);
-        cfg.resolve_session_account(lane, agent.as_deref())
-    };
+    // D-173: the unit's agent decides, also for a lane with its own account (same provider: the lane's).
+    let agent = picked_agent(cfg, w, lane, u);
+    let primary = cfg.resolve_session_account(lane, agent.as_deref());
     let mut judged: Vec<String> = Vec::new();
     if let Some(p) = primary {
         let choice = choose_account_session(cfg, &w.quota, &p.account, lane.urgent_only, w.now, wall);
@@ -2248,6 +2257,11 @@ fn select_review(cfg: &ConfigSet, w: &World, lane: &Lane, tick: &Tick) -> Select
             f.filtered_policies.insert(name.to_string());
             continue;
         }
+        if let Some(account) = foreign_agent_account_refused(cfg, w, lane, u) {
+            f.agent_account_refused += 1;
+            f.refused_accounts.insert(account);
+            continue;
+        }
         survivors.push(u);
     }
     let preferred = prefer_terra_over_exempt(cfg, w, &mut survivors, |u| {
@@ -2266,6 +2280,24 @@ fn select_review(cfg: &ConfigSet, w: &World, lane: &Lane, tick: &Tick) -> Select
     });
     let outcome = pick_first_unclaimed(w, &survivors, tick, "awaiting-review");
     Selection { outcome, funnel: f }
+}
+
+/// D-173: the account of `u`'s agent when the lane has an account of its own, the agent runs on
+/// another provider's account, and that account is refused now for anything but a transient rate
+/// limit. The lane passes such a unit over (it would only hit the limit) and takes the next one, so
+/// a CI-triage unit on a limited free provider cannot hold a review lane's queue head.
+fn foreign_agent_account_refused(cfg: &ConfigSet, w: &World, lane: &Lane, u: &Unit) -> Option<String> {
+    let own = lane.account.as_deref()?;
+    let agent = picked_agent(cfg, w, lane, u)?;
+    let session = cfg.resolve_session_account(lane, Some(&agent))?;
+    if session.account == own {
+        return None;
+    }
+    let wall = cfg.lane_wall(lane).unwrap_or_else(kads_quota::protect::default_wall);
+    let choice = choose_account_session(cfg, &w.quota, &session.account, lane.urgent_only, w.now, wall);
+    let refused = !choice.admit.is_ok()
+        && !matches!(&choice.admit, Admit::Limit { window: None, reason, .. } if kads_quota::rate_limit::is_transient(reason));
+    refused.then_some(session.account)
 }
 
 /// The gates a routed reviewer (D-169) must pass for the other review lanes to leave a unit to it:
