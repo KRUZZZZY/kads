@@ -441,3 +441,32 @@ fn a_unit_awaiting_its_spot_check_counts_in_the_review_backlog() {
     assert_eq!(fix.gate, "review_backlog", "{fix:?}");
     assert!(fix.reason.contains("1 reviews pending"), "{}", fix.reason);
 }
+
+/// D-172: with `review_independence = "lead"`, only the latest fix session's driver bars its family.
+/// The live case: Opus fixed the unit and called the DeepSeek subagent (and an earlier DeepSeek round
+/// may be on the branch); vibe-qa still reviews it. Without the key the family rule bars it as before.
+#[test]
+fn lead_independence_lets_a_subagents_family_review_the_leads_work() {
+    let mut u = in_qa("OPUS", "claude-opus-5-5", 30);
+    u.data = json!({ "fixer_model": "claude-opus-5-5",
+                     "fix_models": ["deepseek-v4-1-flash-1017", "claude-opus-5-5", "claude-haiku-5-5"] });
+    let all = config(&live_shape("", ""));
+    assert_eq!(starts(&evaluate(&all, &world(vec![u.clone()]))), vec![pair("sol-qa", "OPUS")]);
+    let lead = config(&live_shape("review_independence = \"lead\"", ""));
+    assert_eq!(starts(&evaluate(&lead, &world(vec![u]))), vec![pair("vibe-qa", "OPUS")]);
+
+    // Lead mode still bars the lead's own family: a DeepSeek-driven fix is never DeepSeek-reviewed.
+    let mut ds = in_qa("DS", "deepseek-v4-1-flash-1017", 30);
+    ds.data = json!({ "fixer_model": "deepseek-v4-1-flash-1017", "fix_models": ["deepseek-v4-1-flash-1017"] });
+    let no_fixers = config(&[
+        review_lane("sol-qa", "gpt-6.2-sol", "priority = 10\nenabled = false"),
+        review_lane("vibe-qa", "deepseek-v4-1-flash-1017", "review_independence = \"lead\""),
+    ].concat());
+    assert!(starts(&evaluate(&no_fixers, &world(vec![ds]))).is_empty());
+}
+
+#[test]
+fn review_independence_is_validated() {
+    let errs = errors(&review_lane("vibe-qa", "deepseek-v4-1-flash-1017", "review_independence = \"some\""));
+    assert!(errs.iter().any(|e| format!("{e}").contains("review_independence must be")), "{errs:?}");
+}

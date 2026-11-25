@@ -893,6 +893,15 @@ impl Checker<'_> {
     fn review_routing(&mut self, lane: &Lane, who: &str, n: &[String]) {
         let set = self.set;
         let reviews = |l: &Lane| set.lane_roles(l).iter().filter_map(|r| set.role(r)).any(|r| r.kind == RoleKind::Review);
+        if let Some(mode) = &lane.review_independence {
+            let needles = n.to_vec();
+            if !reviews(lane) {
+                self.err(LANES, &needles, format!("{who}: review_independence is only for a lane that serves a review role (D-172)"));
+            }
+            if mode != "all" && mode != "lead" {
+                self.err(LANES, &needles, format!("{who}: review_independence must be \"all\" or \"lead\", not \"{mode}\" (D-172)"));
+            }
+        }
         if let Some(list) = &lane.review_fixers {
             let needles = n.to_vec();
             if !reviews(lane) {

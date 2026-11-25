@@ -95,6 +95,12 @@ pub struct Lane {
     /// `claude` adapter. Unset: the CLI's default window.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub autocompact: Option<u64>,
+    /// D-172: what the family rule (D-107) compares for this review lane. `"all"` (the default):
+    /// every model that fixed the branch, subagents and earlier rounds included. `"lead"`: only the
+    /// model that drove the latest fix session (`data.fixer_model`; a pairing is its lead), so a
+    /// cheap model used as a subagent does not bar its family from reviewing a stronger lead's work.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_independence: Option<String>,
     #[serde(default)]
     pub note: String,
 }
@@ -202,6 +208,7 @@ impl Default for Lane {
             review_fixers: None,
             spot_check: None,
             autocompact: None,
+            review_independence: None,
             note: String::new(),
         }
     }

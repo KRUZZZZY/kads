@@ -226,10 +226,19 @@ pub fn fix_families(cfg: &ConfigSet, u: &Unit) -> BTreeSet<String> {
     out
 }
 
+/// The fixer families the family rule (D-107) compares for `lane`: every fix model (default), or
+/// with `review_independence = "lead"` (D-172) only the family of the latest fix session's driver.
+pub fn independence_families(cfg: &ConfigSet, lane: &Lane, u: &Unit) -> BTreeSet<String> {
+    if lane.review_independence.as_deref() == Some("lead") {
+        return review_fixer(cfg, u).map(|m| cfg.model_family(&m)).into_iter().collect();
+    }
+    fix_families(cfg, u)
+}
+
 /// Whether `lane` may give the unit its QA verdict: none of the families that answer the lane's
 /// reviews fixed the unit. A unit nobody fixed yet (no fix models) is reviewable by anyone.
 pub fn reviewer_independent(cfg: &ConfigSet, lane: &Lane, u: &Unit) -> bool {
-    let fixed_by = fix_families(cfg, u);
+    let fixed_by = independence_families(cfg, lane, u);
     if fixed_by.is_empty() {
         return true;
     }
