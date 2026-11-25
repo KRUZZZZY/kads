@@ -331,6 +331,24 @@ pub fn render_unit_opts(cfg: &ConfigSet, w: &World, plan: &Plan, unit_id: &str, 
     if !fixed_by.is_empty() {
         row(&mut out, "fixed by", &fixed_by.into_iter().collect::<Vec<_>>().join(", "));
     }
+    // D-169 / D-170: who reviews it, when a lane routes reviews by fixer or a spot check is pending.
+    if let Some(text) = crate::strength::spot_check_wait_text(u) {
+        row(&mut out, "spot check", &text);
+    } else if u.status.awaiting_review() || state == StepState::Waiting && step_kind(cfg, &step) == Some(RoleKind::Review) {
+        let routed = crate::strength::routed_reviewers(cfg, u);
+        if !routed.is_empty() {
+            let fixer = crate::strength::review_fixer(cfg, u).unwrap_or_else(|| "unknown".to_string());
+            let names: Vec<&str> = routed.iter().map(|l| l.name.as_str()).collect();
+            row(
+                &mut out,
+                "review route",
+                &format!(
+                    "fixer {fixer} is listed by {} (review_fixers); other review lanes take it only while none of them can start (D-169)",
+                    names.join(", ")
+                ),
+            );
+        }
+    }
     match &u.account_pin {
         Some(a) => row(&mut out, "account_pin", &format!("{a} (advisory only, not used for routing)")),
         None => row(&mut out, "account_pin", "-"),
@@ -449,11 +467,21 @@ fn take_refusal(cfg: &ConfigSet, lane: &Lane, u: &Unit, rung: Option<&crate::str
         if !crate::queue::lane_takes_kind(cfg, lane, u) {
             return refuse(true, kind_text(u, lane));
         }
-        if !crate::strength::reviewer_independent(cfg, lane, u) {
-            let fams: Vec<String> = cfg.lane_review_families(lane).into_iter().collect();
-            return refuse(false, format!("not independent: its family ({}) fixed this unit (D-107)", fams.join(", ")));
-        }
-        return None;
+        return match crate::strength::review_bar(cfg, lane, u) {
+            None => None,
+            Some(crate::strength::ReviewBar::SpotCheck { by }) => refuse(false, format!("awaiting spot check by {by} (D-170)")),
+            Some(crate::strength::ReviewBar::SameFamily) => {
+                let fams: Vec<String> = cfg.lane_review_families(lane).into_iter().collect();
+                refuse(false, format!("not independent: its family ({}) fixed this unit (D-107)", fams.join(", ")))
+            }
+            Some(crate::strength::ReviewBar::FixerNotListed { fixer }) => refuse(
+                false,
+                format!(
+                    "fixer {fixer} not in review_fixers [{}] (D-169)",
+                    lane.review_fixers.as_deref().unwrap_or_default().join(", ")
+                ),
+            ),
+        };
     }
     let held_here = u.lane.as_deref() == Some(lane.name.as_str());
     if !held_here {

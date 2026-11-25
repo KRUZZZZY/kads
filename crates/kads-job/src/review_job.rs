@@ -63,6 +63,9 @@ pub enum ReviewOutcome {
     Retry { reason: String },
     /// Accepted. The unit is `accepted` and the accepted ledger has its row.
     Accepted { verdict: Verdict },
+    /// D-170: the accept was sampled for a spot check. The unit is back in QA, and only lane `by`
+    /// may give it its second, final review; nothing is in the accepted ledger yet.
+    SpotCheck { by: String },
     /// A feature passed its code review and moves to feature verification.
     FeatureStage,
     /// Sent back to the fix lane. `round` is the round the fix lane runs next; the unit's own
@@ -92,6 +95,10 @@ pub fn run_review(job: ReviewJob) -> Result<ReviewOutcome> {
 
     let prev = run::reload(store, &unit)?;
     if !matches!(prev.status, UnitStatus::InQa | UnitStatus::FeatureVerify) {
+        return Ok(ReviewOutcome::NotAvailable);
+    }
+    // D-170: a unit awaiting its spot check is the `by` lane's alone, whoever asks.
+    if kads_dispatch::strength::spot_check_by(&prev).is_some_and(|by| by != lane) {
         return Ok(ReviewOutcome::NotAvailable);
     }
     // The fix lane keeps holding the unit; only the status and the reviewer lane change.
@@ -179,12 +186,16 @@ fn review(store: &mut Store, ctx: &Ctx, prev: &Unit) -> Result<ReviewOutcome> {
     let diffstat = git(&wt, &["diff", "--stat", range.as_str()])?;
 
     // 2. The brief.
-    let reviews = prev
+    let mut reviews = prev
         .data
         .get("reviews")
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
+    // D-170: the spot checker reviews blind; the sampled accept it checks is not in its brief.
+    if pending_spot(prev).is_some() {
+        reviews.retain(|r| r.get("spot_check").and_then(Value::as_str) != Some("sampled"));
+    }
     let attempts: ReviewAttempts = prev
         .data
         .get("review_attempts")
@@ -519,8 +530,9 @@ fn apply(
             run::set_data(&mut unit, "qa_stage", json!("feature"));
             run::set_data(&mut unit, "review_attempts", json!(ReviewAttempts::default()));
             push_review(&mut unit, review_entry(ctx, prev.round, facts.kind, verdict.as_str(), &summary_of_answer));
+            let spot_json = pending_spot(prev).map(|s| close_spot(&mut unit, &s, ctx, verdict.as_str(), false));
             store.upsert_unit(&unit)?;
-            record_review(store, ctx, prev, facts, verdict.as_str(), "advance-feature-stage", &summary_of_answer, &[])?;
+            record_review(store, ctx, prev, facts, verdict.as_str(), "advance-feature-stage", &summary_of_answer, &[], spot_json)?;
             store.append_event(&verdict_event(
                 ctx,
                 prev,
@@ -547,11 +559,18 @@ fn apply(
             ..
         } => {
             ctx.tracker.set_outcome("accept");
+            let spot = pending_spot(prev);
+            if spot.is_none() {
+                if let Some(by) = spot_check_due(cfg, &ctx.lane, prev) {
+                    return hold_for_spot_check(store, ctx, prev, facts, verdict, &by, &summary_of_answer, &notes, head_now, record);
+                }
+            }
             let mut unit = run::reload(store, unit_id)?;
-            let stage = stage_name(facts.kind);
+            let stage = if spot.is_some() { SPOT_STAGE } else { stage_name(facts.kind) };
             run::set_data(&mut unit, "head_after", json!(head_now));
             run::set_data(&mut unit, "review_attempts", json!(ReviewAttempts::default()));
             push_review(&mut unit, review_entry(ctx, prev.round, facts.kind, verdict.as_str(), &summary_of_answer));
+            let spot_json = spot.as_ref().map(|s| close_spot(&mut unit, s, ctx, verdict.as_str(), false));
             unit.status = UnitStatus::Accepted;
             unit.status_reason = verdict.as_str().to_string();
             unit.status_since = now;
@@ -575,7 +594,7 @@ fn apply(
                 at: now,
                 batch_of: None,
             };
-            let review_json = json!({
+            let mut review_json = json!({
                 "stage": stage,
                 "verdict": verdict.as_str(),
                 "summary": summary_of_answer,
@@ -584,6 +603,10 @@ fn apply(
                 "model": ctx.model,
                 "small_fix": small_fix,
             });
+            if let Some(sj) = spot_json {
+                review_json["spot_check"] = sj;
+                review_json["of_stage"] = json!(stage_name(facts.kind));
+            }
             let events = [
                 verdict_event(ctx, prev, facts, "accept", &format!("accepted {verdict} by {}", ctx.model), record)?,
                 EventRecord::new(
@@ -617,8 +640,9 @@ fn apply(
             run::set_data(&mut unit, "notes", json!(text));
             run::set_data(&mut unit, "review_attempts", json!(ReviewAttempts::default()));
             push_review(&mut unit, review_entry(ctx, prev.round, facts.kind, verdict.as_str(), &summary_of_answer));
+            let spot_json = pending_spot(prev).map(|s| close_spot(&mut unit, &s, ctx, verdict.as_str(), true));
             store.upsert_unit(&unit)?;
-            record_review(store, ctx, prev, facts, verdict.as_str(), "rework", &summary_of_answer, &notes)?;
+            record_review(store, ctx, prev, facts, verdict.as_str(), "rework", &summary_of_answer, &notes, spot_json)?;
             store.append_event(&verdict_event(
                 ctx,
                 prev,
@@ -647,8 +671,21 @@ fn apply(
             ctx.tracker.set_outcome(if verdict == Verdict::QaError { "unclear" } else { "reject" });
             let mut unit = run::reload(store, unit_id)?;
             push_review(&mut unit, review_entry(ctx, prev.round, facts.kind, verdict.as_str(), &summary_of_answer));
+            // QA-ERROR (two unusable answers) is no verdict on the work: not an overturn.
+            let overturned = verdict != Verdict::QaError;
+            let spot_json = pending_spot(prev).map(|s| close_spot(&mut unit, &s, ctx, verdict.as_str(), overturned));
             store.upsert_unit(&unit)?;
-            record_review(store, ctx, prev, facts, verdict.as_str(), "escalate", &summary_of_answer, std::slice::from_ref(&reason))?;
+            record_review(
+                store,
+                ctx,
+                prev,
+                facts,
+                verdict.as_str(),
+                "escalate",
+                &summary_of_answer,
+                std::slice::from_ref(&reason),
+                spot_json,
+            )?;
             store.append_event(&verdict_event(
                 ctx,
                 prev,
@@ -661,6 +698,110 @@ fn apply(
             Ok(ReviewOutcome::Escalated { to })
         }
     }
+}
+
+/// `reviews.stage` of a spot-check review, the second one (D-170).
+pub const SPOT_STAGE: &str = "spot-check";
+
+/// The unit's pending spot check (D-170), `data.spot_check`, when a lane is named in it.
+fn pending_spot(u: &Unit) -> Option<Value> {
+    kads_dispatch::strength::spot_check_by(u)?;
+    u.data.get("spot_check").cloned()
+}
+
+/// The lane that gives this accept its spot check, when lane `lane` has `spot_check` and the accept
+/// of this unit at this round is sampled (D-170). A `by` lane that the family rule bars from the unit
+/// (D-107) could never review it, so no spot check is due then (the accept row says so).
+fn spot_check_due(cfg: &ConfigSet, lane: &str, prev: &Unit) -> Option<String> {
+    let spot = cfg.lane(lane)?.spot_check.as_ref()?;
+    if spot.pct == 0 || !spot.samples(&prev.id, prev.round) {
+        return None;
+    }
+    let by = cfg.lane(&spot.by)?;
+    kads_dispatch::strength::reviewer_independent(cfg, by, prev).then(|| by.name.clone())
+}
+
+/// D-170: the first review accepted and was sampled. Its review is recorded (decision `spot-check`,
+/// `spot_check = "sampled"` in the unit's review list), the head it accepted is kept, and the unit
+/// goes back to QA with `data.spot_check` naming the lane that alone reviews it next. Nothing is
+/// written to the accepted ledger.
+#[allow(clippy::too_many_arguments)]
+fn hold_for_spot_check(
+    store: &mut Store,
+    ctx: &Ctx,
+    prev: &Unit,
+    facts: &Facts,
+    verdict: Verdict,
+    by: &str,
+    summary: &str,
+    notes: &[String],
+    head_now: &str,
+    record: Option<&RejectionRecord>,
+) -> Result<ReviewOutcome> {
+    let cfg = ctx.cfg;
+    let now = ctx.now;
+    let unit_id = ctx.unit_id.as_str();
+    let pct = cfg.lane(&ctx.lane).and_then(|l| l.spot_check.as_ref()).map_or(0, |s| s.pct);
+    let mut unit = run::reload(store, unit_id)?;
+    run::set_data(&mut unit, "head_after", json!(head_now));
+    run::set_data(&mut unit, "review_attempts", json!(ReviewAttempts::default()));
+    let mut entry = review_entry(ctx, prev.round, facts.kind, verdict.as_str(), summary);
+    entry["spot_check"] = json!("sampled");
+    push_review(&mut unit, entry);
+    run::set_data(
+        &mut unit,
+        "spot_check",
+        json!({
+            "by": by,
+            "pct": pct,
+            "round": prev.round,
+            "first_lane": ctx.lane,
+            "first_model": ctx.model,
+            "first_verdict": verdict.as_str(),
+            "first_at": now.to_rfc3339(),
+            "head": head_now,
+        }),
+    );
+    store.upsert_unit(&unit)?;
+    record_review(
+        store,
+        ctx,
+        prev,
+        facts,
+        verdict.as_str(),
+        "spot-check",
+        summary,
+        notes,
+        Some(json!({ "sampled_for": by, "pct": pct })),
+    )?;
+    store.append_event(&verdict_event(
+        ctx,
+        prev,
+        facts,
+        "spot-check",
+        &format!("{verdict} by {} sampled for a spot check by {by} (D-170)", ctx.model),
+        record,
+    )?)?;
+    status::set(store, cfg, unit_id, prev.status, &format!("awaiting spot check by {by}"), "review", now)?;
+    Ok(ReviewOutcome::SpotCheck { by: by.to_string() })
+}
+
+/// D-170: the second review of a sampled accept has decided. `data.spot_check` moves to
+/// `data.spot_check_done` with the second verdict, and the returned value goes into the second
+/// review's `reviews` row (stage `spot-check`): the first lane, model and verdict, and whether this
+/// review overturned it.
+fn close_spot(unit: &mut Unit, spot: &Value, ctx: &Ctx, verdict: &str, overturned: bool) -> Value {
+    let mut done = spot.clone();
+    done["second_lane"] = json!(ctx.lane);
+    done["second_model"] = json!(ctx.model);
+    done["second_verdict"] = json!(verdict);
+    done["overturned"] = json!(overturned);
+    done["second_at"] = json!(ctx.now.to_rfc3339());
+    if let Some(map) = unit.data.as_object_mut() {
+        map.remove("spot_check");
+    }
+    run::set_data(unit, "spot_check_done", done.clone());
+    done
 }
 
 /// A `reviews` row for a verdict that did not accept the unit (an accept is written by
@@ -676,8 +817,9 @@ fn record_review(
     decision: &str,
     summary: &str,
     notes: &[String],
+    spot: Option<Value>,
 ) -> Result<()> {
-    let review_json = json!({
+    let mut review_json = json!({
         "stage": stage_name(facts.kind),
         "verdict": verdict,
         "decision": decision,
@@ -687,6 +829,15 @@ fn record_review(
         "model": ctx.model,
         "session": facts.session,
     });
+    // D-170: a spot-check review (the second one) is stage `spot-check`; a sampled first review
+    // keeps its stage and carries `spot_check.sampled_for`.
+    if let Some(sj) = spot {
+        if sj.get("first_lane").is_some() {
+            review_json["of_stage"] = review_json["stage"].clone();
+            review_json["stage"] = json!(SPOT_STAGE);
+        }
+        review_json["spot_check"] = sj;
+    }
     store.record_review(&ctx.unit_id, prev.round, &ctx.model, &ctx.model, verdict, ctx.now, &review_json)?;
     Ok(())
 }

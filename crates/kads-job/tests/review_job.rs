@@ -62,6 +62,11 @@ fn fixture() -> Fixture {
 
 /// [`fixture`], with `policy` as the instance's `policy.toml` when given.
 fn fixture_with_policy(policy: Option<&str>) -> Fixture {
+    fixture_with(policy, &[])
+}
+
+/// [`fixture`], with `policy` and whole extra config files (`providers.toml`, `lanes.toml`, ...).
+fn fixture_with(policy: Option<&str>, extra: &[(&str, &str)]) -> Fixture {
     let dir = tempfile::tempdir().unwrap();
     let repo = dir.path().join("remote");
     let worktrees = dir.path().join("worktrees");
@@ -127,6 +132,9 @@ bug = ["bug-easy", "bug", "bug-hard", "defer"]
     );
     if let Some(policy) = policy {
         sources.insert("policy.toml".to_string(), policy.to_string());
+    }
+    for (file, text) in extra {
+        sources.insert((*file).to_string(), (*text).to_string());
     }
     let cfg = from_sources(&cfg_dir, &sources).unwrap_or_else(|e| panic!("config rejected: {e:?}"));
     Fixture { dir, repo, worktrees, cfg }
@@ -825,4 +833,209 @@ fn rounds_are_per_rung_and_never_shown_above_the_cap() {
     assert!(seen > 0, "the escalation names its round count");
     let u = store.get_unit("608").unwrap().unwrap();
     assert_eq!(u.round_base, u.round, "the new rung starts at round 0");
+}
+
+// ---- D-170: spot checks ----
+
+const SPOT_PROVIDERS: &str = r#"
+[[provider]]
+name = "fakep"
+adapter = "fake"
+
+[[model]]
+id = "claude-a"
+provider = "fakep"
+
+[[model]]
+id = "claude-r"
+provider = "fakep"
+
+[[model]]
+id = "gpt-s"
+provider = "fakep"
+"#;
+
+/// A fix lane, the first reviewer `review-1` with `spot_check = { pct, by }`, and two possible
+/// spot checkers: `spot-qa` (another family than the Claude fixer) and `claude-qa` (the fixer's).
+fn spot_fixture(pct: u32, by: &str) -> Fixture {
+    let lanes = format!(
+        r#"
+[[lane]]
+name = "fix-1"
+runner = {{ model = "claude-a" }}
+
+[[lane]]
+name = "review-1"
+role = "review"
+runner = {{ model = "gpt-s" }}
+spot_check = {{ pct = {pct}, by = "{by}" }}
+
+[[lane]]
+name = "spot-qa"
+role = "review"
+runner = {{ model = "gpt-s" }}
+
+[[lane]]
+name = "claude-qa"
+role = "review"
+runner = {{ model = "claude-r" }}
+"#
+    );
+    fixture_with(None, &[("providers.toml", SPOT_PROVIDERS), ("lanes.toml", &lanes)])
+}
+
+fn review_as(fx: &Fixture, store: &mut Store, runner: &FakeAdapter, unit: &str, lane: &str, model: &str) -> ReviewOutcome {
+    run_review(ReviewJob {
+        cfg: &fx.cfg,
+        store,
+        runner,
+        runs_root: fx.dir.path().join("runs"),
+        lane: lane.to_string(),
+        unit: unit.to_string(),
+        model: model.to_string(),
+        account: None,
+        caps: Caps::default(),
+        now: t0(),
+        cancel: CancelToken::default(),
+    })
+    .unwrap_or_else(|e| panic!("run_review failed: {e:#}"))
+}
+
+fn accept_step(summary: &str) -> FakeStep {
+    review_step(answer("ACCEPT", json!([]), json!({ "summary": summary })))
+}
+
+fn review_json(store: &Store, unit: &str) -> Vec<Value> {
+    let mut stmt = store.conn().prepare("SELECT json FROM reviews WHERE unit = ?1 ORDER BY id").unwrap();
+    stmt.query_map([unit], |r| r.get::<_, String>(0))
+        .unwrap()
+        .map(|t| serde_json::from_str(&t.unwrap()).unwrap())
+        .collect()
+}
+
+#[test]
+fn a_sampled_accept_waits_for_the_spot_checker_whose_accept_is_final() {
+    let fx = spot_fixture(100, "spot-qa");
+    let mut store = store_with(&[unit_of("608", UnitKind::Bug, 0)]);
+    assert_eq!(fix(&fx, &mut store, &FakeAdapter::new(vec![good_step("608")]), "608"), FixOutcome::InQa);
+
+    // The first review accepts; the accept is sampled, so the unit is back in QA, not accepted.
+    let first = FakeAdapter::new(vec![accept_step("FIRST-REVIEW-SUMMARY")]);
+    assert_eq!(review_as(&fx, &mut store, &first, "608", "review-1", "gpt-s"), ReviewOutcome::SpotCheck { by: "spot-qa".into() });
+    let u = store.get_unit("608").unwrap().unwrap();
+    assert_eq!(u.status, UnitStatus::InQa);
+    assert_eq!(u.status_reason, "awaiting spot check by spot-qa");
+    assert_eq!(u.data["spot_check"]["by"], "spot-qa");
+    assert_eq!(u.data["spot_check"]["first_lane"], "review-1");
+    assert_eq!(u.data["spot_check"]["first_verdict"], "ACCEPT");
+    assert!(store.accepted_rows().unwrap().is_empty(), "no accepted row before the spot check");
+    assert!(!fx.exports("ACCEPTED.tsv").exists());
+    assert_eq!(review_rows(&store, "608"), vec![("code".into(), "ACCEPT".into())]);
+    assert_eq!(review_json(&store, "608")[0]["decision"], "spot-check");
+    assert_eq!(review_json(&store, "608")[0]["spot_check"]["sampled_for"], "spot-qa");
+    assert_eq!(
+        kads_dispatch::strength::spot_check_wait_text(&u).as_deref(),
+        Some("awaiting spot check by spot-qa (first review ACCEPT by review-1) (D-170)")
+    );
+
+    // No other lane may give the second review, the first reviewer included.
+    let other = FakeAdapter::new(vec![accept_step("x")]);
+    assert_eq!(review_as(&fx, &mut store, &other, "608", "review-1", "gpt-s"), ReviewOutcome::NotAvailable);
+    assert_eq!(review_as(&fx, &mut store, &other, "608", "claude-qa", "claude-r"), ReviewOutcome::NotAvailable);
+    assert_eq!(store.get_unit("608").unwrap().unwrap().status, UnitStatus::InQa);
+
+    // The spot checker accepts: now the unit is accepted, by the spot checker, once.
+    let second = FakeAdapter::new(vec![accept_step("SECOND")]);
+    assert_eq!(
+        review_as(&fx, &mut store, &second, "608", "spot-qa", "gpt-s"),
+        ReviewOutcome::Accepted { verdict: Verdict::Accept }
+    );
+    let u = store.get_unit("608").unwrap().unwrap();
+    assert_eq!(u.status, UnitStatus::Accepted);
+    assert!(u.data.get("spot_check").is_none());
+    assert_eq!(u.data["spot_check_done"]["overturned"], false);
+    assert_eq!(u.data["spot_check_done"]["second_lane"], "spot-qa");
+    let rows = store.accepted_rows().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].reviewer, "gpt-s");
+    assert_eq!(review_rows(&store, "608"), vec![("code".into(), "ACCEPT".into()), ("spot-check".into(), "ACCEPT".into())]);
+    let second_json = &review_json(&store, "608")[1];
+    assert_eq!(second_json["spot_check"]["first_lane"], "review-1");
+    assert_eq!(second_json["spot_check"]["overturned"], false);
+    assert_eq!(second_json["of_stage"], "code");
+
+    // The spot checker reviewed blind: its brief does not carry the sampled accept.
+    let runs = fx.dir.path().join("runs");
+    let second_brief = fs::read_to_string(runs.join("608.review.r1.3").join("brief.md"))
+        .or_else(|_| fs::read_to_string(runs.join("608.review.r1.2").join("brief.md")))
+        .unwrap();
+    assert!(!second_brief.contains("FIRST-REVIEW-SUMMARY"), "{second_brief}");
+
+    let report = kads_stages::analytics::spot_checks(&store, None).unwrap();
+    assert_eq!(report.len(), 1, "{report:?}");
+    assert_eq!((report[0].lane.as_str(), report[0].sampled, report[0].checked, report[0].upheld, report[0].overturned), ("review-1", 1, 1, 1, 0));
+    assert_eq!(report[0].overturn_rate, Some(0.0));
+}
+
+#[test]
+fn a_spot_checker_rework_overturns_the_accept_and_the_report_counts_it() {
+    let fx = spot_fixture(100, "spot-qa");
+    let mut store = store_with(&[unit_of("608", UnitKind::Bug, 0)]);
+    assert_eq!(fix(&fx, &mut store, &FakeAdapter::new(vec![good_step("608")]), "608"), FixOutcome::InQa);
+    let first = FakeAdapter::new(vec![accept_step("ok")]);
+    assert!(matches!(review_as(&fx, &mut store, &first, "608", "review-1", "gpt-s"), ReviewOutcome::SpotCheck { .. }));
+
+    let pending = kads_stages::analytics::spot_checks(&store, None).unwrap();
+    assert_eq!((pending[0].sampled, pending[0].checked, pending[0].pending), (1, 0, 1));
+    assert_eq!(pending[0].overturn_rate, None);
+
+    let spot = FakeAdapter::new(vec![rework_answer()]);
+    assert_eq!(review_as(&fx, &mut store, &spot, "608", "spot-qa", "gpt-s"), ReviewOutcome::Rework { round: 2 });
+    let u = store.get_unit("608").unwrap().unwrap();
+    assert_eq!(u.status, UnitStatus::Rework);
+    assert!(u.data.get("spot_check").is_none());
+    assert_eq!(u.data["spot_check_done"]["overturned"], true);
+    assert!(store.accepted_rows().unwrap().is_empty());
+    assert_eq!(review_rows(&store, "608"), vec![("code".into(), "ACCEPT".into()), ("spot-check".into(), "REWORK".into())]);
+    assert_eq!(review_json(&store, "608")[1]["spot_check"]["overturned"], true);
+
+    let report = kads_stages::analytics::spot_checks(&store, None).unwrap();
+    assert_eq!(report.len(), 1);
+    let r = &report[0];
+    assert_eq!((r.lane.as_str(), r.model.as_str()), ("review-1", "gpt-s"));
+    assert_eq!((r.sampled, r.checked, r.upheld, r.overturned, r.pending), (1, 1, 0, 1, 0));
+    assert_eq!(r.overturn_rate, Some(1.0));
+}
+
+#[test]
+fn spot_check_sampling_is_deterministic_by_unit_and_round() {
+    use kads_core::config::spot_sample;
+    // Pinned: SHA-256 of "<unit>#<round>", first eight bytes big-endian, modulo 100.
+    assert_eq!(spot_sample("608", 1), 30);
+    assert_eq!(spot_sample("609", 1), 13);
+    assert_eq!(spot_sample("608", 2), 8);
+    assert_eq!(spot_sample("608", 1), spot_sample("608", 1));
+    let hits = (0..10_000).filter(|i| spot_sample(&i.to_string(), 1) < 20).count();
+    assert!((1_800..2_200).contains(&hits), "about 20% sampled: {hits}");
+
+    // At 20%: 608's round-1 accept (30) is not sampled, 609's (13) is.
+    let fx = spot_fixture(20, "spot-qa");
+    let mut store = store_with(&[unit_of("608", UnitKind::Bug, 0), unit_of("609", UnitKind::Bug, 0)]);
+    for id in ["608", "609"] {
+        assert_eq!(fix(&fx, &mut store, &FakeAdapter::new(vec![good_step(id)]), id), FixOutcome::InQa);
+    }
+    let r = FakeAdapter::new(vec![accept_step("a"), accept_step("b")]);
+    assert_eq!(review_as(&fx, &mut store, &r, "608", "review-1", "gpt-s"), ReviewOutcome::Accepted { verdict: Verdict::Accept });
+    assert_eq!(review_as(&fx, &mut store, &r, "609", "review-1", "gpt-s"), ReviewOutcome::SpotCheck { by: "spot-qa".into() });
+}
+
+#[test]
+fn no_spot_check_is_due_when_the_checker_shares_the_fixers_family() {
+    // claude-qa could never review a Claude fix (D-107), so the accept stands at once.
+    let fx = spot_fixture(100, "claude-qa");
+    let mut store = store_with(&[unit_of("608", UnitKind::Bug, 0)]);
+    assert_eq!(fix(&fx, &mut store, &FakeAdapter::new(vec![good_step("608")]), "608"), FixOutcome::InQa);
+    let r = FakeAdapter::new(vec![accept_step("a")]);
+    assert_eq!(review_as(&fx, &mut store, &r, "608", "review-1", "gpt-s"), ReviewOutcome::Accepted { verdict: Verdict::Accept });
+    assert_eq!(store.accepted_rows().unwrap().len(), 1);
 }

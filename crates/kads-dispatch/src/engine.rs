@@ -196,6 +196,15 @@ struct Funnel {
     filtered_policies: BTreeSet<String>,
     /// Review candidates excluded because a model of the reviewer's family fixed them (D-107).
     same_family: usize,
+    /// Review candidates whose fixer this lane's `review_fixers` does not name (D-169), and those fixers.
+    fixer_not_listed: usize,
+    unlisted_fixers: BTreeSet<String>,
+    /// Review candidates left to a routed reviewer (D-169) that can start, and those lanes.
+    routed_away: usize,
+    routed_to: BTreeSet<String>,
+    /// Review candidates awaiting a spot check by another lane (D-170), and those lanes.
+    spot_check_other: usize,
+    spot_check_by: BTreeSet<String>,
     /// Fix candidates whose strength floor this lane does not clear (D-106).
     below_floor: usize,
     /// Promoted fix candidates above whose floor this lane is, but not on their next rung (D-148).
@@ -220,6 +229,12 @@ impl Funnel {
         self.filtered_by_policy += other.filtered_by_policy;
         self.filtered_policies.extend(other.filtered_policies);
         self.same_family += other.same_family;
+        self.fixer_not_listed += other.fixer_not_listed;
+        self.unlisted_fixers.extend(other.unlisted_fixers);
+        self.routed_away += other.routed_away;
+        self.routed_to.extend(other.routed_to);
+        self.spot_check_other += other.spot_check_other;
+        self.spot_check_by.extend(other.spot_check_by);
         self.below_floor += other.below_floor;
         self.not_next_rung += other.not_next_rung;
         self.other_band += other.other_band;
@@ -1653,8 +1668,20 @@ fn gate_queue_has_work(ctx: &Ctx<'_>) -> GateOutcome {
     let lane = &ctx.lane.name;
     let policy_note = policy_removals(f);
     if is_review_kind_lane(ctx.cfg, ctx.lane) {
-        let family_note =
+        let mut family_note =
             if f.same_family > 0 { format!(", {} excluded: fixed by this lane's model family (D-107)", f.same_family) } else { String::new() };
+        if f.fixer_not_listed > 0 {
+            let fixers: Vec<&str> = f.unlisted_fixers.iter().map(String::as_str).collect();
+            family_note.push_str(&format!(", {} excluded: fixer {} not in review_fixers (D-169)", f.fixer_not_listed, fixers.join(", ")));
+        }
+        if f.routed_away > 0 {
+            let to: Vec<&str> = f.routed_to.iter().map(String::as_str).collect();
+            family_note.push_str(&format!(", {} left to routed reviewer {} (D-169)", f.routed_away, to.join(", ")));
+        }
+        if f.spot_check_other > 0 {
+            let by: Vec<&str> = f.spot_check_by.iter().map(String::as_str).collect();
+            family_note.push_str(&format!(", {} awaiting spot check by {} (D-170)", f.spot_check_other, by.join(", ")));
+        }
         return Err(block(
             format!(
                 "review queue has {} units awaiting review, {} match kind {}{family_note}{policy_note}",
@@ -1664,6 +1691,10 @@ fn gate_queue_has_work(ctx: &Ctx<'_>) -> GateOutcome {
                 "ready": f.ready,
                 "kind_ok": f.kind_ok,
                 "same_family": f.same_family,
+                "fixer_not_listed": f.fixer_not_listed,
+                "routed_away": f.routed_away,
+                "routed_to": f.routed_to,
+                "spot_check_other": f.spot_check_other,
                 "filtered_by_policy": f.filtered_by_policy,
                 "claimed": f.claimed,
             }),
@@ -2183,9 +2214,29 @@ fn select_review(cfg: &ConfigSet, w: &World, lane: &Lane, tick: &Tick) -> Select
             continue;
         }
         f.kind_ok += 1;
-        if !crate::strength::reviewer_independent(cfg, lane, u) {
-            f.same_family += 1;
-            continue;
+        match crate::strength::review_bar(cfg, lane, u) {
+            Some(crate::strength::ReviewBar::SpotCheck { by }) => {
+                f.spot_check_other += 1;
+                f.spot_check_by.insert(by);
+                continue;
+            }
+            Some(crate::strength::ReviewBar::SameFamily) => {
+                f.same_family += 1;
+                continue;
+            }
+            Some(crate::strength::ReviewBar::FixerNotListed { fixer }) => {
+                f.fixer_not_listed += 1;
+                f.unlisted_fixers.insert(fixer);
+                continue;
+            }
+            None => {}
+        }
+        if lane.review_fixers.is_none() {
+            if let Some(to) = routed_reviewer_can_start(cfg, w, tick, lane, u) {
+                f.routed_away += 1;
+                f.routed_to.insert(to);
+                continue;
+            }
         }
         if let Some(name) = prefer_refusal(&prefers, cfg, w, lane, u) {
             f.filtered_by_policy += 1;
@@ -2215,6 +2266,50 @@ fn select_review(cfg: &ConfigSet, w: &World, lane: &Lane, tick: &Tick) -> Select
     });
     let outcome = pick_first_unclaimed(w, &survivors, tick, "awaiting-review");
     Selection { outcome, funnel: f }
+}
+
+/// The gates a routed reviewer (D-169) must pass for the other review lanes to leave a unit to it:
+/// the lane's own conditions (enabled, pauses and holds, its `max_open` and model slots, its account
+/// and pace, rests, schedule blocks). Not the shared capacity gates, memory or disk, the queue or
+/// claim gates: those hold every lane alike or clear within a tick.
+pub const ROUTE_GATES: &[&str] = &[
+    "enabled",
+    "pause_window",
+    "infra_hold",
+    "policy_hold",
+    "max_open",
+    "account_available",
+    "account_protect",
+    "weekly_reserve",
+    "account_brake",
+    "quota_window",
+    "pace",
+    "lane_resting",
+    "provider_resting",
+    "model_slots",
+    "schedule_block",
+];
+
+/// D-169: the first routed reviewer of `u` (an enabled review lane whose `review_fixers` names the
+/// unit's fixer, see [`crate::strength::routed_reviewers`]) other than `lane` that passes
+/// [`ROUTE_GATES`] for this unit now, with this tick's starts counted. An unrouted review lane leaves
+/// the unit to it; when every routed reviewer is blocked (quota, rest, full, disabled, outside its
+/// `when`) the unit is anyone's again.
+fn routed_reviewer_can_start(cfg: &ConfigSet, w: &World, tick: &Tick, lane: &Lane, u: &Unit) -> Option<String> {
+    for routed in crate::strength::routed_reviewers(cfg, u).into_iter().filter(|r| r.name != lane.name) {
+        if lane_unavailable(cfg, w, routed, u).is_some() {
+            continue;
+        }
+        let sel = Selection {
+            outcome: Outcome::Pick { unit: u.id.clone(), class: "awaiting-review", candidates: 1 },
+            funnel: Funnel::default(),
+        };
+        let ctx = Ctx { cfg, w, lane: routed, tick, sel };
+        if ROUTE_GATES.iter().all(|g| run_gate(g, &ctx).is_ok()) {
+            return Some(routed.name.clone());
+        }
+    }
+    None
 }
 
 /// The first unit not claimed this tick or through its alias. If every candidate is claimed, report

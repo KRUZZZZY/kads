@@ -14,7 +14,7 @@ use std::collections::BTreeSet;
 use kads_core::config::{ConfigSet, Lane};
 use kads_core::model::{LaneRole, UnitStatus};
 use kads_core::records::Unit;
-use kads_dispatch::strength::fix_families;
+use kads_dispatch::strength::{fix_families, review_bar};
 
 use crate::doctor::{finding, Finding, Severity};
 
@@ -52,9 +52,16 @@ pub fn rule(cfg: &ConfigSet, units: &[Unit]) -> Vec<Finding> {
 
     let mut orphans: Vec<String> = Vec::new();
     for u in units.iter().filter(|u| u.status.awaiting_review()) {
-        let fixed_by = fix_families(cfg, u);
-        if !fixed_by.is_empty() && independent(cfg, &reviewers, &fixed_by).is_empty() {
-            orphans.push(format!("{} (fixed by {})", u.id, fmt_set(&fixed_by)));
+        // D-169 / D-170: the lane filters dispatch applies past the kind (family rule, a pending spot
+        // check's `by` lane, `review_fixers`).
+        if !reviewers.iter().any(|l| review_bar(cfg, l, u).is_none()) {
+            let fixed_by = fix_families(cfg, u);
+            let why = match kads_dispatch::strength::spot_check_by(u) {
+                Some(by) => format!("awaiting spot check by {by}"),
+                None if fixed_by.is_empty() => "no review lane lists its fixer".to_string(),
+                None => format!("fixed by {}", fmt_set(&fixed_by)),
+            };
+            orphans.push(format!("{} ({why})", u.id));
         }
     }
     if !orphans.is_empty() {
@@ -63,7 +70,7 @@ pub fn rule(cfg: &ConfigSet, units: &[Unit]) -> Vec<Finding> {
             Severity::Bad,
             "review-coverage",
             format!(
-                "{} unit(s) waiting for review have no eligible enabled review lane under the family rule (D-107): {}{}",
+                "{} unit(s) waiting for review have no eligible enabled review lane under the family rule (D-107), review_fixers (D-169) or a pending spot check (D-170): {}{}",
                 orphans.len(),
                 shown.join(", "),
                 if orphans.len() > shown.len() { ", ..." } else { "" }
@@ -79,7 +86,12 @@ pub fn rule(cfg: &ConfigSet, units: &[Unit]) -> Vec<Finding> {
         if fams.is_empty() {
             continue;
         }
-        let ok = independent(cfg, &reviewers, &fams);
+        // D-169: a review lane with review_fixers covers only the fix lanes whose fixer it lists.
+        let fixer = cfg.lane_fixer_model(lane);
+        let ok: Vec<&Lane> = independent(cfg, &reviewers, &fams)
+            .into_iter()
+            .filter(|r| fixer.as_deref().is_none_or(|m| cfg.lane_admits_fixer(r, m)))
+            .collect();
         match ok.as_slice() {
             [] => none.push(format!("{} ({})", lane.name, fmt_set(&fams))),
             [only] => single.push(format!("{} ({}: only {})", lane.name, fmt_set(&fams), only.name)),

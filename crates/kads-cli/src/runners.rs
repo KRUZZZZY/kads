@@ -199,6 +199,25 @@ impl SessionRunner for ProfileRunner {
     }
 }
 
+/// Sets a lane's auto-compact window (D-171) on every request: `HAIKU_AUTOCOMPACT`, which the claude
+/// adapter turns into `--autocompact=<n>` for the direct CLI.
+struct AutocompactRunner {
+    inner: Box<dyn SessionRunner>,
+    window: u64,
+}
+
+impl SessionRunner for AutocompactRunner {
+    fn run(&self, req: &SessionRequest, cancel: &CancelToken) -> Result<SessionResult, AdapterError> {
+        let mut shaped = req.clone();
+        shaped.env.insert("HAIKU_AUTOCOMPACT".to_string(), self.window.to_string());
+        self.inner.run(&shaped, cancel)
+    }
+
+    fn name(&self) -> String {
+        self.inner.name()
+    }
+}
+
 /// Fills the usage of a codex session from its log when the adapter reports none.
 struct CodexUsage(Box<dyn SessionRunner>);
 
@@ -394,6 +413,11 @@ pub fn build_runner(cfg: &ConfigSet, lane: &Lane) -> Result<(Box<dyn SessionRunn
         bail!("lane '{}' has no runner; its roles name the agents that run on it", lane.name);
     };
     let (inner, label, caps) = build_runner_for(cfg, runner, &format!("lane '{}'", lane.name))?;
+    // D-171: the lane's auto-compact window, as a pairing profile's `autocompact` is passed.
+    let inner: Box<dyn SessionRunner> = match lane.autocompact {
+        Some(window) => Box::new(AutocompactRunner { inner, window }),
+        None => inner,
+    };
     if lane.subagent.is_empty() {
         return Ok((inner, label, caps));
     }
@@ -764,6 +788,19 @@ mod tests {
         let _ = runner.run(req, &CancelToken::default());
         let got = seen.lock().unwrap().clone();
         got.expect("the inner runner saw a request")
+    }
+
+    /// D-171: a lane's `autocompact` puts the window on every request it runs, over a value already there.
+    #[test]
+    fn a_lane_autocompact_window_reaches_the_request() {
+        let dir = scratch("autocompact");
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let runner = AutocompactRunner { inner: Box::new(Recorder(seen.clone())), window: 100_000 };
+        let mut req = request(&dir, None, false);
+        req.env.insert("HAIKU_AUTOCOMPACT".into(), "off".into());
+        let _ = runner.run(&req, &CancelToken::default());
+        let got = seen.lock().unwrap().clone().expect("a request");
+        assert_eq!(got.env.get("HAIKU_AUTOCOMPACT").map(String::as_str), Some("100000"));
     }
 
     #[test]

@@ -91,3 +91,32 @@ fn no_review_lane_at_all_is_left_to_the_flow_proof() {
     let fix = lane("ds-fix", LaneRole::Fix, "opencode-go/deepseek-v4.1-flash");
     assert!(rule(&cfg(vec![fix], true), &[in_qa("Q1", "opencode-go/deepseek-v4.1-flash")]).is_empty());
 }
+
+/// D-169 / D-170: a unit whose only independent reviewer does not list its fixer, or that awaits a
+/// spot check by a lane that is not enabled, has no eligible reviewer either; a filtered reviewer
+/// covers only the fix lanes whose fixer it lists.
+#[test]
+fn review_fixers_and_a_pending_spot_check_count_for_coverage() {
+    let fix = lane("ds-fix", LaneRole::Fix, "opencode-go/deepseek-v4.1-flash");
+    let mut haiku_qa = lane("haiku-qa", LaneRole::Review, "claude-haiku-5-5");
+    haiku_qa.review_fixers = Some(vec!["glm".into()]);
+    let units = vec![in_qa("Q1", "opencode-go/deepseek-v4.1-flash")];
+    let found = rule(&cfg(vec![fix.clone(), haiku_qa.clone()], true), &units);
+    let bad: Vec<&str> = found.iter().filter(|f| f.severity == Severity::Bad).map(|f| f.message.as_str()).collect();
+    assert!(bad.iter().any(|m| m.contains("Q1 (fixed by deepseek)")), "{found:#?}");
+    assert!(bad.iter().any(|m| m.contains("ds-fix (deepseek)")), "{found:#?}");
+
+    // Listing DeepSeek clears both.
+    haiku_qa.review_fixers = Some(vec!["deepseek".into()]);
+    let found = rule(&cfg(vec![fix.clone(), haiku_qa.clone()], true), &units);
+    assert!(found.iter().all(|f| f.severity != Severity::Bad), "{found:#?}");
+
+    // Awaiting a spot check by a lane that is not enabled: no eligible reviewer.
+    let mut spot = in_qa("S1", "opencode-go/deepseek-v4.1-flash");
+    spot.data["spot_check"] = json!({ "by": "sol-qa" });
+    let found = rule(&cfg(vec![fix, haiku_qa], true), &[spot]);
+    assert!(
+        found.iter().any(|f| f.severity == Severity::Bad && f.message.contains("S1 (awaiting spot check by sol-qa)")),
+        "{found:#?}"
+    );
+}

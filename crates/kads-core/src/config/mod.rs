@@ -36,7 +36,7 @@ use sha2::{Digest, Sha256};
 pub use compat::{Strictness, KADS_VERSION, MIN_VERSION_KEY};
 pub use accounts::{Account, AccountsFile, BrakePeriod, FailoverEdge, WeeklyReserve, DEFAULT_PER_PROTECTED_HOUR_PCT};
 pub use agents::{Agent, AgentsFile, Budget, OneOrMany, Subagent, SubagentMode};
-pub use lanes::{Lane, LaneSubagent, LanesFile, Needs, Runner};
+pub use lanes::{spot_sample, Lane, LaneSubagent, LanesFile, Needs, Runner, SpotCheck};
 pub use pairings::{Pairing, PairingsFile, Profile};
 pub use pipeline::{PipelineFile, PipelineHead, StatusMap, Step, StepBudget, Trigger};
 pub use policy::{ActionsCfg, NotifyTarget, Policy, PolicyFile, Scope, NOTIFY_CATEGORIES};
@@ -488,6 +488,42 @@ impl ConfigSet {
     /// providers.toml is derived from the id alone.
     pub fn model_family(&self, id: &str) -> String {
         self.model(id).map_or_else(|| providers::derive_family(id), ModelCfg::family_name)
+    }
+
+    /// Whether one `review_fixers` entry (D-169) names the fixer model `model`: the entry (lower
+    /// case) is the model's family (D-107), or the model id without its route is the entry or starts
+    /// with `<entry>-`. So `anthropic` or `claude` names every Claude model, `claude-opus` names
+    /// `claude-opus-5-5` but not `claude-haiku-5-5`, and `deepseek` names every DeepSeek route.
+    pub fn fixer_entry_matches(&self, entry: &str, model: &str) -> bool {
+        let entry = entry.trim().to_ascii_lowercase();
+        if entry.is_empty() || model.trim().is_empty() {
+            return false;
+        }
+        if self.model_family(model) == entry {
+            return true;
+        }
+        let bare = model.rsplit('/').next().unwrap_or(model).trim().to_ascii_lowercase();
+        bare == entry || bare.strip_prefix(entry.as_str()).is_some_and(|rest| rest.starts_with('-'))
+    }
+
+    /// Whether a review lane takes units fixed by `model` (D-169): it has no `review_fixers`, or one
+    /// entry names the model.
+    pub fn lane_admits_fixer(&self, lane: &Lane, model: &str) -> bool {
+        match &lane.review_fixers {
+            None => true,
+            Some(list) => list.iter().any(|e| self.fixer_entry_matches(e, model)),
+        }
+    }
+
+    /// The model that drives a lane's fix sessions, the one recorded as a unit's fixer (D-169): the
+    /// runner model, or a pairing's lead profile model. `None` for a lane without a runner.
+    pub fn lane_fixer_model(&self, lane: &Lane) -> Option<String> {
+        let runner = lane.runner.as_ref()?;
+        if let Some(m) = &runner.model {
+            return Some(m.clone());
+        }
+        let pairing = self.pairing(runner.pairing.as_deref()?)?;
+        self.profile(&pairing.lead).map(|p| p.model.clone())
     }
 
     /// The strength of a model at an effort (D-106), `None` when providers.toml gives none.

@@ -755,3 +755,39 @@ fn a_new_failure_that_also_fails_alone_fails_the_train() {
     assert_eq!(v["flaky"], serde_json::json!([]));
     assert!(v["notes"].as_array().unwrap().iter().any(|n| n.as_str().unwrap().contains("failed alone too")));
 }
+
+/// D-170: a unit awaiting its spot check is not accepted yet. A sampled accept writes no accepted row,
+/// and a unit that was accepted before (an older row) and is back in QA for its spot check is left
+/// out of the train's candidates, like any unit that is not `accepted` now.
+#[test]
+fn a_unit_awaiting_its_spot_check_is_no_train_candidate() {
+    let f = fixture();
+    let repo = repo_cfg(&f);
+    let a = feature(&f.repo_dir, "feat-a", &[("a.txt", "a\n")]);
+    let b = feature(&f.repo_dir, "feat-b", &[("b.txt", "b\n")]);
+    let c = feature(&f.repo_dir, "feat-c", &[("c.txt", "c\n")]);
+    let now = Utc::now();
+    let mut store = Store::open_in_memory().unwrap();
+    accept(&store, "u-a", "feat-a", &a, now - Duration::hours(3));
+    accept(&store, "u-b", "feat-b", &b, now - Duration::hours(2));
+    accept(&store, "u-c", "feat-c", &c, now - Duration::hours(1));
+    let mut held = store.get_unit("u-c").unwrap().unwrap();
+    held.status = UnitStatus::InQa;
+    held.status_reason = "awaiting spot check by sol-qa".into();
+    held.data = serde_json::json!({ "spot_check": { "by": "sol-qa", "first_lane": "vibe-qa" }, "head_after": c });
+    store.upsert_unit(&held).unwrap();
+
+    // Three accepted rows, two accepted units: the dry run would merge only those two.
+    match run(&repo, &mut store, now, false, true) {
+        TrainVerdict::Postponed { reason, .. } => assert_eq!(reason, "dry run: would merge 2, conflicts 0"),
+        other => panic!("expected Postponed, got {other:?}"),
+    }
+    // Once the spot checker accepts (the unit is `accepted` again), it is a candidate.
+    held.status = UnitStatus::Accepted;
+    held.data = serde_json::json!({ "head_after": c });
+    store.upsert_unit(&held).unwrap();
+    match run(&repo, &mut store, now, false, true) {
+        TrainVerdict::Postponed { reason, .. } => assert_eq!(reason, "dry run: would merge 3, conflicts 0"),
+        other => panic!("expected Postponed, got {other:?}"),
+    }
+}

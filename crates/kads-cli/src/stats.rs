@@ -134,6 +134,34 @@ fn text(s: &Stats, since: Option<&str>) -> String {
     }
 
     out.push('\n');
+    out.push_str(&format!("{}\n", heading("SPOT CHECKS BY FIRST REVIEWER (D-170: sampled accepts and the second review's verdict)")));
+    if s.spot_checks.is_empty() {
+        out.push_str("no sampled accepts in this window (lanes.toml spot_check)\n");
+    } else {
+        let rows: Vec<Vec<String>> = s
+            .spot_checks
+            .iter()
+            .map(|r| {
+                vec![
+                    r.lane.clone(),
+                    r.model.clone(),
+                    r.sampled.to_string(),
+                    r.checked.to_string(),
+                    r.upheld.to_string(),
+                    r.overturned.to_string(),
+                    r.other.to_string(),
+                    r.pending.to_string(),
+                    pct(r.overturn_rate),
+                ]
+            })
+            .collect();
+        out.push_str(&table(
+            &["FIRST LANE", "MODEL", "SAMPLED", "CHECKED", "UPHELD", "OVERTURNED", "OTHER", "PENDING", "OVERTURN RATE"],
+            &rows,
+        ));
+    }
+
+    out.push('\n');
     out.push_str(&format!("{}\n", heading("TIERS.TOML SUGGESTIONS (suggestions only; no file is written)")));
     if s.suggestions.is_empty() {
         out.push_str(

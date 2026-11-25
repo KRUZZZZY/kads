@@ -12,6 +12,10 @@
 //! * A review lane never shares a model family with any model that ran a fix session on the unit's
 //!   current branch (`data.fix_models`, every round, both sides of a duet). There is no fallback to a
 //!   same-family reviewer: the unit waits in QA.
+//! * D-169: a review lane with `review_fixers` takes only units whose fixer it names
+//!   ([`fixer_admits`]); the other review lanes leave such a unit to it while it can start (the
+//!   engine's `routed_away`).
+//! * D-170: a unit awaiting its spot check ([`spot_check_by`]) is the `by` lane's alone.
 
 use std::collections::BTreeSet;
 
@@ -232,6 +236,93 @@ pub fn reviewer_independent(cfg: &ConfigSet, lane: &Lane, u: &Unit) -> bool {
     cfg.lane_review_families(lane).is_disjoint(&fixed_by)
 }
 
+/// The model that drove the unit's latest fix session (D-169): `data.fixer_model`, which the fix
+/// job writes from the session's agent (the `runs` row of the latest `fix` run has the same agent).
+/// A duet label `pairing:<name>` (or the older `duet:<name>`) stands for its pairing's lead model when
+/// the pairing is configured. `None` when no fix session was recorded.
+pub fn review_fixer(cfg: &ConfigSet, u: &Unit) -> Option<String> {
+    let m = u.data.get("fixer_model").and_then(Value::as_str).map(str::trim).filter(|m| !m.is_empty())?;
+    let pairing = m.strip_prefix("pairing:").or_else(|| m.strip_prefix("duet:"));
+    if let Some(lead) = pairing.and_then(|p| cfg.pairing(p)).and_then(|p| cfg.profile(&p.lead)) {
+        return Some(lead.model.clone());
+    }
+    Some(m.to_string())
+}
+
+/// Whether a review lane's `review_fixers` (D-169) admits the unit: no list, or a list that names
+/// its fixer. A unit with no recorded fixer is taken only by lanes without a list.
+pub fn fixer_admits(cfg: &ConfigSet, lane: &Lane, u: &Unit) -> bool {
+    if lane.review_fixers.is_none() {
+        return true;
+    }
+    review_fixer(cfg, u).is_some_and(|m| cfg.lane_admits_fixer(lane, &m))
+}
+
+/// The lane that alone may give a unit its pending spot check (D-170): `data.spot_check.by`, set
+/// when a lane with `spot_check` sampled its accept and cleared by the second review.
+pub fn spot_check_by(u: &Unit) -> Option<&str> {
+    u.data.get("spot_check").and_then(|s| s.get("by")).and_then(Value::as_str).filter(|s| !s.is_empty())
+}
+
+/// "awaiting spot check by sol-qa (first review ACCEPT by vibe-qa)".
+pub fn spot_check_wait_text(u: &Unit) -> Option<String> {
+    let by = spot_check_by(u)?;
+    let spot = &u.data["spot_check"];
+    let first = match (spot.get("first_verdict").and_then(Value::as_str), spot.get("first_lane").and_then(Value::as_str)) {
+        (Some(v), Some(l)) => format!(" (first review {v} by {l})"),
+        _ => String::new(),
+    };
+    Some(format!("awaiting spot check by {by}{first} (D-170)"))
+}
+
+/// Why a review lane may not give this unit its verdict, past the kind filter, or `None` when it may
+/// (D-107, D-169, D-170). A unit awaiting its spot check is the `by` lane's alone, whatever that
+/// lane's `review_fixers`; the family rule always binds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReviewBar {
+    /// Awaiting a spot check by another lane (D-170).
+    SpotCheck { by: String },
+    /// A model of the lane's family fixed the unit (D-107).
+    SameFamily,
+    /// The lane's `review_fixers` does not name the fixer (D-169); `fixer` is "unknown" when none was recorded.
+    FixerNotListed { fixer: String },
+}
+
+pub fn review_bar(cfg: &ConfigSet, lane: &Lane, u: &Unit) -> Option<ReviewBar> {
+    let spot = spot_check_by(u);
+    if let Some(by) = spot.filter(|by| *by != lane.name) {
+        return Some(ReviewBar::SpotCheck { by: by.to_string() });
+    }
+    if !reviewer_independent(cfg, lane, u) {
+        return Some(ReviewBar::SameFamily);
+    }
+    if spot.is_none() && !fixer_admits(cfg, lane, u) {
+        return Some(ReviewBar::FixerNotListed { fixer: review_fixer(cfg, u).unwrap_or_else(|| "unknown".to_string()) });
+    }
+    None
+}
+
+/// Enabled review lanes with a `review_fixers` list that names this unit's fixer and that may review
+/// it (D-169): the lanes the other review lanes leave it to while one of them can start. Empty for a
+/// unit awaiting a spot check (its `by` lane alone takes it).
+pub fn routed_reviewers<'a>(cfg: &'a ConfigSet, u: &Unit) -> Vec<&'a Lane> {
+    use crate::position::waiting_at_served_review;
+    if spot_check_by(u).is_some() {
+        return Vec::new();
+    }
+    cfg.lanes
+        .lane
+        .iter()
+        .filter(|l| {
+            l.enabled
+                && l.review_fixers.is_some()
+                && waiting_at_served_review(cfg, l, u)
+                && crate::queue::lane_takes_kind(cfg, l, u)
+                && review_bar(cfg, l, u).is_none()
+        })
+        .collect()
+}
+
 /// "waiting for an independent reviewer (fixed by: deepseek)".
 pub fn independent_wait_text(cfg: &ConfigSet, u: &Unit) -> String {
     let fixed_by: Vec<String> = fix_families(cfg, u).into_iter().collect();
@@ -259,6 +350,9 @@ pub fn unit_wait_text_with(cfg: &ConfigSet, u: &Unit, unavailable: impl Fn(&Lane
         return None;
     }
     if step_kind(cfg, &step) == Some(RoleKind::Review) {
+        if let Some(text) = spot_check_wait_text(u) {
+            return Some(text);
+        }
         let reviewers: Vec<&Lane> = cfg
             .lanes
             .lane
@@ -267,6 +361,10 @@ pub fn unit_wait_text_with(cfg: &ConfigSet, u: &Unit, unavailable: impl Fn(&Lane
             .collect();
         if !reviewers.is_empty() && !reviewers.iter().any(|l| reviewer_independent(cfg, l, u)) {
             return Some(independent_wait_text(cfg, u));
+        }
+        if !reviewers.is_empty() && !reviewers.iter().any(|l| review_bar(cfg, l, u).is_none()) {
+            let fixer = review_fixer(cfg, u).unwrap_or_else(|| "unknown".to_string());
+            return Some(format!("waiting for a review lane whose review_fixers names its fixer {fixer} (D-169)"));
         }
         return None;
     }

@@ -886,6 +886,76 @@ impl Checker<'_> {
         }
         let when_needles = [kv("when", &lane.when), n.clone()].concat();
         self.check_expr(LANES, &when_needles, &format!("{who} when"), &lane.when);
+        self.review_routing(lane, &who, &n);
+    }
+
+    /// D-169 `review_fixers`, D-170 `spot_check` and D-171 `autocompact` on one lane.
+    fn review_routing(&mut self, lane: &Lane, who: &str, n: &[String]) {
+        let set = self.set;
+        let reviews = |l: &Lane| set.lane_roles(l).iter().filter_map(|r| set.role(r)).any(|r| r.kind == RoleKind::Review);
+        if let Some(list) = &lane.review_fixers {
+            let needles = n.to_vec();
+            if !reviews(lane) {
+                self.err(LANES, &needles, format!("{who}: review_fixers is only for a lane that serves a review role (D-169)"));
+            }
+            if list.is_empty() {
+                self.err(LANES, &needles, format!("{who}: review_fixers is empty, so the lane would take nothing; remove the key to take every fixer (D-169)"));
+            }
+            for entry in list {
+                if entry.trim().is_empty() {
+                    self.err(LANES, &needles, format!("{who}: review_fixers has an empty entry (D-169)"));
+                } else if lane.enabled && !set.providers.model.iter().any(|m| set.fixer_entry_matches(entry, &m.id)) {
+                    self.warn(format!(
+                        "lane {}: review_fixers entry '{entry}' names no model in providers.toml by family or id (D-169)",
+                        lane.name
+                    ));
+                }
+            }
+        }
+        if let Some(spot) = &lane.spot_check {
+            let needles = n.to_vec();
+            if !reviews(lane) {
+                self.err(LANES, &needles, format!("{who}: spot_check is only for a lane that serves a review role (D-170)"));
+            }
+            if spot.pct > 100 {
+                self.err(LANES, &needles, format!("{who}: spot_check pct must be within 0..=100 (D-170)"));
+            }
+            match set.lane(&spot.by) {
+                None => self.err(LANES, &needles, format!("{who}: spot_check by '{}' is not a lane (D-170)", spot.by)),
+                Some(by) if by.name == lane.name => {
+                    self.err(LANES, &needles, format!("{who}: spot_check by names the lane itself; the second review must be another lane's (D-170)"));
+                }
+                Some(by) if !reviews(by) => self.err(
+                    LANES,
+                    &needles,
+                    format!("{who}: spot_check by '{}' does not serve a review role (D-170)", spot.by),
+                ),
+                Some(by) if lane.enabled && spot.pct > 0 && !by.enabled => self.warn(format!(
+                    "lane {}: spot_check by {} is disabled, so every sampled accept waits for it (D-170)",
+                    lane.name, by.name
+                )),
+                Some(_) => {}
+            }
+        }
+        if let Some(window) = lane.autocompact {
+            let needles = n.to_vec();
+            if window < 100_000 {
+                self.err(LANES, &needles, format!("{who}: autocompact must be at least 100000 tokens (claude --autocompact) (D-171)"));
+            }
+            let claude = set
+                .lane_models(lane)
+                .iter()
+                .filter_map(|(_, m, _)| set.model_provider(m))
+                .any(|p| p.adapter == "claude");
+            let single = lane.runner.as_ref().is_some_and(|r| r.model.is_some());
+            if !claude || !single {
+                self.err(
+                    LANES,
+                    &needles,
+                    format!("{who}: autocompact is only for a lane whose runner is one model on a claude adapter; a pairing sets it on its profiles (D-171)"),
+                );
+            }
+        }
     }
 
     /// Solo drivers and their subagents (D-122..D-124). Every lane's subagent entries are checked,
@@ -2619,12 +2689,15 @@ impl Checker<'_> {
             if fams.is_empty() {
                 continue;
             }
-            if review.iter().all(|r| !set.lane_review_families(r).is_disjoint(&fams)) {
+            // D-169: a review lane with review_fixers counts only when it lists this lane's fixer.
+            let fixer = set.lane_fixer_model(lane);
+            let admits = |r: &Lane| fixer.as_deref().is_none_or(|m| set.lane_admits_fixer(r, m));
+            if review.iter().all(|r| !set.lane_review_families(r).is_disjoint(&fams) || !admits(r)) {
                 let names: Vec<&str> = review.iter().map(|r| r.name.as_str()).collect();
                 let fams: Vec<String> = fams.into_iter().collect();
                 self.warn(format!(
                     "lane {}'s work could never be reviewed: every enabled review lane ({}) shares a model family \
-                     with it ({}); a reviewer is never the fixer's family (D-107)",
+                     with it ({}) or does not list its fixer in review_fixers; a reviewer is never the fixer's family (D-107, D-169)",
                     lane.name,
                     names.join(", "),
                     fams.join(", ")

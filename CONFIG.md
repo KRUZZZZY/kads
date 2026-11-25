@@ -418,6 +418,48 @@ loader warns about each of these on enabled lanes (`kads config check`, doctor r
 | `[[lane]]`.note | string | `""` | Free text for people. Documentation only: no gate reads it. `kads lane show` prints it, and `kads why <lane>` prints it as a `note:` line under the header. |
 | `[[lane]]`.subagent | [[array]] | `[]` | D-122. Subagents the lane's driver may start itself in a fix session. Only on a lane whose runner is one `model` (a solo driver) and that serves a work role, or (D-158) on a lane with no runner that serves only supervise roles whose agents run one model: that agent drives, in every session of the step. See **Solo drivers and subagents** below. |
 | `[[lane]]`.driver_prompt | string | unset | D-126. Prompt file (relative to the home) appended to the fix brief of a lane with subagents: when and how the driver delegates. `{subagents}` in it is replaced by one line per subagent (name, model, effort, and for an OpenCode driver the tool name and call budget; a subagent that cannot run this session is listed as unavailable with the reason). Unset: only that list is appended, under `## Subagents`. A warning when set on a lane with no subagents. |
+| `[[lane]]`.review_fixers | [string] | unset | D-169. A review lane with this list takes only units whose fixer it names. The fixer is the model of the unit's latest fix session (`data.fixer_model`, the agent of its latest `runs` row with role `fix`; a pairing label stands for the pairing's lead model). An entry names the fixer by its model family (D-107: providers.toml `family`, else derived from the id), or by its model id without the route, whole or up to a `-`: `claude-opus` names `claude-opus-5-5` but not `claude-haiku-5-5`, `deepseek` names every DeepSeek route, `glm` every GLM one, `anthropic` (the zene family) every Claude model. A unit with no recorded fixer is taken only by lanes without the key. Unset: every fixer, as before. An empty list, or the key on a lane that serves no review role, is an error; an entry that names no providers.toml model is a warning. The family rule (D-107) still applies. See **Review routing** below. |
+| `[[lane]]`.spot_check | table | unset | D-170. `{ pct = 20, by = "sol-qa" }` on a review lane: after this lane accepts a unit, the accept is sampled with probability `pct` percent (deterministic: SHA-256 of `<unit>#<round>`, `kads_core::config::spot_sample`). A sampled accept is recorded but not accepted: the unit goes back to QA and only lane `by` may review it; that second verdict is final. `pct` is 0..=100; `by` must be another lane that serves a review role (errors otherwise); a disabled `by` is a warning, since sampled units wait for it. See **Review routing** below. |
+| `[[lane]]`.autocompact | u64 | unset | D-171. Claude Code's auto-compact window for this lane's sessions, in tokens: the claude adapter passes `--autocompact=<n>` to the `claude` CLI (and `HAIKU_AUTOCOMPACT` to a wrapper such as haiku-exec). The CLI takes at least 100000 (claude 2.1.332), so a smaller value is an error, as is the key on a lane whose runner is not one model on a `claude` adapter (a pairing sets `autocompact` on its profiles, which now reach the CLI the same way). Unset: the CLI's default window. |
+
+**Review routing (D-169) and spot checks (D-170).** A review lane chooses among the units waiting
+for review with these filters, in order (`kads-dispatch/src/strength.rs` `review_bar`, engine
+`select_review`):
+
+1. A unit awaiting a spot check (`data.spot_check.by`) is that lane's alone; every other review lane
+   skips it ("N awaiting spot check by sol-qa").
+2. The family rule (D-107): never a lane of a family that fixed the unit. It binds the spot checker too.
+3. `review_fixers` (D-169): a lane with the list skips a unit whose fixer it does not name ("N excluded:
+   fixer X not in review_fixers"). Not applied to the spot checker's pending unit.
+4. Routing (D-169): a lane without `review_fixers` leaves a unit to a lane whose list names the unit's
+   fixer (and that the rules above allow) while that routed lane can start: it passes its own gates
+   (`ROUTE_GATES`: enabled, pause windows and holds, `max_open`, model slots, account, weekly reserve,
+   brake, quota windows, pace, rests, schedule blocks) and is inside its `when`, with this tick's starts
+   counted ("N left to routed reviewer vibe-qa"). When every routed lane is blocked, full, resting,
+   disabled or outside its `when`, the unit is any review lane's again. The shared caps, memory and
+   disk do not count, since they hold every lane alike.
+
+So priority alone does not route: a routed lane evaluated first takes one unit a tick, and an unrouted
+lane after it would take the next unit of the same fixer. Rule 4 is the preference; `priority` only
+orders the evaluation. A routed lane should not carry the `overflow` flag (D-144: an overflow review lane
+waits whenever a main review lane started a review that tick).
+
+A spot check (D-170). After lane L (with `spot_check`) accepts unit U at round r, and
+`spot_sample(U, r) < pct`, and the `by` lane may review U under D-107 (else no spot check is due: it
+could never be given): the head is kept, the first review is written to `reviews` (its own stage,
+`decision = "spot-check"`, `spot_check.sampled_for`), `data.spot_check` records the `by` lane and the
+first lane, model and verdict, a `verdict` event says so, and U goes back to `in-qa` (or
+`feature-verify`) with reason `awaiting spot check by <by>`. Nothing is written to the accepted ledger,
+so the merge train never sees U (its candidates are accepted rows whose unit is `accepted`), and U
+counts in the review backlog (`review_backlog`). The `by` lane reviews blind (the sampled accept is left
+out of its brief's earlier reviews). Its verdict is final: an accept commits the accepted row as usual,
+REWORK sends U back to the fix lane, REJECT escalates. Its `reviews` row has stage `spot-check` and
+`spot_check = { first_lane, first_model, first_verdict, overturned, ... }` (`overturned`: REWORK or
+REJECT; a QA-ERROR is not); `data.spot_check_done` keeps the same. A unit whose `by` lane is down simply
+waits: `kads why <unit>` and the task card say "awaiting spot check by <by>", and doctor rule
+`review-coverage` reports it when the `by` lane is disabled. `kads stats` prints **SPOT CHECKS BY FIRST
+REVIEWER**: per first lane and model, accepts sampled, checked, upheld, overturned, other, pending and the
+overturn rate.
 
 **Solo drivers and subagents (D-122..D-127).** A solo lane runs one driver model, which hands bounded
 work to weaker models itself, in place of a KADS-run lead/worker duet. Each `[[lane.subagent]]`:

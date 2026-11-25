@@ -199,8 +199,87 @@ pub struct Stats {
     pub cost_per_accepted: CostPerAccepted,
     pub decision_accuracy: Vec<TierAccuracy>,
     pub suggestions: Vec<Suggestion>,
+    /// D-170: per first reviewer, its sampled accepts and what the spot checker made of them.
+    pub spot_checks: Vec<SpotCheckRow>,
     pub runs: usize,
     pub units: usize,
+}
+
+/// One first reviewer's spot checks (D-170): accepts sampled, second reviews done, and how many of
+/// those the spot checker upheld (an accept) or overturned (REWORK or REJECT). A QA-ERROR second
+/// review is `other`. `pending` units await their spot check now.
+#[derive(Debug, Clone, Default, Serialize, PartialEq)]
+pub struct SpotCheckRow {
+    /// The first review's lane.
+    pub lane: String,
+    /// The first review's model.
+    pub model: String,
+    pub sampled: usize,
+    pub checked: usize,
+    pub upheld: usize,
+    pub overturned: usize,
+    pub other: usize,
+    pub pending: usize,
+    /// overturned / checked; `None` before the first second review.
+    pub overturn_rate: Option<f64>,
+}
+
+/// D-170: the spot-check report from the `reviews` table (rows since `since`) and the units awaiting
+/// one now. A sampled first review is the row with `decision = "spot-check"`; the second review is
+/// the row with stage `spot-check`, whose `spot_check` names the first lane and model and says
+/// whether it overturned the accept.
+pub fn spot_checks(store: &Store, since: Option<DateTime<Utc>>) -> Result<Vec<SpotCheckRow>> {
+    let since = since.map_or_else(String::new, |t| t.to_rfc3339_opts(chrono::SecondsFormat::Millis, true));
+    let mut rows: BTreeMap<(String, String), SpotCheckRow> = BTreeMap::new();
+    fn row(rows: &mut BTreeMap<(String, String), SpotCheckRow>, lane: String, model: String) -> &mut SpotCheckRow {
+        rows.entry((lane.clone(), model.clone())).or_insert_with(|| SpotCheckRow { lane, model, ..SpotCheckRow::default() })
+    }
+    let conn = store.conn();
+    let mut stmt = conn.prepare(
+        "SELECT COALESCE(json_extract(json, '$.reviewer'), reviewer), model FROM reviews \
+         WHERE json_extract(json, '$.decision') = 'spot-check' AND at >= ?1",
+    )?;
+    for r in stmt.query_map([&since], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
+        let (lane, model) = r?;
+        row(&mut rows, lane, model).sampled += 1;
+    }
+    let mut stmt = conn.prepare(
+        "SELECT COALESCE(json_extract(json, '$.spot_check.first_lane'), '-'), \
+                COALESCE(json_extract(json, '$.spot_check.first_model'), '-'), \
+                COALESCE(json_extract(json, '$.spot_check.overturned'), 0), COALESCE(verdict, '') \
+         FROM reviews WHERE stage = 'spot-check' AND at >= ?1",
+    )?;
+    for r in stmt.query_map([&since], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?, r.get::<_, String>(3)?))
+    })? {
+        let (lane, model, overturned, verdict) = r?;
+        let e = row(&mut rows, lane, model);
+        e.checked += 1;
+        if overturned != 0 {
+            e.overturned += 1;
+        } else if verdict.starts_with("ACCEPT") {
+            e.upheld += 1;
+        } else {
+            e.other += 1;
+        }
+    }
+    for u in store.list_units()? {
+        let Some(spot) = u.data.get("spot_check").filter(|s| s.get("by").is_some()) else {
+            continue;
+        };
+        if !(u.status.awaiting_review() || u.status == kads_core::model::UnitStatus::Reviewing) {
+            continue;
+        }
+        let text = |k: &str| spot.get(k).and_then(serde_json::Value::as_str).unwrap_or("-").to_string();
+        row(&mut rows, text("first_lane"), text("first_model")).pending += 1;
+    }
+    Ok(rows
+        .into_values()
+        .map(|mut r| {
+            r.overturn_rate = (r.checked > 0).then(|| r.overturned as f64 / r.checked as f64);
+            r
+        })
+        .collect())
 }
 
 /// Compute the whole report over the runs since `since`.
@@ -285,6 +364,7 @@ pub fn compute(store: &Store, set: &ConfigSet, by: By, since: Option<DateTime<Ut
         cost_per_accepted,
         decision_accuracy,
         suggestions,
+        spot_checks: spot_checks(store, since)?,
         runs: runs.len(),
         units: per_unit.len(),
     })

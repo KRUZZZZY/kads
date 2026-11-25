@@ -171,6 +171,11 @@ const CONFIG_FIELDS: &[&str] = &[
     "max_new_units",
     "cost_rank",
     "any_tier",
+    "review_fixers",
+    "spot_check",
+    "pct",
+    "by",
+    "autocompact",
     "note",
     // providers.rs: ProvidersFile, Provider, ModelCfg, Price, BlockWindow
     "provider",

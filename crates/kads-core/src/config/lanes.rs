@@ -78,8 +78,52 @@ pub struct Lane {
     /// line per subagent the session may use.
     #[serde(default)]
     pub driver_prompt: Option<String>,
+    /// D-169: a review lane with this key takes only units whose fixer (the model of the unit's
+    /// latest fix session, `data.fixer_model`; a pairing is its lead) is named here. An entry names
+    /// the fixer by its model family (D-107: providers.toml `family`, else derived from the id) or by
+    /// its model id without the route, whole or up to a `-` (`claude-opus` names
+    /// `claude-opus-5-5`). Unset: every fixer, as before. Other review lanes leave a unit this lane
+    /// is listed for to it while it can start (`kads why` says so).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_fixers: Option<Vec<String>>,
+    /// D-170: after this review lane accepts a unit, a sampled share of its accepts is held for a
+    /// second review that only the lane `by` may give; that verdict is final.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spot_check: Option<SpotCheck>,
+    /// D-171: Claude Code's auto-compact window for this lane's sessions, in tokens (`claude
+    /// --autocompact=<n>`; the CLI takes at least 100000). Only on a lane whose model runs on a
+    /// `claude` adapter. Unset: the CLI's default window.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub autocompact: Option<u64>,
     #[serde(default)]
     pub note: String,
+}
+
+/// D-170: `spot_check = { pct = 20, by = "sol-qa" }` on a review lane.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct SpotCheck {
+    /// Share of this lane's accepts, in percent (0..=100), that get the second review.
+    pub pct: u32,
+    /// The review lane that alone gives the second review.
+    pub by: String,
+}
+
+impl SpotCheck {
+    /// Whether the accept of `unit` at `round` is sampled: [`spot_sample`] below `pct`.
+    pub fn samples(&self, unit: &str, round: u32) -> bool {
+        spot_sample(unit, round) < self.pct
+    }
+}
+
+/// The deterministic sample point of one accept (D-170), in 0..100: the first eight bytes of
+/// SHA-256 of `<unit>#<round>`, big-endian, modulo 100. Reproducible across runs and hosts.
+pub fn spot_sample(unit: &str, round: u32) -> u32 {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(format!("{unit}#{round}").as_bytes());
+    let mut first = [0u8; 8];
+    first.copy_from_slice(&digest[..8]);
+    u32::try_from(u64::from_be_bytes(first) % 100).unwrap_or(0)
 }
 
 /// One `[[lane.subagent]]` (D-122): a model the lane's driver may hand bounded work to.
@@ -155,6 +199,9 @@ impl Default for Lane {
             band: None,
             subagent: Vec::new(),
             driver_prompt: None,
+            review_fixers: None,
+            spot_check: None,
+            autocompact: None,
             note: String::new(),
         }
     }

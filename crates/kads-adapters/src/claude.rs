@@ -92,6 +92,25 @@ impl Adapter for ClaudeAdapter {
             }
         }
 
+        // D-171: the auto-compact window (`HAIKU_AUTOCOMPACT`, from a lane's `autocompact` or a pairing
+        // profile's) reaches the Claude Code CLI as `--autocompact=<n>` (claude 2.1.332: "auto, or at
+        // least 100k tokens"). Before, only the haiku-exec wrapper read the variable, so it did nothing
+        // once the provider ran `claude` directly (2026-11-18). A wrapper still gets the variable.
+        let direct_cli = std::path::Path::new(&program).file_name().is_some_and(|n| n == "claude");
+        if let Some(window) = req.env.get("HAIKU_AUTOCOMPACT").and_then(|v| v.trim().parse::<u64>().ok()) {
+            let has_flag = args.iter().any(|a| a == "--autocompact" || a.starts_with("--autocompact="));
+            if direct_cli && !has_flag {
+                let flag = format!("--autocompact={window}");
+                match args.last() {
+                    Some(last) if last == "-" => {
+                        let at = args.len() - 1;
+                        args.insert(at, flag);
+                    }
+                    _ => args.push(flag),
+                }
+            }
+        }
+
         let mut env = BTreeMap::new();
         env.insert("HAIKU_MODEL".to_string(), req.model.clone());
         env.insert(
@@ -415,6 +434,29 @@ mod tests {
         ro.write = false;
         let spec = ClaudeAdapter::default().command(&ro);
         assert!(spec.args.windows(2).any(|w| w[0] == "--tools" && w[1] == LEAN_READ_TOOLS), "{:?}", spec.args);
+    }
+
+    /// D-171: an auto-compact window reaches the direct CLI as one `--autocompact=<n>` argument, a
+    /// wrapper only as the variable, and `off` adds nothing.
+    #[test]
+    fn the_autocompact_window_becomes_the_cli_flag() {
+        let mut r = req(Vec::new());
+        r.env.insert("HAIKU_AUTOCOMPACT".into(), "100000".into());
+        let spec = ClaudeAdapter::default().command(&r);
+        assert_eq!(spec.args.iter().filter(|a| a.starts_with("--autocompact")).collect::<Vec<_>>(), vec!["--autocompact=100000"]);
+        assert_eq!(spec.env.get("HAIKU_AUTOCOMPACT").map(String::as_str), Some("100000"));
+
+        r.env.insert("HAIKU_AUTOCOMPACT".into(), "off".into());
+        let spec = ClaudeAdapter::default().command(&r);
+        assert!(!spec.args.iter().any(|a| a.starts_with("--autocompact")), "{:?}", spec.args);
+
+        let mut wrapped = req(Vec::new());
+        wrapped.command = ["python3", "/opt/haiku-exec"].map(String::from).to_vec();
+        wrapped.env.insert("HAIKU_AUTOCOMPACT".into(), "100000".into());
+        let spec = ClaudeAdapter::default().command(&wrapped);
+        assert!(!spec.args.iter().any(|a| a.starts_with("--autocompact")), "{:?}", spec.args);
+        assert_eq!(spec.env.get("HAIKU_AUTOCOMPACT").map(String::as_str), Some("100000"));
+        assert_eq!(spec.args.last().map(String::as_str), Some("-"), "the stdin marker stays last: {:?}", spec.args);
     }
 
     #[test]

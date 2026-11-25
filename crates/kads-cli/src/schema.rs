@@ -63,8 +63,13 @@ const LANE: &[Key] = &[
     k("band", "string"),
     kt("subagent", "object[]", LANE_SUBAGENT),
     k("driver_prompt", "string"),
+    k("review_fixers", "string[]"),
+    kt("spot_check", "object", SPOT_CHECK),
+    k("autocompact", "int"),
     k("note", "string"),
 ];
+
+const SPOT_CHECK: &[Key] = &[k("pct", "int"), k("by", "string")];
 
 const LANE_SUBAGENT: &[Key] = &[
     k("name", "string"),
