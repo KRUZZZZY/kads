@@ -523,7 +523,8 @@ Findings are sorted bad first. Exit 1 means at least one bad finding. Rules and 
 - **Session starts are gated by floors** in `repo.toml [resources]`: `ram_floor_gb` (example 6), a higher
   `ram_floor_gaming_gb` (12) while `gaming_command` (`gamemoded -s`) reports a game, and `disk_floor_gb`
   (40) on `disk_path`. The `disk_floor` gate in `why` shows the number. The merge train also postpones
-  when free disk on the train worktree is below `disk_floor_gb` (`crates/kads-train/src/train.rs:189-194`).
+  when free disk on the train worktree is below `disk_floor_gb`, or a btrfs floor is broken (`disk_block` in
+  `crates/kads-train/src/train.rs`), before its first git write.
 - **A unit worktree that is not a worktree** (D-161; the 2026-11-24 `kads-3503` incident: only `build/`,
   no `.git`, so git climbed to the program repository around it and `git stash -u` took the owner's
   files). Every git wrapper refuses a mutating command (stash, reset, clean, checkout, merge, commit,
@@ -541,6 +542,19 @@ Findings are sorted bad first. Exit 1 means at least one bad finding. Rules and 
   within 2 h of the last hold ending, at most 2 h (rest target `infra`, kv `infra.hold`). One pipeline
   notice per hold. A worktree's `index.lock` older than 10 min with no live `git` process in that
   worktree is removed before the fix step's git commands (`housekeeping` event).
+- **A dirty train worktree** (D-168; 2026-11-24: under ENOSPC a failed train's `git checkout <base>`
+  rewrote the files but not HEAD or the index, and four trains postponed `train worktree not clean`
+  for 9 hours). A train that finds its worktree dirty on a train branch (`[branches] train`, also
+  `-attempt-*`) or a detached head saves `dirty.patch`, `status.txt`, `untracked.txt` and `head.txt`
+  under `<runs_dir>/train/dirty-<stamp>/`, then `reset --hard`, `clean -fd` (not `-x`: `build/`
+  stays), checks out the fix base, writes a `train worktree cleaned` event naming the patch and runs.
+  Below the disk or btrfs floor it cleans nothing. Any other branch (a person may work there), or a
+  git step that fails, postpones with a reason starting `train worktree not clean` that says why.
+  `kads health` check `train_worktree`: amber for one such postponement, red with a notice for two in a
+  row or one older than the train's `every`; the fix names the worktree. A failed or aborted train
+  whose switch back to the fix base did not verify keeps `train.attempt` (with `left`), so the next
+  train's crash recovery saves and cleans it. To clean by hand: `git -C <train worktree> status`, keep
+  what matters, `git reset --hard && git clean -fd && git checkout <fix base>`.
 
 ---
 

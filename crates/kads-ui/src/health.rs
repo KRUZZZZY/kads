@@ -417,6 +417,11 @@ pub fn health(cfg: &ConfigSet, store: &Store, world: &World, now: DateTime<Utc>,
         checks.push(check);
     }
 
+    // 5c. Trains postponed for a dirty worktree the train does not clean by itself (D-168).
+    if let Some(check) = train_dirty_check(cfg, store, now) {
+        checks.push(check);
+    }
+
     // 6. Quota numbers that gate work.
     for w in &cfg.quotas.window {
         let enabled_lanes = cfg.lanes.lane.iter().any(|l| l.enabled && l.account.as_deref() == Some(w.account.as_str()));
@@ -523,6 +528,35 @@ pub fn after_promote_check(cfg: &ConfigSet, store: &Store) -> Option<Check> {
             fix,
         )),
     }
+}
+
+/// Trains postponed in a row for a dirty train worktree (D-168): bad (with a notice) from the second
+/// in a row, or once the first is older than the train's schedule interval; a warning for one. None
+/// when the newest train attempt was not such a postponement. The count and the newest reason go in
+/// `detail`, so one episode is told once.
+pub fn train_dirty_check(cfg: &ConfigSet, store: &Store, now: DateTime<Utc>) -> Option<Check> {
+    const NAME: &str = "train_worktree";
+    let streak = kads_train::train::dirty_streak(store)?;
+    let wt = kads_train::train::train_worktree(&cfg.repo);
+    let base = kads_train::current_fix_base(store, &cfg.repo).unwrap_or_default();
+    let interval = cfg.schedule.job.iter().filter(|j| j.enabled && j.task == "train").find_map(|j| match job_when(j) {
+        Ok(When::Every(d)) => Some(d),
+        _ => None,
+    });
+    let overdue = interval.is_some_and(|d| now - streak.since > d);
+    let text = format!(
+        "the merge train is postponed: {} ({}); no train promotes until it is clean",
+        kads_train::train::DIRTY_REASON,
+        wt.display()
+    );
+    let fix = format!(
+        "the train cleans its own branches by itself, so HEAD is on another branch or cleaning failed (a full disk?): `git -C {w} status`; keep what matters, then `git -C {w} reset --hard && git -C {w} clean -fd && git -C {w} checkout {base}` (never clean -x: build/ stays)",
+        w = wt.display(),
+        base = if base.is_empty() { "<fix base>" } else { base.as_str() }
+    );
+    let mut c = if streak.count >= 2 || overdue { Check::bad(NAME, text, fix, true) } else { Check::warn(NAME, text, fix) };
+    c.detail = format!("{} attempt(s) in a row since {}; last: {}", streak.count, streak.since.to_rfc3339(), streak.reason);
+    Some(c)
 }
 
 /// How many of the lane's newest finished sessions failed in a row.

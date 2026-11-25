@@ -660,3 +660,40 @@ fn health_warns_when_the_fix_base_has_no_successful_after_promote() {
     store.kv_set(kads_train::integrated::HOOK_KEY, &rec(0), now()).unwrap();
     assert_eq!(check(&cfg, &store).expect("check").level, "ok");
 }
+
+/// D-168: `kads health` is red (with a notice) once two train attempts in a row were postponed for a
+/// dirty train worktree, or one has been for longer than the train's interval; amber for one; and the
+/// check goes away once a train runs.
+#[test]
+fn health_is_red_when_trains_keep_postponing_for_a_dirty_worktree() {
+    let (cfg, store, world, _) = fixture();
+    let check = |store: &Store, at: DateTime<Utc>| {
+        kads_ui::health::health(&cfg, store, &world, at, None).checks.into_iter().find(|c| c.name == "train_worktree")
+    };
+    let postponed = |at: DateTime<Utc>| {
+        let reason = kads_train::train::DIRTY_REASON;
+        EventRecord::new(EventKind::Train, "train", format!("train postponed: {reason}"))
+            .at(at)
+            .data(json!({ "train_verdict": "postponed", "reason": reason, "clears": "clean or reset the train worktree", "base": "fix" }))
+    };
+    assert!(check(&store, now()).is_none(), "no postponement: no check");
+    store.append_event(&postponed(now() - Duration::minutes(5))).unwrap();
+    let c = check(&store, now()).expect("check");
+    assert_eq!((c.level, c.notify), ("warn", false), "{c:?}");
+    // The example schedule runs the train every 3h: one postponement older than that is red.
+    let c = check(&store, now() + Duration::hours(4)).expect("check");
+    assert_eq!(c.level, "bad", "{c:?}");
+
+    store.append_event(&postponed(now() - Duration::minutes(1))).unwrap();
+    let c = check(&store, now()).expect("check");
+    assert_eq!((c.level, c.notify), ("bad", true), "{c:?}");
+    let wt = kads_train::train::train_worktree(&cfg.repo).display().to_string();
+    assert!(c.text.contains(&wt) && c.fix.contains(&format!("git -C {wt} status")), "{c:?}");
+    assert!(c.detail.starts_with("2 attempt(s) in a row"), "{}", c.detail);
+
+    // A train that runs ends the streak.
+    store
+        .append_event(&EventRecord::new(EventKind::Train, "train", "train train-9 promoted at abc: 1 merged").at(now()).data(json!({ "train": "train-9" })))
+        .unwrap();
+    assert!(check(&store, now()).is_none());
+}

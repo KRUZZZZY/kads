@@ -126,7 +126,7 @@ train must pass, the train's bar and settings, resource floors, and where report
 | `[branches].feature` | string | `"feat/{id}"` | Branch template for feature units. |
 | `[branches].port` | string | `"port/{id}"` | Branch template for port units. |
 | `[branches].integration` | string | `"integration/{id}-{target}"` | Branch template for integration branches. `{id}` and `{target}`. |
-| `[branches].train` | string | `"train-{n}"` | Name of a merge train's branch. `{n}` is the train number (`kads-train/src/train.rs:252`). |
+| `[branches].train` | string | `"train-{n}"` | Name of a merge train's branch. `{n}` is the train number (`kads-train/src/train.rs` `next_number`). It also marks the train's own branches (with `-attempt-<n>` renames) whose dirty worktree a train saves and cleans by itself (D-168, `is_train_head`). |
 | `[commands].prepare` | string | `""` | Run in a unit's worktree before each fix session, after the fix base is merged in (D-74). `{worktree}`, `{base}`, `{instance}`, `{run_dir}` and `{unit}` are filled in (shell-quoted). Output goes to `<run_dir>/prepare.log`. A non-zero exit holds the unit as `blocked-build`; no session starts. A failure whose log names a machine cause (disk full, quota, read-only file system, no memory, a git ref or lock; D-162) instead puts the unit back in the queue and sets the infra hold (gate `infra_hold`). Empty: no prepare step. |
 | `[session_env]` | table of strings | empty | Environment variables every lane-run session and the prepare command get (D-75). A leading `~/` (also after each `:`) is the home directory; `${NAME}` is the value KADS inherited, so `PATH = "~/shims:${PATH}"` prepends. A provider's own `env` wins. The keys pass a provider sandbox's env allowlist. |
 | `[commands].prepare_timeout_s` | integer | `0` | Seconds before the prepare command is killed. `0` means 7200. |
@@ -177,7 +177,7 @@ train must pass, the train's bar and settings, resource floors, and where report
 | `[train].exclude_file` | string | `""` | File of lane names held out of the next train, one per line (`train.rs` `select`). Resolved as `baseline_file`. |
 | `[train].first_file` | string | `""` | File of lane names merged first, in file order (`train.rs` `select`). Resolved as `baseline_file`. |
 | `[train].generated_files` | [string] | `[]` | Generated files a train does not hand-merge (`train.rs:209`). |
-| `[train].worktree` | string | `""` | Checkout the train merges into (`train.rs:588`). |
+| `[train].worktree` | string | `""` | Checkout the train merges into (`train.rs` `worktree`); empty is the repository itself. Found dirty on a train branch or a detached head, it is saved to `<runs_dir>/train/dirty-<stamp>/` and cleaned (`reset --hard`, `clean -fd`, never `-x`) before the train runs; on any other branch the train postpones and `kads health` check `train_worktree` goes red from the second postponement (D-168). |
 | `[train].doctor_streak` | u32 | `2` | Consecutive identical failures before the train doctor runs (`kads-train/src/doctor.rs:89`). |
 | `[train].doctor_max_exclusions` | u32 | `3` | Most branches the train doctor may name in one diagnosis (`doctor.rs:99`). |
 | `[train].process_rss_mb` | u64 | `0` | Resident-memory budget per process of a train command (bar, build, focused test, gate), in MiB. A process over it is killed and the train fails with `RESOURCE FAILURE`. `0` is no budget. `ZENE_TRAIN_PROCESS_RSS_MB` overrides it (`kads-train/src/train.rs`, `rss_limit_mb`). |

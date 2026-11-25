@@ -181,8 +181,14 @@ pub fn run_train(ctx: TrainCtx<'_>) -> Result<TrainVerdict> {
     // the verdict is already recorded in `trains`.
     let settled = if dry_run { Ok(()) } else { settle(store, repo, cfg, &verdict, &work, now) };
     if !dry_run {
-        // The attempt ended (whatever the verdict): nothing is left for a recovery to undo.
-        let _ = store.kv_delete(ATTEMPT_KEY);
+        // The attempt ended. Its record goes only when the worktree is verified clean (D-168): a
+        // cleanup that failed (a full disk) keeps it, so the next train's `recover_crashed` undoes it.
+        match leftover(&work, &verdict) {
+            None => {
+                let _ = store.kv_delete(ATTEMPT_KEY);
+            }
+            Some(left) => keep_attempt(store, now, &work, &left),
+        }
         store.kv_delete(LOCK_KEY)?;
     }
     settled?;
@@ -230,11 +236,14 @@ fn run_locked(repo: &RepoFile, store: &mut Store, o: Opts<'_>, w: &mut Work) -> 
             clears: format!("the git command holding it ends; if none runs, remove {}", lock.display()),
         });
     }
-    if !git(&wt, &["status", "--porcelain"])?.trim().is_empty() {
-        return Ok(TrainVerdict::Postponed {
-            reason: "train worktree not clean".into(),
-            clears: "clean or reset the train worktree".into(),
-        });
+    // 1c. A dirty worktree (D-168): the train's own leftovers (a train branch or a detached head) are
+    // saved and cleaned; any other branch may be a person's work and postpones the train.
+    let porcelain = git(&wt, &["status", "--porcelain"])?;
+    if !porcelain.trim().is_empty() {
+        match heal_dirty(store, repo, o, &wt, &base, &porcelain) {
+            Heal::Cleaned(note) => w.notes.push(note),
+            Heal::Postpone(v) => return Ok(v),
+        }
     }
 
     // 2. Candidates, oldest first (first_file units lead). Verified repairs (D-58) pinned to this
@@ -272,28 +281,9 @@ fn run_locked(repo: &RepoFile, store: &mut Store, o: Opts<'_>, w: &mut Work) -> 
         });
     }
 
-    // 4. Disk.
-    if let Some(free) = o.disk_free_gb {
-        let floor = repo.resources.disk_floor_gb;
-        if free < floor {
-            return Ok(TrainVerdict::Postponed {
-                reason: format!("only {free:.1} GB free"),
-                clears: format!("free disk above the floor ({floor:.1} GB)"),
-            });
-        }
-    }
-
-    // 4b. Btrfs chunk allocation (D-163): a train writes refs and build trees; with metadata unable
-    // to grow those writes fail with ENOSPC however much `df` shows.
-    if let Some(set) = o.cfg {
-        let res = &repo.resources;
-        let root = if res.disk_path.trim().is_empty() { kads_job::brief::repo_path(set) } else { PathBuf::from(res.disk_path.trim()) };
-        if let Some(reason) = kads_quota::resources::btrfs_space(&root).and_then(|s| kads_quota::resources::btrfs::floor_reason(&s, res)) {
-            return Ok(TrainVerdict::Postponed {
-                reason,
-                clears: "btrfs metadata headroom and unallocated space above their [resources] floors (btrfs balance)".into(),
-            });
-        }
+    // 4. Disk, and 4b. btrfs chunk allocation (D-163), before the first git command that writes.
+    if let Some((reason, clears)) = disk_block(repo, o) {
+        return Ok(TrainVerdict::Postponed { reason, clears });
     }
 
     // 5. Dry run: each candidate against the fix base, not against the running train. The scan looks
@@ -421,6 +411,7 @@ fn run_locked(repo: &RepoFile, store: &mut Store, o: Opts<'_>, w: &mut Work) -> 
         wt: wt.display().to_string(),
         started: ts(o.now),
         logs: w.logs.display().to_string(),
+        left: String::new(),
     };
     store.kv_set(ATTEMPT_KEY, &serde_json::to_string(&record)?, wall(o.now))?;
 
@@ -1139,6 +1130,10 @@ struct AttemptRec {
     wt: String,
     started: String,
     logs: String,
+    /// Set when the attempt ended (with its verdict recorded) but its cleanup left the worktree
+    /// unclean (D-168): what was left. Empty for an attempt whose process died.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    left: String,
 }
 
 /// Whether the process that wrote a train lock is still the one running.
@@ -1236,21 +1231,43 @@ fn recover_crashed(store: &Store, now: DateTime<Utc>) -> Result<Option<String>> 
         let head = git(&wt, &["rev-parse", "--abbrev-ref", "HEAD"]).unwrap_or_default();
         let head = head.trim();
         if head == rec.name || head == "HEAD" {
-            // Only the dead train's own branch (or a bisection's detached head) is reset.
-            if git_rc(&wt, &["reset", "-q", "--hard"]).is_ok_and(|o| o.rc == 0) {
+            // Only the dead train's own branch (or a bisection's detached head) is reset. What the
+            // reset throws away is saved first (D-168); a tree that cannot be saved is not reset.
+            let porcelain = git(&wt, &["status", "--porcelain"]).unwrap_or_default();
+            let mut saved_ok = true;
+            if !porcelain.trim().is_empty() {
+                let dir = PathBuf::from(&rec.logs).join("left-dirty");
+                match save_forensics(&wt, &dir, &porcelain) {
+                    Ok(()) => done.push(format!("saved the uncommitted changes to {}", dir.join(DIRTY_PATCH).display())),
+                    Err(e) => {
+                        saved_ok = false;
+                        done.push(format!("not reset: the uncommitted changes could not be saved to {} ({e:#})", dir.display()));
+                    }
+                }
+            }
+            if saved_ok && git_rc(&wt, &["reset", "-q", "--hard"]).is_ok_and(|o| o.rc == 0) {
                 done.push("reset the dead train's tree".into());
             }
-            if git_rc(&wt, &["checkout", "-q", rec.base.as_str()]).is_ok_and(|o| o.rc == 0) {
+            if saved_ok
+                && git_rc(&wt, &["checkout", "-q", rec.base.as_str()]).is_ok_and(|o| o.rc == 0)
+                && on_base_clean(&wt, &rec.base)
+            {
                 done.push(format!("switched back to {}", rec.base));
             }
         }
     } else {
         done.push(format!("worktree {} is missing", wt.display()));
     }
-    let reason = format!(
-        "crashed mid-train (the process that ran it is gone); recovered: {}",
-        if done.is_empty() { "nothing to undo".to_string() } else { done.join(", ") }
-    );
+    let undone = if done.is_empty() { "nothing to undo".to_string() } else { done.join(", ") };
+    if !rec.left.is_empty() {
+        // The attempt ended with its verdict recorded; only its cleanup failed (D-168). No second
+        // `trains` row: the event says what was cleaned now.
+        let reason = format!("the worktree was left {} by its cleanup; recovered: {undone}", rec.left);
+        record_event(store, now, &format!("train {} {reason}", rec.name), json!({ "train": rec.name, "recovered": done, "left": rec.left }))?;
+        store.kv_delete(ATTEMPT_KEY)?;
+        return Ok(Some(reason));
+    }
+    let reason = format!("crashed mid-train (the process that ran it is gone); recovered: {undone}");
     let started = DateTime::parse_from_rfc3339(&rec.started).ok().map(|t| t.with_timezone(&Utc));
     let w = Work {
         base: rec.base.clone(),
@@ -1264,6 +1281,282 @@ fn recover_crashed(store: &Store, now: DateTime<Utc>) -> Result<Option<String>> 
     record_event(store, now, &format!("train {} {reason}", rec.name), json!({ "train": rec.name, "recovered": done }))?;
     store.kv_delete(ATTEMPT_KEY)?;
     Ok(Some(reason))
+}
+
+// ----- a dirty train worktree (D-168) ----------------------------------------------------
+
+/// Reason of a train postponed because its worktree has uncommitted changes. Every such reason starts
+/// with it (`kads health` counts them, [`dirty_streak`]).
+pub const DIRTY_REASON: &str = "train worktree not clean";
+/// What clears a dirty worktree the train leaves alone.
+const DIRTY_CLEARS: &str = "clean or reset the train worktree";
+/// File names of the evidence saved before a dirty worktree is cleaned.
+const DIRTY_PATCH: &str = "dirty.patch";
+
+/// What the dirty-worktree check decided.
+enum Heal {
+    /// Saved, cleaned and back on the fix base; the note says where the changes went.
+    Cleaned(String),
+    /// The train waits.
+    Postpone(TrainVerdict),
+}
+
+/// Whether `head` (from `rev-parse --abbrev-ref HEAD`) is the train's own: a detached head (`HEAD`), or
+/// a branch named by the `[branches] train` template (`050/m0-train-{n}`), also as renamed by a later
+/// train (`<name>-attempt-<stamp>`).
+pub fn is_train_head(template: &str, head: &str) -> bool {
+    if head == "HEAD" {
+        return true;
+    }
+    let t = template.trim();
+    if t.is_empty() {
+        return false;
+    }
+    let src = regex::escape(t).replace(r"\{n\}", r"\d+");
+    Regex::new(&format!(r"^{src}(-attempt-\d+)?$")).is_ok_and(|re| re.is_match(head))
+}
+
+/// Why the disk is too full for the train to write anything: below `[resources] disk_floor_gb`, or a
+/// btrfs floor (D-163). Returns the postpone reason and what clears it.
+fn disk_block(repo: &RepoFile, o: Opts<'_>) -> Option<(String, String)> {
+    if let Some(free) = o.disk_free_gb {
+        let floor = repo.resources.disk_floor_gb;
+        if free < floor {
+            return Some((format!("only {free:.1} GB free"), format!("free disk above the floor ({floor:.1} GB)")));
+        }
+    }
+    // Btrfs chunk allocation: a train writes refs and build trees; with metadata unable to grow those
+    // writes fail with ENOSPC however much `df` shows.
+    let set = o.cfg?;
+    let res = &repo.resources;
+    let root = if res.disk_path.trim().is_empty() { kads_job::brief::repo_path(set) } else { PathBuf::from(res.disk_path.trim()) };
+    let reason = kads_quota::resources::btrfs_space(&root).and_then(|s| kads_quota::resources::btrfs::floor_reason(&s, res))?;
+    Some((reason, "btrfs metadata headroom and unallocated space above their [resources] floors (btrfs balance)".into()))
+}
+
+/// Saves what a clean-up of `wt` would throw away into `dir`: `dirty.patch` (`git diff --binary HEAD`,
+/// written by git itself so binary content survives), `status.txt` (`git status --porcelain`),
+/// `untracked.txt` (the untracked, not ignored, files) and `head.txt`. Fails when any of it cannot be
+/// written; the caller then cleans nothing.
+fn save_forensics(wt: &Path, dir: &Path, porcelain: &str) -> Result<()> {
+    fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    fs::write(dir.join("status.txt"), porcelain).context("writing status.txt")?;
+    let head = git(wt, &["rev-parse", "--abbrev-ref", "HEAD"]).unwrap_or_default();
+    let sha = git(wt, &["rev-parse", "HEAD"]).unwrap_or_default();
+    fs::write(dir.join("head.txt"), format!("{}\n{}\n", head.trim(), sha.trim())).context("writing head.txt")?;
+    let patch = dir.join(DIRTY_PATCH);
+    let patch_arg = format!("--output={}", patch.display());
+    let out = git_rc(wt, &["diff", "--binary", patch_arg.as_str(), "HEAD"])?;
+    if out.rc != 0 {
+        bail!("git diff HEAD exited {}: {}", out.rc, last_line(&out.stderr));
+    }
+    let untracked = git(wt, &["ls-files", "--others", "--exclude-standard"])?;
+    fs::write(dir.join("untracked.txt"), untracked).context("writing untracked.txt")?;
+    Ok(())
+}
+
+/// The last non-empty line of a command's output, for a one-line reason.
+fn last_line(text: &str) -> String {
+    text.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("").trim().to_string()
+}
+
+/// Whether the worktree is on `base` with nothing uncommitted: the branch itself, or (for a base that
+/// is not a local branch) a detached head at its commit.
+fn on_base_clean(wt: &Path, base: &str) -> bool {
+    let clean = git(wt, &["status", "--porcelain"]).is_ok_and(|s| s.trim().is_empty());
+    let head = git(wt, &["rev-parse", "--abbrev-ref", "HEAD"]).unwrap_or_default();
+    let head = head.trim();
+    let on = head == base
+        || (head == "HEAD"
+            && !branch_exists(wt, base).unwrap_or(true)
+            && matches!((rev_parse(wt, "HEAD"), rev_parse(wt, &format!("{base}^{{commit}}"))), (Ok(a), Ok(b)) if a == b));
+    clean && on
+}
+
+/// A short account of the worktree's state, for a reason that says it could not be cleaned.
+fn worktree_state(wt: &Path) -> String {
+    let head = git(wt, &["rev-parse", "--abbrev-ref", "HEAD"]).map(|h| h.trim().to_string()).unwrap_or_else(|_| "unreadable".into());
+    match git(wt, &["status", "--porcelain"]) {
+        Ok(s) => format!("HEAD {head}, {} uncommitted path(s)", s.lines().filter(|l| !l.trim().is_empty()).count()),
+        Err(_) => format!("HEAD {head}, status unreadable"),
+    }
+}
+
+/// Switches the worktree back to the fix base after an attempt and verifies it. When the checkout
+/// leaves it elsewhere or dirty and it is still on the attempt's own branch (or a bisection's detached
+/// head), that tree is the train's own work: it is reset and the checkout tried again. Any other branch
+/// is left as it is. `Err` describes where the worktree was left.
+fn back_to_base(wt: &Path, base: &str, name: &str) -> std::result::Result<(), String> {
+    let first = git_rc(wt, &["checkout", "-q", base]);
+    if on_base_clean(wt, base) {
+        return Ok(());
+    }
+    let head = git(wt, &["rev-parse", "--abbrev-ref", "HEAD"]).unwrap_or_default();
+    if head.trim() == name || head.trim() == "HEAD" {
+        let _ = git_rc(wt, &["reset", "-q", "--hard"]);
+        let _ = git_rc(wt, &["checkout", "-q", base]);
+        if on_base_clean(wt, base) {
+            return Ok(());
+        }
+    }
+    let why = match first {
+        Ok(o) if o.rc != 0 => format!(" (checkout: {})", last_line(&o.stderr)),
+        Err(e) => format!(" (checkout: {e:#})"),
+        Ok(_) => String::new(),
+    };
+    Err(format!("{}{why}", worktree_state(wt)))
+}
+
+/// The dirty-worktree check at the start of a train (D-168). Cleans only the train's own leftovers: on
+/// a train branch or a detached head, above the disk floors, with the changes saved first under the
+/// train logs (`dirty-<stamp>/`). Then `reset --hard`, `clean -fd` (never `-x`: the ignored build tree
+/// stays) and a checkout of the fix base, verified, and a `train` event naming the saved patch. Any
+/// other branch, a dry run, a full disk, or a git step that fails postpones the train with a reason
+/// that starts with [`DIRTY_REASON`] and says why.
+fn heal_dirty(store: &Store, repo: &RepoFile, o: Opts<'_>, wt: &Path, base: &str, porcelain: &str) -> Heal {
+    let postpone = |reason: String, clears: String| Heal::Postpone(TrainVerdict::Postponed { reason, clears });
+    let head = match git_rc(wt, &["rev-parse", "--abbrev-ref", "HEAD"]) {
+        Ok(out) if out.rc == 0 => out.stdout.trim().to_string(),
+        _ => return postpone(DIRTY_REASON.into(), DIRTY_CLEARS.into()),
+    };
+    if !is_train_head(&repo.branches.train, &head) {
+        // Possibly a person's work: never touched.
+        return postpone(DIRTY_REASON.into(), DIRTY_CLEARS.into());
+    }
+    let on = if head == "HEAD" { "a detached HEAD".to_string() } else { format!("train branch {head}") };
+    if o.dry_run {
+        return postpone(format!("{DIRTY_REASON} (on {on}; a real train saves the changes and cleans it)"), DIRTY_CLEARS.into());
+    }
+    if let Some((why, clears)) = disk_block(repo, o) {
+        return postpone(format!("{DIRTY_REASON} (on {on}); not cleaned: {why}"), format!("{clears}; then the next train cleans it"));
+    }
+    let dir = train_logs_root(repo, o.cfg).join(format!("dirty-{}", o.now.format("%Y%m%dT%H%M%S%3fZ")));
+    if let Err(e) = save_forensics(wt, &dir, porcelain) {
+        return postpone(
+            format!("{DIRTY_REASON} (on {on}); not cleaned: the changes could not be saved to {}: {e:#}", dir.display()),
+            "free disk (the changes are saved before anything is cleaned); then the next train cleans it".into(),
+        );
+    }
+    let steps: [&[&str]; 3] = [&["reset", "-q", "--hard"], &["clean", "-f", "-d", "-q"], &["checkout", "-q", base]];
+    for args in steps {
+        let failed = match git_rc(wt, args) {
+            Ok(out) if out.rc == 0 => None,
+            Ok(out) => Some(format!("exit {}: {}", out.rc, last_line(&out.stderr))),
+            Err(e) => Some(format!("{e:#}")),
+        };
+        if let Some(why) = failed {
+            return postpone(
+                format!("{DIRTY_REASON} (on {on}); cleaning failed at git {}: {why}", args.join(" ")),
+                format!("the cause is fixed (a full disk?); the next train cleans it again (changes saved in {})", dir.display()),
+            );
+        }
+    }
+    if !on_base_clean(wt, base) {
+        return postpone(
+            format!("{DIRTY_REASON} (on {on}); cleaning left {} instead of a clean {base}", worktree_state(wt)),
+            format!("clean the train worktree by hand (changes saved in {})", dir.display()),
+        );
+    }
+    let patch = dir.join(DIRTY_PATCH);
+    let files = porcelain.lines().filter(|l| !l.trim().is_empty()).count();
+    let note = format!(
+        "the train worktree was dirty on {on} ({files} path(s)): changes saved to {}, reset, cleaned and switched to {base}",
+        patch.display()
+    );
+    let _ = record_event(
+        store,
+        o.now,
+        &format!("train worktree cleaned: {note}"),
+        json!({ "dirty_worktree": { "head": head, "base": base, "paths": files, "patch": patch.display().to_string(), "saved": dir.display().to_string() } }),
+    );
+    Heal::Cleaned(note)
+}
+
+/// What an ended attempt left in the worktree that the next train must clean up, or None when the
+/// worktree is verified clean (D-168): uncommitted changes, a detached head, or (for a failed or aborted
+/// attempt, which switches back to the fix base) still being on its own branch. A promoted train stays
+/// on its branch (the new fix base), and a postponed one may: neither is left over.
+fn leftover(w: &Work, verdict: &TrainVerdict) -> Option<String> {
+    let name = w.name.as_deref()?;
+    let porcelain = match git_rc(&w.wt, &["status", "--porcelain"]) {
+        Ok(out) if out.rc == 0 => out.stdout,
+        _ => return Some("in a state git could not read".into()),
+    };
+    let n = porcelain.lines().filter(|l| !l.trim().is_empty()).count();
+    if n > 0 {
+        return Some(format!("dirty ({n} uncommitted path(s))"));
+    }
+    let head = git(&w.wt, &["rev-parse", "--abbrev-ref", "HEAD"]).unwrap_or_default();
+    let head = head.trim();
+    if head == "HEAD" {
+        return Some("on a detached HEAD".into());
+    }
+    if head == name && matches!(verdict, TrainVerdict::Failed { .. } | TrainVerdict::Aborted { .. }) {
+        return Some(format!("on its own branch {name} instead of {}", w.base));
+    }
+    None
+}
+
+/// Keeps the attempt record of an attempt whose worktree was left unclean, marked with what was left,
+/// so the next train's [`recover_crashed`] cleans it; and says so in a `train` event.
+fn keep_attempt(store: &Store, now: DateTime<Utc>, w: &Work, left: &str) {
+    let name = w.name.clone().unwrap_or_default();
+    if let Ok(Some(text)) = store.kv_get(ATTEMPT_KEY) {
+        if let Ok(mut rec) = serde_json::from_str::<AttemptRec>(&text) {
+            rec.left = left.to_string();
+            if let Ok(t) = serde_json::to_string(&rec) {
+                let _ = store.kv_set(ATTEMPT_KEY, &t, wall(now));
+            }
+        }
+    }
+    let _ = record_event(
+        store,
+        now,
+        &format!("train {name}: the worktree was left {left}; the attempt record is kept so the next train cleans it"),
+        json!({ "attempt_kept": name, "left": left }),
+    );
+}
+
+/// A run of train attempts postponed for a dirty worktree, newest last (D-168).
+#[derive(Debug, Clone)]
+pub struct DirtyStreak {
+    /// Postponed attempts in a row, counting back from the newest attempt.
+    pub count: usize,
+    /// When the first of them was postponed.
+    pub since: DateTime<Utc>,
+    /// The newest one's reason.
+    pub reason: String,
+}
+
+/// The current run of train attempts postponed with [`DIRTY_REASON`], from the `train` events: the
+/// newest attempt events counted back until one that is anything else (another verdict, a train that
+/// ran, a recovery, a cleaned worktree). None when the newest attempt was not such a postponement.
+pub fn dirty_streak(store: &Store) -> Option<DirtyStreak> {
+    let events = store.events(&EventFilter { kind: Some(EventKind::Train), limit: Some(200), ..Default::default() }).ok()?;
+    let mut count = 0usize;
+    let mut since = None;
+    let mut reason = None;
+    for e in events.iter().rev() {
+        if let Some(v) = e.data.get("train_verdict").and_then(serde_json::Value::as_str) {
+            let r = e.data.get("reason").and_then(serde_json::Value::as_str).unwrap_or("");
+            if v == "postponed" && r.starts_with(DIRTY_REASON) {
+                count += 1;
+                since = Some(e.at);
+                reason.get_or_insert_with(|| r.to_string());
+                continue;
+            }
+            break;
+        }
+        if e.data.get("train").is_some() || e.data.get("dirty_worktree").is_some() {
+            break;
+        }
+    }
+    (count > 0).then(|| DirtyStreak { count, since: since.unwrap_or_default(), reason: reason.unwrap_or_default() })
+}
+
+/// The train worktree: `[train] worktree`, or the repository itself when that is unset.
+pub fn train_worktree(repo: &RepoFile) -> PathBuf {
+    worktree(repo)
 }
 
 // ----- Terra sweep gate (D-57) -----------------------------------------------------------
@@ -1548,12 +1841,17 @@ fn branch_exists(wt: &Path, name: &str) -> Result<bool> {
 /// (as every other run's), never under the process's working directory: the trial found a train
 /// started from another directory writing its logs there (stream/train).
 fn log_dir(repo: &RepoFile, cfg: Option<&ConfigSet>, now: DateTime<Utc>) -> PathBuf {
+    train_logs_root(repo, cfg).join(now.format("%Y%m%dT%H%M%S%3fZ").to_string())
+}
+
+/// `<runs_dir>/train`, the parent of every attempt's log directory (and of `dirty-<stamp>/`, D-168).
+fn train_logs_root(repo: &RepoFile, cfg: Option<&ConfigSet>) -> PathBuf {
     let runs = PathBuf::from(&repo.paths.runs_dir);
     let root = match cfg {
         Some(set) if runs.is_relative() => set.dir.join(&repo.paths.state_dir).join(runs),
         _ => runs,
     };
-    root.join("train").join(now.format("%Y%m%dT%H%M%S%3fZ").to_string())
+    root.join("train")
 }
 
 // ----- build, bar, gates helpers ---------------------------------------------------------
@@ -2229,15 +2527,21 @@ fn set_unit_status(
 }
 
 /// Ends the attempt as Failed: switches back to the fix base, records the verdict.
+/// The switch back is verified (D-168): a checkout that fails (a full disk) or leaves the tree dirty
+/// is said in the reason, never claimed done; the attempt record then stays for the next train.
 fn finish_failed(store: &Store, now: DateTime<Utc>, w: &Work, reason: String) -> Result<TrainVerdict> {
     let name = w.name.clone().unwrap_or_default();
-    git(&w.wt, &["checkout", w.base.as_str()])?;
+    let back = back_to_base(&w.wt, &w.base, &name);
+    let reason = match &back {
+        Ok(()) => reason,
+        Err(state) => format!("{reason}; the worktree could not be switched back to {}: {state}", w.base),
+    };
     record_train(store, w, now, "failed", &reason, "")?;
     record_event(
         store,
         now,
         &format!("train {name} failed: {reason}"),
-        json!({ "train": name, "base": w.base, "reason": reason, "notes": w.notes }),
+        json!({ "train": name, "base": w.base, "reason": reason, "notes": w.notes, "switched_back": back.is_ok() }),
     )?;
     Ok(TrainVerdict::Failed { reason })
 }
@@ -2251,20 +2555,14 @@ fn abort(store: &mut Store, now: DateTime<Utc>, w: &mut Work, error: String) -> 
     let _ = git_rc(&w.wt, &["merge", "--abort"]);
     let _ = git_rc(&w.wt, &["revert", "--abort"]);
     let _ = git_rc(&w.wt, &["cherry-pick", "--abort"]);
-    let mut switched = matches!(git_rc(&w.wt, &["checkout", w.base.as_str()]), Ok(o) if o.rc == 0);
-    if !switched {
-        // Still on this attempt's own branch (or a bisection's detached head): its tree is the train's
-        // own work, so it is reset before switching back. Any other branch is left as it is.
-        let head = git(&w.wt, &["rev-parse", "--abbrev-ref", "HEAD"]).unwrap_or_default();
-        if head.trim() == name || head.trim() == "HEAD" {
-            let _ = git_rc(&w.wt, &["reset", "-q", "--hard"]);
-            switched = matches!(git_rc(&w.wt, &["checkout", w.base.as_str()]), Ok(o) if o.rc == 0);
-        }
-    }
-    let error = if switched {
-        error
-    } else {
-        format!("{error}; the worktree could not be switched back to {}", w.base)
+    // Still on this attempt's own branch (or a bisection's detached head) after a failed switch: its
+    // tree is the train's own work and is reset before switching back. Any other branch is left as it
+    // is. Switched back only when verified (D-168): HEAD on the fix base and nothing uncommitted.
+    let back = back_to_base(&w.wt, &w.base, &name);
+    let switched = back.is_ok();
+    let error = match back {
+        Ok(()) => error,
+        Err(state) => format!("{error}; the worktree could not be switched back to {}: {state}", w.base),
     };
     let _ = record_train(store, w, now, "aborted", &error, "");
     let _ = record_event(
