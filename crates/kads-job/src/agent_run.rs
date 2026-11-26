@@ -1009,7 +1009,7 @@ fn run_turn(store: &mut Store, ctx: &Ctx, lane_role: LaneRole, turn: &Turn) -> R
     // D-158: a solo driver's delegates (the train supervisor's Terra workers) get their own session
     // rows, with their tokens, and a limit one hit rests its model, as in a fix session (D-127).
     if let Some(report) = crate::solo::read_report(turn.run_dir) {
-        crate::run::record_subagents(&*store, ctx.cfg, &report, &lane, unit_id, &run_dir_text, &result, sid, account_name.as_deref())?;
+        crate::run::record_subagents(&*store, ctx.cfg, &report, &lane, unit_id, &run_dir_text, &result, sid, account_name.as_deref(), LaneRole::Fix)?;
     }
     if let Outcome::DriverError { reason } = &result.outcome {
         ledger::finish(&*store, lid, None, true, json!({"outcome": "driver-error"}))?;

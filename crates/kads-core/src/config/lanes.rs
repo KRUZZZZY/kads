@@ -132,6 +132,10 @@ pub fn spot_sample(unit: &str, round: u32) -> u32 {
     u32::try_from(u64::from_be_bytes(first) % 100).unwrap_or(0)
 }
 
+/// D-174: the tools that change files. A review lane's subagent may not name any of them (config
+/// error), and a review session strips them from a subagent's tools whatever the entry says.
+pub const SUBAGENT_WRITE_TOOLS: &[&str] = &["Edit", "Write", "MultiEdit", "NotebookEdit"];
+
 /// One `[[lane.subagent]]` (D-122): a model the lane's driver may hand bounded work to.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -147,7 +151,9 @@ pub struct LaneSubagent {
     /// Prompt files (relative to the config directory), joined: the subagent's standing instructions.
     #[serde(default)]
     pub prompt: super::agents::OneOrMany,
-    /// Tools the subagent gets. Empty: the lean write set (Read, Edit, Write, Bash, Grep, Glob, WebSearch, WebFetch).
+    /// Tools the subagent gets. Empty: the lean write set (Read, Edit, Write, Bash, Grep, Glob, WebSearch, WebFetch);
+    /// on a review lane (D-174) the read set (Read, Bash, WebSearch, WebFetch), and none of
+    /// [`SUBAGENT_WRITE_TOOLS`] may be named.
     #[serde(default)]
     pub tools: Vec<String>,
     /// Delegate calls per session (delegates: an OpenCode driver's subagents and a Claude driver's

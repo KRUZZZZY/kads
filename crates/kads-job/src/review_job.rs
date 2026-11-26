@@ -393,6 +393,14 @@ fn review(store: &mut Store, ctx: &Ctx, prev: &Unit) -> Result<ReviewOutcome> {
             "output_tokens": result.usage.output,
         })),
     )?;
+    // 5b. D-174: a review lane's subagents (Claude models gathering evidence for the reviewer): their
+    // own session rows (role review, purpose `subagent:<name>`), a limit one hit settled on its model and
+    // account, and the event naming what ran, as for a fix session's subagents (D-127). Recorded whatever
+    // the outcome: they ran and spent either way. Nothing here touches `data.fix_models`: a reviewer's
+    // helpers did not fix the branch (D-107), and the verdict is read from the driver's answer alone.
+    if let Some(report) = crate::solo::read_report(&run_dir) {
+        run::record_subagents(&*store, cfg, &report, &ctx.lane, unit_id, &run_dir_text, &result, sid, account_name.as_deref(), LaneRole::Review)?;
+    }
     if let Outcome::DriverError { reason } = &result.outcome {
         return driver_failure(store, ctx, prev, lid, reason);
     }

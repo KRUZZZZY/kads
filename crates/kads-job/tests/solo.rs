@@ -15,8 +15,9 @@ use kads_adapters::{AccountSpec, AdapterError, Caps, CancelToken, FakeAdapter, F
 use kads_core::config::{from_sources, ConfigSet};
 use kads_core::model::{UnitKind, UnitStatus, WindowKind};
 use kads_core::records::{QuotaSample, Unit};
+use kads_job::review_job::{run_review, ReviewJob, ReviewOutcome};
 use kads_job::run::{run_fix, FixJob, FixOutcome, SessionRunner};
-use kads_job::solo::{read_report, Availability, DriverKind, SoloRunner, SoloSub, BUILTIN_AGENTS};
+use kads_job::solo::{read_report, Availability, DriverKind, SoloRunner, SoloSub, BUILTIN_AGENTS, LEAN_READ_TOOLS, REVIEW_SUB_TOOLS};
 use kads_store::Store;
 use serde_json::{json, Value};
 use tempfile::TempDir;
@@ -67,6 +68,24 @@ kind = "bug"
 runner = { model = "claude-a", effort = "medium" }
 account = "personal"
 tiers = ["bug-easy"]
+
+[[lane.subagent]]
+name = "helper"
+runner = { model = "claude-h", effort = "high" }
+
+[[lane]]
+name = "plain-1"
+kind = "bug"
+runner = { model = "claude-a", effort = "medium" }
+account = "personal"
+tiers = ["bug-easy"]
+
+# D-174: a review lane whose Claude driver hands evidence gathering to a weaker Claude subagent.
+[[lane]]
+name = "solo-qa"
+role = "review"
+runner = { model = "claude-a", effort = "medium" }
+account = "personal"
 
 [[lane.subagent]]
 name = "helper"
@@ -202,6 +221,7 @@ fn claude_solo(inner: Box<dyn SessionRunner>, subs: Vec<SoloSub>, unavailable: O
         cost_cap_usd: Some(40.0),
         driver_quiet_s: 0,
         all_sessions: false,
+        review_sessions: false,
     }
 }
 
@@ -508,6 +528,7 @@ fn an_opencode_driver_delegates_through_the_broker_and_goes_on_alone_after_a_lim
         cost_cap_usd: None,
         driver_quiet_s: 0,
         all_sessions: false,
+        review_sessions: false,
     };
     let mut req = request(&fx, &run_dir);
     req.model = "opencode-go/deepseek".into();
@@ -681,6 +702,7 @@ fn opencode_solo(inner: Box<dyn SessionRunner>, delegate: Box<dyn SessionRunner>
         cost_cap_usd: None,
         driver_quiet_s: 0,
         all_sessions: false,
+        review_sessions: false,
     }
 }
 
@@ -977,6 +999,7 @@ fn an_opencode_delegate_moves_to_an_available_failover_account() {
             cost_cap_usd: None,
             driver_quiet_s: 0,
             all_sessions: false,
+            review_sessions: false,
         };
         let mut req = request(&fx, &run_dir);
         req.model = "opencode-go/deepseek".into();
@@ -1279,6 +1302,7 @@ fn a_codex_supervise_driver_delegates_to_terra_through_the_broker_at_a_long_run_
         cost_cap_usd: None,
         driver_quiet_s: 1500,
         all_sessions: true,
+        review_sessions: false,
     };
     let mut req = request(&fx, &deep);
     req.env.insert("KADS_SESSION".into(), "sol-token".into());
@@ -1313,4 +1337,202 @@ fn a_codex_supervise_driver_delegates_to_terra_through_the_broker_at_a_long_run_
     assert!(!d.env.contains_key("KADS_SESSION") && !d.env.contains_key("KADS_CODEX_MCP_CONFIG"), "a worker never gets its driver's MCP session: {:?}", d.env);
     assert_eq!(d.env["MAKEFLAGS"], "-j4", "the build environment is passed on");
     assert!(d.write, "the worker may edit the repair checkout");
+}
+
+// ---- D-174: subagents in a review lane's review sessions ---------------------------------------
+
+/// A review session's request, as `review_job` builds it (role review, purpose `review`).
+fn review_request(fx: &Fixture, run_dir: &Path, write: bool) -> SessionRequest {
+    let mut req = request(fx, run_dir);
+    req.lane = "solo-qa".into();
+    req.role = kads_core::model::LaneRole::Review;
+    req.purpose = "review".into();
+    req.prompt = "the review brief".into();
+    req.write = write;
+    req
+}
+
+/// D-174: on a review lane, a review session's Claude driver gets its subagents with read-only tools:
+/// no Edit or Write, whatever the subagent names, and the driver keeps the tools it had plus Agent.
+#[test]
+fn a_review_session_on_a_review_lane_gets_read_only_subagents() {
+    let fx = fixture();
+    for write in [false, true] {
+        let last = Arc::new(Mutex::new(None));
+        let seen = Seen { inner: FakeAdapter::new(vec![FakeStep::default()]), last: Arc::clone(&last) };
+        let mut named = helper("claude-h");
+        named.name = "named".into();
+        named.tools = vec!["Read".into(), "Edit".into(), "Bash".into(), "Write".into(), "Grep".into()];
+        let mut bare = helper("claude-h");
+        bare.prompt = String::new();
+        let mut solo = claude_solo(Box::new(seen), vec![bare, named], None);
+        solo.review_sessions = true;
+        let run_dir = fx.dir.path().join(format!("review-{write}"));
+        solo.run(&review_request(&fx, &run_dir, write), &CancelToken::default()).unwrap();
+        let got = last.lock().unwrap().clone().unwrap();
+        // The driver: the adapter's own default for this write mode, plus the Agent tool.
+        let mut want: Vec<String> = if write {
+            ["Read", "Edit", "Write", "Bash", "Grep", "Glob", "WebSearch", "WebFetch"].iter().map(|s| s.to_string()).collect()
+        } else {
+            LEAN_READ_TOOLS.iter().map(|s| s.to_string()).collect()
+        };
+        want.push("Agent".into());
+        assert_eq!(got.tools.as_deref(), Some(want.as_slice()), "write={write}");
+        assert_eq!(got.write, write, "the review's own write mode is kept");
+        assert_eq!(got.extra_args[0], "--agents");
+        let agents_file = run_dir.join("agents.json");
+        assert_eq!(got.extra_args[1], agents_file.display().to_string());
+        let agents: Value = serde_json::from_str(&fs::read_to_string(agents_file).unwrap()).unwrap();
+        assert_eq!(agents["helper"]["tools"], json!(REVIEW_SUB_TOOLS), "write={write}: the read set by default");
+        assert_eq!(agents["named"]["tools"], json!(["Read", "Bash", "Grep"]), "write={write}: Edit and Write are stripped");
+        assert_eq!(agents["helper"]["model"], "claude-h");
+        let prompt = agents["helper"]["prompt"].as_str().unwrap();
+        assert!(prompt.contains("subagent of a review session") && prompt.contains("Do not edit"), "{prompt}");
+        assert_eq!(agents["named"]["prompt"], "Do the task; do not commit.", "a configured prompt is kept");
+        // The driver prompt is appended to the review brief, as to a fix brief.
+        assert!(got.prompt.starts_with("the review brief\n\n## Delegating"), "{}", got.prompt);
+        assert!(got.prompt.contains("- `helper`: claude-h at high effort, at most 2 starts this session."), "{}", got.prompt);
+        assert!(got.prompt.contains("read-only evidence gathering"), "{}", got.prompt);
+        let report = read_report(&run_dir).expect("the session's report");
+        assert_eq!(report.driver, "claude-a");
+    }
+}
+
+/// D-174: a review session on a lane that is not a review lane (`review_sessions` off, as every lane
+/// before D-174) runs the driver alone, exactly as before: no tools, no arguments, the brief unchanged.
+#[test]
+fn a_review_session_without_review_subagents_runs_the_driver_alone_as_before() {
+    let fx = fixture();
+    for write in [false, true] {
+        let last = Arc::new(Mutex::new(None));
+        let seen = Seen { inner: FakeAdapter::new(vec![FakeStep::default()]), last: Arc::clone(&last) };
+        let solo = claude_solo(Box::new(seen), vec![helper("claude-h")], None);
+        assert!(!solo.review_sessions);
+        let run_dir = fx.dir.path().join(format!("plain-review-{write}"));
+        let req = review_request(&fx, &run_dir, write);
+        solo.run(&req, &CancelToken::default()).unwrap();
+        let got = last.lock().unwrap().clone().unwrap();
+        assert!(got.tools.is_none());
+        assert!(got.extra_args.is_empty());
+        assert!(got.env.is_empty());
+        assert_eq!(got.prompt, "the review brief");
+        assert_eq!(got.write, write);
+        assert!(!run_dir.join("agents.json").exists());
+        assert!(read_report(&run_dir).is_none(), "no report is written for a plain session");
+    }
+    // A review lane's runner does not offer its subagents to a session that is not a review.
+    let last = Arc::new(Mutex::new(None));
+    let seen = Seen { inner: FakeAdapter::new(vec![FakeStep::default()]), last: Arc::clone(&last) };
+    let mut solo = claude_solo(Box::new(seen), vec![helper("claude-h")], None);
+    solo.review_sessions = true;
+    let run_dir = fx.dir.path().join("qa-diag");
+    let mut req = review_request(&fx, &run_dir, false);
+    req.purpose = "diagnostic".into();
+    solo.run(&req, &CancelToken::default()).unwrap();
+    let got = last.lock().unwrap().clone().unwrap();
+    assert!(got.tools.is_none() && got.extra_args.is_empty(), "{got:?}");
+}
+
+/// D-174: a review whose driver started a Haiku helper. The verdict is the driver's (accepted as
+/// before); the helper gets its own session row (role review), and the unit's fix models are not
+/// touched (D-107: a reviewer's helper did not fix the branch).
+#[test]
+fn a_review_with_a_subagent_records_its_session_and_leaves_the_fix_models_alone() {
+    let fx = fixture();
+    let mut store = Store::open_in_memory().unwrap();
+    store.upsert_unit(&unit("700")).unwrap();
+    let fix_step = FakeStep {
+        files: vec![
+            ("src/lib.txt".to_string(), "fixed\n".to_string()),
+            ("tests/t.sh".to_string(), "grep -q fixed src/lib.txt\n".to_string()),
+            ("reports/cluster-700.md".to_string(), "FIXED\n\n## Self-check\n\nRan `sh tests/t.sh`: rc 0.\n".to_string()),
+        ],
+        commit_message: Some("fix lib.txt".to_string()),
+        session_id: Some("sess-1".to_string()),
+        ..FakeStep::default()
+    };
+    let fixed = run_fix(FixJob {
+        cfg: &fx.cfg,
+        store: &mut store,
+        runner: &FakeAdapter::new(vec![fix_step]),
+        runs_root: fx.dir.path().join("runs"),
+        lane: "plain-1".to_string(),
+        unit: "700".to_string(),
+        model: "claude-a".to_string(),
+        account: Some(personal(&fx)),
+        caps: Caps::default(),
+        now: t0(),
+        cancel: CancelToken::default(),
+    })
+    .unwrap();
+    assert_eq!(fixed, FixOutcome::InQa);
+    let fix_models_before = store.get_unit("700").unwrap().unwrap().data["fix_models"].clone();
+    assert_eq!(fix_models_before, json!(["claude-a"]), "a lane without subagents: the driver alone fixed it");
+
+    let answer = format!(
+        "Reviewed.\n\n```json\n{}\n```\n",
+        json!({"verdict": "ACCEPT", "summary": "reviewed the whole range; the helper ran tests/t.sh: rc 0", "blocking": [], "notes": [], "rework_instructions": ""})
+    );
+    let lines: Vec<String> = [
+        json!({"type": "assistant", "parent_tool_use_id": null, "message": {"id": "m1", "model": "claude-a",
+            "content": [{"type": "tool_use", "id": "t1", "name": "Agent", "input": {"subagent_type": "helper", "prompt": "run tests/t.sh"}}],
+            "usage": {"input_tokens": 10, "output_tokens": 5}}}),
+        json!({"type": "system", "subtype": "task_started", "tool_use_id": "t1", "subagent_type": "helper"}),
+        json!({"type": "assistant", "parent_tool_use_id": "t1", "subagent_type": "helper", "message": {"id": "m2", "model": "claude-h",
+            "content": [{"type": "text", "text": "rc 0"}], "usage": {"input_tokens": 300, "output_tokens": 20}}}),
+        json!({"type": "system", "subtype": "task_notification", "tool_use_id": "t1", "status": "completed", "summary": "rc 0"}),
+        json!({"type": "result", "is_error": false, "total_cost_usd": 0.3, "result": "ACCEPT",
+            "modelUsage": {
+                "claude-a": {"inputTokens": 100, "outputTokens": 50, "costUSD": 0.2},
+                "claude-h": {"inputTokens": 300, "outputTokens": 20, "costUSD": 0.1}
+            }}),
+    ]
+    .iter()
+    .map(Value::to_string)
+    .collect();
+    let step = FakeStep { lines, report: Some(answer), usage: Usage { input: 400, output: 70, cost_usd: 0.3, ..Usage::default() }, ..FakeStep::default() };
+    let last = Arc::new(Mutex::new(None));
+    let mut solo = claude_solo(Box::new(Seen { inner: FakeAdapter::new(vec![step]), last: Arc::clone(&last) }), vec![helper("claude-h")], None);
+    solo.review_sessions = true;
+    let out = run_review(ReviewJob {
+        cfg: &fx.cfg,
+        store: &mut store,
+        runner: &solo,
+        runs_root: fx.dir.path().join("runs"),
+        lane: "solo-qa".to_string(),
+        unit: "700".to_string(),
+        model: "claude-a".to_string(),
+        account: Some(personal(&fx)),
+        caps: Caps::default(),
+        now: t0(),
+        cancel: CancelToken::default(),
+    })
+    .unwrap();
+    assert_eq!(out, ReviewOutcome::Accepted { verdict: kads_core::model::Verdict::Accept });
+    let got = last.lock().unwrap().clone().unwrap();
+    assert!(got.extra_args.iter().any(|a| a == "--agents"), "the review got its subagent: {:?}", got.extra_args);
+
+    let sessions = store.sessions_for_unit("700").unwrap();
+    let driver = sessions.iter().find(|s| s.purpose == "review").expect("the review's row");
+    assert_eq!(driver.model, "claude-a");
+    assert_eq!(driver.cost_usd, Some(0.2), "the driver's row holds its own share");
+    let sub = sessions.iter().find(|s| s.purpose == "subagent:helper").expect("a row for the review's helper");
+    assert_eq!(sub.model, "claude-h");
+    assert_eq!(sub.role, kads_core::model::LaneRole::Review, "a reviewer's helper is verification, not a fix");
+    assert_eq!(sub.lane, "solo-qa");
+    assert_eq!(sub.account.as_deref(), Some("personal"));
+    assert_eq!(sub.cost_usd, Some(0.1));
+    assert_eq!(sub.input_tokens, Some(300));
+
+    let u = store.get_unit("700").unwrap().unwrap();
+    assert_eq!(u.status, UnitStatus::Accepted);
+    assert_eq!(u.data["fix_models"], fix_models_before, "D-107: the review's subagent is not a fixer");
+}
+
+/// D-174: a review driver that names no tools keeps the adapter's read set, so the solo runner's copy
+/// must match it.
+#[test]
+fn the_solo_read_set_is_the_claude_adapters() {
+    assert_eq!(LEAN_READ_TOOLS.join(","), kads_adapters::claude::LEAN_READ_TOOLS);
+    assert_eq!(kads_job::solo::LEAN_WRITE_TOOLS.join(","), kads_adapters::claude::LEAN_WRITE_TOOLS);
 }

@@ -36,7 +36,7 @@ use sha2::{Digest, Sha256};
 pub use compat::{Strictness, KADS_VERSION, MIN_VERSION_KEY};
 pub use accounts::{Account, AccountsFile, BrakePeriod, FailoverEdge, WeeklyReserve, DEFAULT_PER_PROTECTED_HOUR_PCT};
 pub use agents::{Agent, AgentsFile, Budget, OneOrMany, Subagent, SubagentMode};
-pub use lanes::{spot_sample, Lane, LaneSubagent, LanesFile, Needs, Runner, SpotCheck};
+pub use lanes::{spot_sample, Lane, LaneSubagent, LanesFile, Needs, Runner, SpotCheck, SUBAGENT_WRITE_TOOLS};
 pub use pairings::{Pairing, PairingsFile, Profile};
 pub use pipeline::{PipelineFile, PipelineHead, StatusMap, Step, StepBudget, Trigger};
 pub use policy::{ActionsCfg, NotifyTarget, Policy, PolicyFile, Scope, NOTIFY_CATEGORIES};
@@ -794,6 +794,13 @@ impl ConfigSet {
             LaneRole::Review => RoleKind::Review,
         };
         self.roles.role.iter().filter(|r| r.kind == kind).map(|r| r.name.clone()).collect()
+    }
+
+    /// D-174: whether `lane` serves review roles only: it serves at least one role, and every role it
+    /// serves is of kind `review`. Such a lane's `[[lane.subagent]]` are offered in its review sessions.
+    pub fn lane_serves_review_only(&self, lane: &Lane) -> bool {
+        let kinds: Vec<RoleKind> = self.lane_roles(lane).iter().filter_map(|r| self.role(r)).map(|r| r.kind).collect();
+        !kinds.is_empty() && kinds.iter().all(|k| *k == RoleKind::Review)
     }
 
     /// Steps a lane serves: steps whose role the lane serves and whose `lane` pin, if any, is

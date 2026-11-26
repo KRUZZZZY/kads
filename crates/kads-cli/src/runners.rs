@@ -413,15 +413,22 @@ pub fn build_runner(cfg: &ConfigSet, lane: &Lane) -> Result<(Box<dyn SessionRunn
         bail!("lane '{}' has no runner; its roles name the agents that run on it", lane.name);
     };
     let (inner, label, caps) = build_runner_for(cfg, runner, &format!("lane '{}'", lane.name))?;
+    Ok((wrap_lane_runner(cfg, lane, inner)?, label, caps))
+}
+
+/// What a lane adds around its runner's own: the auto-compact window (D-171), and the solo driver
+/// wrapper when the lane names `[[lane.subagent]]` (D-122; on a review lane, D-174). A lane without
+/// either gets `inner` back unchanged.
+fn wrap_lane_runner(cfg: &ConfigSet, lane: &Lane, inner: Box<dyn SessionRunner>) -> Result<Box<dyn SessionRunner>> {
     // D-171: the lane's auto-compact window, as a pairing profile's `autocompact` is passed.
     let inner: Box<dyn SessionRunner> = match lane.autocompact {
         Some(window) => Box::new(AutocompactRunner { inner, window }),
         None => inner,
     };
     if lane.subagent.is_empty() {
-        return Ok((inner, label, caps));
+        return Ok(inner);
     }
-    Ok((Box::new(solo_runner(cfg, lane, inner)?), label, caps))
+    Ok(Box::new(solo_runner(cfg, lane, inner)?))
 }
 
 /// The driver runner of a lane with `[[lane.subagent]]` (D-122): the lane's own runner wrapped so the
@@ -563,6 +570,8 @@ fn solo_runner_with(cfg: &ConfigSet, lane: &Lane, inner: Box<dyn SessionRunner>,
         cost_cap_usd,
         driver_quiet_s: provider.quiet_s,
         all_sessions,
+        // D-174: a review lane's review sessions get the subagents (read-only).
+        review_sessions: cfg.lane_serves_review_only(lane),
     })
 }
 
@@ -801,6 +810,68 @@ mod tests {
         let _ = runner.run(&req, &CancelToken::default());
         let got = seen.lock().unwrap().clone().expect("a request");
         assert_eq!(got.env.get("HAIKU_AUTOCOMPACT").map(String::as_str), Some("100000"));
+    }
+
+    /// One lane parsed from lanes.toml text.
+    fn lane_from(text: &str) -> Lane {
+        let file: kads_core::config::LanesFile = toml::from_str(text).unwrap_or_else(|e| panic!("{e}"));
+        file.lane.into_iter().next().expect("one lane")
+    }
+
+    fn personal_spec(dir: &Path) -> AccountSpec {
+        AccountSpec {
+            name: "personal".into(),
+            config_dir: dir.join("cfg-personal"),
+            allow_default_dir: false,
+            check_config_dir: false,
+            identity_command: Vec::new(),
+            expect_identity: String::new(),
+        }
+    }
+
+    /// D-174: a review lane whose runner is one Claude model, with a Haiku subagent: the lane's runner
+    /// gives a review session the agents file with read-only tools. The same lane without subagents
+    /// hands the request through untouched, as before.
+    #[test]
+    fn a_review_lane_with_subagents_gives_its_review_session_read_only_agents() {
+        let cfg = instance();
+        let qa = "[[lane]]\nname = \"sonnet-qa-test\"\nrole = \"review\"\nrunner = { model = \"claude-sonnet-5-5\", effort = \"medium\" }\naccount = \"personal\"\n";
+        let with_subs = lane_from(&format!("{qa}\n[[lane.subagent]]\nname = \"haiku\"\nrunner = {{ model = \"claude-haiku-5-5\", effort = \"high\" }}\nmax_calls = 4\n"));
+        assert!(cfg.lane_serves_review_only(&with_subs));
+
+        let dir = scratch("review-subagents");
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let runner = wrap_lane_runner(&cfg, &with_subs, Box::new(Recorder(seen.clone()))).unwrap();
+        let req = request(&dir, Some(personal_spec(&dir)), false);
+        let _ = runner.run(&req, &CancelToken::default());
+        let got = seen.lock().unwrap().clone().expect("a request");
+        let agents_file = dir.join("run").join("agents.json");
+        assert_eq!(got.extra_args.first().map(String::as_str), Some("--agents"), "{:?}", got.extra_args);
+        assert_eq!(got.extra_args.get(1), Some(&agents_file.display().to_string()));
+        let agents: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&agents_file).unwrap()).unwrap();
+        assert_eq!(agents["haiku"]["model"], "claude-haiku-5-5");
+        let tools: Vec<&str> = agents["haiku"]["tools"].as_array().unwrap().iter().filter_map(|t| t.as_str()).collect();
+        assert_eq!(tools, kads_job::solo::REVIEW_SUB_TOOLS);
+        assert!(!tools.contains(&"Edit") && !tools.contains(&"Write"), "{tools:?}");
+        let driver_tools = got.tools.clone().expect("the driver's tools are named");
+        assert!(driver_tools.contains(&"Agent".to_string()), "{driver_tools:?}");
+        assert!(!driver_tools.contains(&"Edit".to_string()), "a read-only review driver stays read-only: {driver_tools:?}");
+        assert!(got.prompt.starts_with("p\n\n## Subagents"), "{}", got.prompt);
+
+        // The same review lane without subagents: the request reaches the runner exactly as given.
+        let plain = lane_from(qa);
+        let dir = scratch("review-plain");
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let runner = wrap_lane_runner(&cfg, &plain, Box::new(Recorder(seen.clone()))).unwrap();
+        let req = request(&dir, Some(personal_spec(&dir)), false);
+        let _ = runner.run(&req, &CancelToken::default());
+        let got = seen.lock().unwrap().clone().expect("a request");
+        assert_eq!(got.tools, req.tools);
+        assert_eq!(got.extra_args, req.extra_args);
+        assert_eq!(got.env, req.env);
+        assert_eq!(got.prompt, req.prompt);
+        assert_eq!(got.write, req.write);
+        assert!(!dir.join("run").join("agents.json").exists());
     }
 
     #[test]

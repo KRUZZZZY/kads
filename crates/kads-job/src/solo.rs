@@ -30,6 +30,10 @@
 //!   delegates. A runner-less lane serving a supervise role may name subagents: the driver is the
 //!   role's agent, and every session of the step gets the delegates, not only an implementation run.
 //!
+//! * A **review** lane's Claude driver (D-174) gets its Claude subagents in its review sessions, with
+//!   read-only tools ([`SoloSub::for_review`]): the reviewer hands evidence gathering to a cheaper model
+//!   and gives the verdict itself. No delegates there.
+//!
 //! A subagent or delegate that hits a usage limit never fails the driver's session: the driver goes
 //! on alone, the delegate tool answers "<model> unavailable until <time>, do the work yourself", and
 //! the limit is reported for the caller to rest that model only. Everything the caller needs (per
@@ -65,6 +69,19 @@ pub const BUILTIN_AGENTS: &[&str] =
 /// The purpose of a fix session's implementation run: the only session a solo driver starts
 /// subagents in. Diagnostic and other sessions on a solo lane run the driver alone.
 pub const IMPLEMENTATION: &str = "implementation";
+/// D-174: the purpose of a review session. On a lane that serves only review roles
+/// ([`SoloRunner::review_sessions`]), it is the session a Claude driver starts its subagents in.
+pub const REVIEW: &str = "review";
+/// D-174: the tools a review session's subagent gets when its entry names none: read and run (builds,
+/// tests, logs, diffs), plus web search and fetch (D-147). Never Edit or Write: a reviewer's helpers
+/// gather evidence and do not change the branch under review. Grep and Glob are left out: an instance
+/// that bans them for every Claude session (`--disallowedTools Grep,Glob` in the provider command)
+/// keeps them banned, and an entry may still name them.
+pub const REVIEW_SUB_TOOLS: &[&str] = &["Read", "Bash", "WebSearch", "WebFetch"];
+/// The tools of a read-only driver session that names none: the claude adapter's own read set
+/// (`kads_adapters::claude::LEAN_READ_TOOLS`), so a review driver keeps the tools it had without
+/// subagents, plus the Agent tool.
+pub const LEAN_READ_TOOLS: &[&str] = &["Read", "Grep", "Glob", "Bash", "WebSearch", "WebFetch"];
 /// The budget file the Agent-tool hook of a Claude solo session counts starts in.
 pub const BUDGET_FILE: &str = "agent-budget.json";
 /// The settings file a Claude solo session is given with `--settings`.
@@ -125,6 +142,31 @@ impl SoloSub {
             LEAN_WRITE_TOOLS.iter().map(|s| s.to_string()).collect()
         } else {
             self.tools.clone()
+        }
+    }
+
+    /// D-174: this subagent as a review session offers it: its tools without any write tool (the
+    /// read set when it names none), and a review-shaped default description and prompt.
+    pub fn for_review(&mut self) {
+        let write = kads_core::config::SUBAGENT_WRITE_TOOLS;
+        self.tools = if self.tools.is_empty() {
+            REVIEW_SUB_TOOLS.iter().map(|s| s.to_string()).collect()
+        } else {
+            self.tools.iter().filter(|t| !write.contains(&t.as_str())).cloned().collect()
+        };
+        if self.description.trim().is_empty() {
+            self.description = format!(
+                "{} at {} effort: bounded, read-only evidence gathering for the reviewer (read files and logs, run builds and tests, collect diffs)",
+                self.model,
+                self.effort_text()
+            );
+        }
+        if self.prompt.trim().is_empty() {
+            self.prompt = "You are a subagent of a review session. Gather exactly the evidence you are asked for: read files and \
+                           logs, run builds and tests, collect diffs. Do not edit, create or commit any file, and give no verdict: \
+                           the reviewer decides. Report what you found, with file:line references and the commands you ran \
+                           with their exit codes and the relevant output."
+                .to_string();
         }
     }
 
@@ -247,15 +289,21 @@ pub struct SoloRunner {
     /// D-158: every session gets the subagents (a supervise step's driver), not only a fix session's
     /// implementation run.
     pub all_sessions: bool,
+    /// D-174: the lane serves only review roles. A review session (`role = review`, purpose
+    /// [`REVIEW`]) of a Claude driver gets the Claude subagents, read-only ([`SoloSub::for_review`]);
+    /// delegates are never offered in it.
+    pub review_sessions: bool,
 }
 
 impl SessionRunner for SoloRunner {
     fn run(&self, req: &SessionRequest, cancel: &CancelToken) -> Result<SessionResult, AdapterError> {
         // A report is only ever about the session that wrote it.
         let _ = fs::remove_file(req.run_dir.join(REPORT_FILE));
+        // D-174: a review session of a review lane's Claude driver gets its Claude subagents, read-only.
+        let review = self.review_sessions && self.kind == DriverKind::Claude && req.role == LaneRole::Review && req.purpose == REVIEW;
         // Subagents only in a fix session's implementation run: a diagnostic or read-only session on a
         // solo lane runs the driver alone, with its own tools and write mode (D-127).
-        if !self.all_sessions && (!req.write || req.purpose != IMPLEMENTATION) {
+        if !self.all_sessions && !review && (!req.write || req.purpose != IMPLEMENTATION) {
             return self.inner.run(req, cancel);
         }
         let mut unavailable: Vec<(usize, String)> = Vec::new();
@@ -264,6 +312,14 @@ impl SessionRunner for SoloRunner {
         let mut subs = self.subs.clone();
         let mut notes = Vec::new();
         for (i, s) in subs.iter_mut().enumerate() {
+            if review {
+                if self.is_delegate(s) {
+                    // Config refuses a delegate on a review lane; never offer one if it got here anyway.
+                    unavailable.push((i, "no delegates in a review session (D-174)".to_string()));
+                    continue;
+                }
+                s.for_review();
+            }
             let delegate = self.is_delegate(s);
             let account = if delegate { s.account.as_ref().map(|a| a.name.clone()) } else { req.account.as_ref().map(|a| a.name.clone()) };
             let Some(why) = (self.availability)(&s.model, account.as_deref()) else {
@@ -373,9 +429,9 @@ impl SoloRunner {
 
     /// The prompt section appended to the brief: the lane's driver prompt with `{subagents}` filled,
     /// or only the list when the lane names no prompt.
-    fn prompt_section(&self, unavailable: &[(usize, String)]) -> String {
+    fn prompt_section(&self, subs: &[SoloSub], unavailable: &[(usize, String)]) -> String {
         let mut lines = Vec::new();
-        for (i, s) in self.subs.iter().enumerate() {
+        for (i, s) in subs.iter().enumerate() {
             if let Some((_, why)) = unavailable.iter().find(|(j, _)| *j == i) {
                 lines.push(format!("- `{}` ({}): unavailable this session ({why}); do that work yourself.", s.name, s.model));
                 continue;
@@ -463,7 +519,7 @@ impl SoloRunner {
             }
         }
         let mut shaped = req.clone();
-        shaped.prompt.push_str(&self.prompt_section(&gone_all));
+        shaped.prompt.push_str(&self.prompt_section(subs, &gone_all));
         if listener.is_some() {
             let io = |path: &Path, e: std::io::Error| AdapterError::Other(format!("{}: {e}", path.display()));
             let timeout_ms = dsubs.iter().map(|s| s.timeout_s).max().unwrap_or(1800).saturating_add(120).saturating_mul(1000);
@@ -484,7 +540,9 @@ impl SoloRunner {
             let settings = req.run_dir.join(SETTINGS_FILE);
             let doc = claude_settings_json(&self.kads_bin, &budget, &available);
             fs::write(&settings, serde_json::to_string_pretty(&doc).unwrap_or_default()).map_err(|e| io(&settings, e))?;
-            let mut tools = shaped.tools.clone().unwrap_or_else(|| LEAN_WRITE_TOOLS.iter().map(|s| s.to_string()).collect());
+            // A request that names no tools keeps the set the adapter would give it (write or read), plus Agent.
+            let base = if req.write { LEAN_WRITE_TOOLS } else { LEAN_READ_TOOLS };
+            let mut tools = shaped.tools.clone().unwrap_or_else(|| base.iter().map(|s| s.to_string()).collect());
             if !tools.iter().any(|t| t == "Agent" || t == "Task") {
                 tools.push("Agent".to_string());
             }
@@ -596,7 +654,7 @@ impl SoloRunner {
             }
         }
         let mut shaped = req.clone();
-        shaped.prompt.push_str(&self.prompt_section(&gone));
+        shaped.prompt.push_str(&self.prompt_section(subs, &gone));
         if listener.is_some() {
             let timeout_s = subs.iter().map(|s| s.timeout_s).max().unwrap_or(1800).saturating_add(120);
             if self.kind == DriverKind::Codex {

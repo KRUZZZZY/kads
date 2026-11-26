@@ -571,7 +571,7 @@ fn attempt(store: &mut Store, ctx: &Ctx, prev: &Unit) -> Result<FixOutcome> {
     // that hit a limit. Recorded whatever the driver's outcome: they ran and spent either way.
     let solo_report = crate::solo::read_report(&run_dir);
     if let Some(report) = &solo_report {
-        record_subagents(store, cfg, report, &ctx.lane, unit_id, &run_dir_text, &result, sid, account_name.as_deref())?;
+        record_subagents(store, cfg, report, &ctx.lane, unit_id, &run_dir_text, &result, sid, account_name.as_deref(), LaneRole::Fix)?;
     }
 
     if let Outcome::DriverError { reason } = &result.outcome {
@@ -1069,7 +1069,8 @@ pub(crate) fn settle_uncounted(store: &Store, cfg: &ConfigSet, u: &Uncounted, no
 /// The subagents of a solo session (D-127): one finished `sessions` row per model besides the driver
 /// (purpose `subagent:<name>`, its own account, tokens and cost, so budgets and per-model costs see
 /// it), each limit one hit settled as a session limit of its account and model, and an event naming
-/// what ran.
+/// what ran. `role` is the driver session's: `review` for a review lane's subagents (D-174), whose rows
+/// then count as verification; the caller never adds them to `data.fix_models` (D-107).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn record_subagents(
     store: &Store,
@@ -1081,7 +1082,9 @@ pub(crate) fn record_subagents(
     result: &kads_adapters::SessionResult,
     driver_session: i64,
     account: Option<&str>,
+    role: LaneRole,
 ) -> Result<()> {
+    let source = if role == LaneRole::Review { "review" } else { "fix" };
     for sub in &report.subagents {
         if sub.calls > 0 || sub.usage.total_tokens() > 0 {
             let state = if sub.limit.is_some() { "limit" } else { "completed" };
@@ -1089,7 +1092,7 @@ pub(crate) fn record_subagents(
                 id: 0,
                 unit: unit.to_string(),
                 lane: lane.to_string(),
-                role: LaneRole::Fix,
+                role,
                 purpose: format!("{}{}", crate::solo::SUBAGENT_PURPOSE, sub.name),
                 account: sub.account.clone(),
                 model: sub.model.clone(),
@@ -1128,7 +1131,7 @@ pub(crate) fn record_subagents(
                 reason: &limit.reason,
                 until: limit.until,
                 window: limit.window,
-                source: "fix",
+                source,
                 fallback_rest_s: limited_rest,
             };
             // Settled as any session limit of that account and model (D-109..D-111): a plan or window
@@ -1157,7 +1160,7 @@ pub(crate) fn record_subagents(
                 reason: &limit.reason,
                 until: limit.until,
                 window: limit.window,
-                source: "fix",
+                source,
                 fallback_rest_s: limited_rest,
             };
             kads_quota::rate_limit::record_session_limit(store, cfg, &l, kads_quota::rate_limit::random_frac(), result.finished)?;
@@ -1167,7 +1170,7 @@ pub(crate) fn record_subagents(
     for (name, starts, max) in &report.budget_breaches {
         let summary = format!("{lane} session {driver_session}: subagent {name} started {starts} times, budget {max}: the Agent budget hook did not hold");
         store.append_event(
-            &EventRecord::new(EventKind::Notify, "fix", summary)
+            &EventRecord::new(EventKind::Notify, source, summary)
                 .at(result.finished)
                 .unit(unit)
                 .lane(lane)
@@ -1185,7 +1188,7 @@ pub(crate) fn record_subagents(
             summary.push_str(&format!("; unexpected agent types started: {}", report.unexpected_agents.join(", ")));
         }
         store.append_event(
-            &EventRecord::new(EventKind::Supervisor, "fix", summary)
+            &EventRecord::new(EventKind::Supervisor, source, summary)
                 .at(result.finished)
                 .unit(unit)
                 .lane(lane)

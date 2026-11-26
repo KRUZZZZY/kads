@@ -416,8 +416,8 @@ loader warns about each of these on enabled lanes (`kads config check`, doctor r
 | `[[lane]]`.urgent_only | bool | `false` | Takes only units marked urgent. |
 | `[[lane]]`.max_new_units | u32 | unset | Most new units this lane may start. Once reached, the lane takes no new unit, but rework it already holds is still allowed (gate `max_open`, D-13). |
 | `[[lane]]`.note | string | `""` | Free text for people. Documentation only: no gate reads it. `kads lane show` prints it, and `kads why <lane>` prints it as a `note:` line under the header. |
-| `[[lane]]`.subagent | [[array]] | `[]` | D-122. Subagents the lane's driver may start itself in a fix session. Only on a lane whose runner is one `model` (a solo driver) and that serves a work role, or (D-158) on a lane with no runner that serves only supervise roles whose agents run one model: that agent drives, in every session of the step. See **Solo drivers and subagents** below. |
-| `[[lane]]`.driver_prompt | string | unset | D-126. Prompt file (relative to the home) appended to the fix brief of a lane with subagents: when and how the driver delegates. `{subagents}` in it is replaced by one line per subagent (name, model, effort, and for an OpenCode driver the tool name and call budget; a subagent that cannot run this session is listed as unavailable with the reason). Unset: only that list is appended, under `## Subagents`. A warning when set on a lane with no subagents. |
+| `[[lane]]`.subagent | [[array]] | `[]` | D-122. Subagents the lane's driver may start itself in a fix session. Only on a lane whose runner is one `model` (a solo driver) and that serves a work role, or (D-158) on a lane with no runner that serves only supervise roles whose agents run one model: that agent drives, in every session of the step, or (D-174) on a lane that serves only review roles and whose runner is one `model` on a `claude` adapter: its review sessions get Claude subagents with read-only tools (no delegates; `Edit`/`Write` in `tools` is an error). See **Solo drivers and subagents** below. |
+| `[[lane]]`.driver_prompt | string | unset | D-126. Prompt file (relative to the home) appended to the fix brief (on a review lane, D-174: the review brief) of a lane with subagents: when and how the driver delegates. `{subagents}` in it is replaced by one line per subagent (name, model, effort, and for an OpenCode driver the tool name and call budget; a subagent that cannot run this session is listed as unavailable with the reason). Unset: only that list is appended, under `## Subagents`. A warning when set on a lane with no subagents. |
 | `[[lane]]`.review_fixers | [string] | unset | D-169. A review lane with this list takes only units whose fixer it names. The fixer is the model of the unit's latest fix session (`data.fixer_model`, the agent of its latest `runs` row with role `fix`; a pairing label stands for the pairing's lead model). An entry names the fixer by its model family (D-107: providers.toml `family`, else derived from the id), or by its model id without the route, whole or up to a `-`: `claude-opus` names `claude-opus-5-5` but not `claude-haiku-5-5`, `deepseek` names every DeepSeek route, `glm` every GLM one, `anthropic` (the zene family) every Claude model. A unit with no recorded fixer is taken only by lanes without the key. Unset: every fixer, as before. An empty list, or the key on a lane that serves no review role, is an error; an entry that names no providers.toml model is a warning. The family rule (D-107) still applies. See **Review routing** below. |
 | `[[lane]]`.review_independence | string | `"all"` | D-172. What the family rule (D-107) compares for this review lane. `"all"`: every model that fixed the branch (`data.fix_models`: subagents and earlier rounds included). `"lead"`: only the latest fix session's driver (`data.fixer_model`; a pairing is its lead), so a model the fixer used as a subagent does not bar its family from reviewing the lead's work. The lead's own family is always barred. Another value, or the key on a lane that serves no review role, is an error. |
 | `[[lane]]`.spot_check | table | unset | D-170. `{ pct = 20, by = "sol-qa" }` on a review lane: after this lane accepts a unit, the accept is sampled with probability `pct` percent (deterministic: SHA-256 of `<unit>#<round>`, `kads_core::config::spot_sample`). A sampled accept is recorded but not accepted: the unit goes back to QA and only lane `by` may review it; that second verdict is final. `pct` is 0..=100; `by` must be another lane that serves a review role (errors otherwise); a disabled `by` is a warning, since sampled units wait for it. See **Review routing** below. |
@@ -471,7 +471,7 @@ work to weaker models itself, in place of a KADS-run lead/worker duet. Each `[[l
 | `runner` | table | **required** | `{ model = "...", effort = "..." }`. A `pairing` is refused. Under an OpenCode driver the model must be served by a `claude` adapter. Under a Claude driver it is a Claude subagent when its provider's adapter is `claude`, else a delegate (D-150) on an `opencode`, `vibe` or `codex` adapter. |
 | `description` | string | generated | What the driver reads about it (the agent description, the delegate tool description). Empty: "<model> at <effort> effort: bounded, well-specified edit or search tasks". |
 | `prompt` | string or [string] | `[]` | Prompt files, joined: the subagent's standing instructions (the agent's prompt; the start of every delegate session's prompt, before `## Task from the driver`). |
-| `tools` | [string] | lean write set | Tools the subagent gets. Empty: `Read, Edit, Write, Bash, Grep, Glob, WebSearch, WebFetch` (never the Agent tool, so subagents do not nest). |
+| `tools` | [string] | lean write set | Tools the subagent gets. Empty: `Read, Edit, Write, Bash, Grep, Glob, WebSearch, WebFetch` (never the Agent tool, so subagents do not nest). On a review lane (D-174) empty means `Read, Bash, WebSearch, WebFetch`, and naming `Edit`, `Write`, `MultiEdit` or `NotebookEdit` is a config error (a review session also strips them at run time). |
 | `max_calls` | u32 | `5` | Starts (Claude driver) or delegate calls (OpenCode driver) per session; stated in the driver prompt. Claude: the Agent hook (`kads agent-budget`) refuses a start past it with "budget spent ... do the work yourself". OpenCode: a call past it gets the same answer. At least 1. |
 | `timeout_s` | u64 | `1200` | Seconds one delegate call may run (delegates): the delegate session's wall limit (the provider jail's own `limits.wall` when shorter) and, plus 120 s, the MCP request timeout the driver is given (OpenCode: the server's `timeout`; Claude: the server's `timeout` in `<run>/delegate-mcp.json`). The driver prints nothing while it waits, so `timeout_s + 180` must not exceed the driver provider's `quiet_s` (config error). |
 | `account` | string | resolved | Account of a delegate session (delegates). Unset: the lane's account when it is on the subagent model's provider, else that provider's `default_account`; at session start an unavailable account moves to its first available accounts.toml failover (D-145). A Claude driver's Claude subagents run in its own session and process, under the lane's account: setting another one is an error. |
@@ -523,6 +523,28 @@ What a session gets:
   delegate never gets the driver's MCP token. The quiet limit is the role's `heartbeat`:
   `timeout_s + 180` must not exceed it (config error). Each call is a `sessions` row (purpose
   `subagent:<name>`, with its tokens) and a line of `<run>/delegate/calls.jsonl`.
+- **Review lanes (D-174).** A lane that serves only review roles (`role = "review"`, or `roles` all of
+  kind `review`) whose runner is one `model` on a `claude` adapter may name `[[lane.subagent]]`, so the
+  reviewer (Sonnet, say) hands the menial evidence gathering (reading files and logs, running builds and
+  tests, collecting diffs) to cheaper Claude models (Haiku) and gives the verdict itself. Its review
+  sessions (role `review`, purpose `review`, `kads-job/src/solo.rs` `SoloRunner::review_sessions`) get
+  the Claude driver's subagents as above (`--agents`, the budget hook, the built-ins denied), with these
+  differences: each subagent's tools are `Read, Bash, WebSearch, WebFetch` when it names none
+  (`REVIEW_SUB_TOOLS`), `Edit`/`Write`/`MultiEdit`/`NotebookEdit` are removed from a list it names (and
+  refused by config), Grep and Glob are not added (an instance's `--disallowedTools Grep,Glob` still
+  holds), and a subagent with no `prompt` or `description` gets a review-shaped default (gather evidence,
+  edit nothing, give no verdict). The driver keeps the tools and write mode it has without subagents
+  (the adapter's read set, or the write set when `[policy.review.small_fix]` is on), plus `Agent`. The
+  lane's `driver_prompt` (or the bare `## Subagents` list) is appended to the review brief. Only Claude
+  subagents on the driver's provider: a subagent on another adapter (a delegate) is a config error, and a
+  driver on another adapter is too. The D-123 strength rule holds. The verdict is read from the driver's
+  answer exactly as before; `<run>/subagents.json` is written as for a fix session and read only for
+  accounting: each subagent that ran is a finished `sessions` row (role `review`, purpose
+  `subagent:<name>`, so `kads usage` counts it as verification), its limits are settled as in a fix
+  session, and a `supervisor` event names what ran (source `review`). Nothing is added to the unit's
+  `data.fix_models` (D-107): a reviewer's helper did not fix the branch. As in a fix session, a limit
+  that came while a subagent ran does not void a driver that finished with its answer. A review lane's
+  other sessions, and review sessions on any other lane, run the driver alone as before.
 - **Only the implementation run.** On a work lane, subagents are offered only in a fix session's
   implementation run (`purpose = "implementation"`, write mode). A diagnostic or any read-only session on a solo lane runs
   the driver alone, with its own tools and write mode, and writes no report.
@@ -587,7 +609,10 @@ What a session gets:
   role, as a solo `model`, as a pairing's lead, or (on a lane with no runner) as the model of an agent of
   its roles; disabled lanes are not checked, so lanes kept for rollback still load. Such a model may never have subagents.
 - D-122..D-124, for every lane with `[[lane.subagent]]`, enabled or not: the runner is one `model` (no
-  pairing, not runner-less) on a `claude` or `opencode` adapter; the lane serves a work role; subagent
+  pairing, not runner-less) on a `claude` or `opencode` adapter; the lane serves a work role (or only
+  supervise roles, D-158, or only review roles, D-174: then the driver is on a `claude` adapter, every
+  subagent's model is on a `claude` adapter, and no subagent's `tools` names `Edit`, `Write`, `MultiEdit`
+  or `NotebookEdit`); subagent
   names are valid and unique; `max_calls` and `timeout_s` at least 1; prompt files and `driver_prompt`
   exist; a subagent runs one model, defined; an OpenCode driver's subagents are on a `claude` adapter; a
   Claude driver's Claude subagents are on the driver's provider and take no other account, and its

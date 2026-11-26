@@ -8,6 +8,7 @@ use std::str::FromStr;
 use chrono::{DateTime, NaiveDate, Utc};
 use regex::Regex;
 
+use super::lanes::SUBAGENT_WRITE_TOOLS;
 use super::pipeline::{Step, StatusMap, PSEUDO_STEPS};
 use super::providers::{is_loopback_host, parse_clef_url, CLEF_URL_DEFAULT};
 use super::policy::{
@@ -1069,8 +1070,14 @@ impl Checker<'_> {
             self.err(LANES, &n, format!("{who}: [[lane.subagent]] needs a solo driver (runner = {{ model = ... }}), not a pairing or no runner (D-122)"));
             return;
         };
-        if !serves_work && !supervise_only {
-            self.err(LANES, &n, format!("{who}: [[lane.subagent]] is only for lanes that serve a work role (fix sessions) or only supervise roles (D-158)"));
+        // D-174: a lane that serves only review roles may name Claude subagents for its review sessions.
+        let review_only = !serves_work && !supervise_only && set.lane_serves_review_only(lane);
+        if !serves_work && !supervise_only && !review_only {
+            self.err(
+                LANES,
+                &n,
+                format!("{who}: [[lane.subagent]] is only for lanes that serve a work role (fix sessions), only supervise roles (D-158) or only review roles (D-174)"),
+            );
         }
         // The driver's quiet limit: a supervise role's heartbeat (D-47, D-158), else its provider's quiet_s.
         let heartbeat = roles
@@ -1084,6 +1091,13 @@ impl Checker<'_> {
                 LANES,
                 &n,
                 format!("{who}: subagents need a claude, opencode or codex driver; '{driver_model}' runs on adapter '{driver_adapter}' (D-124, D-158)"),
+            );
+        }
+        if review_only && !driver_adapter.is_empty() && driver_adapter != "claude" {
+            self.err(
+                LANES,
+                &n,
+                format!("{who}: subagents on a review lane need a Claude driver (one model on a claude adapter); '{driver_model}' runs on adapter '{driver_adapter}' (D-174)"),
             );
         }
         if let Some(path) = &lane.driver_prompt {
@@ -1106,6 +1120,17 @@ impl Checker<'_> {
             }
             if sub.timeout_s == 0 {
                 self.err(LANES, &sn, format!("{sw}: timeout_s must be at least 1"));
+            }
+            // D-174: a reviewer's subagents gather evidence; they never change the branch under review.
+            if review_only {
+                let writes: Vec<&str> = sub.tools.iter().map(String::as_str).filter(|t| SUBAGENT_WRITE_TOOLS.contains(t)).collect();
+                if !writes.is_empty() {
+                    self.err(
+                        LANES,
+                        &sn,
+                        format!("{sw}: a review lane's subagent may not have {} in tools: it gathers evidence and never edits (D-174)", writes.join(", ")),
+                    );
+                }
             }
             // A Claude driver's subagent on a non-Anthropic provider is a delegate (D-150).
             let sub_adapter = sub.runner.model.as_deref().and_then(|m| set.model_provider(m)).map(|p| p.adapter.clone()).unwrap_or_default();
@@ -1142,6 +1167,15 @@ impl Checker<'_> {
                 self.err(LANES, &sn, format!("{sw}: model '{model}' is not defined in providers.toml (or has no provider)"));
                 continue;
             };
+            if review_only && provider.adapter != "claude" {
+                // D-174: no delegates on a review lane (for now): only the driver's own Claude subagents.
+                self.err(
+                    LANES,
+                    &sn,
+                    format!("{sw}: model '{model}' runs on adapter '{}'; a review lane's subagents are Claude models only, no delegates (D-174)", provider.adapter),
+                );
+                continue;
+            }
             if (driver_adapter == "claude" && provider.adapter != "claude") || driver_adapter == "codex" {
                 // D-150: a delegate tool of the Claude driver, run as its own session by the broker.
                 if !DELEGATE_ADAPTERS.contains(&provider.adapter.as_str()) {
@@ -3650,8 +3684,71 @@ why = \"owner 2026-11-22\"
         assert!(has(&msgs, "letters, digits"), "{msgs:?}");
         assert!(has(&msgs, "max_calls must be at least 1"), "{msgs:?}");
         assert!(has(&msgs, "run in its own session, under the lane's account"), "{msgs:?}");
-        let msgs = solo_errors("[[lane]]\nname = \"q\"\nrole = \"review\"\nrunner = { model = \"opus\" }\naccount = \"personal\"\n\n[[lane.subagent]]\nname = \"h\"\nrunner = { model = \"haiku\" }\n");
+        // D-174 made a review-only lane allowed (see `a_claude_review_lane_may_have_read_only_claude_subagents`);
+        // a lane that serves neither work, supervise nor only review roles still may not have subagents.
+        let msgs = solo_errors("[[lane]]\nname = \"q\"\nroles = [\"integrate\"]\nrunner = { model = \"opus\" }\naccount = \"personal\"\n\n[[lane.subagent]]\nname = \"h\"\nrunner = { model = \"haiku\" }\n");
         assert!(has(&msgs, "only for lanes that serve a work role"), "{msgs:?}");
+    }
+
+    fn review_lane(driver: &str, sub: &str) -> String {
+        format!(
+            "[[lane]]\nname = \"sonnet-qa\"\nrole = \"review\"\nrunner = {{ {driver} }}\naccount = \"personal\"\n\n\
+             [[lane.subagent]]\nname = \"haiku\"\n{sub}"
+        )
+    }
+
+    /// D-174: a review lane whose runner is one Claude model may hand evidence gathering to weaker
+    /// Claude subagents; their tools may read and run, never edit.
+    #[test]
+    fn a_claude_review_lane_may_have_read_only_claude_subagents() {
+        let driver = "model = \"sonnet\", effort = \"high\"";
+        let ok = review_lane(driver, "runner = { model = \"haiku\", effort = \"high\" }\n");
+        assert!(solo_errors(&ok).is_empty(), "{:?}", solo_errors(&ok));
+        let providers = solo_providers();
+        let lanes = solo_lanes(&ok);
+        let set = load(&[("providers.toml", providers.as_str()), ("lanes.toml", lanes.as_str())]).unwrap();
+        assert!(set.lane_serves_review_only(set.lane("sonnet-qa").unwrap()));
+        assert!(!set.lane_serves_review_only(set.lane("b-kimi").unwrap()), "a fix lane is not a review lane");
+        // Read-only tools named explicitly are fine.
+        let named = review_lane(driver, "runner = { model = \"haiku\", effort = \"high\" }\ntools = [\"Read\", \"Bash\"]\n");
+        assert!(solo_errors(&named).is_empty(), "{:?}", solo_errors(&named));
+        // The D-123 strength rule still holds: Haiku at its default (36) is not weaker than Sonnet at medium (31).
+        let msgs = solo_errors(&review_lane("model = \"sonnet\", effort = \"medium\"", "runner = { model = \"haiku\" }\n"));
+        assert!(has(&msgs, "a subagent must be strictly weaker"), "{msgs:?}");
+    }
+
+    #[test]
+    fn a_review_lane_subagent_may_not_be_a_delegate() {
+        let accounts = format!("{ACCOUNTS}\n[[account]]\nname = \"og\"\nprovider = \"opencode\"\n");
+        let providers = solo_providers();
+        let lanes = solo_lanes(&review_lane("model = \"opus\", effort = \"high\"", "runner = { model = \"ds\", effort = \"high\" }\naccount = \"og\"\n"));
+        let errs = load(&[("providers.toml", providers.as_str()), ("accounts.toml", accounts.as_str()), ("lanes.toml", lanes.as_str())])
+            .expect_err("a delegate on a review lane");
+        assert!(
+            errs.iter().any(|e| e.message.contains("model 'ds' runs on adapter 'opencode'; a review lane's subagents are Claude models only, no delegates (D-174)")),
+            "{errs:?}"
+        );
+        // A review lane's driver must be a Claude model too (an OpenCode driver's subagents are delegates).
+        let msgs = solo_errors(
+            "[[lane]]\nname = \"ds-qa\"\nrole = \"review\"\nrunner = { model = \"ds\" }\n\n\
+             [[lane.subagent]]\nname = \"haiku\"\nrunner = { model = \"haiku\", effort = \"high\" }\naccount = \"personal\"\n",
+        );
+        assert!(has(&msgs, "subagents on a review lane need a Claude driver"), "{msgs:?}");
+    }
+
+    #[test]
+    fn a_review_lane_subagent_may_not_have_edit_or_write() {
+        let driver = "model = \"sonnet\", effort = \"high\"";
+        for tools in ["[\"Read\", \"Edit\"]", "[\"Write\", \"Bash\"]", "[\"Read\", \"Edit\", \"Write\"]"] {
+            let lane = review_lane(driver, &format!("runner = {{ model = \"haiku\", effort = \"high\" }}\ntools = {tools}\n"));
+            let msgs = solo_errors(&lane);
+            assert!(has(&msgs, "a review lane's subagent may not have"), "{tools}: {msgs:?}");
+            assert!(has(&msgs, "never edits (D-174)"), "{tools}: {msgs:?}");
+        }
+        // The same tools stay allowed on a fix lane (unchanged rule).
+        let fix = "[[lane]]\nname = \"solo-sonnet\"\nrunner = { model = \"sonnet\", effort = \"high\" }\naccount = \"personal\"\n\n\
+                   [[lane.subagent]]\nname = \"haiku\"\nrunner = { model = \"haiku\", effort = \"high\" }\ntools = [\"Read\", \"Edit\", \"Write\"]\n";
+        assert!(solo_errors(fix).is_empty(), "{:?}", solo_errors(fix));
     }
 
     /// D-150: a Claude driver's non-Anthropic subagent is a delegate: it needs an account on its own
