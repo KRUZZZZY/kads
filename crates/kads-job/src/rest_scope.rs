@@ -16,6 +16,7 @@
 
 use anyhow::Result;
 use chrono::{DateTime, Duration, Utc};
+use kads_adapters::StopReason;
 use kads_core::config::ConfigSet;
 use kads_core::model::EventKind;
 use kads_core::records::{EventRecord, Rest};
@@ -263,3 +264,49 @@ pub fn escalate(store: &Store, cfg: &ConfigSet, model: &str, reason: &str, secs:
     )?;
     Ok(true)
 }
+
+/// What a stalled session leaves behind (D-175). A session the watchdog stopped for silence (no
+/// first output within `first_event_s`, or quiet for `quiet_s`) is not evidence that the provider
+/// is down: one stuck session rests nothing, and the other lanes on its model keep running. The model
+/// rests, for its provider's `rest_s` (provider trouble, not `limited_rest_s`, which is for usage
+/// limits), once `stall_rest_after` sessions on it have stalled within `stall_window_s`, counted
+/// from the `sessions` table (`Store::recent_stalls`; the caller has already finished this
+/// session's row). Any other stop reason (a wall-clock timeout) is not a stall here and returns
+/// false; the caller settles it. Returns whether the model rested.
+pub fn stall(store: &Store, cfg: &ConfigSet, model: &str, reason: &StopReason, source: &str, now: DateTime<Utc>) -> Result<bool> {
+    if !matches!(reason, StopReason::Quiet { .. } | StopReason::FirstEventTimeout { .. }) {
+        return Ok(false);
+    }
+    let (need, window_s, rest_s) = cfg
+        .model_provider(model)
+        .map_or((STALL_REST_AFTER_DEFAULT, STALL_WINDOW_S_DEFAULT, REST_S_DEFAULT), |p| {
+            (p.stall_rest_after, p.stall_window_s, p.rest_s)
+        });
+    if need == 0 {
+        return Ok(false);
+    }
+    let stalls = store.recent_stalls(model, need as usize)?;
+    let (Some(newest), Some(oldest)) = (stalls.first(), stalls.last()) else {
+        return Ok(false);
+    };
+    let window = Duration::seconds(i64::try_from(window_s).unwrap_or(i64::MAX));
+    if stalls.len() < need as usize || *newest - *oldest > window {
+        return Ok(false);
+    }
+    // The stalls are measured from when they ended; `now` may be the job's start, before this one.
+    let at = (*newest).max(now);
+    let until = at + Duration::seconds(i64::try_from(rest_s).unwrap_or(i64::MAX));
+    let text = format!("{} sessions on {model} stalled within {window_s} s, the last {reason:?}", stalls.len());
+    store.set_rest(&Rest { target: model.to_string(), until, reason: text.clone() })?;
+    store.append_event(
+        &EventRecord::new(EventKind::Rest, source, format!("rested model {model}: {text}"))
+            .at(at)
+            .data(json!({"scope": "model", "model": model, "stalls": stalls.len(), "window_s": window_s, "secs": rest_s, "until": until})),
+    )?;
+    Ok(true)
+}
+
+/// The provider defaults (`Provider::default`) for a model whose provider is not in the config.
+const STALL_REST_AFTER_DEFAULT: u32 = 3;
+const STALL_WINDOW_S_DEFAULT: u64 = 600;
+const REST_S_DEFAULT: u64 = 900;

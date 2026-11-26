@@ -433,6 +433,13 @@ impl Checker<'_> {
         self.unique(PROVIDERS, "model id", "id", f.model.iter().map(|m| m.id.as_str()));
         for p in &f.provider {
             let n = kv("name", &p.name);
+            if p.stall_rest_after > 1 && p.stall_window_s == 0 {
+                self.err(
+                    PROVIDERS,
+                    &n,
+                    format!("provider '{}': stall_window_s must be at least 1 when stall_rest_after is above 1", p.name),
+                );
+            }
             if p.start_gap_s.is_some_and(|g| g > MAX_START_GAP_S) {
                 self.err(PROVIDERS, &n, format!("provider '{}': start_gap_s is above {MAX_START_GAP_S} s", p.name));
             }

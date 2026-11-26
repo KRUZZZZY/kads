@@ -881,6 +881,26 @@ impl Store {
         Ok(states.iter().take_while(|s| FAILED_SESSION_STATES.contains(&s.as_str())).count())
     }
 
+    /// When `model`'s newest stalled sessions ended, newest first, at most `limit` of them (D-175). A
+    /// stall is a session the watchdog stopped for silence: state `killed` (the fix and review
+    /// engines) or `stalled` (generic steps), detail `Quiet {..}` or `FirstEventTimeout {..}`. A
+    /// wall-clock timeout is not counted: the session was producing output.
+    pub fn recent_stalls(&self, model: &str, limit: usize) -> Result<Vec<DateTime<Utc>>> {
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        query_rows(
+            &self.conn,
+            "SELECT finished FROM sessions WHERE model = ?1 AND finished IS NOT NULL \
+             AND state IN ('killed', 'stalled') \
+             AND (detail LIKE 'Quiet %' OR detail LIKE 'FirstEventTimeout %') \
+             ORDER BY finished DESC, id DESC LIMIT ?2",
+            params![model, limit],
+            |r| {
+                let at: String = r.get(0)?;
+                col_ts(0, &at)
+            },
+        )
+    }
+
     // ----- gate results ---------------------------------------------------------------
 
     /// Store one dispatch tick. The tick number is max(tick)+1; ticks older than the last

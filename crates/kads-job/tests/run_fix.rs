@@ -1075,6 +1075,44 @@ fn a_session_past_its_wall_limit_is_not_an_attempt_and_rests_the_model() {
     );
 }
 
+/// D-175: one silent session is killed and does not count, but it rests nothing: the other lanes on
+/// the model keep running. Repeated stalls rest the model (`rest_scope::stall`, unit tests in run.rs).
+#[test]
+fn one_stalled_session_is_not_an_attempt_and_rests_nothing() {
+    for reason in [StopReason::Quiet { secs: 1500 }, StopReason::FirstEventTimeout { secs: 240 }] {
+        let fx = fixture();
+        let mut store = store_with(&[unit_of("608", UnitKind::Bug, "bug-easy", 1)]);
+        let runner = EndingRunner::new(Ok(Outcome::Stalled { reason: reason.clone() }));
+        let out = fix_with(&fx, &mut store, &runner, "608");
+        assert_eq!(out, FixOutcome::NotAnAttempt { outcome: "killed".to_string() }, "{reason:?}");
+        let u = store.get_unit("608").unwrap().unwrap();
+        assert_eq!((u.status, u.round), (UnitStatus::Queued, 1), "back to the queue, no round spent");
+        assert_eq!(store.rests().unwrap(), Vec::new(), "{reason:?}: no model or lane rest");
+    }
+}
+
+/// D-175: `stall_rest_after` and `stall_window_s` are read from providers.toml; the model rests for
+/// the provider's `rest_s` once that many stalls fall within the window.
+#[test]
+fn repeated_stalls_rest_the_model_for_the_providers_rest_s() {
+    let providers = FAILOVER_PROVIDERS.replacen(
+        "adapter = \"claude\"\n",
+        "adapter = \"claude\"\nrest_s = 1200\nlimited_rest_s = 7200\nstall_rest_after = 2\nstall_window_s = 300\n",
+        1,
+    );
+    let fx = fixture_with(&[("providers.toml", &providers), ("accounts.toml", FAILOVER_ACCOUNTS), ("lanes.toml", TWO_LANES)]);
+    let mut store = store_with(&[unit_of("608", UnitKind::Bug, "bug-easy", 0), unit_of("700", UnitKind::Bug, "bug-easy", 0)]);
+    let quiet = || Ok(Outcome::Stalled { reason: StopReason::Quiet { secs: 1500 } });
+    // EndingRunner's sessions end at t0 whatever the job's start; the window is measured on that.
+    fix_on(&fx, &mut store, quiet(), "608", "fix-1", t0() - Duration::minutes(30));
+    assert!(store.rests().unwrap().is_empty(), "{:?}", store.rests().unwrap());
+    fix_on(&fx, &mut store, quiet(), "700", "fix-2", t0() - Duration::minutes(30));
+    let rests = store.rests().unwrap();
+    assert_eq!(rests.len(), 1, "{rests:?}");
+    assert_eq!(rests[0].target, "claude-a");
+    assert_eq!(rests[0].until, t0() + Duration::seconds(1200), "rest_s from the stall, not limited_rest_s: {rests:?}");
+}
+
 #[test]
 fn an_unknown_model_id_refused_by_the_cli_rests_the_model_with_the_cli_words() {
     let fx = fixture();

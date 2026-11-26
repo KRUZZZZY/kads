@@ -211,6 +211,8 @@ const PROVIDER: &[Key] = &[
     k("default_account", "string"),
     k("rest_s", "int"),
     k("limited_rest_s", "int"),
+    k("stall_rest_after", "int"),
+    k("stall_window_s", "int"),
     k("first_event_s", "int"),
     k("quiet_s", "int"),
     k("long_notice_h", "number"),

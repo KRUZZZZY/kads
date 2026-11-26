@@ -46,6 +46,15 @@ pub struct Provider {
     pub rest_s: u64,
     #[serde(default = "limited_rest_default")]
     pub limited_rest_s: u64,
+    /// D-175: a session that stalls (no first output within `first_event_s`, or quiet for `quiet_s`)
+    /// is killed and does not count, but one stall rests nothing. The model rests, for `rest_s`, once
+    /// this many sessions on it have stalled within `stall_window_s`. 0: stalls never rest the model;
+    /// 1: every stall does.
+    #[serde(default = "stall_rest_after_default")]
+    pub stall_rest_after: u32,
+    /// D-175: the window, in seconds, that `stall_rest_after` stalls must fall within.
+    #[serde(default = "stall_window_default")]
+    pub stall_window_s: u64,
     #[serde(default = "first_event_default")]
     pub first_event_s: u64,
     #[serde(default = "quiet_default")]
@@ -165,6 +174,8 @@ impl Default for Provider {
             default_account: None,
             rest_s: 900,
             limited_rest_s: 1800,
+            stall_rest_after: 3,
+            stall_window_s: 600,
             first_event_s: 240,
             quiet_s: 2700,
             long_notice_h: 6.0,
@@ -362,6 +373,14 @@ fn rest_default() -> u64 {
 
 fn limited_rest_default() -> u64 {
     1800
+}
+
+fn stall_rest_after_default() -> u32 {
+    3
+}
+
+fn stall_window_default() -> u64 {
+    600
 }
 
 fn first_event_default() -> u64 {

@@ -457,6 +457,11 @@ pub(super) fn run_supervised(
                 return Ok(StepOutcome::NotAnAttempt { reason: state.to_string() });
             }
 
+            // D-175: a stall replaces the session and rests nothing, unless it is the model's
+            // `stall_rest_after`th within `stall_window_s`: then the model rests, as for a fix session.
+            if let Outcome::Stalled { reason } = &result.outcome {
+                crate::rest_scope::stall(&*store, cfg, &ctx.model, reason, "agent", now)?;
+            }
             let output = answer_of(&*store, child.run_id, &raw)?;
             let over = used_tokens(&result.usage) > sup.max_session_tokens;
             if let Some(reason) = stopped.or((output.is_none() && over).then_some("compaction")) {

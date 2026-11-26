@@ -35,7 +35,7 @@ use crate::status;
 
 /// Rest after a transient failure, when the provider is not in the config (its default).
 const DEFAULT_REST_S: u64 = 900;
-/// Rest after a stall, when the provider is not in the config (its default).
+/// Rest after a usage limit with no reset time, when the provider is not in the config (its default).
 const DEFAULT_LIMITED_REST_S: u64 = 1800;
 
 /// Statuses a fix session may claim a unit from.
@@ -971,7 +971,8 @@ pub(crate) struct Uncounted<'a> {
 }
 
 /// Records what a session that did not count leaves behind: for a limit an account block or a model
-/// rest (`kads_quota::rate_limit`, D-109..D-111), a rest for provider trouble, or nothing.
+/// rest (`kads_quota::rate_limit`, D-109..D-111), a rest for provider trouble, a model rest after
+/// repeated stalls (D-175, `rest_scope::stall`), or nothing.
 /// Caps and cancellation never rest a model: a capped session is a counted attempt, and a
 /// cancelled one is not an attempt at all.
 pub(crate) fn settle_uncounted(store: &Store, cfg: &ConfigSet, u: &Uncounted, now: DateTime<Utc>) -> Result<()> {
@@ -1037,6 +1038,12 @@ pub(crate) fn settle_uncounted(store: &Store, cfg: &ConfigSet, u: &Uncounted, no
                     rest_scope::escalate(store, cfg, model, reason, provider_rest, u.source, now)?;
                 }
             }
+        }
+        // D-175: a session stopped for silence rests nothing on its own (it was killed and is not an
+        // attempt); the model rests for `rest_s` only once `stall_rest_after` sessions on it stalled
+        // within `stall_window_s`. One past its wall-clock limit rests the model as before.
+        Outcome::Stalled { reason: reason @ (StopReason::Quiet { .. } | StopReason::FirstEventTimeout { .. }) } => {
+            rest_scope::stall(store, cfg, u.model, reason, u.source, now)?;
         }
         Outcome::Stalled { reason } => {
             store.set_rest(&Rest {
@@ -1475,5 +1482,154 @@ mod tests {
         assert!(dirty_beyond_ignorable("?? sub/Testing/\n"));
         assert!(dirty_beyond_ignorable("A  Testing/kept.txt\n"));
         assert!(dirty_beyond_ignorable(" M Testing/tracked.txt\n"));
+    }
+}
+
+/// D-175: what a stalled session leaves behind, through the one rule every engine settles with.
+#[cfg(test)]
+mod stall_tests {
+    use super::*;
+    use chrono::Duration as Span;
+
+    const MODEL: &str = "claude-sonnet-5-5";
+
+    fn t0() -> DateTime<Utc> {
+        DateTime::parse_from_rfc3339("2026-11-26T17:00:00Z").unwrap().with_timezone(&Utc)
+    }
+
+    /// The example config, with the `anthropic` provider's rests made distinct so the test can tell
+    /// which one was used.
+    fn cfg() -> ConfigSet {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/zene");
+        let mut c = ConfigSet::load(&dir).unwrap_or_else(|e| panic!("example config rejected: {e:?}"));
+        let p = c.providers.provider.iter_mut().find(|p| p.name == "anthropic").expect("anthropic provider");
+        p.rest_s = 900;
+        p.limited_rest_s = 1800;
+        assert_eq!((p.stall_rest_after, p.stall_window_s), (3, 600), "serde defaults");
+        c
+    }
+
+    /// One finished session on MODEL that ended at `at` as `outcome`, as the engines record it.
+    fn session(store: &Store, lane: &str, outcome: &Outcome, at: DateTime<Utc>) {
+        let sid = store
+            .start_session(&SessionRecord {
+                id: 0,
+                unit: "608".into(),
+                lane: lane.into(),
+                role: LaneRole::Fix,
+                purpose: "implementation".into(),
+                account: Some("work".into()),
+                model: MODEL.into(),
+                adapter: "claude".into(),
+                started: at - Span::minutes(5),
+                finished: None,
+                state: "running".into(),
+                rc: None,
+                run_dir: None,
+                cost_usd: None,
+                input_tokens: None,
+                output_tokens: None,
+                pid: None,
+                detail: String::new(),
+            })
+            .unwrap();
+        store.finish_session(sid, state_name(outcome), None, at, None, None, None, &detail_of(outcome)).unwrap();
+    }
+
+    /// A session stalled at `at`: its row first, then the settlement (as `run_fix` orders them).
+    /// `now` is the job's start, five minutes before the stall.
+    fn stall(store: &Store, cfg: &ConfigSet, lane: &str, reason: StopReason, at: DateTime<Utc>) {
+        let outcome = Outcome::Stalled { reason };
+        session(store, lane, &outcome, at);
+        let u = Uncounted { outcome: &outcome, model: MODEL, account: Some("work"), lane, unit: "608", source: "fix" };
+        settle_uncounted(store, cfg, &u, at - Span::minutes(5)).unwrap();
+    }
+
+    fn model_rest(store: &Store) -> Option<Rest> {
+        store.rests().unwrap().into_iter().find(|r| r.target == MODEL)
+    }
+
+    #[test]
+    fn one_stall_rests_nothing() {
+        let (store, cfg) = (Store::open_in_memory().unwrap(), cfg());
+        stall(&store, &cfg, "fix-1", StopReason::Quiet { secs: 1500 }, t0());
+        assert_eq!(store.rests().unwrap(), Vec::new(), "neither the model nor the lane rests");
+        stall(&store, &cfg, "fix-2", StopReason::FirstEventTimeout { secs: 240 }, t0() + Span::minutes(2));
+        assert_eq!(store.rests().unwrap(), Vec::new(), "two stalls are below stall_rest_after (3)");
+    }
+
+    #[test]
+    fn the_third_stall_within_the_window_rests_the_model_for_rest_s() {
+        let (store, cfg) = (Store::open_in_memory().unwrap(), cfg());
+        stall(&store, &cfg, "fix-1", StopReason::Quiet { secs: 1500 }, t0());
+        stall(&store, &cfg, "fix-2", StopReason::FirstEventTimeout { secs: 240 }, t0() + Span::minutes(4));
+        assert!(model_rest(&store).is_none());
+        let third = t0() + Span::minutes(9);
+        stall(&store, &cfg, "fix-3", StopReason::FirstEventTimeout { secs: 240 }, third);
+        let rest = model_rest(&store).expect("the model rests");
+        assert_eq!(rest.until, third + Span::seconds(900), "rest_s from the last stall, not limited_rest_s: {rest:?}");
+        assert!(rest.reason.contains("3 sessions on claude-sonnet-5-5 stalled within 600 s"), "{rest:?}");
+        let events = store
+            .events(&kads_store::EventFilter { kind: Some(EventKind::Rest), ..Default::default() })
+            .unwrap();
+        assert_eq!(events.len(), 1, "one rest event: {events:?}");
+        assert!(!store.rests().unwrap().iter().any(|r| r.target.starts_with("lane:")), "no lane rests");
+    }
+
+    #[test]
+    fn stalls_outside_the_window_do_not_count() {
+        let (store, cfg) = (Store::open_in_memory().unwrap(), cfg());
+        // The 2026-11-26 pattern: 17:29, 18:06 and 18:36, each its own isolated stall.
+        stall(&store, &cfg, "fix-1", StopReason::Quiet { secs: 1500 }, t0() + Span::minutes(29));
+        stall(&store, &cfg, "fix-2", StopReason::FirstEventTimeout { secs: 240 }, t0() + Span::minutes(66));
+        stall(&store, &cfg, "fix-3", StopReason::FirstEventTimeout { secs: 240 }, t0() + Span::minutes(96));
+        assert!(model_rest(&store).is_none(), "{:?}", store.rests().unwrap());
+        // Two of three inside the window are not enough either.
+        stall(&store, &cfg, "fix-1", StopReason::Quiet { secs: 1500 }, t0() + Span::minutes(105));
+        assert!(model_rest(&store).is_none(), "{:?}", store.rests().unwrap());
+    }
+
+    #[test]
+    fn other_sessions_and_other_models_do_not_count_as_stalls() {
+        let (store, cfg) = (Store::open_in_memory().unwrap(), cfg());
+        // A cap kill and a wall-clock timeout of the same model are not silence.
+        session(&store, "fix-1", &Outcome::Killed { reason: StopReason::RequestCap { cap: 10 } }, t0());
+        session(&store, "fix-1", &Outcome::Stalled { reason: StopReason::WallTimeout { secs: 10800 } }, t0());
+        stall(&store, &cfg, "fix-1", StopReason::Quiet { secs: 1500 }, t0() + Span::minutes(1));
+        stall(&store, &cfg, "fix-2", StopReason::Quiet { secs: 1500 }, t0() + Span::minutes(2));
+        assert!(model_rest(&store).is_none(), "{:?}", store.rests().unwrap());
+    }
+
+    #[test]
+    fn stall_rest_after_comes_from_the_provider() {
+        let mut cfg = cfg();
+        let p = cfg.providers.provider.iter_mut().find(|p| p.name == "anthropic").unwrap();
+        p.stall_rest_after = 0;
+        let store = Store::open_in_memory().unwrap();
+        for i in 0..4 {
+            stall(&store, &cfg, "fix-1", StopReason::Quiet { secs: 1500 }, t0() + Span::minutes(i));
+        }
+        assert!(model_rest(&store).is_none(), "0: stalls never rest the model");
+
+        let p = cfg.providers.provider.iter_mut().find(|p| p.name == "anthropic").unwrap();
+        p.stall_rest_after = 1;
+        let store = Store::open_in_memory().unwrap();
+        stall(&store, &cfg, "fix-1", StopReason::Quiet { secs: 1500 }, t0());
+        assert_eq!(model_rest(&store).map(|r| r.until), Some(t0() + Span::seconds(900)), "1: every stall rests for rest_s");
+    }
+
+    #[test]
+    fn a_usage_limit_still_rests_for_limited_rest_s_and_a_wall_timeout_as_before() {
+        let (store, cfg) = (Store::open_in_memory().unwrap(), cfg());
+        let limit = Outcome::Limit { reason: "You've hit your usage limit".into(), until: None, window: None };
+        let u = Uncounted { outcome: &limit, model: MODEL, account: None, lane: "fix-1", unit: "608", source: "fix" };
+        settle_uncounted(&store, &cfg, &u, t0()).unwrap();
+        assert_eq!(model_rest(&store).map(|r| r.until), Some(t0() + Span::seconds(1800)), "limited_rest_s");
+
+        let store = Store::open_in_memory().unwrap();
+        let wall = Outcome::Stalled { reason: StopReason::WallTimeout { secs: 10800 } };
+        let u = Uncounted { outcome: &wall, model: MODEL, account: Some("work"), lane: "fix-1", unit: "608", source: "fix" };
+        settle_uncounted(&store, &cfg, &u, t0()).unwrap();
+        assert_eq!(model_rest(&store).map(|r| r.until), Some(t0() + Span::seconds(1800)), "unchanged by D-175");
     }
 }
