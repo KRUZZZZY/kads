@@ -161,7 +161,11 @@ impl Store {
         conn.busy_timeout(Duration::from_millis(2000))?;
         let store = Store::wrap(conn);
         let latest = migrations::MIGRATIONS.len() as i64;
-        let current = store.schema_version();
+        // Fallible here: a reader that opens while a writer holds the lock (WAL recovery after a
+        // restart, an exclusive transaction) gets SQLITE_BUSY past the timeout. The infallible
+        // `schema_version` panicked there and killed the status window's worker thread, which
+        // then showed "loading…" for good (2026-11-26).
+        let current = store.try_schema_version()?;
         if current < latest {
             return Err(StoreError::Other(format!(
                 "store schema {current} is older than this build ({latest}); run any kads command once to migrate"
@@ -225,6 +229,11 @@ impl Store {
             tx.commit()?;
         }
         Ok(())
+    }
+
+    /// Number of migrations applied (`PRAGMA user_version`), or the error (e.g. SQLITE_BUSY).
+    pub fn try_schema_version(&self) -> Result<i64> {
+        Ok(self.conn.pragma_query_value(None, "user_version", |r| r.get(0))?)
     }
 
     /// Number of migrations applied (`PRAGMA user_version`).

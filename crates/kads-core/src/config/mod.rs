@@ -982,13 +982,23 @@ pub fn from_sources_with(
         }
         None => {}
     }
-    set.warnings = match (checked, &joined) {
-        (Ok(w), _) => w,
-        (Err(mut errs), Some(j)) => {
-            errs.iter_mut().for_each(|e| j.remap(e));
-            return Err(errs);
+    set.warnings = match checked {
+        Ok(w) => w,
+        Err(mut errs) => {
+            if let Some(j) = &joined {
+                errs.iter_mut().for_each(|e| j.remap(e));
+            }
+            // A lenient (read-only) reader shows a set that breaks a rule this binary knows,
+            // rather than nothing: a config written for a newer kads, where a rule was relaxed,
+            // blanked the status window (2026-11-26, D-174's review-lane subagents). The
+            // supervisor and `kads config check` load strictly and still refuse it.
+            if mode == Strictness::Strict {
+                return Err(errs);
+            }
+            errs.iter()
+                .map(|e| format!("{e} (ignored: this reader is lenient; the supervisor and `kads config check` refuse it)"))
+                .collect()
         }
-        (Err(errs), None) => return Err(errs),
     };
     set.warnings.extend(deprecated::warnings(&set));
     set.warnings.extend(lenient);
@@ -1465,6 +1475,20 @@ next = { pass = \"complete\", fail = \"complete\", escalate = \"complete\", hold
     }
 
     // D-117: a file that needs a newer binary is refused, strict or lenient, with one clear line.
+    // A rule violation (here a lane on a model no provider serves) fails a strict load and is a
+    // warning for a lenient reader, which still gets the whole set to show.
+    #[test]
+    fn rule_violations_fail_strict_loads_and_warn_lenient_ones() {
+        let lanes = "[[lane]]\nname = \"a\"\nrunner = { model = \"no-such-model\" }\n";
+        let files = src(&[("repo.toml", REPO), ("providers.toml", FAKE_PROVIDERS), ("lanes.toml", lanes)]);
+        let errs = from_sources(dir(), &files).unwrap_err();
+        assert!(!errs.is_empty());
+        let set = from_sources_with(dir(), &files, Strictness::Lenient).unwrap();
+        assert_eq!(set.lanes.lane[0].name, "a");
+        let first = errs[0].to_string();
+        assert!(set.warnings.iter().any(|w| w.starts_with(&first) && w.contains("lenient")), "{:?}", set.warnings);
+    }
+
     #[test]
     fn a_newer_min_version_refuses_the_set_in_every_mode() {
         let repo = format!("kads_min_version = \"99.0.0\"\n{REPO}");

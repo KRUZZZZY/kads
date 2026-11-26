@@ -21,6 +21,8 @@ use crate::data::{EventRow, View, parse_view};
 pub const PROBE_EVERY: Duration = Duration::from_secs(1);
 /// A full rebuild happens at least this often, even with no change.
 pub const REFRESH_EVERY: Duration = Duration::from_secs(15);
+/// After a failed build the next try comes this soon (a busy store, a config mid-edit).
+pub const RETRY_EVERY: Duration = Duration::from_secs(3);
 /// Rows in the Log tab.
 const LOG_ROWS: usize = 200;
 /// Event text is cut to this many characters (the view model's limit).
@@ -65,41 +67,32 @@ fn run(home: &Path, commands: &Receiver<Command>, updates: &Sender<Update>, wake
     let mut seen: Option<i64> = None;
     let mut last_build: Option<Instant> = None;
     let mut force = true;
+    let mut failing = false;
     loop {
+        // Every store call on this thread is guarded: one panic here used to end the thread, and
+        // the window then waited for data forever (2026-11-26).
         if probe.is_none() {
-            probe = open_probe(home).ok();
+            probe = guarded(|| open_probe(home)).and_then(Result::ok);
         }
-        let mut due = force || last_build.is_none_or(|t| t.elapsed() >= REFRESH_EVERY);
-        let id = probe.as_ref().map(Store::max_event_id);
+        // After a failed build, try again soon: the window shows nothing until one succeeds.
+        let every = if failing { RETRY_EVERY } else { REFRESH_EVERY };
+        let mut due = force || last_build.is_none_or(|t| t.elapsed() >= every);
+        let id = probe.as_ref().map(|s| guarded(|| s.max_event_id()));
         match id {
-            Some(Ok(id)) => {
+            Some(Some(Ok(id))) => {
                 if seen != Some(id) {
                     seen = Some(id);
                     due = true;
                 }
             }
-            Some(Err(_)) => probe = None,
+            Some(_) => probe = None,
             None => {}
         }
         if due {
             force = false;
             last_build = Some(Instant::now());
-            let update = match kads_ui::snapshot(home, None) {
-                Ok(snap) => {
-                    let log = probe
-                        .as_ref()
-                        .and_then(|s| s.events(&EventFilter { limit: Some(LOG_ROWS), ..Default::default() }).ok())
-                        .map(|events| events.iter().map(log_row).collect());
-                    Update::Good {
-                        view: Box::new(parse_view(&snap.vm)),
-                        built_at: snap.built_at,
-                        build_ms: snap.build_ms,
-                        log,
-                        benchmark: probe.as_ref().ok_or_else(|| "cannot open the store".to_string()).and_then(|store| kads_stages::compute_benchmark(store, None).map_err(|e| format!("{e:#}"))),
-                    }
-                }
-                Err(e) => Update::Failed(format!("{e:#}")),
-            };
+            let update = build(home, probe.as_ref());
+            failing = matches!(update, Update::Failed(_));
             if updates.send(update).is_err() {
                 return;
             }
@@ -108,7 +101,8 @@ fn run(home: &Path, commands: &Receiver<Command>, updates: &Sender<Update>, wake
         match commands.recv_timeout(PROBE_EVERY) {
             Ok(Command::Refresh) => force = true,
             Ok(Command::Card(unit)) => {
-                let text = card_text(home, &unit);
+                let text = guarded(|| card_text(home, &unit))
+                    .unwrap_or_else(|| "cannot build the task card: the builder panicked".to_string());
                 if updates.send(Update::Card { unit, text }).is_err() {
                     return;
                 }
@@ -118,6 +112,42 @@ fn run(home: &Path, commands: &Receiver<Command>, updates: &Sender<Update>, wake
             Err(RecvTimeoutError::Disconnected) => return,
         }
     }
+}
+
+/// Run `f`, turning a panic into None so the worker thread lives on.
+fn guarded<T>(f: impl FnOnce() -> T) -> Option<T> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).ok()
+}
+
+/// One snapshot build. A panic in the view model (a config shape this build did not expect) is
+/// caught and reported like any other failure, so the worker keeps running and the window keeps
+/// its last good data instead of going stale for good.
+fn build(home: &Path, probe: Option<&Store>) -> Update {
+    let built = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match kads_ui::snapshot(home, None) {
+        Ok(snap) => {
+            let log = probe
+                .and_then(|s| s.events(&EventFilter { limit: Some(LOG_ROWS), ..Default::default() }).ok())
+                .map(|events| events.iter().map(log_row).collect());
+            Update::Good {
+                view: Box::new(parse_view(&snap.vm)),
+                built_at: snap.built_at,
+                build_ms: snap.build_ms,
+                log,
+                benchmark: probe
+                    .ok_or_else(|| "cannot open the store".to_string())
+                    .and_then(|store| kads_stages::compute_benchmark(store, None).map_err(|e| format!("{e:#}"))),
+            }
+        }
+        Err(e) => Update::Failed(format!("{e:#}")),
+    }));
+    built.unwrap_or_else(|p| {
+        let why = p
+            .downcast_ref::<&str>()
+            .map(|s| s.to_string())
+            .or_else(|| p.downcast_ref::<String>().cloned())
+            .unwrap_or_else(|| "unknown panic".to_string());
+        Update::Failed(format!("building the view panicked: {why}"))
+    })
 }
 
 /// The task card of one unit, as text. A failure is returned as one line that says why.

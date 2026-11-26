@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Panel read-out for KADS (the Plasma widgets org.pond.kadsstatus and org.pond.zenestatus).
+"""Panel read-out for KADS (the Plasma widget org.pond.kadsstatus).
 
 Prints one JSON object in the widget shape: epoch, at, headline {text, level, sub},
 attention [{level, text}] (warn/bad = needs the owner, counted by the badge; info = tooltip only).

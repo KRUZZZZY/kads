@@ -26,7 +26,9 @@ PlasmoidItem {
     readonly property color levelColor: ({ "ok": "#7fb7a6", "busy": "#b4e05c", "warn": "#e6b450", "bad": "#ef6b73" })[level] || Kirigami.Theme.disabledTextColor
 
     function refresh() { loading = true; exec.connectSource(readCmd); }
-    function openWindow() { exec.connectSource("\"$HOME/.local/share/kads/bin/kads-gui\" >/dev/null 2>&1 &"); }
+    // Owner 2026-11-23: always a fresh window. Close any open status window (process name exactly
+    // kads-gui), then start a new one, so the window never shows an old session or an old binary.
+    function openWindow() { exec.connectSource("pkill -x kads-gui; sleep 0.3; \"$HOME/.local/share/kads/bin/kads-gui\" >/dev/null 2>&1 &"); }
 
     P5Support.DataSource {
         id: exec

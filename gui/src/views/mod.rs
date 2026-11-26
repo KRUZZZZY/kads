@@ -141,7 +141,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     let t: Theme = *DARK;
     cx.focus_ring(2.0, 1.0, t.busy);
     let body = match &s.view {
-        None => vec![label(if s.error.is_some() { "no data yet" } else { "loading…" }, T_BODY, t.dim)],
+        None => no_data(s.error.as_deref(), &t),
         Some(v) => tab_body(s, v, &t),
     };
     let mut scroll = col().key("body").grow(1.0).min_h(0.0).w_full().gap(14.0).scroll(ScrollSpec { stick_bottom: false });
@@ -158,6 +158,27 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         .child(tab_bar(s, &t))
         .child(scroll)
         .child(footer(s, &t))
+}
+
+/// The body before the first good build. A failure is shown in full here, not only in the footer:
+/// an empty window with one red line at the bottom read as "the whole UI was deleted".
+fn no_data(error: Option<&str>, t: &Theme) -> Vec<El> {
+    let Some(e) = error else {
+        return vec![label("loading…", T_BODY, t.dim)];
+    };
+    vec![
+        card(t, "Cannot read KADS", "retrying every few seconds")
+            .child(label(e.to_string(), T_BODY, t.bad).wrap())
+            .child(
+                label(
+                    "The window keeps trying and fills in as soon as a read succeeds. `kads status` in a terminal \
+                     reads the same store.",
+                    T_SMALL,
+                    t.dim,
+                )
+                .wrap(),
+            ),
+    ]
 }
 
 fn tab_body(s: &State, v: &View, t: &Theme) -> Vec<El> {
@@ -177,6 +198,7 @@ fn tab_body(s: &State, v: &View, t: &Theme) -> Vec<El> {
 fn header(s: &State, t: &Theme) -> El {
     let (text_line, sub, level) = match &s.view {
         Some(v) => (v.headline.text.clone(), v.headline.sub.clone(), v.headline.level),
+        None if s.error.is_some() => ("No status yet".to_string(), "the last read failed; retrying".to_string(), Level::Bad),
         None => ("loading…".to_string(), "reading the store".to_string(), Level::Off),
     };
     let updated = s.view.as_ref().map(|v| v.updated.clone()).unwrap_or_default();
@@ -227,7 +249,9 @@ fn footer(s: &State, t: &Theme) -> El {
         line = line.child(label("stale", T_SMALL, t.warn));
     }
     if let Some(e) = &s.error {
-        line = line.child(label(format!("error: {e}"), T_SMALL, t.bad).truncate().grow(1.0).min_w(0.0));
+        // One line only: the full text is in the body while there is no data.
+        let first = e.lines().next().unwrap_or_default();
+        line = line.child(label(format!("error: {first}"), T_SMALL, t.bad).truncate().grow(1.0).min_w(0.0));
     } else {
         line = line.child(el().grow(1.0));
     }

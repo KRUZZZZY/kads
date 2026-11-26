@@ -48,7 +48,9 @@ fn run_row(t: &Theme, index: usize, r: &RunRow, selected: bool) -> El {
         .on_press(move |s: &mut State| s.selected = index)
         .child(label(format!("#{}", r.run_id), T_MONO, t.dim).min_w(56.0))
         .child(label(r.unit.clone(), T_NAME, t.text).min_w(110.0))
-        .child(label(format!("{} · {}", r.step, r.agent), T_BODY, t.text).min_w(170.0))
+        // The one flexible column: it wraps, so a long agent name never pushes the cost off a
+        // narrow window (the 880 px minimum cut it by up to 11 px, 2026-11-26).
+        .child(label(format!("{} · {}", r.step, r.agent), T_BODY, t.text).wrap().grow(1.0).min_w(0.0))
         .child(label(r.state.clone(), T_VALUE, t.level(state_level(&r.state))).min_w(80.0))
         .child(label(outcome, T_SMALL, t.dim).min_w(80.0))
         .child(label(duration, T_SMALL, t.dim).min_w(80.0))

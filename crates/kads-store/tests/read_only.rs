@@ -102,3 +102,21 @@ fn schema_one_file_is_refused_read_only_until_migrated() {
     let msg = err.to_string();
     assert!(msg.contains("store schema 1 is older than this build (3)"), "{msg}");
 }
+
+// 2026-11-26: a reader opening while a writer holds the lock got SQLITE_BUSY from
+// `PRAGMA user_version`, and `schema_version`'s expect panicked, killing the status window's worker.
+// It must be an error the caller can show and retry.
+#[test]
+fn open_read_only_on_a_locked_store_is_an_error_not_a_panic() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state").join("kads.db");
+    drop(Store::open(&path).unwrap());
+    let writer = rusqlite::Connection::open(&path).unwrap();
+    writer.pragma_update(None, "journal_mode", "DELETE").unwrap();
+    writer.execute_batch("BEGIN EXCLUSIVE").unwrap();
+    let opened = std::panic::catch_unwind(|| Store::open_read_only(&path).map(|_| ()));
+    let result = opened.expect("open_read_only panicked on a locked store");
+    assert!(result.is_err(), "a locked store cannot be read");
+    writer.execute_batch("COMMIT").unwrap();
+    assert!(Store::open_read_only(&path).is_ok(), "the lock is gone, so the store opens");
+}
