@@ -3,7 +3,7 @@
     "KPlugin": {
         "Id": "org.pond.kadsstatus",
         "Name": "KADS Status",
-        "Description": "KADS status headline on the panel; click opens the KADS terminal view (read-only)",
+        "Description": "KADS status headline on the panel; click opens KADS GUI",
         "Icon": "run-build",
         "Category": "System Information",
         "Version": "1.0",

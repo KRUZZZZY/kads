@@ -89,6 +89,10 @@ pub const T_SMALL: TextStyle = TextStyle::new(12.0, 400.0);
 pub const T_LABEL: TextStyle = TextStyle::new(13.0, 500.0);
 pub const T_SECTION: TextStyle = TextStyle::new(13.0, 600.0).tracking(0.8);
 pub const T_MONO: TextStyle = TextStyle::new(13.0, 400.0).mono();
+/// A headline figure inside a list row (smaller than `T_NUMBER`), tabular figures.
+pub const T_FIGURE: TextStyle = TextStyle::new(22.0, 600.0).features("'tnum' 1");
+/// A table value: `T_VALUE` with tabular figures so columns line up.
+pub const T_STAT: TextStyle = TextStyle::new(14.0, 500.0).features("'tnum' 1");
 
 /// Smallest pointer target, WCAG 2.2 SC 2.5.8.
 pub const TARGET: f32 = 24.0;

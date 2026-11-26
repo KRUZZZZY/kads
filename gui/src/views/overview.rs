@@ -23,13 +23,18 @@ pub fn body(v: &View, t: &Theme) -> Vec<El> {
     }
     out.push(attention);
 
-    let mut chips = row().w_full().gap(10.0);
+    out.push(working_now(v, t));
+
+    // Chips wrap onto a second line rather than running off the window; a long value is cut
+    // with "…" inside its pill.
+    let mut chips = row().w_full().gap(10.0).flex_wrap();
     for c in &v.health {
         chips = chips.child(
             row().center_y().gap(7.0).h(32.0).px(12.0).radius(16.0).border(1.0, t.line)
+                .max_w(460.0).min_w(0.0).shrink()
                 .child(dot(t.level(c.level), 9.0))
                 .child(label(c.label.clone(), T_SMALL, t.dim))
-                .child(label(c.value.clone(), T_VALUE, t.text)),
+                .child(label(c.value.clone(), T_VALUE, t.text).truncate().min_w(0.0).shrink()),
         );
     }
     out.push(chips);
@@ -39,9 +44,9 @@ pub fn body(v: &View, t: &Theme) -> Vec<El> {
         for n in &v.numbers {
             tiles = tiles.child(
                 col().grow(1.0).min_w(0.0).radius(14.0).fill(t.card).border(1.0, t.line).padding(14.0).gap(4.0)
-                    .child(label(n.value.clone(), T_NUMBER, t.text))
-                    .child(label(n.label.clone(), T_VALUE, t.text))
-                    .child(label(n.sub.clone(), T_SMALL, t.dim)),
+                    .child(label(n.value.clone(), T_NUMBER, t.text).truncate())
+                    .child(label(n.label.clone(), T_VALUE, t.text).wrap())
+                    .child(label(n.sub.clone(), T_SMALL, t.dim).wrap()),
             );
         }
         out.push(tiles);
@@ -52,6 +57,38 @@ pub fn body(v: &View, t: &Theme) -> Vec<El> {
     out.push(progress);
 
     out
+}
+
+/// The agents working right now: one line each, lane and model first, then the unit and how long.
+fn working_now(v: &View, t: &Theme) -> El {
+    let mut c = card(t, "Working now", &format!("{} running", v.sessions.len()));
+    if v.sessions.is_empty() {
+        return c.child(label("No agent is working right now.", T_BODY, t.dim));
+    }
+    for s in &v.sessions {
+        let mut head = s.lane.clone();
+        if !s.who.is_empty() {
+            head = format!("{head} · {}", s.who);
+        }
+        let mut tail = vec![s.item.clone()];
+        if !s.detail.is_empty() {
+            tail.push(s.detail.clone());
+        }
+        if !s.phase.is_empty() {
+            tail.push(s.phase.clone());
+        }
+        tail.push(format!("{} min", s.min));
+        if !s.account.is_empty() {
+            tail.push(s.account.clone());
+        }
+        c = c.child(
+            row().w_full().center_y().gap(10.0)
+                .child(dot(t.busy, 8.0))
+                .child(label(head, T_VALUE, t.text).wrap().min_w(0.0).shrink())
+                .child(label(tail.join(" · "), T_SMALL, t.dim).wrap().grow(1.0).min_w(0.0)),
+        );
+    }
+    c
 }
 
 fn tracker_row(t: &Theme, name: &str, tr: &Tracker) -> El {

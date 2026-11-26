@@ -16,6 +16,7 @@ kads-core = { path = "../crates/kads-core" }
 kads-store = { path = "../crates/kads-store" }
 kads-ui = { path = "../crates/kads-ui" }
 kads-job = { path = "../crates/kads-job" }
+kads-stages = { path = "../crates/kads-stages" }
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 serde_json = "1"
 

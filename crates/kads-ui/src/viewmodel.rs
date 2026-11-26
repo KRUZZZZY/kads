@@ -851,6 +851,9 @@ fn attention_section(
                 "warn",
                 format!("lane {} waits on quota ({}): {}", lane.name, r.gate, r.reason),
             )),
+            // A lane flagged `scheduled` is held by its own `when` outside its hours on purpose (e.g. a
+            // stand-in lane that runs only while another model is blocked): not something to attend to.
+            "policy_hold" if lane.flags.iter().any(|f| f == "scheduled") => {}
             "policy_hold" => items.push(("warn", format!("lane {} held by policy: {}", lane.name, r.reason))),
             _ => {}
         }

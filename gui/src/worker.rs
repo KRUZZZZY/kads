@@ -42,6 +42,7 @@ pub enum Update {
         build_ms: u128,
         /// `None` when the log query failed: keep the previous log.
         log: Option<Vec<EventRow>>,
+        benchmark: Result<kads_stages::Benchmark, String>,
     },
     Failed(String),
     /// A task card, or the reason it could not be built (the text then starts with "cannot").
@@ -94,6 +95,7 @@ fn run(home: &Path, commands: &Receiver<Command>, updates: &Sender<Update>, wake
                         built_at: snap.built_at,
                         build_ms: snap.build_ms,
                         log,
+                        benchmark: probe.as_ref().ok_or_else(|| "cannot open the store".to_string()).and_then(|store| kads_stages::compute_benchmark(store, None).map_err(|e| format!("{e:#}"))),
                     }
                 }
                 Err(e) => Update::Failed(format!("{e:#}")),

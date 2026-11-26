@@ -6,7 +6,7 @@ import org.kde.plasma.components as PC3
 import org.kde.plasma.plasma5support as P5Support
 import org.kde.kirigami as Kirigami
 
-// KADS Status: the headline of the KADS view model on the panel. Click opens `kads tui`.
+// KADS Status: the headline of the KADS view model on the panel. Click opens KADS GUI.
 // Read-only: runs kads-bar (`kads status --view-model`) once a minute.
 PlasmoidItem {
     id: root
@@ -26,7 +26,7 @@ PlasmoidItem {
     readonly property color levelColor: ({ "ok": "#7fb7a6", "busy": "#b4e05c", "warn": "#e6b450", "bad": "#ef6b73" })[level] || Kirigami.Theme.disabledTextColor
 
     function refresh() { loading = true; exec.connectSource(readCmd); }
-    function openWindow() { exec.connectSource("konsole --hold -e \"$HOME/.local/share/kads/bin/kads\" tui >/dev/null 2>&1 &"); }
+    function openWindow() { exec.connectSource("\"$HOME/.local/share/kads/bin/kads-gui\" >/dev/null 2>&1 &"); }
 
     P5Support.DataSource {
         id: exec
@@ -46,7 +46,7 @@ PlasmoidItem {
     preferredRepresentation: compactRepresentation
     toolTipMainText: vm ? vm.headline.text : "KADS Status"
     toolTipSubText: vm ? (vm.attention.map(a => "• " + a.text).join("\n") + (vm.attention.length ? "\n" : "")
-                          + "Updated " + vm.at + (stale ? " (stale)" : "") + " · click to open the KADS terminal view")
+                          + "Updated " + vm.at + (stale ? " (stale)" : "") + " · click to open KADS GUI")
                        : (error || "reading…")
 
     compactRepresentation: MouseArea {

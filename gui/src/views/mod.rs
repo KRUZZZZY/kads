@@ -3,6 +3,7 @@
 //! Each tab's body lives in its own module and draws from `data::View` only.
 
 mod activity;
+mod benchmarks;
 mod log;
 mod overview;
 mod pipeline;
@@ -28,10 +29,11 @@ pub enum Tab {
     Log,
     Pipeline,
     Tasks,
+    Benchmarks,
 }
 
 impl Tab {
-    pub const ALL: [Tab; 8] = [
+    pub const ALL: [Tab; 9] = [
         Tab::Overview,
         Tab::Work,
         Tab::Resources,
@@ -40,6 +42,7 @@ impl Tab {
         Tab::Log,
         Tab::Pipeline,
         Tab::Tasks,
+        Tab::Benchmarks,
     ];
 
     pub fn label(self) -> &'static str {
@@ -52,6 +55,7 @@ impl Tab {
             Tab::Log => "Log",
             Tab::Pipeline => "Pipeline",
             Tab::Tasks => "Tasks",
+            Tab::Benchmarks => "Benchmarks",
         }
     }
 
@@ -166,6 +170,7 @@ fn tab_body(s: &State, v: &View, t: &Theme) -> Vec<El> {
         Tab::Log => log::body(&s.log, t),
         Tab::Pipeline => pipeline::body(&v.pipeline, &v.roles, t),
         Tab::Tasks => tasks::body(&v.runs, s.selected, s.card.as_ref(), t),
+        Tab::Benchmarks => benchmarks::body(s.benchmark.as_ref(), s.benchmark_error.as_deref(), t),
     }
 }
 
@@ -198,7 +203,7 @@ fn tab_bar(s: &State, t: &Theme) -> El {
             .key(format!("tab-{}", i + 1))
             .center_y()
             .h(TARGET + 6.0)
-            .px(12.0)
+            .px(8.0)
             .role("tab")
             .checked(on)
             .cursor(Cursor::Pointer)
@@ -227,9 +232,9 @@ fn footer(s: &State, t: &Theme) -> El {
         line = line.child(el().grow(1.0));
     }
     let keys = match (s.tab, &s.card) {
-        (Tab::Tasks, Some(_)) => "Esc: close card · 1-8 or Tab: tabs · r: refresh · q: close",
-        (Tab::Tasks, None) => "Up/Down: select · Enter: card · 1-8 or Tab: tabs · r: refresh · q: close",
-        _ => "1-8 or Tab: tabs · r: refresh · q: close",
+        (Tab::Tasks, Some(_)) => "Esc: close card · 1-9 or Tab: tabs · r: refresh · q: close",
+        (Tab::Tasks, None) => "Up/Down: select · Enter: card · 1-9 or Tab: tabs · r: refresh · q: close",
+        _ => "1-9 or Tab: tabs · r: refresh · q: close",
     };
     line.child(label(keys, T_SMALL, t.dim))
 }

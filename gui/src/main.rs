@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! KADS status window (Rune). A read-only view of a kads home: the same view model the
-//! `kads status` text and the terminal UI show. Keys: 1-8 or Tab pick a tab, r refreshes, q closes.
+//! `kads status` text and the terminal UI show. Keys: 1-9 or Tab pick a tab, r refreshes, q closes.
 //! On the Tasks tab, Up/Down select a run, Enter opens its task card and Esc closes the card.
 //!
 //! Home: `--home DIR`, else `$KADS_HOME`, else `~/.config/kads/zene`.
@@ -32,6 +32,8 @@ pub struct State {
     pub last_good: Option<Instant>,
     /// The Log tab's rows, newest first.
     pub log: Vec<EventRow>,
+    pub benchmark: Option<kads_stages::Benchmark>,
+    pub benchmark_error: Option<String>,
     /// The Tasks tab's selected run (an index into the view's runs).
     pub selected: usize,
     /// The open task card, shown in place of the Tasks list.
@@ -54,6 +56,8 @@ impl State {
             build_ms: 0,
             last_good: None,
             log: Vec::new(),
+            benchmark: None,
+            benchmark_error: None,
             selected: 0,
             card: None,
             error: None,
@@ -76,13 +80,17 @@ impl State {
 
     fn apply(&mut self, update: Update) {
         match update {
-            Update::Good { view, built_at, build_ms, log } => {
+            Update::Good { view, built_at, build_ms, log, benchmark } => {
                 self.view = Some(*view);
                 self.built_at = Some(built_at);
                 self.build_ms = build_ms;
                 self.last_good = Some(Instant::now());
                 if let Some(rows) = log {
                     self.log = rows;
+                }
+                match benchmark {
+                    Ok(b) => { self.benchmark = Some(b); self.benchmark_error = None; }
+                    Err(e) => self.benchmark_error = Some(e),
                 }
                 self.error = None;
                 let runs = self.view.as_ref().map_or(0, |v| v.runs.len());
@@ -155,7 +163,7 @@ fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     let tasks = s.tab == Tab::Tasks;
     match &ev.key {
         Key::Text(t) => match t.as_str() {
-            "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" => {
+            "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" => {
                 s.set_tab(Tab::from_index(t.parse::<usize>().unwrap_or(1) - 1));
                 true
             }
@@ -210,6 +218,35 @@ mod tests {
 
     fn os(s: &str) -> Option<OsString> {
         Some(OsString::from(s))
+    }
+
+    #[test]
+    fn benchmark_refresh_failure_keeps_previous_data_and_recovers() {
+        fn update(benchmark: Result<kads_stages::Benchmark, String>) -> Update {
+            Update::Good {
+                view: Box::new(View::default()), built_at: Utc::now(), build_ms: 0,
+                log: None, benchmark,
+            }
+        }
+        fn bench(n: u32) -> kads_stages::Benchmark {
+            kads_stages::Benchmark { since: None, fit: kads_stages::benchmark::Logit { a: 0.0, b: 0.0, n }, rows: vec![] }
+        }
+        let mut state = State::new(PathBuf::new());
+        state.apply(update(Ok(bench(3))));
+        state.apply(update(Err("read failed".into())));
+        assert_eq!(state.benchmark.as_ref().unwrap().fit.n, 3);
+        assert_eq!(state.benchmark_error.as_deref(), Some("read failed"));
+        state.apply(update(Ok(bench(5))));
+        assert_eq!(state.benchmark.as_ref().unwrap().fit.n, 5);
+        assert!(state.benchmark_error.is_none());
+    }
+
+    #[test]
+    fn benchmark_tab_is_reachable_and_wraps() {
+        assert_eq!(Tab::from_index(8), Tab::Benchmarks);
+        assert_eq!(Tab::Tasks.next(), Tab::Benchmarks);
+        assert_eq!(Tab::Benchmarks.next(), Tab::Overview);
+        assert_eq!(Tab::Overview.prev(), Tab::Benchmarks);
     }
 
     #[test]

@@ -10,16 +10,6 @@ use crate::theme::{T_BODY, T_NAME, T_SMALL, T_VALUE, Theme};
 pub fn body(v: &View, t: &Theme) -> Vec<El> {
     let mut out = Vec::new();
 
-    // Enabled lanes first, then the off ones, each group in the view model's order.
-    let mut lanes = card(t, "Lanes", &format!("{} configured", v.lanes.len()));
-    if v.lanes.is_empty() {
-        lanes = lanes.child(label("No lanes configured.", T_BODY, t.dim));
-    }
-    for lane in v.lanes.iter().filter(|l| l.enabled).chain(v.lanes.iter().filter(|l| !l.enabled)) {
-        lanes = lanes.child(lane_card(t, lane));
-    }
-    out.push(lanes);
-
     let mut sessions = card(t, "Sessions", &format!("{} running", v.sessions.len()));
     if v.sessions.is_empty() {
         sessions = sessions.child(label("Nothing running.", T_BODY, t.dim));
@@ -34,6 +24,16 @@ pub fn body(v: &View, t: &Theme) -> Vec<El> {
         sessions = sessions.child(label(v.queue_line.clone(), T_SMALL, t.dim).wrap());
     }
     out.push(sessions);
+
+    // Enabled lanes first, then the off ones, each group in the view model's order.
+    let mut lanes = card(t, "Lanes", &format!("{} configured", v.lanes.len()));
+    if v.lanes.is_empty() {
+        lanes = lanes.child(label("No lanes configured.", T_BODY, t.dim));
+    }
+    for lane in v.lanes.iter().filter(|l| l.enabled).chain(v.lanes.iter().filter(|l| !l.enabled)) {
+        lanes = lanes.child(lane_card(t, lane));
+    }
+    out.push(lanes);
 
     out
 }
