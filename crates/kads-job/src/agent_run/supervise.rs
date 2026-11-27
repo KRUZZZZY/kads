@@ -3,7 +3,7 @@
 //! compaction (a context cap, or more tokens than `max_session_tokens` with no answer), or that goes
 //! silent past the heartbeat, is followed by a new session that starts from a digest of the last one.
 //! Restarts per day and spend per day are capped: reaching a cap holds the unit and notifies
-//! (category `ceiling`). Any other declared outcome routes the unit as an ordinary step does. An
+//! (category `ceiling`); `max_restarts_per_day = 0` means no daily restart cap (D-179). Any other declared outcome routes the unit as an ordinary step does. An
 //! answer with an `owner_decision` is sent as one pipeline notice; the answer to a failed train's
 //! hand-off (`data.job` "failure") is relayed as one pipeline notice even without one.
 //!
@@ -18,6 +18,13 @@
 //! D-157: a session that does not count (a usage limit, a rate limit) leaves its digest (kv
 //! `supervise.resume.<unit>`), and the next dispatch's first session starts from it rather than from
 //! nothing; a limit never counts as a restart.
+//!
+//! D-179, no-progress hold: within one step run, restarts (`continue`, missed heartbeat, compaction, loop
+//! detected) whose session made no successful train action (no `EventKind::Train` event for the unit
+//! with `data.run` = the session's run and `data.ok` true, appended by the MCP train hook) are counted;
+//! the `NO_PROGRESS_RESTARTS`th in a row holds the unit (category `ceiling`). A session with a
+//! successful action resets the count. Sessions that do not count (D-157) and new-case follow-ups
+//! (D-156) leave it alone.
 
 use std::fs;
 use std::path::Path;
@@ -30,7 +37,7 @@ use kads_core::config::{OnInvalid, Role, SuperviseCfg};
 use kads_core::model::{EventKind, LaneRole, Severity, StepState};
 use kads_core::prompt::Rendered;
 use kads_core::records::EventRecord;
-use kads_store::Store;
+use kads_store::{EventFilter, Store};
 use serde_json::{json, Value};
 
 use super::{add_usage, answer_of, apply_fallback, check_output, record_violations, run_turn, Ctx, Ran, Settled, StepOutcome, Turn};
@@ -52,6 +59,10 @@ const JOB_CULPRIT: &str = "culprit";
 const NOTICE_REASON_CHARS: usize = 200;
 /// Characters of the queued repair's summary carried into the relayed notice.
 const NOTICE_REPAIR_CHARS: usize = 200;
+/// Consecutive restarts with no successful train action that hold the unit (D-179).
+const NO_PROGRESS_RESTARTS: u32 = 3;
+/// Characters of the last answer carried into the no-progress hold reason.
+const NO_PROGRESS_SUMMARY_CHARS: usize = 300;
 
 /// kv key of extra case `n` (1-based after the unit's own case) of a supervise unit (D-156).
 pub fn supervise_case_key(unit: &str, n: u32) -> String {
@@ -190,7 +201,7 @@ fn ceiling(store: &Store, role: &Role, sup: &SuperviseCfg, now: DateTime<Utc>, r
             sup.cost_ceiling_usd_per_day, role.name
         )));
     }
-    if restarting {
+    if restarting && sup.max_restarts_per_day > 0 {
         let used = restarts_today(store, &role.name, now)?;
         if used >= sup.max_restarts_per_day {
             return Ok(Some(format!(
@@ -200,6 +211,15 @@ fn ceiling(store: &Store, role: &Role, sup: &SuperviseCfg, now: DateTime<Utc>, r
         }
     }
     Ok(None)
+}
+
+/// Whether the child session `child_run` made a successful train action: a Train event for the unit
+/// whose `data.run` is that session's run and whose `data.ok` is true (the MCP train hook's event).
+fn made_train_progress(store: &Store, unit: &str, child_run: i64) -> Result<bool> {
+    let events = store.events(&EventFilter { unit: Some(unit.to_string()), kind: Some(EventKind::Train), ..Default::default() })?;
+    Ok(events.iter().any(|e| {
+        e.data.get("run").and_then(Value::as_i64) == Some(child_run) && e.data.get("ok").and_then(Value::as_bool) == Some(true)
+    }))
 }
 
 /// Hold the unit at its step for a reached ceiling, and notify it (category `ceiling`).
@@ -344,6 +364,8 @@ pub(super) fn run_supervised(
     // The unit's own case (its data) is in the current session's prompt; a follow-up has only new ones.
     let mut base_covered = true;
     let mut session_no = 0u32;
+    // D-179: consecutive restarts in this step run whose session made no successful train action.
+    let mut no_progress = 0u32;
 
     loop {
         session_no += 1;
@@ -506,20 +528,41 @@ pub(super) fn run_supervised(
         }
         if let Some(reason) = replace {
             child.finish(&*store, "done", Some(&format!("restart: {reason}")), now)?;
+            if made_train_progress(&*store, unit_id, child.run_id)? {
+                no_progress = 0;
+            } else {
+                no_progress += 1;
+                if no_progress >= NO_PROGRESS_RESTARTS {
+                    let summary = output.as_ref().and_then(|o| o.get("summary")).and_then(Value::as_str).unwrap_or_default();
+                    let summary = if summary.trim().is_empty() { last_text.as_str() } else { summary };
+                    let summary = head_chars(summary, NO_PROGRESS_SUMMARY_CHARS);
+                    let summary = if summary.is_empty() { "(none)".to_string() } else { summary };
+                    return hold_session(
+                        store,
+                        ctx,
+                        run,
+                        format!(
+                            "supervisor made no progress: {no_progress} sessions in a row ended without a successful train action ({}); last answer: {summary}",
+                            role.name
+                        ),
+                    );
+                }
+            }
             if let Some(hold_reason) = ceiling(&*store, role, sup, now, true)? {
                 return hold_session(store, ctx, run, hold_reason);
             }
             let restarts = restarts_today(&*store, &role.name, now)? + 1;
             store.kv_set(&restarts_key(&role.name, now), &restarts.to_string(), now)?;
+            let of_cap = if sup.max_restarts_per_day == 0 {
+                format!("restart {restarts} today (no daily cap)")
+            } else {
+                format!("restart {restarts} of {} today", sup.max_restarts_per_day)
+            };
             store.append_event(
-                &EventRecord::new(
-                    EventKind::Supervisor,
-                    "agent",
-                    format!("{unit_id} at {step}: session {session_no} ended ({reason}); restart {restarts} of {} today", sup.max_restarts_per_day),
-                )
+                &EventRecord::new(EventKind::Supervisor, "agent", format!("{unit_id} at {step}: session {session_no} ended ({reason}); {of_cap}"))
                 .at(now)
                 .unit(unit_id)
-                .data(json!({"step": step, "session": session_no, "reason": reason, "restarts_today": restarts})),
+                .data(json!({"step": step, "session": session_no, "reason": reason, "restarts_today": restarts, "no_progress": no_progress})),
             )?;
             // D-156: the restarted session sees every case of the train so far.
             let (extra_text, last, datas) = cases_section(&*store, unit_id, 0, &handed_off(&*store, unit_id)?, render_case)?;

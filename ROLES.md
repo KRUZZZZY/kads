@@ -660,7 +660,9 @@ exercised here, because nothing was started.
   no pid.
 - **Supervise roles (D-47).** A `supervise` role restarts its session on `continue`, on compaction
   (`max_session_tokens`, default 254000) or on a missed heartbeat, within daily caps (`max_restarts_per_day`,
-  `cost_ceiling_usd_per_day`). The next one past a cap holds the unit and sends one `ceiling` notice.
+  `cost_ceiling_usd_per_day`; `max_restarts_per_day = 0` = no restart cap). The next one past a cap holds the
+  unit and sends one `ceiling` notice. The 3rd restart in a row within one step run whose session made no
+  successful train action holds it too (D-179).
 - **Notifier targets.** `[notify].command` takes every category when no targets are set. `[[notify.targets]]`
   route each category (`stall`, `recovered`, `human`, `train`, `ceiling`, `pipeline`) to its own command, with
   a `min_severity`. `kads notify --check "text"` sends one test line through the command.

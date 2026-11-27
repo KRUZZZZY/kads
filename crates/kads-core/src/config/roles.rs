@@ -99,7 +99,7 @@ pub struct SuperviseCfg {
     pub heartbeat: String,
     /// Tokens one session may reach before it is replaced (the compaction budget).
     pub max_session_tokens: u64,
-    /// Restarts allowed per role per UTC day.
+    /// Restarts allowed per role per UTC day; 0 = no cap (D-179).
     pub max_restarts_per_day: u32,
     /// Spend allowed per role per UTC day, in USD (sum of the role's session costs).
     pub cost_ceiling_usd_per_day: f64,

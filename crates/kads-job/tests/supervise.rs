@@ -547,3 +547,153 @@ fn a_limit_keeps_the_digest_for_the_next_dispatch_and_is_not_a_restart() {
     let left = store.kv_get(&kads_job::agent_run::supervise_resume_key("tw")).unwrap();
     assert!(left.is_none(), "used once: {left:?} {:?}", session_prompts(&store, "tw").len());
 }
+
+// ---- D-179: no daily restart cap at 0; the no-progress hold ---------------------------------------
+
+/// Appends a Train event (as the MCP train hook does, from its own store connection) during the
+/// sessions listed in `actions` (0-based call index → `ok`), for the session's own child run.
+struct TrainActionsWhileRunning {
+    inner: FakeAdapter,
+    db: PathBuf,
+    unit: String,
+    actions: Vec<(usize, bool)>,
+    calls: std::sync::atomic::AtomicUsize,
+}
+
+impl kads_job::run::SessionRunner for TrainActionsWhileRunning {
+    fn run(&self, req: &kads_adapters::SessionRequest, cancel: &CancelToken) -> Result<kads_adapters::SessionResult, kads_adapters::AdapterError> {
+        let call = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if let Some((_, ok)) = self.actions.iter().find(|(n, _)| *n == call) {
+            let other = Store::open(&self.db).unwrap();
+            let child = other.runs_for_unit(&self.unit).unwrap().into_iter().filter(|r| r.parent_run.is_some()).map(|r| r.id).max().expect("the session's run");
+            other
+                .append_event(
+                    &kads_core::records::EventRecord::new(EventKind::Train, "mcp:agent-a", "train action exclude")
+                        .at(t0())
+                        .unit(self.unit.clone())
+                        .data(serde_json::json!({"action": "exclude", "args": {}, "tool": "kads_train", "run": child, "ok": ok})),
+                )
+                .unwrap();
+        }
+        self.inner.run_fake(req, cancel)
+    }
+
+    fn name(&self) -> String {
+        "fake".to_string()
+    }
+}
+
+fn run_with(env: &Env, store: &mut Store, cfg: &ConfigSet, runner: &dyn kads_job::run::SessionRunner, unit: &str) -> StepOutcome {
+    run_step(StepJob {
+        cfg,
+        store,
+        runner,
+        runs_root: env.runs(),
+        unit: unit.to_string(),
+        step: "boss".to_string(),
+        lane: Some("lane-1".to_string()),
+        agent: "agent-a".to_string(),
+        model: "m".to_string(),
+        account: None,
+        caps: Caps::default(),
+        now: t0(),
+        cancel: CancelToken::default(),
+    })
+    .unwrap()
+}
+
+fn continue_answer(n: usize) -> FakeStep {
+    answer(Some(&format!(r#"{{"outcome":"continue","summary":"blocked on the same thing ({n})"}}"#)), Usage::default())
+}
+
+#[test]
+fn a_restart_cap_of_zero_never_holds_for_restarts() {
+    let (env, cfg) = Env::new(Policy { max_restarts_per_day: 0, ..Policy::default() });
+    let db = env.path().join("kads.db");
+    let mut store = Store::open(&db).unwrap();
+    place(&mut store, &cfg, "b", "boss");
+    // Six restarts; each session acts, so the no-progress hold does not apply either.
+    store.kv_set("supervise.restarts.boss.2026-11-16", "40", t0()).unwrap();
+    let mut steps: Vec<FakeStep> = (0..6).map(continue_answer).collect();
+    steps.push(answer(Some(r#"{"outcome":"done"}"#), Usage::default()));
+    let runner = TrainActionsWhileRunning {
+        inner: FakeAdapter::new(steps),
+        db: db.clone(),
+        unit: "b".to_string(),
+        actions: (0..6).map(|n| (n, true)).collect(),
+        calls: Default::default(),
+    };
+
+    let out = run_with(&env, &mut store, &cfg, &runner, "b");
+    assert!(matches!(&out, StepOutcome::Routed { outcome, .. } if outcome == "done"), "{out:?}");
+    assert_eq!(runner.inner.calls().len(), 7);
+    assert_eq!(restarts_today(&store), 46);
+    assert_eq!(ceiling_notices(&store), 0);
+    let texts: Vec<String> = store
+        .events(&EventFilter { kind: Some(EventKind::Supervisor), ..Default::default() })
+        .unwrap()
+        .into_iter()
+        .map(|e| e.summary)
+        .collect();
+    assert!(texts.iter().any(|t| t.ends_with("restart 46 today (no daily cap)")), "{texts:?}");
+}
+
+#[test]
+fn three_restarts_in_a_row_without_a_train_action_hold_the_unit() {
+    let (env, cfg) = Env::new(Policy { max_restarts_per_day: 0, ..Policy::default() });
+    let db = env.path().join("kads.db");
+    let mut store = Store::open(&db).unwrap();
+    place(&mut store, &cfg, "b", "boss");
+    let runner = TrainActionsWhileRunning {
+        inner: FakeAdapter::new(vec![
+            continue_answer(1),
+            continue_answer(2),
+            continue_answer(3),
+            answer(Some(r#"{"outcome":"done"}"#), Usage::default()),
+        ]),
+        db: db.clone(),
+        unit: "b".to_string(),
+        // A refused action is not progress.
+        actions: vec![(1, false)],
+        calls: Default::default(),
+    };
+
+    let out = run_with(&env, &mut store, &cfg, &runner, "b");
+    match &out {
+        StepOutcome::Held { reason } => {
+            assert!(
+                reason.starts_with("supervisor made no progress: 3 sessions in a row ended without a successful train action"),
+                "{reason}"
+            );
+            assert!(reason.contains("last answer: blocked on the same thing (3)"), "{reason}");
+        }
+        other => panic!("expected a hold, got {other:?}"),
+    }
+    assert_eq!(runner.inner.calls().len(), 3, "no fourth session starts");
+    let unit = store.get_unit("b").unwrap().unwrap();
+    assert_eq!((unit.step.as_deref(), unit.state), (Some("boss"), Some(StepState::Held)));
+    assert_eq!(ceiling_notices(&store), 1);
+}
+
+#[test]
+fn a_successful_train_action_resets_the_no_progress_count() {
+    let (env, cfg) = Env::new(Policy { max_restarts_per_day: 0, ..Policy::default() });
+    let db = env.path().join("kads.db");
+    let mut store = Store::open(&db).unwrap();
+    place(&mut store, &cfg, "b", "boss");
+    let mut steps: Vec<FakeStep> = (0..4).map(continue_answer).collect();
+    steps.push(answer(Some(r#"{"outcome":"done"}"#), Usage::default()));
+    let runner = TrainActionsWhileRunning {
+        inner: FakeAdapter::new(steps),
+        db: db.clone(),
+        unit: "b".to_string(),
+        // Two idle sessions, one that acts, two idle again, then done: never three idle in a row.
+        actions: vec![(2, true)],
+        calls: Default::default(),
+    };
+
+    let out = run_with(&env, &mut store, &cfg, &runner, "b");
+    assert!(matches!(&out, StepOutcome::Routed { outcome, .. } if outcome == "done"), "{out:?}");
+    assert_eq!(runner.inner.calls().len(), 5);
+    assert_eq!(ceiling_notices(&store), 0);
+}
