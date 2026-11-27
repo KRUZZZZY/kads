@@ -110,6 +110,25 @@ fn opencode_go_limit_keeps_window_and_reset() {
     assert!(matches!(&got, Some(Outcome::Limit { reason, .. }) if kads_quota_is_transient(reason)), "{got:?}");
 }
 
+/// D-178: OpenCode's free-model limit says no window or reset in words; the wait is the event's
+/// `retryAfterMs`. The real line from a repair-review session (2026-11-27), whose block used to end
+/// after the 10-minute fallback.
+#[test]
+fn opencode_free_limit_takes_its_end_from_retry_after_ms() {
+    let st = StreamState::default();
+    let tail = r#"{"type":"error","timestamp":1795772898107,"sessionID":"ses_de3982a50ffeFLedBjkxyWRimv","error":{"type":"provider.free-limit","message":"Free usage limit reached. Connect a provider or subscribe to OpenCode Go to keep going, or switch models.","status":429,"response":{"body":"{\"type\":\"error\",\"error\":{\"type\":\"FreeUsageLimitError\",\"message\":\"Free usage limit reached. Free models work in OpenCode (https://opencode.ai); subscribe to OpenCode Go to keep going: https://opencode.ai/go\"}}"},"retryAfterMs":51202000}}"#;
+    let before = Utc::now();
+    let got = OpencodeAdapter.detect_limit(1, &st, tail, 1, &Caps::default());
+    let Some(Outcome::Limit { until, reason, .. }) = got else { panic!("{got:?}") };
+    assert!(reason.contains("FreeUsageLimitError"), "{reason}");
+    let secs = (until.expect("retryAfterMs gives the end") - before).num_seconds();
+    assert!((51_202 - 5..=51_202 + 60).contains(&secs), "{secs}");
+    // Without the field, nothing is invented: the block keeps no end (the fallback decides).
+    let bare = r#"{"type":"error","error":{"type":"provider.free-limit","message":"FreeUsageLimitError"}}"#;
+    let got = OpencodeAdapter.detect_limit(1, &st, bare, 1, &Caps::default());
+    assert!(matches!(got, Some(Outcome::Limit { until: None, .. })), "{got:?}");
+}
+
 /// The classifier `kads_quota::rate_limit::is_transient` uses (kads-quota is not a dependency here).
 fn kads_quota_is_transient(reason: &str) -> bool {
     use kads_core::limit_text::{classify, LimitKind};

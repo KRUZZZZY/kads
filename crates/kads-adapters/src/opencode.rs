@@ -94,7 +94,14 @@ impl Adapter for OpencodeAdapter {
         // limit reached (monthly, resets in ~12h 37m)", "Coding Plan quota resets at <RFC 3339>").
         if let Some(m) = provider_limit_re().find(log_tail) {
             let said = around(log_tail, m.start(), m.end(), 300).replace("\\\"", "\"");
-            return Some(plan_limit(format!("provider usage limit: {}", m.as_str()), &said));
+            let mut out = plan_limit(format!("provider usage limit: {}", m.as_str()), &said);
+            // D-178: OpenCode's free-model limit names no window or reset in words, only the event's
+            // `retryAfterMs` (hours). Without it the block had no end and KADS ended it after 10 min,
+            // so every free-model session retried and failed again all day.
+            if let Outcome::Limit { until: until @ None, .. } = &mut out {
+                *until = kads_core::limit_text::retry_after_ms(&log_tail[m.start()..]).map(|d| chrono::Utc::now() + d);
+            }
+            return Some(out);
         }
         // A 429 with no plan words is a transient rate limit (it rests the model, with jitter).
         if let Some(m) = rate_limit_re().find(log_tail) {

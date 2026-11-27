@@ -129,6 +129,15 @@ pub fn retry_after(text: &str) -> Option<Duration> {
     relative(caps.get(1)?.as_str())
 }
 
+/// OpenCode's machine-readable wait in an error event: `"retryAfterMs":51202000` (D-178; the JSON may
+/// be escaped inside a log line, `\"retryAfterMs\":...`). `None` when the field is absent or zero.
+pub fn retry_after_ms(text: &str) -> Option<Duration> {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| Regex::new(r#"retryAfterMs\\?"?\s*:\s*(\d+)"#).expect("retryAfterMs regex"));
+    let ms: i64 = re.captures(text)?.get(1)?.as_str().parse().ok()?;
+    (ms > 0).then(|| Duration::milliseconds(ms))
+}
+
 /// "12h 37m", "30", "5 minutes", "1d 2h": seconds when no unit is given.
 fn relative(s: &str) -> Option<Duration> {
     static PART: OnceLock<Regex> = OnceLock::new();
@@ -297,6 +306,14 @@ mod tests {
     const GO: &str = "GoUsageLimitError: OpenCode Go usage limit reached (monthly, resets in ~12h 37m)";
     const CODING: &str = "insufficient_balance] Coding Plan quota is exhausted and wallet balance is insufficient. Please top up your wallet to continue now. Coding Plan quota resets at 2026-11-17T11:44:24Z; this does not replenish your wallet.";
     const GO_429: &str = r#""status":429,"response":{"body":"{\"error\":{\"type\":\"rate_limit_error\",\"message\":\"Rate limit exceeded. Please try again later.\""#;
+
+    #[test]
+    fn retry_after_ms_reads_plain_and_escaped_json() {
+        assert_eq!(retry_after_ms(r#"..."retryAfterMs":51202000}}"#), Some(Duration::milliseconds(51_202_000)));
+        assert_eq!(retry_after_ms(r#"\"retryAfterMs\": 6502000"#), Some(Duration::milliseconds(6_502_000)));
+        assert_eq!(retry_after_ms(r#""retryAfterMs":0"#), None);
+        assert_eq!(retry_after_ms("retry after 30s"), None);
+    }
 
     #[test]
     fn plan_words_win_over_the_status() {
