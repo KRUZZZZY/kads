@@ -178,6 +178,7 @@ pushers do not race. Do not stop them here; stop them in the cutover step only.
 | `kads stats --usage [--since 7d] [--json]` | Usage rates per account and per model: sessions, failed, tokens per hour and in 24 h, cost per hour and in 24 h, accepts and accept rate, cost per accept; each quota window's burn in %/h over 6 h with when it runs out (or that it resets first); prepaid budgets with spend, $/day and days left. |
 | `kads digest [--since D\|T] [--weekly]` | Print the digest (default window 1 day; `--weekly` 7 days). Sends nothing. |
 | `kads notify [--check] [TEXT]` | With `--check`, send one test line through the configured notify command. Default text: `kads notify test`. |
+| `kads telegram serve \| once \| check` | Owner chat over the Telegram bot (D-181, `[telegram]` in policy.toml). `serve` long-polls until killed (user unit `kads-telegram.service`); `once` does one non-blocking poll and answer pass; `check` validates the config, the credentials file (never printed) and the trigger, and calls `getMe`. |
 
 ### Import
 
@@ -501,7 +502,9 @@ Findings are sorted bad first. Exit 1 means at least one bad finding. Rules and 
 - **Run folders** (`state/runs/`) are pruned by the `worktree-gc` job (D-164): folders of final units
   untouched for `[worktree_gc] runs_keep_days` (14) keep their small text artefacts (JSON, `*.md`, logs
   and patches up to 1 MiB) and lose everything else (multi-GB test logs, bun `.so` caches, build output,
-  core files). Preview: `kads worktree gc --dry-run` prints a `run folders` table. Deletion is direct
+  core files). Preview: `kads worktree gc --dry-run` prints a `run folders` table. **Repair checkouts**
+  under `[repair] trees_dir` (D-180) go in the same run when `[worktree_gc] repair_trees_keep_hours` is set: idle that
+  long, clean, not in review, and every own commit in the fix base or on a recorded repair branch (`repair trees` table). Deletion is direct
   (`std::fs`), so `df` shows the space at once. **Backups** (`state/backups/`) still have no retention in
   code; measure first, then remove old ones yourself.
 - **Btrfs: `df` is not the whole story** (D-163). On btrfs, `df` can show tens of GB free while every

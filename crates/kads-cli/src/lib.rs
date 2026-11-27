@@ -33,6 +33,7 @@ pub mod status;
 pub mod stuck;
 pub mod supervisor;
 pub mod task_cmds;
+pub mod telegram;
 pub mod templates;
 pub mod ui_cmds;
 pub mod usage;
@@ -267,6 +268,11 @@ pub fn run(cli: cli::Cli) -> anyhow::Result<i32> {
         Cmd::Train { command } => ops_cmds::train(&ctx, now.as_deref(), command),
         Cmd::Stage { command } => ops_cmds::stage(&ctx, now.as_deref(), command),
         Cmd::Worktree { command } => ops_cmds::worktree(&ctx, now.as_deref(), command),
+        Cmd::Telegram { command } => match command {
+            cli::TelegramCmd::Serve => telegram::serve(&ctx),
+            cli::TelegramCmd::Once => telegram::once(&ctx),
+            cli::TelegramCmd::Check => telegram::check(&ctx),
+        },
         Cmd::Notify { check, text } => ops_cmds::notify(&ctx, now.as_deref(), check, text.as_deref()),
         Cmd::Unit { command } => ops_cmds::unit(&ctx, now.as_deref(), command),
         Cmd::Submit {

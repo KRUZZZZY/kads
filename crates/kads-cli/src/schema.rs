@@ -402,6 +402,16 @@ const POLICY_KEYS: &[Key] = &[
     kt("band", "object[]", BAND),
     kt("sessions", "object", SESSIONS),
     kt("admission", "object", ADMISSION),
+    kt("telegram", "object", TELEGRAM),
+];
+/// `[telegram]` (D-181).
+const TELEGRAM: &[Key] = &[
+    k("enabled", "bool"),
+    k("env_file", "string"),
+    k("submit_kind", "string"),
+    k("poll_timeout_s", "int"),
+    k("reply_timeout", "string"),
+    k("max_open", "int"),
 ];
 /// `[admission]` (D-135..D-137).
 const ADMISSION: &[Key] = &[

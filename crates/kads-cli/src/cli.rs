@@ -275,6 +275,12 @@ pub enum Cmd {
         #[command(subcommand)]
         command: StageCmd,
     },
+    /// Owner chat over a Telegram bot (D-181, `[telegram]` in policy.toml): `serve` polls until
+    /// killed, `once` polls once, `check` validates the setup and calls getMe.
+    Telegram {
+        #[command(subcommand)]
+        command: TelegramCmd,
+    },
     /// Notification command: `notify --check [TEXT]` sends one test line through it.
     Notify {
         /// Run the configured notify command with TEXT as its last argument.
@@ -611,6 +617,16 @@ pub enum TrainCmd {
         /// The commit, branch or ref the worktree starts from.
         rev: String,
     },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum TelegramCmd {
+    /// Long-poll the bot until killed: messages from allowed users become units, answers go back.
+    Serve,
+    /// One non-blocking poll and one pass over the open questions, then exit.
+    Once,
+    /// Check the config, the credentials file (never printed), the trigger, and the bot (getMe).
+    Check,
 }
 
 #[derive(Debug, Subcommand)]

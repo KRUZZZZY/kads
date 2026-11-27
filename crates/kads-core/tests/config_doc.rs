@@ -499,6 +499,12 @@ const CONFIG_FIELDS: &[&str] = &[
     "pressure_every",
     "runs_keep_days",
     "repair_trees_keep_hours",
+    // policy.rs: TelegramCfg (`[telegram]`, D-181)
+    "telegram",
+    "env_file",
+    "submit_kind",
+    "poll_timeout_s",
+    "reply_timeout",
 ];
 
 /// True when `word` occurs in `doc` as a whole identifier (not as part of a longer one).

@@ -54,6 +54,42 @@ pub struct PolicyFile {
     /// `[admission]` (WP-A, D-135): memory-budget admission, band floors and per-account caps. Off by
     /// default.
     pub admission: super::admission::AdmissionCfg,
+    /// `[telegram]` (D-181): the owner talks to KADS over a Telegram bot (`kads telegram serve`).
+    /// Off by default.
+    pub telegram: TelegramCfg,
+}
+
+/// `[telegram]` (D-181): `kads telegram serve` long-polls a Telegram bot. A text message from an
+/// allowed user becomes a unit of `submit_kind` (the pipeline's manual trigger for it routes it to a
+/// role whose agents fail over by quota, D-177); its `reply` output is sent back to that chat.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields, default)]
+pub struct TelegramCfg {
+    pub enabled: bool,
+    /// Shell-style `KEY=value` file with `TELEGRAM_BOT_TOKEN` and `TELEGRAM_ALLOWED_USERS` (comma-
+    /// separated numeric user ids). A leading `~/` is the home directory. Keep it mode 600.
+    pub env_file: String,
+    /// The `kads submit` kind a message becomes.
+    pub submit_kind: String,
+    /// Seconds one `getUpdates` long poll waits (1..=100).
+    pub poll_timeout_s: u64,
+    /// After this long without an answer the chat is told the unit is still open and stops waiting.
+    pub reply_timeout: String,
+    /// Messages waiting for an answer at once; more are refused with a "busy" reply.
+    pub max_open: u32,
+}
+
+impl Default for TelegramCfg {
+    fn default() -> Self {
+        TelegramCfg {
+            enabled: false,
+            env_file: "~/.config/kads/secrets/telegram.env".into(),
+            submit_kind: "owner-chat".into(),
+            poll_timeout_s: 50,
+            reply_timeout: "30m".into(),
+            max_open: 3,
+        }
+    }
 }
 
 /// `[checks]`: a unit whose submit check or negative control fails is bounced back to its fixer. The

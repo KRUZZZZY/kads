@@ -1723,6 +1723,30 @@ impl Checker<'_> {
                 self.err(POLICY, &patrol, "patrol: runs_per_day and max_findings_per_run must be at least 1".to_string());
             }
         }
+        // D-181: [telegram].
+        let tg = &p.telegram;
+        let tgl = lit("[telegram]");
+        if !(1..=100).contains(&tg.poll_timeout_s) {
+            self.err(POLICY, &[tgl.clone(), kv("poll_timeout_s", "")].concat(), "telegram: poll_timeout_s must be 1..=100".to_string());
+        }
+        if let Err(e) = parse_duration(&tg.reply_timeout) {
+            self.err(POLICY, &[tgl.clone(), kv("reply_timeout", &tg.reply_timeout)].concat(), format!("telegram: reply_timeout: {e}"));
+        }
+        if tg.max_open == 0 {
+            self.err(POLICY, &[tgl.clone(), kv("max_open", "0")].concat(), "telegram: max_open must be at least 1".to_string());
+        }
+        if tg.enabled {
+            if tg.env_file.trim().is_empty() {
+                self.err(POLICY, &[tgl.clone(), kv("env_file", "")].concat(), "telegram: env_file is empty".to_string());
+            }
+            let has_trigger = set.pipeline.trigger.iter().any(|t| {
+                t.on == "manual" && t.submit.get("kind").and_then(|v| v.as_str()) == Some(tg.submit_kind.as_str())
+            });
+            if !has_trigger {
+                self.err(POLICY, &[tgl.clone(), kv("submit_kind", &tg.submit_kind)].concat(),
+                    format!("telegram: no manual trigger in pipeline.toml submits kind '{}'", tg.submit_kind));
+            }
+        }
     }
 
     /// `[ranking]` (D-48) and `[any_tier]` (D-49): the terms must be known and ordered, and the

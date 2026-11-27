@@ -1282,6 +1282,28 @@ supervisor restart, update or crash neither drains nor loses the sessions that a
 `mem_gb` of the sandbox profiles of the models the session runs (both sides of a duet), else
 `memory_max_gb`. `cpu_s`, `procs` and `disk_gb` are still not enforced (only `wall`).
 
+### `[telegram]` (D-181)
+
+The owner talks to KADS over a Telegram bot: `kads telegram serve` (user unit `kads-telegram.service` on the zene
+instance) long-polls `getUpdates`. A text message from an allowed user becomes a unit of `submit_kind`, with
+`data.target` = the message and `data.snapshot` = `kads status`, `health` and `agents` output at submit time; when the
+unit is final, the `reply` (else `summary`) of its latest run's `output.json` goes back to the chat as a reply. `/status`
+answers at once (panel headline and health verdict); `/help` lists the commands. Anyone not in
+`TELEGRAM_ALLOWED_USERS` is ignored (one `operator` event per unknown sender per process). The token and message
+texts reach `curl` on stdin, never in argv. State: kv `telegram.offset` and `telegram.open`. Code:
+`crates/kads-cli/src/telegram.rs`. The zene instance routes `owner-chat` to role `owner-chat` (kind review, read-only),
+whose agents fail over by quota (D-177): Opus medium on personal, Opus medium on work, Terra high, DeepSeek V4.1 Flash on
+Mistral Vibe.
+
+| Key | Type | Default | Meaning |
+| --- | --- | --- | --- |
+| `[telegram].enabled` | bool | `false` | `serve` and `once` refuse (and retry) while false. |
+| `[telegram].env_file` | string | `~/.config/kads/secrets/telegram.env` | `KEY=value` file with `TELEGRAM_BOT_TOKEN` and `TELEGRAM_ALLOWED_USERS` (comma-separated numeric user ids; empty is refused). A leading `~/` is the home directory. Keep it mode 600. Required non-empty when enabled. |
+| `[telegram].submit_kind` | string | `owner-chat` | The `kads submit` kind a message becomes. When enabled, pipeline.toml must have a manual trigger for it. |
+| `[telegram].poll_timeout_s` | u64 | `50` | Seconds one `getUpdates` long poll waits, 1..=100. |
+| `[telegram].reply_timeout` | duration | `30m` | After this long with the unit not final, the chat is told its status and the bot stops waiting for it. |
+| `[telegram].max_open` | u32 | `3` | Messages waiting for an answer at once; a further message gets a "busy" reply. At least 1. |
+
 ### `[admission]` (WP-A, D-135..D-137)
 
 Memory-budget admission: replaces the fixed session count with what the box can hold. Off by
