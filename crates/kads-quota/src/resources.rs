@@ -21,6 +21,7 @@ pub fn available_ram_gb() -> Option<f64> {
 }
 
 pub mod btrfs;
+pub mod net;
 
 pub use btrfs::BtrfsSpace;
 

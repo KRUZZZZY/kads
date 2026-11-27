@@ -360,6 +360,8 @@ fn rewrite_instance(home: &Path, repo: &Path, worktrees: &Path, scripts: &Path, 
         doc["repo"]["worktree_root"] = value(worktrees.display().to_string());
         doc["repo"]["fix_base"] = value("main");
         doc["repo"]["base_branch"] = value("main");
+        // D-176: a simulation never probes the real network, and its fake providers need none.
+        doc["resources"]["network_gate"] = value(false);
         Ok(())
     })?;
 

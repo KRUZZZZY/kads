@@ -448,6 +448,41 @@ fn btrfs_floor_holds_starts_while_statvfs_shows_room() {
     assert_eq!(started(&evaluate(&off, &w)), vec![("D".to_string(), "U1".to_string())]);
 }
 
+// D-176: a network probe that found no host holds every start; a fresh probe that found one, no
+// probe, a stale probe (the supervisor is not probing) and the gate turned off all pass.
+#[test]
+fn network_gate_holds_starts_while_the_last_probe_found_no_host() {
+    use kads_quota::resources::net::NetProbe;
+    let cfg = config(&lane("D", "fix", "any", ""), "");
+    let mut w = base_world(vec![unit("U1", UnitStatus::Queued)]);
+    let down = NetProbe {
+        at: now() - chrono::Duration::seconds(30),
+        up: false,
+        detail: "api.anthropic.com:443: resolve: failed to lookup address information".into(),
+        down_since: Some(now() - chrono::Duration::minutes(20)),
+    };
+    w.resources.network = Some(down.clone());
+    let r = refused(&evaluate(&cfg, &w), "D", "network");
+    assert!(r.reason.starts_with("network down since") && r.reason.contains("failed to lookup address"), "{}", r.reason);
+    assert!(r.fix_hint.contains("network_gate"), "{}", r.fix_hint);
+    assert_eq!(r.evidence["hosts"], json!(["api.anthropic.com:443", "api.openai.com:443"]));
+
+    let one = vec![("D".to_string(), "U1".to_string())];
+    w.resources.network = Some(NetProbe { up: true, down_since: None, ..down.clone() });
+    assert_eq!(started(&evaluate(&cfg, &w)), one);
+    w.resources.network = None;
+    assert_eq!(started(&evaluate(&cfg, &w)), one);
+    // 3 x 60 s + 60 s old: still trusted; older: stale, passes.
+    w.resources.network = Some(NetProbe { at: now() - chrono::Duration::seconds(240), ..down.clone() });
+    refused(&evaluate(&cfg, &w), "D", "network");
+    w.resources.network = Some(NetProbe { at: now() - chrono::Duration::seconds(241), ..down.clone() });
+    assert_eq!(started(&evaluate(&cfg, &w)), one);
+
+    let off = config_with(&lane("D", "fix", "any", ""), "", "network_gate = false", "");
+    w.resources.network = Some(down);
+    assert_eq!(started(&evaluate(&off, &w)), one);
+}
+
 // (11) policy holds: a block policy stops lanes it scopes to, unless exempt; features_on = false
 // stops feature lanes only; lane.when must hold; an expired or disabled policy does nothing.
 #[test]

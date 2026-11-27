@@ -15,6 +15,7 @@ use chrono::{DateTime, Utc};
 use kads_core::config::ConfigSet;
 use kads_dispatch::world::Resources;
 use kads_dispatch::evaluate;
+use kads_quota::resources::net::NetProbe;
 use kads_quota::resources::{available_ram_gb, btrfs_space, free_disk_gb, BtrfsSpace, gaming_active, memory_psi_some_avg60, slice_memory, SliceMemory};
 use kads_store::Store;
 use serde_json::Value;
@@ -42,9 +43,11 @@ pub struct ResourceOverride {
     pub btrfs_meta_gb: Option<f64>,
     /// `btrfs_unalloc=<GB>` (D-163): btrfs unallocated space.
     pub btrfs_unalloc_gb: Option<f64>,
+    /// `net=<0|1>` (D-176): the network probe's answer, in place of the one kv `net.probe` holds.
+    pub net_up: Option<bool>,
 }
 
-/// Parse `ram=<GB>,disk=<GB>,gaming=<0|1>,psi=<%>,slice_high=<GB>,slice_anon=<GB>,btrfs_meta=<GB>,btrfs_unalloc=<GB>`. Any subset of the keys is accepted; each key may
+/// Parse `ram=<GB>,disk=<GB>,gaming=<0|1>,psi=<%>,slice_high=<GB>,slice_anon=<GB>,btrfs_meta=<GB>,btrfs_unalloc=<GB>,net=<0|1>`. Any subset of the keys is accepted; each key may
 /// appear at most once. Sizes must be finite and non-negative. Returns the reason on failure.
 pub fn parse_resource_override(raw: &str) -> Result<ResourceOverride, String> {
     if raw.is_empty() {
@@ -72,6 +75,13 @@ pub fn parse_resource_override(raw: &str) -> Result<ResourceOverride, String> {
                     "0" => false,
                     "1" => true,
                     _ => return Err(format!("gaming must be 0 or 1, got '{value}'")),
+                })
+            }
+            "net" => {
+                out.net_up = Some(match value {
+                    "0" => false,
+                    "1" => true,
+                    _ => return Err(format!("net must be 0 or 1, got '{value}'")),
                 })
             }
             _ => return Err(format!("unknown key '{key}'")),
@@ -163,6 +173,13 @@ pub fn live_resources(cfg: &ConfigSet) -> Resources {
         slice_high_gb: pinned.slice_high_gb.or(slice.high_gb),
         slice_anon_gb: pinned.slice_anon_gb.or(slice.anon_gb),
         btrfs: btrfs(),
+        // D-176: the probe itself runs in the supervisor; `World::load` reads its record.
+        network: pinned.net_up.map(|up| NetProbe {
+            at: Utc::now(),
+            up,
+            detail: format!("pinned by {RESOURCES_ENV}"),
+            down_since: None,
+        }),
     }
 }
 
@@ -206,6 +223,8 @@ mod tests {
         let b = parse_resource_override("btrfs_meta=0.5,btrfs_unalloc=0").unwrap();
         assert_eq!((b.btrfs_meta_gb, b.btrfs_unalloc_gb), (Some(0.5), Some(0.0)));
         assert!(parse_resource_override("btrfs_meta=-1").is_err());
+        assert_eq!(parse_resource_override("net=0").unwrap().net_up, Some(false));
+        assert!(parse_resource_override("net=yes").is_err());
         let on = parse_resource_override("gaming=1,ram=6.5,disk=40").unwrap();
         assert_eq!(on.gaming, Some(true));
         assert_eq!(on.ram_avail_gb, Some(6.5));

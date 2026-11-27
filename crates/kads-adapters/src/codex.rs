@@ -143,6 +143,11 @@ impl Adapter for CodexAdapter {
             let said = around(window, m.start(), m.end(), 300).trim();
             return Some(minute_reset(plan_limit(said.chars().take(300).collect(), said), chrono::Utc::now()));
         }
+        // D-176: the network is down ("dns error: failed to lookup address information", "error
+        // sending request for url"): not an attempt.
+        if let Some(o) = crate::network_hit(rc, window) {
+            return Some(o);
+        }
         // An error line about a rate limit or an overload, with no plan words.
         let err = error_line_re().find_iter(window).last()?;
         let said = err.as_str().trim();

@@ -73,7 +73,11 @@ pub fn price_usd(price: &Price, u: &Usage) -> f64 {
 
 /// Transient provider hiccup: a non-zero exit other than 0 or 2, and a tail that says so.
 /// Shared by the claude and opencode adapters (area 06 section 2a).
+/// D-176: a network outage (see [`network_hit`]) is checked first, for any non-zero exit.
 pub(crate) fn transient_hit(rc: i32, log_tail: &str) -> Option<Outcome> {
+    if let Some(o) = network_hit(rc, log_tail) {
+        return Some(o);
+    }
     if rc == 0 || rc == 2 {
         return None;
     }
@@ -88,6 +92,47 @@ fn transient_re() -> &'static Regex {
     RE.get_or_init(|| {
         Regex::new(r"(?i)\b(overloaded|529|ECONNRESET|ETIMEDOUT|socket hang up)\b")
             .expect("transient regex")
+    })
+}
+
+/// How much of a log tail's end [`network_hit`] reads: the CLI's own last error, not text the model
+/// wrote earlier in the session (a test log that mentions ECONNREFUSED, say).
+pub(crate) const NETWORK_WINDOW_CHARS: usize = 3000;
+
+/// D-176: the host could not reach the provider (DNS down, no route, connection refused or never
+/// opened). A failed session whose last words say so is `Transient`: it is not an attempt, it rests
+/// the model for `rest_s`, and the unit keeps its round and budget. Read in the last
+/// [`NETWORK_WINDOW_CHARS`] of the tail; `None` for exit 0.
+pub(crate) fn network_hit(rc: i32, log_tail: &str) -> Option<Outcome> {
+    if rc == 0 {
+        return None;
+    }
+    let window = last_chars(log_tail, NETWORK_WINDOW_CHARS);
+    network_re().find(window).map(|m| Outcome::Transient {
+        reason: format!("exit {rc}: network unreachable: {}", m.as_str()),
+    })
+}
+
+/// The words the agent CLIs print when the network is down (D-176). The error codes are matched
+/// case-sensitively and whole (`ENOTFOUND`, not the `NotFound` of `FileNotFoundError`); the phrases
+/// in any case. Sources: Node/Bun (Claude Code, OpenCode: `ENOTFOUND`, `EAI_AGAIN`, `ECONNREFUSED`,
+/// "Unable to connect. Is the computer able to access the url?" seen in
+/// `state/runs/new-p16-330.diag.r6/session.log`), the Anthropic SDK ("API Error: Connection error."),
+/// reqwest (Codex: "error sending request for url", "dns error: failed to lookup address
+/// information"), httpx (Mistral Vibe: `ConnectError`, "Temporary failure in name resolution",
+/// "All connection attempts failed"), curl ("Could not resolve host").
+pub(crate) fn network_re() -> &'static Regex {
+    static RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(concat!(
+            r"\b(?:ENOTFOUND|EAI_AGAIN|ECONNREFUSED|ENETUNREACH|EHOSTUNREACH|ENETDOWN|EHOSTDOWN|",
+            r"ConnectionRefused|FailedToOpenSocket|APIConnectionError|ConnectError|ConnectTimeout)\b",
+            r"|(?i:getaddrinfo|network is unreachable|no route to host|name or service not known",
+            r"|temporary failure in name resolution|could not resolve host|failed to lookup address",
+            r"|dns error|unable to connect|api error: connection error|fetch failed",
+            r"|error sending request|all connection attempts failed)",
+        ))
+        .expect("network regex")
     })
 }
 

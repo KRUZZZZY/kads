@@ -41,7 +41,7 @@ fn home() -> (tempfile::TempDir, PathBuf) {
     w(
         "repo.toml",
         &format!(
-            "[repo]\nname = \"f\"\npath = \"{}\"\nbase_branch = \"main\"\nfix_base = \"main\"\nworktree_root = \"{}\"\n\n[resources]\nram_floor_gb = 0.0\ndisk_floor_gb = 0.0\nbtrfs_metadata_floor_gb = 0.0\nbtrfs_unallocated_floor_gb = 0.0\n",
+            "[repo]\nname = \"f\"\npath = \"{}\"\nbase_branch = \"main\"\nfix_base = \"main\"\nworktree_root = \"{}\"\n\n[resources]\nnetwork_gate = false\nram_floor_gb = 0.0\ndisk_floor_gb = 0.0\nbtrfs_metadata_floor_gb = 0.0\nbtrfs_unallocated_floor_gb = 0.0\n",
             repo.display(),
             tmp.path().join("wt").display()
         ),

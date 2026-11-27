@@ -62,6 +62,7 @@ pub fn clears_text_at(r: &GateResult, now: DateTime<Utc>) -> String {
         "provider_resting" | "lane_resting" => "at the end of the rest",
         "schedule_block" => "at the end of the window",
         "ram_floor" | "disk_floor" => "when memory/disk frees up",
+        "network" => "when a network probe reaches a host again (probed every network_probe_every_s)",
         "memory_budget" => "when a running session ends or memory frees up",
         "memory_pressure" => "when memory pressure falls below the threshold",
         "disk_budget" => "when disk frees up or a session ends",

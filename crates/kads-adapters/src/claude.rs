@@ -280,6 +280,13 @@ pub(crate) fn error_outcome(v: &Value, text: &str, prior: Option<&Outcome>, now:
     if let Some(hint @ Outcome::Limit { window: Some(_), .. }) = prior {
         return Some(hint.clone());
     }
+    // D-176: the CLI could not reach the API ("API Error: Connection error.", "Unable to connect to
+    // API (ConnectionRefused)"): provider trouble of the host's network, not an attempt.
+    if status.is_none() {
+        if let Some(m) = crate::network_re().find(&said) {
+            return Some(Outcome::Transient { reason: format!("network unreachable: {} ({})", m.as_str(), text.chars().take(200).collect::<String>()) });
+        }
+    }
     let kind = match status {
         Some(429) => Some(LimitKind::RateLimit),
         Some(500..=599) => Some(LimitKind::Overloaded),

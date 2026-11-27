@@ -221,6 +221,7 @@ pub fn validate(set: &ConfigSet) -> Result<Vec<String>, Vec<ConfigError>> {
     c.build_pool();
     c.worktree_gc();
     c.btrfs_floors();
+    c.network_probe();
     c.providers();
     c.accounts();
     c.quotas();
@@ -1969,6 +1970,33 @@ impl Checker<'_> {
             if !(v.is_finite() && v >= 0.0) {
                 self.err(REPO, &n, format!("resources.{key} must be a finite number of 0 or more (0 turns it off)"));
             }
+        }
+    }
+
+    /// `[resources]` network probe (D-176): with the gate on, at least one host, each `host:port`
+    /// with a port of 1..=65535, and a probe interval of at least 10 s.
+    fn network_probe(&mut self) {
+        let r = &self.set.repo.resources;
+        if !r.network_gate {
+            return;
+        }
+        let n = lit("[resources]");
+        if r.network_probe_hosts.is_empty() {
+            self.err(REPO, &n, "resources.network_probe_hosts is empty while network_gate is on (set network_gate = false to turn the gate off)");
+        }
+        let bad: Vec<String> = r
+            .network_probe_hosts
+            .iter()
+            .filter(|h| {
+                !h.rsplit_once(':').is_some_and(|(name, port)| !name.trim().is_empty() && port.parse::<u16>().is_ok_and(|p| p > 0))
+            })
+            .cloned()
+            .collect();
+        for h in bad {
+            self.err(REPO, &n, format!("resources.network_probe_hosts: '{h}' is not host:port"));
+        }
+        if r.network_probe_every_s < 10 {
+            self.err(REPO, &n, "resources.network_probe_every_s must be at least 10");
         }
     }
 

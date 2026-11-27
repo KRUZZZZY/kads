@@ -729,6 +729,13 @@ pub struct Resources {
     /// D-163: on btrfs, the least device space not yet allocated to chunks before new starts stop.
     /// 0 turns it off.
     pub btrfs_unallocated_floor_gb: f64,
+    /// D-176: hold every new start while the last network probe found none of
+    /// `network_probe_hosts` reachable. The live supervisor probes; false turns probe and gate off.
+    pub network_gate: bool,
+    /// D-176: `host:port` pairs the probe resolves and connects to; any one answering means up.
+    pub network_probe_hosts: Vec<String>,
+    /// D-176: least seconds between two probes.
+    pub network_probe_every_s: u64,
 }
 
 impl Default for Resources {
@@ -741,6 +748,9 @@ impl Default for Resources {
             disk_path: String::new(),
             btrfs_metadata_floor_gb: 2.0,
             btrfs_unallocated_floor_gb: 5.0,
+            network_gate: true,
+            network_probe_hosts: vec!["api.anthropic.com:443".into(), "api.openai.com:443".into()],
+            network_probe_every_s: 60,
         }
     }
 }

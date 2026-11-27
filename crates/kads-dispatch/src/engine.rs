@@ -40,6 +40,7 @@ pub const GATES: &[&str] = &[
     "enabled",
     "pause_window",
     "infra_hold",
+    "network",
     "policy_hold",
     "sweep_gate",
     "slot_group",
@@ -523,6 +524,7 @@ fn run_gate(gate: &str, ctx: &Ctx<'_>) -> GateOutcome {
         "enabled" => gate_enabled(ctx),
         "pause_window" => gate_pause_window(ctx),
         "infra_hold" => gate_infra_hold(ctx),
+        "network" => gate_network(ctx),
         "policy_hold" => gate_policy_hold(ctx),
         "sweep_gate" => gate_sweep(ctx),
         "slot_group" => gate_slot_group(ctx),
@@ -603,6 +605,28 @@ fn gate_infra_hold(ctx: &Ctx<'_>) -> GateOutcome {
             ),
         )),
     }
+}
+
+/// D-176: the last network probe found none of `[resources] network_probe_hosts` reachable: every
+/// lane waits, so an outage does not turn into a run of failed sessions. Passes with the gate off,
+/// with no probe yet, and with a probe older than three probe intervals plus a minute (the
+/// supervisor that writes it is not probing: nothing to judge by).
+fn gate_network(ctx: &Ctx<'_>) -> GateOutcome {
+    let res = &ctx.cfg.repo.resources;
+    if !res.network_gate {
+        return Ok(());
+    }
+    let Some(p) = &ctx.w.resources.network else { return Ok(()) };
+    let stale = Duration::seconds(i64::try_from(res.network_probe_every_s.saturating_mul(3)).unwrap_or(i64::MAX / 2) + 60);
+    if p.up || ctx.w.now - p.at > stale {
+        return Ok(());
+    }
+    let since = p.down_since.unwrap_or(p.at);
+    Err(block(
+        format!("network down since {} (last probe {}): {}", fmt_local(since), fmt_local(p.at), p.detail),
+        json!({ "probed_at": p.at, "down_since": since, "detail": p.detail, "hosts": res.network_probe_hosts }),
+        "clears by itself when a probe reaches a host again; check the machine's connection (ip route, resolvectl status); repo.toml [resources] network_gate, network_probe_hosts",
+    ))
 }
 
 /// `[build_pool]` (D-66): a session that builds waits while `max_builds` builds (running, planned

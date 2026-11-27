@@ -295,6 +295,11 @@ pub fn export_outcome(export: &Value, rc: i32, wall_s: u64, now: DateTime<Utc>) 
             let what = if message.is_empty() { outcome.to_string() } else { message.chars().take(240).collect() };
             Some(Outcome::Transient { reason: format!("exit {rc}: {what}") })
         }
+        // D-176: a run that failed because the network is down is not an attempt, whatever outcome
+        // name the export gives it.
+        _ if rc != 0 => crate::network_re()
+            .find(message)
+            .map(|m| Outcome::Transient { reason: format!("exit {rc}: network unreachable: {}", m.as_str()) }),
         _ => None,
     }
 }

@@ -621,6 +621,43 @@ pub(crate) fn note(store: &Store, now: DateTime<Utc>, summary: impl Into<String>
     emit(store, EventRecord::new(EventKind::Supervisor, "supervisor", summary).at(now));
 }
 
+/// D-176: probe the network when `[resources] network_gate` is on and the last probe (kv
+/// `net.probe`) is `network_probe_every_s` old, and store the answer for the `network` gate. A change
+/// between up and down writes one supervisor event; the stall detector sends the notice when the
+/// outage outlasts `stall_after`. Takes at most `net::PROBE_TIMEOUT`.
+fn probe_network(store: &Store, set: &ConfigSet, now: DateTime<Utc>) {
+    use kads_quota::resources::net;
+    let res = &set.repo.resources;
+    if !res.network_gate {
+        return;
+    }
+    let prev = store.kv_get(net::KV_KEY).ok().flatten().as_deref().and_then(net::parse);
+    let every = chrono::Duration::seconds(i64::try_from(res.network_probe_every_s).unwrap_or(i64::MAX / 2));
+    if prev.as_ref().is_some_and(|p| p.at <= now && now - p.at < every) {
+        return;
+    }
+    let (up, detail) = net::probe(&res.network_probe_hosts, net::PROBE_TIMEOUT);
+    let rec = net::record(prev.as_ref(), now, up, detail);
+    let was_up = prev.as_ref().is_none_or(|p| p.up);
+    if was_up != rec.up {
+        let text = if rec.up {
+            let since = prev.as_ref().and_then(|p| p.down_since).map_or_else(String::new, |t| format!(" (down since {})", fmt_local(t)));
+            format!("network back: {}{since}", rec.detail)
+        } else {
+            format!("network down: no probe host reachable, new starts held (gate network): {}", rec.detail)
+        };
+        note(store, now, text);
+    }
+    match serde_json::to_string(&rec) {
+        Ok(text) => {
+            if let Err(e) = store.kv_set(net::KV_KEY, &text, now) {
+                note(store, now, format!("network probe not stored: {e}"));
+            }
+        }
+        Err(e) => note(store, now, format!("network probe not stored: {e}")),
+    }
+}
+
 /// kv key a promotion writes so the `sweep` job runs on the next cycle (D-91).
 const SWEEP_KICK_KEY: &str = "sweep.kick";
 
@@ -750,6 +787,8 @@ impl Supervisor {
         prof.mark("budget");
         self.sample_machine(store, &set, now);
         prof.mark("machine");
+        probe_network(store, &set, now);
+        prof.mark("network");
         // Check steps run inline, before dispatch: no session and no lane (DESIGN-ROLES §3).
         if !self.stop_requested {
             let runs_root = ctx.home.join(&set.repo.paths.state_dir).join(&set.repo.paths.runs_dir);

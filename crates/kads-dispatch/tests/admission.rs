@@ -61,6 +61,7 @@ fn res(ram: f64) -> Resources {
         slice_high_gb: None,
         slice_anon_gb: None,
         btrfs: None,
+        network: None,
     }
 }
 

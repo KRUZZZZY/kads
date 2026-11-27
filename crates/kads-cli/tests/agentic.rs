@@ -179,6 +179,7 @@ test_globs = ["tests/**"]
 test_command = ""
 
 [resources]
+network_gate = false
 ram_floor_gb = 0.0
 disk_floor_gb = 0.0
 btrfs_metadata_floor_gb = 0.0

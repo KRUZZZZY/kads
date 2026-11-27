@@ -61,7 +61,7 @@ fn fixture(prepare: &str, schedule_extra: &str) -> Fixture {
         &format!(
             "[repo]\nname = \"fixture\"\npath = \"{}\"\nbase_branch = \"main\"\nfix_base = \"main\"\nworktree_root = \"{}\"\n\n\
 [report]\ndir = \"reports\"\n\n[negctl]\nproduct_globs = [\"src/**\"]\nnot_product_globs = [\"tests/**\", \"reports/**\"]\n\
-test_globs = [\"tests/**\"]\ntest_command = \"sh tests/t.sh\"\n\n[resources]\nram_floor_gb = 0.0\ndisk_floor_gb = 0.0\nbtrfs_metadata_floor_gb = 0.0\nbtrfs_unallocated_floor_gb = 0.0\n{commands}",
+test_globs = [\"tests/**\"]\ntest_command = \"sh tests/t.sh\"\n\n[resources]\nnetwork_gate = false\nram_floor_gb = 0.0\ndisk_floor_gb = 0.0\nbtrfs_metadata_floor_gb = 0.0\nbtrfs_unallocated_floor_gb = 0.0\n{commands}",
             repo.display(),
             worktrees.display()
         ),

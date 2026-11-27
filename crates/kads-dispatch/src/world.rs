@@ -26,6 +26,9 @@ pub struct Resources {
     pub slice_anon_gb: Option<f64>,
     /// The btrfs chunk allocation of the disk path (D-163). None: not btrfs, or sysfs unreadable.
     pub btrfs: Option<kads_quota::resources::BtrfsSpace>,
+    /// The last network probe (D-176). `World::load` reads it from kv `net.probe` when the caller
+    /// left it None; None: never probed (the `network` gate passes).
+    pub network: Option<kads_quota::resources::net::NetProbe>,
 }
 
 /// One finished session's measured memory peak (`sessions.memory_peak`), for learned reserves (D-135).
@@ -132,7 +135,10 @@ pub struct World {
 pub const PEAK_LOOKBACK_DAYS: i64 = 60;
 
 impl World {
-    pub fn load(store: &Store, now: DateTime<Utc>, resources: Resources) -> Result<World> {
+    pub fn load(store: &Store, now: DateTime<Utc>, mut resources: Resources) -> Result<World> {
+        if resources.network.is_none() {
+            resources.network = store.kv_get(kads_quota::resources::net::KV_KEY)?.as_deref().and_then(kads_quota::resources::net::parse);
+        }
         let units = Units::shared(store.units_shared()?);
         let mut running = store.running_sessions()?;
         // Sessions the live supervisor has dispatched that have no session row yet (claim or

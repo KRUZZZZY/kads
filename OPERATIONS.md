@@ -83,7 +83,7 @@ into `repo.train.worktree` (default: the repo path).
 | `kads health [--json]` | One verdict. GREEN only when dispatch ticked recently, every enabled schedule job ran within its interval, no lane failed its last 3 sessions in a row, nothing is stuck (a prepare past its timeout, a claim with no session, a train lock over 6 h, an open stall, a job run over 1 h), the config on disk is the live one, the store passes its integrity check, the quota windows that block on staleness are fresh and, on btrfs, metadata headroom and unallocated space are above their floors (D-163). Exit 0 green, 1 red, 3 DRAINING (below). Each red line carries its fix. The same line heads `kads status`. `--json` has `green`, `state` (`green`, `draining`, `red`), `line` and `checks`. |
 | `kads tui [--refresh 15s]` | Terminal view with tabs Overview, Work, Resources, Activity and Why. Keys: Tab, Left, Right or 1-5 switch tabs; `r` refreshes; `q` quits. |
 
-`KADS_RESOURCES=ram=<GB>,disk=<GB>,gaming=<0|1>,psi=<%>,slice_high=<GB>,slice_anon=<GB>,btrfs_meta=<GB>,btrfs_unalloc=<GB>` pins the
+`KADS_RESOURCES=ram=<GB>,disk=<GB>,gaming=<0|1>,psi=<%>,slice_high=<GB>,slice_anon=<GB>,btrfs_meta=<GB>,btrfs_unalloc=<GB>,net=<0|1>` pins the
 host readings that the floor and admission gates use (available RAM, free disk on `disk_path`, gaming
 session, memory PSI `some avg60`, the sessions slice's `MemoryHigh` and anonymous memory, and the btrfs
 metadata headroom and unallocated space of D-163; one btrfs pin alone reads the other as 1000 GB). Any subset works; readings left out are
