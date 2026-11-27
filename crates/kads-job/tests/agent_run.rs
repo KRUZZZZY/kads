@@ -11,7 +11,8 @@ use chrono::{DateTime, TimeZone, Utc};
 use kads_adapters::{CancelToken, Caps, FakeAdapter, FakeStep};
 use kads_core::config::{from_sources, ConfigSet};
 use kads_core::model::{EventKind, StepState, UnitKind, UnitStatus};
-use kads_core::records::Unit;
+use kads_core::records::{AccountBlock, Unit};
+use kads_core::model::BlockKind;
 use kads_dispatch::world::{Resources, World};
 use kads_job::agent_run::{last_json_object, run_step, select_agent, StepJob, StepOutcome};
 use kads_job::ledger;
@@ -594,6 +595,52 @@ fn select_agent_follows_the_ladder_and_the_hash_of_the_unit() {
     let picked = select_agent(&cfg, rr, &unit, None, &world).unwrap();
     assert!(picked == "agent-a" || picked == "agent-b", "{picked}");
     assert_eq!(select_agent(&cfg, rr, &unit, None, &world).unwrap(), picked);
+}
+
+#[test]
+fn cheapest_available_skips_an_agent_whose_account_is_limited() {
+    // D-177: `cheapest-available` is a failover list. The first agent whose account admits a start
+    // takes the unit; when its account is blocked the next one does; when every account is blocked
+    // the first agent is named, so the lane's own admission holds the start.
+    let env = Env::new();
+    let roles = format!(
+        "{}\n[[role]]\nname = \"watch\"\nkind = \"supervise\"\nagents = [\"agent-a\", \"agent-b\"]\nprompt = \"prompts/fixer.md\"\nselect = \"cheapest-available\"\nchecks = []\n",
+        env.roles_toml("")
+    );
+    let agents = "[[agent]]\nname = \"agent-a\"\nrunner = { model = \"m\" }\naccount = \"acct-a\"\nunsandboxed = true\n\n\
+                  [[agent]]\nname = \"agent-b\"\nrunner = { model = \"m\" }\naccount = \"acct-b\"\nunsandboxed = true\n";
+    let accounts = "[[account]]\nname = \"acct-a\"\nprovider = \"fake\"\n\n[[account]]\nname = \"acct-b\"\nprovider = \"fake\"\n";
+    let mut sources = BTreeMap::new();
+    sources.insert("repo.toml".to_string(), env.repo_toml());
+    sources.insert("providers.toml".to_string(), PROVIDERS.to_string());
+    sources.insert("accounts.toml".to_string(), accounts.to_string());
+    sources.insert("agents.toml".to_string(), agents.to_string());
+    sources.insert("roles.toml".to_string(), roles);
+    sources.insert("pipeline.toml".to_string(), PIPELINE.to_string());
+    let cfg = from_sources(env.path(), &sources).unwrap_or_else(|e| panic!("config rejected: {e:?}"));
+    let role = cfg.role("watch").unwrap();
+    let unit = Unit::new("u-1", UnitKind::Bug, "t", t0());
+    let store = Store::open_in_memory().unwrap();
+    let block = |account: &str| AccountBlock {
+        account: account.to_string(),
+        kind: BlockKind::Manual,
+        window: None,
+        until: None,
+        reason: "test".to_string(),
+        source: "test".to_string(),
+        set_at: t0(),
+    };
+
+    let world = World::load(&store, t0(), Resources::default()).unwrap();
+    assert_eq!(select_agent(&cfg, role, &unit, None, &world).as_deref(), Some("agent-a"), "both admitted: the first");
+
+    store.set_block(&block("acct-a")).unwrap();
+    let world = World::load(&store, t0(), Resources::default()).unwrap();
+    assert_eq!(select_agent(&cfg, role, &unit, None, &world).as_deref(), Some("agent-b"), "first blocked: the next");
+
+    store.set_block(&block("acct-b")).unwrap();
+    let world = World::load(&store, t0(), Resources::default()).unwrap();
+    assert_eq!(select_agent(&cfg, role, &unit, None, &world).as_deref(), Some("agent-a"), "all blocked: the first");
 }
 
 /// A one-step pipeline: `watch` (kind supervise) completes on `done`. The output schema is the

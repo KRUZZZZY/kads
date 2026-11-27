@@ -86,7 +86,8 @@ result.
 
 2.3. An agent may be bound to many roles; a role may list several agents (`agents = [...]`) with a selection rule
 (`select = "ladder" | "round-robin" | "cheapest-available" | "expr"`). `ladder` reuses the tier/escalation machinery:
-attempt N uses agent N.
+attempt N uses agent N. `cheapest-available` is a failover list (D-177): the first agent whose account admits a start
+now, else the first agent.
 
 ## 3. Roles (`roles.toml`)
 

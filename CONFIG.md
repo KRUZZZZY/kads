@@ -1999,7 +1999,7 @@ not in `FILES`, so `kads init` still writes exactly the ten files.
 | `[[role]]`.name | string | **required** | Role name. Unique. |
 | `[[role]]`.kind | enum | **required** | `scan`, `decide`, `work`, `review`, `check`, `integrate`, `supervise` or `human`. Any other value is an error. |
 | `[[role]]`.agents | array of strings | `[]` | Agents that may fill the role: declared agent names, `pairing:<p>` or `lane:<l>`. |
-| `[[role]]`.select | enum | `ladder` | How an agent is chosen: `ladder`, `round-robin`, `cheapest-available` or `expr`. |
+| `[[role]]`.select | enum | `ladder` | How an agent is chosen: `ladder`, `round-robin`, `cheapest-available` (the first agent whose account admits a start now, else the first; D-177) or `expr`. |
 | `[[role]]`.select_expr | expression | `""` | Required when `select = "expr"`. |
 | `[[role]]`.prompt | string or array | `[]` | Prompt template files. |
 | `[[role]]`.prompt_by_adapter | table of string or array | `{}` | Prompt files added after the role's prompt when the session's adapter kind is the key, for example `claude = ["prompts/qwen-claude-trailer.md"]` (D-61). Rendered the same way. A session whose adapter is not listed gets nothing added, so a role without the key is unchanged. Applies to a `builtin:fix` brief (the adapter is its runner's) and to a generic role's session. Checked by `kads config check`. |

@@ -851,7 +851,23 @@ impl Checker<'_> {
         let providers: Vec<&Provider> = models.iter().filter_map(|(_, m, _)| set.model_provider(m)).collect();
         match &lane.account {
             None => {
-                if providers.iter().any(|p| p.adapter == "claude") {
+                // D-177: a runner-less lane runs its roles' agents, and an agent that names its own
+                // account runs there (`resolve_session_account`); only a Claude agent without one needs
+                // the lane's account.
+                let needs_account = if lane.runner.is_none() {
+                    set.lane_roles(lane)
+                        .iter()
+                        .filter_map(|r| set.role(r))
+                        .flat_map(|r| r.agents.iter())
+                        .filter_map(|a| set.agent_view(a))
+                        .any(|v| {
+                            v.account.is_none()
+                                && set.runner_model(&v.runner).and_then(|m| set.model_provider(&m)).is_some_and(|p| p.adapter == "claude")
+                        })
+                } else {
+                    providers.iter().any(|p| p.adapter == "claude")
+                };
+                if needs_account {
                     self.err(LANES, &n, format!("{who}: account is required for claude runners"));
                 }
             }
@@ -1047,8 +1063,11 @@ impl Checker<'_> {
         let roles: Vec<&crate::config::Role> = set.lane_roles(lane).iter().filter_map(|r| set.role(r)).collect();
         let supervise_only = !roles.is_empty() && roles.iter().all(|r| r.kind == RoleKind::Supervise);
         let solo = lane.runner.as_ref().filter(|r| r.pairing.is_none()).and_then(|r| r.model.clone().map(|m| (m, r.effort)));
-        let solo = match (solo, lane.runner.is_none() && supervise_only) {
-            (Some(d), _) => Some(d),
+        // D-158: a runner-less lane that serves only supervise roles drives through its roles' agent
+        // models. D-177: a failover list (`cheapest-available`) may name several; each is checked as
+        // the driver in turn, since any of them may drive a session.
+        let drivers: Vec<(String, Option<Effort>)> = match (solo, lane.runner.is_none() && supervise_only) {
+            (Some(d), _) => vec![d],
             (None, true) => {
                 let mut drivers: Vec<(String, Option<Effort>)> = Vec::new();
                 for agent in roles.iter().flat_map(|r| r.agents.iter()).filter_map(|a| set.agent(a)) {
@@ -1060,24 +1079,44 @@ impl Checker<'_> {
                         _ => drivers.push((String::new(), None)),
                     }
                 }
-                match drivers.as_slice() {
-                    [(m, e)] if !m.is_empty() => Some((m.clone(), *e)),
-                    _ => {
-                        self.err(
-                            LANES,
-                            &n,
-                            format!("{who}: [[lane.subagent]] on a lane with no runner needs its supervise roles to run exactly one agent model, not a pairing (D-158)"),
-                        );
-                        return;
-                    }
+                if drivers.is_empty() || drivers.iter().any(|(m, _)| m.is_empty()) {
+                    self.err(
+                        LANES,
+                        &n,
+                        format!("{who}: [[lane.subagent]] on a lane with no runner needs its supervise roles to run agent models, not a pairing (D-158)"),
+                    );
+                    return;
                 }
+                drivers
             }
-            (None, false) => None,
+            (None, false) => Vec::new(),
         };
-        let Some((driver_model, driver_effort)) = solo else {
+        if drivers.is_empty() {
             self.err(LANES, &n, format!("{who}: [[lane.subagent]] needs a solo driver (runner = {{ model = ... }}), not a pairing or no runner (D-122)"));
             return;
-        };
+        }
+        for (driver_model, driver_effort) in drivers {
+            self.lane_subagents_for_driver(lane, &who, &n, &roles, serves_work, supervise_only, &driver_model, driver_effort);
+        }
+    }
+
+    /// The subagent checks of one lane for one driver model (D-122..D-174; split out by D-177 so a
+    /// supervise lane whose role names several agent models checks each).
+    #[allow(clippy::too_many_arguments)]
+    fn lane_subagents_for_driver(
+        &mut self,
+        lane: &Lane,
+        who: &str,
+        n: &[String],
+        roles: &[&crate::config::Role],
+        serves_work: bool,
+        supervise_only: bool,
+        driver_model: &str,
+        driver_effort: Option<Effort>,
+    ) {
+        let set = self.set;
+        let driver_model = driver_model.to_string();
+        let n = n.to_vec();
         // D-174: a lane that serves only review roles may name Claude subagents for its review sessions.
         let review_only = !serves_work && !supervise_only && set.lane_serves_review_only(lane);
         if !serves_work && !supervise_only && !review_only {
@@ -3872,6 +3911,48 @@ why = \"owner 2026-11-22\"
         ])
         .expect_err("as strong as the driver");
         assert!(errs.iter().any(|e| e.message.contains("strictly weaker")), "{errs:?}");
+    }
+
+    /// D-177: a supervise role may name a failover list of agents on different models and accounts.
+    /// The runner-less lane needs no account when every Claude agent names its own, and each agent
+    /// model is checked as the driver of the lane's delegates.
+    #[test]
+    fn a_supervise_lane_may_fail_over_between_agent_models_each_checked_as_driver() {
+        let providers = format!(
+            "{}\n[[provider]]\nname = \"openai-codex\"\nadapter = \"codex\"\ndefault_account = \"codex\"\nquiet_s = 1500\n\n\
+             [[model]]\nid = \"sol\"\nprovider = \"openai-codex\"\nstrength = 57.0\n\n\
+             [[model]]\nid = \"terra\"\nprovider = \"openai-codex\"\nstrength = 51.0\n",
+            solo_providers()
+        );
+        let accounts = format!("{ACCOUNTS}\n[[account]]\nname = \"codex\"\nprovider = \"openai-codex\"\n");
+        let run = |claude_agent: &str| -> Vec<String> {
+            let agents = format!(
+                "[[agent]]\nname = \"sol-train\"\nrunner = {{ model = \"sol\", effort = \"low\" }}\naccount = \"codex\"\n\n[[agent]]\nname = \"claude-train\"\n{claude_agent}"
+            );
+            let roles = "[[role]]\nname = \"train-supervise\"\nkind = \"supervise\"\nagents = [\"sol-train\", \"claude-train\"]\nselect = \"cheapest-available\"\noutcomes = [\"done\", \"continue\"]\n\n[role.supervise]\nheartbeat = \"45m\"\n";
+            let lanes = solo_lanes(
+                "[[lane]]\nname = \"train-sol\"\nkind = \"any\"\nroles = [\"train-supervise\"]\nmax_open = 1\n\n\
+                 [[lane.subagent]]\nname = \"terra\"\nrunner = { model = \"terra\", effort = \"medium\" }\ntimeout_s = 1800\n",
+            );
+            match load(&[
+                ("providers.toml", providers.as_str()),
+                ("accounts.toml", accounts.as_str()),
+                ("agents.toml", agents.as_str()),
+                ("roles.toml", roles),
+                ("pipeline.toml", pipeline_for("train-supervise").as_str()),
+                ("lanes.toml", lanes.as_str()),
+            ]) {
+                Ok(_) => Vec::new(),
+                Err(errs) => errs.into_iter().map(|e| e.message).collect(),
+            }
+        };
+        let ok = run("runner = { model = \"opus\" }\naccount = \"personal\"\n");
+        assert!(ok.is_empty(), "{ok:?}");
+        // A Claude agent with no account of its own still needs the lane's.
+        assert!(has(&run("runner = { model = \"opus\" }\n"), "account is required for claude runners"));
+        // Every agent model drives the delegates, so each must be stronger than them (D-123).
+        let weak = run("runner = { model = \"sonnet\", effort = \"medium\" }\naccount = \"personal\"\n");
+        assert!(weak.iter().any(|m| m.contains("strictly weaker") && m.contains("'sonnet'")), "{weak:?}");
     }
 
     #[test]
