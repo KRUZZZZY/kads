@@ -97,7 +97,7 @@ fn transient_re() -> &'static Regex {
 
 /// How much of a log tail's end [`network_hit`] reads: the CLI's own last error, not text the model
 /// wrote earlier in the session (a test log that mentions ECONNREFUSED, say).
-pub(crate) const NETWORK_WINDOW_CHARS: usize = 3000;
+pub(crate) const NETWORK_WINDOW_CHARS: usize = 800;
 
 /// D-176: the host could not reach the provider (DNS down, no route, connection refused or never
 /// opened). A failed session whose last words say so is `Transient`: it is not an attempt, it rests
@@ -129,7 +129,7 @@ pub(crate) fn network_re() -> &'static Regex {
             r"ConnectionRefused|FailedToOpenSocket|APIConnectionError|ConnectError|ConnectTimeout)\b",
             r"|(?i:getaddrinfo|network is unreachable|no route to host|name or service not known",
             r"|temporary failure in name resolution|could not resolve host|failed to lookup address",
-            r"|dns error|unable to connect|api error: connection error|fetch failed",
+            r"|dns error|unable to connect\. is the computer able to access the url|api error: connection error|fetch failed",
             r"|error sending request|all connection attempts failed)",
         ))
         .expect("network regex")

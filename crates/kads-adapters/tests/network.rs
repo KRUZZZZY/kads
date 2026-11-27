@@ -93,6 +93,9 @@ fn look_alikes_clean_exits_and_old_text_are_not_network_failures() {
     assert_eq!(OpencodeAdapter.detect_limit(0, &st, OPENCODE_REFUSED, 5, &caps), None);
     let old = format!("test said ECONNREFUSED\n{}\nfatal: something else", "x".repeat(4000));
     assert!(!matches!(OpencodeAdapter.detect_limit(1, &st, &old, 5, &caps), Some(Outcome::Transient { .. })));
+    // Zene's own source prints this (soundio); a session that read it must not look offline.
+    let soundio = "fprintf(stderr, \"soundio: unable to connect backend: %s\\n\", soundio_strerror(err));\nfatal: build failed";
+    assert!(!matches!(OpencodeAdapter.detect_limit(1, &st, soundio, 5, &caps), Some(Outcome::Transient { .. })));
 }
 
 /// A transient is not an attempt (the unit keeps its round and budget; run.rs step 9).
