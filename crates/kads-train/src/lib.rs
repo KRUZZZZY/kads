@@ -21,6 +21,7 @@ pub mod handoff;
 pub mod integrated;
 pub mod port;
 pub mod repair;
+pub mod repair_trees_gc;
 pub mod review;
 pub mod runs_gc;
 pub mod sweep;

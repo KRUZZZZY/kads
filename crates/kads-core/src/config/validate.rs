@@ -2052,6 +2052,9 @@ impl Checker<'_> {
         if !(g.runs_keep_days.is_finite() && g.runs_keep_days >= 0.0) {
             self.err(REPO, &n, "worktree_gc.runs_keep_days must be a finite number of 0 or more");
         }
+        if !(g.repair_trees_keep_hours.is_finite() && g.repair_trees_keep_hours >= 0.0) {
+            self.err(REPO, &n, "worktree_gc.repair_trees_keep_hours must be a finite number of 0 or more");
+        }
         if let Err(e) = parse_duration(&g.pressure_every) {
             self.err(REPO, &n, format!("worktree_gc.pressure_every: {e}"));
         }

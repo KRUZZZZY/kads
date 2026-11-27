@@ -93,6 +93,10 @@ pub struct WorktreeGcCfg {
     /// D-164: run folders (`<state_dir>/<runs_dir>/*`) of final units untouched for this many days
     /// are pruned to their small text artefacts. 0 turns the pruning off.
     pub runs_keep_days: f64,
+    /// D-180: repair checkouts under `[repair] trees_dir` untouched for this many hours, clean, and
+    /// whose own commits are in the fix base or on a recorded repair branch, are removed. 0 (the
+    /// default) turns it off.
+    pub repair_trees_keep_hours: f64,
 }
 
 impl Default for WorktreeGcCfg {
@@ -107,6 +111,7 @@ impl Default for WorktreeGcCfg {
             pressure_margin_gb: 10.0,
             pressure_every: "10m".into(),
             runs_keep_days: 14.0,
+            repair_trees_keep_hours: 0.0,
         }
     }
 }

@@ -498,6 +498,7 @@ const CONFIG_FIELDS: &[&str] = &[
     "pressure_margin_gb",
     "pressure_every",
     "runs_keep_days",
+    "repair_trees_keep_hours",
 ];
 
 /// True when `word` occurs in `doc` as a whole identifier (not as part of a longer one).

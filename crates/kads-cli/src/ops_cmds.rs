@@ -626,13 +626,32 @@ pub fn worktree(ctx: &Ctx, now_arg: Option<&str>, cmd: WorktreeCmd) -> Result<i3
             println!("run folders {} (final units, older than {} d)", runs.root.display(), runs.keep_days);
             print!("{}", table(&["RUN", "UNIT", "STATUS", "FILES", "SIZE", "OUTCOME"], &rows));
         }
+        if let Some(trees) = report.repair_trees.as_ref().filter(|t| t.items.iter().any(|i| all || i.action != "keep")) {
+            let rows: Vec<Vec<String>> = trees
+                .items
+                .iter()
+                .filter(|i| all || i.action != "keep")
+                .map(|i| {
+                    vec![
+                        i.dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
+                        i.action.clone(),
+                        if i.bytes > 0 { gb(i.bytes) } else { String::new() },
+                        i.outcome.clone(),
+                        i.reason.clone(),
+                    ]
+                })
+                .collect();
+            println!("repair trees {} (idle over {} h)", trees.root.display(), trees.keep_hours);
+            print!("{}", table(&["TREE", "ACTION", "SIZE", "OUTCOME", "REASON"], &rows));
+        }
         let fmt = |v: Option<f64>| v.map_or_else(|| "?".to_string(), |g| format!("{g:.1} GB"));
         println!("{}; free disk {} -> {}", report.summary(), fmt(before), fmt(disk_free_gb(&set)));
     }
     if !dry_run {
         store.append_event(&operator(now, format!("worktree gc by operator: {}", report.summary())))?;
     }
-    let runs_failed = report.runs.as_ref().is_some_and(|r| r.items.iter().any(|i| i.outcome.starts_with("failed")));
+    let runs_failed = report.runs.as_ref().is_some_and(|r| r.items.iter().any(|i| i.outcome.starts_with("failed")))
+        || report.repair_trees.as_ref().is_some_and(|t| t.items.iter().any(|i| i.outcome.starts_with("failed")));
     Ok(i32::from(runs_failed || report.items.iter().any(|i| i.outcome.starts_with("failed"))))
 }
 

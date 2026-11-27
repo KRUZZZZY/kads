@@ -297,6 +297,7 @@ const WORKTREE_GC_KEYS: &[Key] = &[
     k("pressure_margin_gb", "number"),
     k("pressure_every", "string"),
     k("runs_keep_days", "number"),
+    k("repair_trees_keep_hours", "number"),
 ];
 
 const PAIRING_PROFILE: &[Key] = &[

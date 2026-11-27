@@ -160,6 +160,8 @@ pub struct Report {
     pub notes: Vec<String>,
     /// Run-folder retention (D-164), set by [`run`]; `freed` includes its bytes.
     pub runs: Option<crate::runs_gc::RunsReport>,
+    /// Repair-tree retention (D-180), set by [`run`]; `freed` includes its bytes.
+    pub repair_trees: Option<crate::repair_trees_gc::TreesReport>,
 }
 
 impl Report {
@@ -185,6 +187,9 @@ impl Report {
         }
         if let Some(r) = &self.runs {
             line.push_str(&format!("; {}", r.summary()));
+        }
+        if let Some(t) = self.repair_trees.as_ref().filter(|t| t.keep_hours > 0.0) {
+            line.push_str(&format!("; {}", t.summary()));
         }
         line
     }
@@ -226,7 +231,7 @@ impl Fence {
     }
 }
 
-fn canon(p: &Path) -> PathBuf {
+pub(crate) fn canon(p: &Path) -> PathBuf {
     fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
 }
 
@@ -267,7 +272,7 @@ pub fn process_cwds() -> Vec<(u32, PathBuf)> {
     out
 }
 
-fn process_in(cwds: &[(u32, PathBuf)], dir: &Path) -> Option<u32> {
+pub(crate) fn process_in(cwds: &[(u32, PathBuf)], dir: &Path) -> Option<u32> {
     let c = canon(dir);
     cwds.iter().find(|(_, cwd)| cwd.starts_with(&c) || cwd.starts_with(dir)).map(|(pid, _)| *pid)
 }
@@ -312,7 +317,7 @@ pub fn admin_dir(wt: &Path) -> Option<PathBuf> {
 }
 
 /// The common git directory of a linked worktree's admin dir (its `commondir` file).
-fn common_of(admin: &Path) -> Option<PathBuf> {
+pub(crate) fn common_of(admin: &Path) -> Option<PathBuf> {
     let text = fs::read_to_string(admin.join("commondir")).ok()?;
     let p = PathBuf::from(text.trim());
     let p = if p.is_absolute() { p } else { admin.join(p) };
@@ -630,7 +635,7 @@ pub fn plan(store: &Store, cfg: &ConfigSet, o: Opts) -> Result<Report> {
     let gc = &cfg.repo.worktree_gc;
     let repo = kads_job::brief::repo_path(cfg);
     let root = kads_job::run::worktree_root(cfg, &repo);
-    let mut report = Report { root: root.clone(), dry_run: o.dry_run, pressure: o.pressure, items: Vec::new(), freed: 0, notes: Vec::new(), runs: None };
+    let mut report = Report { root: root.clone(), dry_run: o.dry_run, pressure: o.pressure, items: Vec::new(), freed: 0, notes: Vec::new(), runs: None, repair_trees: None };
     if !root.is_dir() {
         report.notes.push(format!("worktree root {} is not a directory", root.display()));
         return Ok(report);
@@ -801,11 +806,15 @@ pub fn run(store: &Store, cfg: &ConfigSet, o: Opts) -> Result<Report> {
     let runs = crate::runs_gc::prune(store, cfg, o.now, o.dry_run, &process_cwds())?;
     let runs_freed = runs.freed;
     report.runs = Some(runs);
+    // D-180: repair checkouts under [repair] trees_dir.
+    let trees = crate::repair_trees_gc::prune(store, cfg, o.now, o.dry_run, &process_cwds())?;
+    let trees_freed = trees.freed;
+    report.repair_trees = Some(trees);
     if o.dry_run {
-        report.freed = report.items.iter().map(|i| i.bytes).sum::<u64>() + runs_freed;
+        report.freed = report.items.iter().map(|i| i.bytes).sum::<u64>() + runs_freed + trees_freed;
         return Ok(report);
     }
-    report.freed += runs_freed;
+    report.freed += runs_freed + trees_freed;
     let gc = &cfg.repo.worktree_gc;
     let repo = kads_job::brief::repo_path(cfg);
     for item in report.items.iter_mut().filter(|i| i.action != Action::Keep) {
