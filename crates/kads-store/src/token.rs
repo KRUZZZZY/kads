@@ -25,6 +25,8 @@ pub struct Scope {
     pub agent: String,
     /// The agent's `tools` allowlist (agents.toml), as written.
     pub tools_allow: Vec<String>,
+    /// The role's `read_tools` (roles.toml, D-184): read-only tools granted beyond its kind's list.
+    pub role_grants: Vec<String>,
 }
 
 /// Mint a token for one run and store its hash. Returns the raw token; it is not kept anywhere
@@ -81,6 +83,7 @@ pub fn resolve(store: &Store, cfg: &ConfigSet, token: &str, now: DateTime<Utc>) 
         role_kind: role.kind,
         agent: row.agent,
         tools_allow: agent.tools,
+        role_grants: role.read_tools.clone(),
     })
 }
 

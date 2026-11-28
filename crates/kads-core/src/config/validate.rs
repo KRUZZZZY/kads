@@ -2272,6 +2272,15 @@ impl Checker<'_> {
             if r.max_rounds == Some(0) {
                 self.err(ROLES, &n, format!("{who}: max_rounds must be at least 1"));
             }
+            for tool in &r.read_tools {
+                if !crate::config::roles::READ_GRANTABLE_TOOLS.contains(&tool.as_str()) {
+                    let msg = format!(
+                        "{who}: read_tools: '{tool}' cannot be granted (read-only tools only: {})",
+                        crate::config::roles::READ_GRANTABLE_TOOLS.join(", ")
+                    );
+                    self.err(ROLES, &quoted(tool), msg);
+                }
+            }
             if let Some(sup) = &r.supervise {
                 let key = n.clone();
                 if r.kind != RoleKind::Supervise {

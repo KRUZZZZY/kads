@@ -358,8 +358,9 @@ fn render_doc(table: &[Tool]) -> String {
     );
     out.push_str(
         "DESIGN-ROLES §8. Each session gets `KADS_SESSION`, a single-run token. A tool is visible to a \
-         session only when its role kind is listed under *who* and its agent's `tools` allowlist matches \
-         the name. Every call is audited.\n\n",
+         session only when its role kind is listed under *who* (or the role grants it in `read_tools`, \
+         read-only tools only: kads_why, kads_unit_query, kads_train_status, D-184) and its agent's \
+         `tools` allowlist matches the name. Every call is audited.\n\n",
     );
     out.push_str(
         "UNVERIFIED (D-33): the MCP protocol version and the per-CLI config formats are written from memory; \
@@ -407,6 +408,7 @@ mod tests {
             role_kind: RoleKind::Supervise,
             agent: "boss".into(),
             tools_allow: Vec::new(),
+            role_grants: Vec::new(),
         }
     }
 

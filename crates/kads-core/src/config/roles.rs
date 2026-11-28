@@ -66,6 +66,11 @@ pub struct Role {
     /// Set `false` to accept any blocking entry as is.
     #[serde(default = "evidence_required")]
     pub evidence: bool,
+    /// D-184: read-only KADS MCP tools this role may call beyond those its kind is listed for
+    /// (`spec/mcp-tools.md`, column *who*). Only names in [`READ_GRANTABLE_TOOLS`] are accepted
+    /// (validation); the agent's `tools` allowlist must still match each one.
+    #[serde(default)]
+    pub read_tools: Vec<String>,
     /// argv for `engine = "command"`.
     #[serde(default)]
     pub command: Vec<String>,
@@ -151,6 +156,10 @@ impl Role {
         defaults.iter().map(|s| s.to_string()).collect()
     }
 }
+
+/// The KADS MCP tools a role may be granted by `read_tools` (D-184): the read-only ones only.
+/// Nothing that writes (`kads_train_action`, `kads_hold`, submissions) can be granted this way.
+pub const READ_GRANTABLE_TOOLS: &[&str] = &["kads_why", "kads_unit_query", "kads_train_status"];
 
 /// What a role does (DESIGN-ROLES §3). The engine has no special case keyed on a role name.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]

@@ -218,7 +218,9 @@ pub fn allowed(scope: &Scope, tool: &str) -> Result<(), String> {
     let Some(entry) = table.iter().find(|t| t.name == tool) else {
         return Err(format!("unknown tool `{tool}`"));
     };
-    if !entry.roles.is_empty() && !entry.roles.contains(&scope.role_kind) {
+    // D-184: a role may be granted a read-only tool its kind is not listed for (`read_tools`).
+    let granted = kads_core::config::roles::READ_GRANTABLE_TOOLS.contains(&tool) && scope.role_grants.iter().any(|g| g == tool);
+    if !entry.roles.is_empty() && !entry.roles.contains(&scope.role_kind) && !granted {
         let listed: Vec<&str> = entry.roles.iter().map(|k| kind_name(*k)).collect();
         return Err(format!(
             "role kind `{}` may not call `{tool}` (allowed for: {})",
@@ -248,6 +250,7 @@ mod tests {
             role_kind: kind,
             agent: "a".into(),
             tools_allow: tools.iter().map(|s| s.to_string()).collect(),
+            role_grants: Vec::new(),
         }
     }
 
@@ -279,5 +282,21 @@ mod tests {
         let err = allowed(&s, "kads_train_action").unwrap_err();
         assert!(err.contains("role kind `scan`"), "{err}");
         assert!(allowed(&s, "kads_finding_submit").is_ok());
+    }
+
+    #[test]
+    fn a_role_grant_opens_read_only_tools_only() {
+        let mut s = scope(RoleKind::Review, &["kads.*"]);
+        assert!(allowed(&s, "kads_why").is_err());
+        s.role_grants = vec!["kads_why".into(), "kads_unit_query".into(), "kads_train_status".into(), "kads_train_action".into()];
+        assert!(allowed(&s, "kads_why").is_ok());
+        assert!(allowed(&s, "kads_unit_query").is_ok());
+        assert!(allowed(&s, "kads_train_status").is_ok());
+        // A write tool is never opened by a grant, even when the config names it.
+        assert!(allowed(&s, "kads_train_action").is_err());
+        // The agent allowlist still applies to a granted tool.
+        let mut narrow = scope(RoleKind::Review, &["kads_task_get"]);
+        narrow.role_grants = vec!["kads_why".into()];
+        assert!(allowed(&narrow, "kads_why").unwrap_err().contains("does not allow"));
     }
 }

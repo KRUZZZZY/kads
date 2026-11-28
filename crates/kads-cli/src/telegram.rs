@@ -11,6 +11,13 @@
 //! `/status` answers at once with the panel headline and the health verdict; `/help` lists the
 //! commands. Nothing else is interpreted: every other text goes to an agent.
 //!
+//! D-184: the snapshot binary survives a deploy (`resolve_self_exe`); the snapshot has four capped
+//! parts (status, health, agents, train) run side by side, and a part that fails says why; the
+//! acknowledgement names the agent the role would pick (or why the lane waits) and the usual time;
+//! "typing" is sent for every open question on every pass (the long-poll is cut to 4 s while any
+//! is open) and one progress line after 3 minutes; the last 3 exchanges per chat (kv
+//! `telegram.history.<chat>`) go to the brief as `data.history`; `/agents` and `/why` answer at once.
+//!
 //! The bot token and every message text go to `curl` on stdin (`--config -`), never in argv, so
 //! other processes cannot read them from /proc. State is two kv keys: `telegram.offset` (the next
 //! update id) and `telegram.open` (JSON list of units waiting for an answer).
@@ -57,6 +64,12 @@ pub struct Open {
     pub chat: i64,
     pub message: i64,
     pub since: DateTime<Utc>,
+    /// The question, cut, for the chat history once answered (D-184).
+    #[serde(default)]
+    pub question: String,
+    /// The one progress line was sent (D-184).
+    #[serde(default)]
+    pub progress_sent: bool,
 }
 
 /// A `~/` path under `$HOME`.
@@ -192,37 +205,80 @@ fn send(token: &str, chat: i64, reply_to: Option<i64>, text: &str) -> Result<()>
     Ok(())
 }
 
-/// Run this binary with `args` against the same home, at most `secs` seconds; its stdout (cut).
-fn self_output(home: &Path, args: &[&str], secs: u64) -> String {
-    let Ok(exe) = std::env::current_exe() else { return "(kads binary not found)".into() };
-    let Ok(mut child) = Command::new(exe)
+/// The kads binary to run for snapshots and commands (D-184). `exe` is `current_exe()`: after a
+/// deploy replaced the file, Linux reports it as `<path> (deleted)`, and spawning that fails. Then
+/// the same path without the suffix (the new binary) is used when it exists, else `kads` on PATH.
+pub fn resolve_self_exe(exe: Option<PathBuf>, exists: &dyn Fn(&Path) -> bool) -> PathBuf {
+    let Some(exe) = exe else { return PathBuf::from("kads") };
+    let text = exe.to_string_lossy();
+    if let Some(stripped) = text.strip_suffix(" (deleted)") {
+        let stripped = PathBuf::from(stripped);
+        return if exists(&stripped) { stripped } else { PathBuf::from("kads") };
+    }
+    if exists(&exe) {
+        exe
+    } else {
+        PathBuf::from("kads")
+    }
+}
+
+fn self_exe() -> PathBuf {
+    resolve_self_exe(std::env::current_exe().ok(), &|p: &Path| p.is_file())
+}
+
+/// Run this binary with `args` against the same home, at most `secs` seconds. Ok(stdout) when it
+/// printed something (a red `health` exits non-zero and is still an answer); otherwise why not.
+fn run_self(home: &Path, args: &[&str], secs: u64) -> std::result::Result<String, String> {
+    let exe = self_exe();
+    let shown = format!("kads {}", args.join(" "));
+    let mut child = match Command::new(&exe)
         .arg("--home")
         .arg(home)
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .spawn()
-    else {
-        return format!("(kads {} did not start)", args.join(" "));
+    {
+        Ok(c) => c,
+        Err(e) => return Err(format!("{shown} did not start ({}: {e})", exe.display())),
     };
+    // Read both pipes on their own threads so a long output cannot block the child.
+    let reader = |pipe: Option<Box<dyn Read + Send>>| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(mut p) = pipe {
+                let _ = p.read_to_end(&mut buf);
+            }
+            String::from_utf8_lossy(&buf).into_owned()
+        })
+    };
+    let out = reader(child.stdout.take().map(|p| Box::new(p) as Box<dyn Read + Send>));
+    let err = reader(child.stderr.take().map(|p| Box::new(p) as Box<dyn Read + Send>));
     let deadline = Instant::now() + StdDuration::from_secs(secs);
-    loop {
+    let status = loop {
         match child.try_wait() {
-            Ok(Some(_)) => break,
-            Ok(None) if Instant::now() < deadline => std::thread::sleep(StdDuration::from_millis(200)),
+            Ok(Some(st)) => break st,
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(StdDuration::from_millis(100)),
             _ => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return format!("(kads {} timed out after {secs} s)", args.join(" "));
+                return Err(format!("{shown} timed out after {secs} s"));
             }
         }
+    };
+    let out = out.join().unwrap_or_default();
+    let err = err.join().unwrap_or_default();
+    if out.trim().is_empty() {
+        let why = err.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("no output");
+        return Err(format!("{shown} printed nothing (exit {}): {}", status.code().map_or("signal".into(), |c| c.to_string()), cut(why, 300)));
     }
-    let mut s = String::new();
-    if let Some(mut o) = child.stdout.take() {
-        let _ = o.read_to_string(&mut s);
-    }
-    s
+    Ok(out)
+}
+
+/// `run_self`, with the failure as text.
+fn self_output(home: &Path, args: &[&str], secs: u64) -> String {
+    run_self(home, args, secs).unwrap_or_else(|e| format!("({e})"))
 }
 
 fn cut(s: &str, max: usize) -> String {
@@ -232,29 +288,283 @@ fn cut(s: &str, max: usize) -> String {
     }
 }
 
-/// `kads status`, `health` and `agents`, for the agent to answer from.
+/// The parts of the snapshot: title, arguments, character cap.
+const SNAPSHOT_PARTS: &[(&str, &[&str], usize)] = &[
+    ("status", &["status"], 2600),
+    ("health", &["health"], 1200),
+    ("agents working", &["agents"], 2600),
+    ("merge train", &["why", "--train"], 1800),
+];
+
+/// One snapshot section: its title, the command, and the output or why there is none.
+pub fn snapshot_section(title: &str, args: &[&str], max: usize, result: &std::result::Result<String, String>) -> String {
+    let body = match result {
+        Ok(text) => cut(text.trim_end(), max),
+        Err(why) => format!("UNAVAILABLE: {why}"),
+    };
+    format!("== {title} (kads {}) ==\n{body}\n", args.join(" "))
+}
+
+/// `kads status`, `health`, `agents` and `why --train`, run side by side, each capped. A part that
+/// fails says so and why; the snapshot is never silently empty.
 fn snapshot(home: &Path) -> String {
+    let handles: Vec<_> = SNAPSHOT_PARTS
+        .iter()
+        .map(|(_, args, _)| {
+            let home = home.to_path_buf();
+            std::thread::spawn(move || run_self(&home, args, 30))
+        })
+        .collect();
     let mut s = String::new();
-    for args in [&["status"][..], &["health"], &["agents"]] {
-        s.push_str(&format!("$ kads {}\n{}\n", args.join(" "), self_output(home, args, 30).trim_end()));
+    for ((title, args, max), h) in SNAPSHOT_PARTS.iter().zip(handles) {
+        let r = h.join().unwrap_or_else(|_| Err("the reader thread panicked".into()));
+        s.push_str(&snapshot_section(title, args, *max, &r));
     }
     cut(&s, SNAPSHOT_MAX)
 }
 
 /// The `/status` answer: the panel headline and the health verdict.
 fn status_line(home: &Path) -> String {
-    let panel = self_output(home, &["status", "--panel"], 30);
-    let head = serde_json::from_str::<Value>(panel.trim())
-        .ok()
-        .and_then(|v| v.pointer("/headline/text").and_then(Value::as_str).map(str::to_string))
-        .unwrap_or_else(|| "KADS status unreadable".into());
+    let head = match run_self(home, &["status", "--panel"], 30) {
+        Ok(panel) => serde_json::from_str::<Value>(panel.trim())
+            .ok()
+            .and_then(|v| v.pointer("/headline/text").and_then(Value::as_str).map(str::to_string))
+            .unwrap_or_else(|| "KADS status: the panel output is not readable".into()),
+        Err(e) => format!("KADS status unavailable: {e}"),
+    };
     let health = self_output(home, &["health"], 30);
     format!("{head}\n{}", health.lines().next().unwrap_or("").trim())
 }
 
-const HELP: &str = "KADS owner chat.\n\
+/// `/why <unit|lane|train>`: the explain engine's answer, from this binary.
+fn why_answer(set: &ConfigSet, home: &Path, arg: Option<&str>) -> String {
+    let Some(arg) = arg.map(str::trim).filter(|a| !a.is_empty()) else {
+        return "Usage: /why <unit id | lane name | train>".into();
+    };
+    let args: Vec<&str> = if arg == "train" {
+        vec!["why", "--train"]
+    } else if set.lane(arg).is_some() {
+        vec!["why", arg]
+    } else {
+        vec!["why", "--unit", arg]
+    };
+    cut(self_output(home, &args, 45).trim(), 7000)
+}
+
+/// A model id as people say it: `claude-opus-5-5` -> `Opus 5.5`, `gpt-6.1-terra` -> `GPT 6.1 Terra`,
+/// `deepseek-v4-1-flash-1017` -> `DeepSeek V4.1 Flash 1017`.
+pub fn model_label(model: &str) -> String {
+    let m = model.strip_prefix("claude-").unwrap_or(model);
+    let mut words: Vec<String> = Vec::new();
+    for tok in m.split('-').filter(|t| !t.is_empty()) {
+        let numeric = tok.len() <= 2 && tok.chars().all(|c| c.is_ascii_digit());
+        let prev_ends_digit = words.last().is_some_and(|w| w.chars().last().is_some_and(|c| c.is_ascii_digit()));
+        if numeric && prev_ends_digit && !words.last().is_some_and(|w| w.contains('.')) {
+            let last = words.last_mut().expect("checked");
+            last.push('.');
+            last.push_str(tok);
+            continue;
+        }
+        let word = match tok {
+            "gpt" => "GPT".to_string(),
+            "deepseek" => "DeepSeek".to_string(),
+            "glm" => "GLM".to_string(),
+            t => {
+                let mut c = t.chars();
+                c.next().map(|f| f.to_uppercase().collect::<String>() + c.as_str()).unwrap_or_default()
+            }
+        };
+        words.push(word);
+    }
+    words.join(" ")
+}
+
+/// `<model> (<account>)` for an agent of the config, else its name.
+fn agent_label(set: &ConfigSet, agent: &str) -> String {
+    match set.agent(agent) {
+        Some(a) => match (a.runner.model.as_deref(), a.account.as_deref()) {
+            (Some(m), Some(acc)) => format!("{} ({acc})", model_label(m)),
+            (Some(m), None) => model_label(m),
+            _ => agent.to_string(),
+        },
+        None => agent.to_string(),
+    }
+}
+
+/// The role a submit kind's manual trigger starts at, and the enabled lanes that serve it.
+fn chat_role<'a>(set: &'a ConfigSet, kind: &str) -> Option<(&'a kads_core::config::Role, Vec<String>)> {
+    let trigger = set
+        .pipeline
+        .trigger
+        .iter()
+        .filter(|t| t.on == "manual")
+        .find(|t| t.submit.get("kind").and_then(|v| v.as_str()) == Some(kind))?;
+    let step = set.step(trigger.step.as_deref()?)?;
+    let role = set.role(&step.role)?;
+    let lanes = match &step.lane {
+        Some(l) => vec![l.clone()],
+        None => set
+            .lanes
+            .lane
+            .iter()
+            .filter(|l| l.enabled && l.roles.as_ref().is_some_and(|r| r.iter().any(|n| n == &role.name)))
+            .map(|l| l.name.clone())
+            .collect(),
+    };
+    Some((role, lanes))
+}
+
+const HELP_HEAD: &str = "KADS owner chat.\n\
 /status  the status line and health verdict, at once\n\
-anything else  is sent to an agent (Opus 5.5 on personal, then work, then Terra, then DeepSeek on Vibe: the first whose plan has usage left), which answers here.";
+/agents  the agents working now (kads agents), at once\n\
+/why <unit | lane | train>  why it is (not) moving, from the explain engine, at once\n\
+/help  this text\n\n\
+Anything else is a question for an agent. I reply at once with who is answering (or why it has to \
+wait), show \"typing\" while it works, send one progress line if it takes more than 3 minutes, and \
+reply to your message with the answer. The agent sees KADS as it was when you wrote (status, \
+health, agents, train), your last 3 questions and answers here, and read-only KADS tools. It \
+changes nothing; for a change it tells you the command to run.";
+
+fn help_text(set: &ConfigSet, kind: &str) -> String {
+    let order = match chat_role(set, kind) {
+        Some((role, _)) if !role.agents.is_empty() => {
+            let names: Vec<String> = role.agents.iter().map(|a| agent_label(set, a)).collect();
+            format!("\n\nWho answers: the first of {} whose plan has usage left.", names.join(", then "))
+        }
+        _ => String::new(),
+    };
+    format!("{HELP_HEAD}{order}")
+}
+
+/// What the dispatcher says about the chat lane right now.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct LaneView {
+    /// The agent the role would pick, as a label.
+    pub agent: Option<String>,
+    /// `Some(reason)` when the lane would not start now.
+    pub blocked: Option<String>,
+}
+
+/// The chat lane's state for `unit` (or for no unit yet): one read-only dispatch tick.
+fn lane_view(set: &ConfigSet, store: &Store, kind: &str, unit: &str, now: DateTime<Utc>) -> LaneView {
+    let Some((role, lanes)) = chat_role(set, kind) else { return LaneView::default() };
+    let Ok((w, plan)) = crate::dispatch_cmds::tick(set, store, now) else { return LaneView::default() };
+    let lane_cfg = lanes.first().and_then(|l| set.lane(l));
+    let agent = w
+        .units
+        .iter()
+        .find(|u| u.id == unit)
+        .and_then(|u| kads_dispatch::select::select_agent(set, role, u, lane_cfg, &w))
+        .map(|a| agent_label(set, &a));
+    let results: Vec<_> = plan.results.iter().filter(|r| lanes.contains(&r.lane)).collect();
+    let starts = plan.starts.iter().any(|s| s.unit == unit) || results.iter().any(|r| r.passed);
+    let blocked = if starts || results.is_empty() {
+        None
+    } else {
+        let r = results[0];
+        let until = r.until.map(|t| format!(" (clears {} UTC)", t.format("%H:%M"))).unwrap_or_default();
+        Some(format!("the {} lane waits at {}: {}{until}", r.lane, r.gate, cut(&r.reason, 300)))
+    };
+    LaneView { agent, blocked }
+}
+
+/// The median minutes of the role's last finished runs, when there are at least 3.
+pub fn typical_minutes(durations_s: &[i64]) -> Option<i64> {
+    if durations_s.len() < 3 {
+        return None;
+    }
+    let mut d = durations_s.to_vec();
+    d.sort_unstable();
+    Some(((d[d.len() / 2] + 59) / 60).max(1))
+}
+
+fn role_typical_minutes(store: &Store, role: &str) -> Option<i64> {
+    let runs = store.recent_runs(400).ok()?;
+    let d: Vec<i64> = runs
+        .iter()
+        .filter(|r| r.role == role && r.state == "done")
+        .filter_map(|r| r.finished.map(|f| (f - r.started).num_seconds()))
+        .take(10)
+        .collect();
+    typical_minutes(&d)
+}
+
+/// The acknowledgement for a submitted question (D-184).
+pub fn ack_text(view: &LaneView, typical_min: Option<i64>, unit: &str) -> String {
+    let who = view.agent.as_deref().map_or("an agent".to_string(), |a| a.to_string());
+    let usually = match typical_min {
+        Some(m) if m <= 1 => "Usually about a minute".to_string(),
+        Some(m) => format!("Usually about {m} minutes"),
+        None => "Usually 1 to 2 minutes".to_string(),
+    };
+    match &view.blocked {
+        None => format!("Got it, asking {who}. {usually}; I'll reply to this message. (ref: {unit})"),
+        Some(reason) => format!(
+            "Got it, but it has to wait: {reason}. {who} answers when the lane opens; I'll reply to this message. (ref: {unit})"
+        ),
+    }
+}
+
+/// The one progress line for a question open past [`PROGRESS_AFTER`].
+fn progress_text(set: &ConfigSet, store: &Store, kind: &str, o: &Open, now: DateTime<Utc>) -> String {
+    let mins = (now - o.since).num_minutes();
+    let runs = store.runs_for_unit(&o.unit).unwrap_or_default();
+    if let Some(run) = runs.iter().filter(|r| r.state == "running").max_by_key(|r| r.started) {
+        let ran = (now - run.started).num_minutes();
+        return format!("Still working: {} is running, {ran} min in ({mins} min since your message).", agent_label(set, &run.agent));
+    }
+    let view = lane_view(set, store, kind, &o.unit, now);
+    match view.blocked {
+        Some(reason) => format!("Waiting, {mins} min in: {reason}."),
+        None => {
+            let status = store.get_unit(&o.unit).ok().flatten().map(|u| format!("{} ({})", u.status.as_str(), u.status_reason)).unwrap_or_default();
+            format!("Still queued, {mins} min in: no session has started yet; the unit is {status}. It should start at the next dispatch tick.")
+        }
+    }
+}
+
+/// One question and its answer, kept per chat for follow-ups (D-184).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Exchange {
+    pub q: String,
+    pub a: String,
+    pub at: DateTime<Utc>,
+}
+
+/// Exchanges kept per chat.
+const HISTORY_KEEP: usize = 3;
+const HISTORY_Q_MAX: usize = 800;
+const HISTORY_A_MAX: usize = 1500;
+
+fn history_key(chat: i64) -> String {
+    format!("telegram.history.{chat}")
+}
+
+fn load_history(store: &Store, chat: i64) -> Vec<Exchange> {
+    store.kv_get(&history_key(chat)).ok().flatten().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
+}
+
+/// `history` with one exchange added, each side cut, the oldest dropped past [`HISTORY_KEEP`].
+pub fn push_history(mut history: Vec<Exchange>, q: &str, a: &str, at: DateTime<Utc>) -> Vec<Exchange> {
+    history.push(Exchange { q: cut(q, HISTORY_Q_MAX), a: cut(a, HISTORY_A_MAX), at });
+    let n = history.len();
+    if n > HISTORY_KEEP {
+        history.drain(..n - HISTORY_KEEP);
+    }
+    history
+}
+
+fn save_history(store: &Store, chat: i64, q: &str, a: &str, now: DateTime<Utc>) {
+    let h = push_history(load_history(store, chat), q, a, now);
+    if let Ok(text) = serde_json::to_string(&h) {
+        let _ = store.kv_set(&history_key(chat), &text, now);
+    }
+}
+
+/// A question this old with no answer gets one progress line.
+const PROGRESS_AFTER_MIN: i64 = 3;
+/// The long-poll is cut to this while questions are open, so "typing" (shown ~5 s) stays on.
+const TYPING_POLL_S: u64 = 4;
 
 fn load_open(store: &Store) -> Vec<Open> {
     store.kv_get(KV_OPEN).ok().flatten().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
@@ -265,54 +575,97 @@ fn save_open(store: &Store, open: &[Open], now: DateTime<Utc>) -> Result<()> {
 }
 
 /// The answer of a final unit: `reply` (else `summary`) of its latest run's `output.json`, or why
-/// there is none.
-fn answer_of(store: &Store, unit: &str) -> String {
+/// there is none. `Ok` for a real answer (kept in the chat history), `Err` for the explanation.
+fn answer_of(store: &Store, unit: &str) -> std::result::Result<String, String> {
     let runs = store.runs_for_unit(unit).unwrap_or_default();
     let Some(run) = runs.iter().filter(|r| r.run_dir.is_some()).max_by_key(|r| r.started) else {
-        return format!("No agent ran for {unit}. `kads task {unit}` has the history.");
+        return Err(format!("No agent ran for {unit}. /why {unit} has the history."));
     };
     let out = run.run_dir.as_deref().map(|d| Path::new(d).join("output.json"));
     let value = out.and_then(|p| std::fs::read_to_string(p).ok()).and_then(|t| serde_json::from_str::<Value>(&t).ok());
     let text = value.as_ref().and_then(|v| v.get("reply").or_else(|| v.get("summary"))).and_then(Value::as_str);
     match text {
-        Some(t) if !t.trim().is_empty() => t.to_string(),
-        _ => format!(
-            "The agent ({}) finished {} without an answer. `kads task {unit}` has the run.",
+        Some(t) if !t.trim().is_empty() => Ok(t.to_string()),
+        _ => Err(format!(
+            "The agent ({}) finished {} without an answer. /why {unit} has the run.",
             run.agent,
             run.outcome.as_deref().unwrap_or(&run.state)
-        ),
+        )),
     }
 }
 
-/// Send the answers of finished units and time out the old ones. Returns the open list left.
-fn settle(store: &Store, token: &str, open: Vec<Open>, reply_timeout: chrono::Duration, now: DateTime<Utc>) -> Vec<Open> {
+/// Send the answers of finished units, time out the old ones, and send one progress line for a
+/// question open past [`PROGRESS_AFTER_MIN`]. Returns the open list left.
+fn settle(set: &ConfigSet, store: &Store, token: &str, kind: &str, open: Vec<Open>, reply_timeout: chrono::Duration, now: DateTime<Utc>) -> Vec<Open> {
     let mut left = Vec::new();
-    for o in open {
+    for mut o in open {
         let unit = store.get_unit(&o.unit).ok().flatten();
-        let text = match &unit {
-            None => Some(format!("Unit {} is gone from the store.", o.unit)),
-            Some(u) if u.status.is_final() => Some(answer_of(store, &o.unit)),
-            Some(u) if now - o.since > reply_timeout => Some(format!(
-                "No answer after {} min; {} is {} ({}). I stopped waiting: `kads task {}`.",
-                reply_timeout.num_minutes(),
-                o.unit,
-                u.status.as_str(),
-                u.status_reason,
-                o.unit
-            )),
-            Some(_) => None,
+        let (text, answered) = match &unit {
+            None => (Some(format!("Unit {} is gone from the store.", o.unit)), None),
+            Some(u) if u.status.is_final() => match answer_of(store, &o.unit) {
+                Ok(a) => (Some(a.clone()), Some(a)),
+                Err(e) => (Some(e), None),
+            },
+            Some(u) if now - o.since > reply_timeout => (
+                Some(format!(
+                    "No answer after {} min; {} is {} ({}). I stopped waiting: /why {}.",
+                    reply_timeout.num_minutes(),
+                    o.unit,
+                    u.status.as_str(),
+                    u.status_reason,
+                    o.unit
+                )),
+                None,
+            ),
+            Some(_) => (None, None),
         };
         match text {
-            Some(t) => {
-                if let Err(e) = send(token, o.chat, Some(o.message), &t) {
+            Some(t) => match send(token, o.chat, Some(o.message), &t) {
+                Ok(()) => {
+                    if let Some(a) = answered {
+                        if !o.question.is_empty() {
+                            save_history(store, o.chat, &o.question, &a, now);
+                        }
+                    }
+                }
+                Err(e) => {
                     eprintln!("telegram: answer for {} not sent: {e:#}", o.unit);
                     left.push(o); // retried on the next pass
                 }
+            },
+            None => {
+                if !o.progress_sent && now - o.since >= chrono::Duration::minutes(PROGRESS_AFTER_MIN) {
+                    let line = progress_text(set, store, kind, &o, now);
+                    match send(token, o.chat, Some(o.message), &line) {
+                        Ok(()) => o.progress_sent = true,
+                        Err(e) => eprintln!("telegram: progress for {} not sent: {e:#}", o.unit),
+                    }
+                }
+                left.push(o)
             }
-            None => left.push(o),
         }
     }
     left
+}
+
+/// The chats with a question open, once each.
+pub fn typing_chats(open: &[Open]) -> Vec<i64> {
+    open.iter().map(|o| o.chat).collect::<BTreeSet<_>>().into_iter().collect()
+}
+
+/// The long-poll timeout for a pass: capped while questions are open, so "typing" is refreshed.
+pub fn poll_timeout(configured: u64, open: usize) -> u64 {
+    if open > 0 {
+        configured.min(TYPING_POLL_S)
+    } else {
+        configured
+    }
+}
+
+fn typing(token: &str, chat: i64) {
+    if let Err(e) = api(token, "sendChatAction", &[("chat_id", chat.to_string()), ("action", "typing".into())], 10) {
+        eprintln!("telegram: typing for chat {chat} not sent: {e:#}");
+    }
 }
 
 struct Pass<'a> {
@@ -321,7 +674,8 @@ struct Pass<'a> {
 }
 
 impl Pass<'_> {
-    /// One poll (`timeout_s` long) and one settle pass. Errors are the poll's; the caller retries.
+    /// One poll (`timeout_s` long, less while questions are open) and one settle pass. Errors are
+    /// the poll's; the caller retries.
     fn once(&mut self, timeout_s: u64) -> Result<()> {
         let set: ConfigSet = self.ctx.load_config()?;
         let mut store = self.ctx.open_store(&set)?;
@@ -333,8 +687,12 @@ impl Pass<'_> {
         let reply_timeout = parse_duration(&tg.reply_timeout).map_err(|e| anyhow!("reply_timeout: {e}"))?;
         let home = set.dir.clone();
 
-        let open = settle(&store, &creds.token, load_open(&store), reply_timeout, Utc::now());
+        let open = settle(&set, &store, &creds.token, &tg.submit_kind, load_open(&store), reply_timeout, Utc::now());
         save_open(&store, &open, Utc::now())?;
+        for chat in typing_chats(&open) {
+            typing(&creds.token, chat);
+        }
+        let timeout_s = poll_timeout(timeout_s, open.len());
 
         let offset: i64 = store.kv_get(KV_OFFSET)?.and_then(|s| s.parse().ok()).unwrap_or(0);
         let params = vec![("offset", offset.to_string()), ("timeout", timeout_s.to_string()), ("allowed_updates", "[\"message\"]".to_string())];
@@ -360,10 +718,14 @@ impl Pass<'_> {
                 send(&creds.token, chat, Some(msg_id), "Only text messages are understood.")?;
                 continue;
             };
-            let command = text.split_whitespace().next().unwrap_or("").split('@').next().unwrap_or("");
+            let mut words = text.splitn(2, char::is_whitespace);
+            let command = words.next().unwrap_or("").split('@').next().unwrap_or("");
+            let rest = words.next();
             match command {
-                "/start" | "/help" => send(&creds.token, chat, Some(msg_id), HELP)?,
+                "/start" | "/help" => send(&creds.token, chat, Some(msg_id), &help_text(&set, &tg.submit_kind))?,
                 "/status" => send(&creds.token, chat, Some(msg_id), &status_line(&home))?,
+                "/agents" => send(&creds.token, chat, Some(msg_id), &cut(self_output(&home, &["agents"], 30).trim(), 7000))?,
+                "/why" => send(&creds.token, chat, Some(msg_id), &why_answer(&set, &home, rest))?,
                 _ if open.len() >= tg.max_open as usize => send(
                     &creds.token,
                     chat,
@@ -371,14 +733,20 @@ impl Pass<'_> {
                     &format!("Busy: {} question(s) still being answered ({}). Ask again when one is back.", open.len(), open.iter().map(|o| o.unit.as_str()).collect::<Vec<_>>().join(", ")),
                 )?,
                 _ => {
+                    // The snapshot takes some seconds: show that something is happening.
+                    typing(&creds.token, chat);
                     let target = cut(text, MAX_TARGET);
-                    let extra = json!({"source": "telegram", "chat": chat, "message": msg_id, "snapshot": snapshot(&home)});
+                    let history = load_history(&store, chat);
+                    let extra = json!({"source": "telegram", "chat": chat, "message": msg_id, "snapshot": snapshot(&home), "history": history});
+                    let now = Utc::now();
                     match kads_job::pipeline::submit(&mut store, &set, &tg.submit_kind, &target, now, extra) {
                         Ok(id) => {
                             store.append_event(&EventRecord::new(EventKind::Operator, ACTOR, format!("telegram: message submitted as {id}")).at(now).unit(id.clone()))?;
-                            open.push(Open { unit: id.clone(), chat, message: msg_id, since: now });
+                            open.push(Open { unit: id.clone(), chat, message: msg_id, since: now, question: cut(text, HISTORY_Q_MAX), progress_sent: false });
                             save_open(&store, &open, now)?;
-                            send(&creds.token, chat, Some(msg_id), &format!("On it ({id})."))?;
+                            let view = lane_view(&set, &store, &tg.submit_kind, &id, now);
+                            let typical = chat_role(&set, &tg.submit_kind).and_then(|(r, _)| role_typical_minutes(&store, &r.name));
+                            send(&creds.token, chat, Some(msg_id), &ack_text(&view, typical, &id))?;
                         }
                         Err(e) => send(&creds.token, chat, Some(msg_id), &format!("Could not submit it: {e:#}"))?,
                     }
@@ -419,12 +787,14 @@ pub fn once(ctx: &Ctx) -> Result<i32> {
     }
 }
 
-/// `kads telegram check`: config, credentials (never printed), the trigger, and `getMe`.
+/// `kads telegram check`: config, credentials (never printed), the trigger, the binary snapshots
+/// run, and `getMe`.
 pub fn check(ctx: &Ctx) -> Result<i32> {
     let set = ctx.load_config()?;
     let tg = &set.policy.telegram;
     println!("enabled: {}", tg.enabled);
     println!("env_file: {}", expand_home(&tg.env_file).display());
+    println!("kads binary for snapshots: {}", self_exe().display());
     let creds = match load_creds(tg) {
         Ok(c) => c,
         Err(e) => {
@@ -435,6 +805,9 @@ pub fn check(ctx: &Ctx) -> Result<i32> {
     println!("credentials: token set, {} allowed user(s)", creds.allowed.len());
     let trigger = set.pipeline.trigger.iter().any(|t| t.on == "manual" && t.submit.get("kind").and_then(|v| v.as_str()) == Some(tg.submit_kind.as_str()));
     println!("submit kind '{}': {}", tg.submit_kind, if trigger { "has a manual trigger" } else { "NO manual trigger in pipeline.toml" });
+    if let Some((role, lanes)) = chat_role(&set, &tg.submit_kind) {
+        println!("role '{}' (read_tools {:?}), lanes {:?}", role.name, role.read_tools, lanes);
+    }
     match api(&creds.token, "getMe", &[], 20) {
         Ok(me) => println!("bot: @{}", me.get("username").and_then(Value::as_str).unwrap_or("?")),
         Err(e) => {
@@ -478,5 +851,88 @@ mod tests {
         let parts = chunks(&lines);
         assert_eq!(parts.len(), 2);
         assert!(parts[1].ends_with(&"b".repeat(20)));
+    }
+
+    #[test]
+    fn a_replaced_binary_resolves_to_its_new_file_or_to_path() {
+        let live = PathBuf::from("/home/u/.local/bin/kads");
+        let deleted = PathBuf::from("/home/u/.local/bin/kads (deleted)");
+        let only_live = |p: &Path| p == Path::new("/home/u/.local/bin/kads");
+        let nothing = |_: &Path| false;
+        // The running file was replaced by a deploy: the new file at the same path.
+        assert_eq!(resolve_self_exe(Some(deleted.clone()), &only_live), live);
+        // Replaced and removed: the one on PATH.
+        assert_eq!(resolve_self_exe(Some(deleted), &nothing), PathBuf::from("kads"));
+        // Unchanged: itself.
+        assert_eq!(resolve_self_exe(Some(live.clone()), &only_live), live);
+        // Gone without the suffix, or unknown: PATH.
+        assert_eq!(resolve_self_exe(Some(live), &nothing), PathBuf::from("kads"));
+        assert_eq!(resolve_self_exe(None, &only_live), PathBuf::from("kads"));
+    }
+
+    #[test]
+    fn a_missing_binary_is_reported_in_its_snapshot_section_not_left_empty() {
+        let ok = snapshot_section("health", &["health"], 10, &Ok("health: GREEN and a long tail\n".into()));
+        assert!(ok.starts_with("== health (kads health) ==\nhealth: GR"), "{ok}");
+        assert!(ok.contains("[cut at 10 characters]"));
+        let bad = snapshot_section("merge train", &["why", "--train"], 10, &Err("kads why --train timed out after 30 s".into()));
+        assert_eq!(bad, "== merge train (kads why --train) ==\nUNAVAILABLE: kads why --train timed out after 30 s\n");
+    }
+
+    #[test]
+    fn models_are_named_as_people_say_them() {
+        assert_eq!(model_label("claude-opus-5-5"), "Opus 5.5");
+        assert_eq!(model_label("claude-sonnet-5-5"), "Sonnet 5.5");
+        assert_eq!(model_label("gpt-6.1-terra"), "GPT 6.1 Terra");
+        assert_eq!(model_label("deepseek-v4-1-flash-1017"), "DeepSeek V4.1 Flash 1017");
+    }
+
+    #[test]
+    fn the_ack_names_the_agent_and_the_wait() {
+        let view = LaneView { agent: Some("GPT 6.1 Terra (codex)".into()), blocked: None };
+        assert_eq!(
+            ack_text(&view, Some(2), "owner-chat-1"),
+            "Got it, asking GPT 6.1 Terra (codex). Usually about 2 minutes; I'll reply to this message. (ref: owner-chat-1)"
+        );
+        assert!(ack_text(&LaneView::default(), None, "x").starts_with("Got it, asking an agent. Usually 1 to 2 minutes"));
+        let blocked = LaneView { agent: Some("Opus 5.5 (personal)".into()), blocked: Some("the owner-chat lane waits at quota_window: personal at 100% (clears 13:50 UTC)".into()) };
+        let t = ack_text(&blocked, Some(1), "x");
+        assert!(t.starts_with("Got it, but it has to wait: the owner-chat lane waits at quota_window"), "{t}");
+        assert!(t.contains("Opus 5.5 (personal) answers when the lane opens"), "{t}");
+    }
+
+    #[test]
+    fn typical_minutes_is_the_median_rounded_up() {
+        assert_eq!(typical_minutes(&[60, 70]), None);
+        assert_eq!(typical_minutes(&[30, 200, 61]), Some(2));
+        assert_eq!(typical_minutes(&[5, 10, 20]), Some(1));
+    }
+
+    #[test]
+    fn history_keeps_the_last_three_exchanges_cut() {
+        let t = Utc::now();
+        let mut h = Vec::new();
+        for i in 0..5 {
+            h = push_history(h, &format!("q{i}"), &"a".repeat(HISTORY_A_MAX + 10), t);
+        }
+        assert_eq!(h.iter().map(|e| e.q.as_str()).collect::<Vec<_>>(), ["q2", "q3", "q4"]);
+        assert!(h[0].a.ends_with(&format!("[cut at {HISTORY_A_MAX} characters]")));
+    }
+
+    #[test]
+    fn typing_is_refreshed_while_questions_are_open() {
+        assert_eq!(poll_timeout(50, 0), 50);
+        assert_eq!(poll_timeout(50, 2), TYPING_POLL_S);
+        assert_eq!(poll_timeout(0, 1), 0);
+        let o = |chat| Open { unit: "u".into(), chat, message: 1, since: Utc::now(), question: String::new(), progress_sent: false };
+        assert_eq!(typing_chats(&[o(5), o(3), o(5)]), vec![3, 5]);
+    }
+
+    #[test]
+    fn an_open_list_written_before_d184_still_loads() {
+        let old = r#"[{"unit":"owner-chat-1","chat":1,"message":2,"since":"2026-11-28T13:10:50Z"}]"#;
+        let v: Vec<Open> = serde_json::from_str(old).unwrap();
+        assert_eq!(v[0].question, "");
+        assert!(!v[0].progress_sent);
     }
 }

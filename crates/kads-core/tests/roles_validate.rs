@@ -344,3 +344,12 @@ fn a_driver_false_model_never_drives_through_a_role_agent() {
     let ok = load(&src);
     assert!(ok.as_ref().err().is_none_or(|errs| !errs.iter().any(|e| e.message.contains("driver = false"))), "{ok:?}");
 }
+
+#[test]
+fn read_tools_grant_only_read_only_kads_tools() {
+    let ok = "[[role]]\nname = \"scan\"\nkind = \"scan\"\nagents = [\"lead\"]\nread_tools = [\"kads_why\", \"kads_unit_query\", \"kads_train_status\"]\n";
+    let set = load(&with("roles.toml", ok)).unwrap_or_else(|e| panic!("{e:#?}"));
+    assert_eq!(set.role("scan").unwrap().read_tools.len(), 3);
+    let bad = "[[role]]\nname = \"scan\"\nkind = \"scan\"\nagents = [\"lead\"]\nread_tools = [\"kads_why\", \"kads_train_action\"]\n";
+    expect_error(&errors(&with("roles.toml", bad)), "roles.toml", 5, "kads_train_action");
+}
