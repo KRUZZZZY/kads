@@ -990,3 +990,46 @@ fn a_rejected_config_is_noticed_after_ten_minutes_and_readers_still_read() {
     assert_eq!(code(&out), 0, "{}", text(&out.stderr));
     assert_eq!(store(&fx.home).kv_get("config.rejected.since").unwrap(), None);
 }
+
+/// D-183 (live 2026-11-27/28, nine voided reviews): a fix job outlives its session row while it runs
+/// its post-session checks (here a negative control whose test takes 4 s a run). The recovery sweep
+/// used to see a unit in `fixing` with no running session row, older than `session_lost_after`, and
+/// release it to `queued` under the job (`released: no session for N min`); it was claimed a second
+/// time on the same worktree, the first job then set it in-qa, and its review ran beside the second
+/// fix session. A unit whose job thread is alive is not stuck, whatever its session row says.
+#[test]
+fn a_unit_whose_fix_job_is_in_its_post_session_checks_is_not_released_or_claimed_twice() {
+    let fx = fixture();
+    write_config(&fx, "\n[reliability]\nsession_lost_after = \"1s\"\n");
+    let repo_toml = fx.home.join("repo.toml");
+    let repo = fs::read_to_string(&repo_toml).unwrap();
+    write(&repo_toml, &repo.replace("test_command = \"sh tests/t.sh\"", "test_command = \"sleep 4; sh tests/t.sh\""));
+    // Only the fix lane: the review is not under test here.
+    write(&fx.home.join("lanes.toml"), &LANES[..LANES.find("[[lane]]\nname = \"reviewer\"").unwrap()]);
+    write_fake(&fx, vec![fix_step()]);
+    add_b1(&fx);
+
+    let mut live = Command::new(env!("CARGO_BIN_EXE_kads"))
+        .arg("--home")
+        .arg(&fx.home)
+        .arg("run")
+        .spawn()
+        .expect("start kads run");
+    let reached = wait_until(|| unit_status(&fx.home, "B1") == UnitStatus::InQa, 90);
+    // Two more ticks after in-qa, so a second claim made in the window would show.
+    std::thread::sleep(std::time::Duration::from_millis(2500));
+    let out = kads(&fx.home, None, &["stop"]);
+    assert_eq!(code(&out), 0, "stop: {}", text(&out.stderr));
+    let status = wait_exit(&mut live, 90).expect("loop exits after stop");
+    assert!(status.success(), "clean exit after stop");
+
+    let releases: Vec<Value> = store_events_of(&fx.home, EventKind::Supervisor)
+        .into_iter()
+        .filter(|e| e["summary"].as_str().is_some_and(|s| s.contains("released: no session")))
+        .collect();
+    assert!(releases.is_empty(), "released under its own job: {releases:?}");
+    assert!(reached, "B1 reaches in-qa");
+    let dispatches = store_events_of(&fx.home, EventKind::Dispatch);
+    assert_eq!(dispatches.len(), 1, "one fix session, never a second claim: {dispatches:?}");
+    assert_eq!(unit_status(&fx.home, "B1"), UnitStatus::InQa);
+}

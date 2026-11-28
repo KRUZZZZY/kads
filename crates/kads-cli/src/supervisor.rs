@@ -769,8 +769,11 @@ impl Supervisor {
         let set = Arc::clone(&self.live);
         // Self-recovery (REL-b, D-46) runs before any dispatch, so a fault that cleared since the
         // last cycle does not hold this cycle's starts.
-        // Units this process is still claiming or preparing are not stuck, whatever their age.
-        let busy: Vec<String> = self.in_flight(store).unwrap_or_default().into_iter().map(|r| r.unit).collect();
+        // Units this process is still claiming, preparing, running or finishing are not stuck,
+        // whatever their age (D-183: a job thread outlives its session row while it checks and
+        // records what the session left; released then, the unit was claimed a second time on
+        // the same worktree and reviewed under the second session).
+        let busy = self.live_session_units();
         if let Err(e) = reliability::recover_with(store, &set, now, &reliability::process_alive, &busy) {
             note(store, now, format!("recovery sweep failed: {e:#}"));
         }
@@ -1506,6 +1509,18 @@ impl Supervisor {
     /// the store).
     fn in_flight(&self, store: &Store) -> Result<Vec<SessionRecord>> {
         Ok(self.in_flight_entries(store)?.into_iter().map(|e| e.record).collect())
+    }
+
+    /// D-183: the unit of every session thread (or session unit) this process dispatched that has
+    /// not finished, whatever its phase: before its session row exists (claim, gate, prepare),
+    /// while the row is running, and after the row is finished while the job still runs its
+    /// post-session checks (negctl, submit checks, the review decision) and writes the outcome.
+    fn live_session_units(&self) -> Vec<String> {
+        self.running
+            .iter()
+            .filter(|r| !r.handle.is_finished())
+            .filter_map(|r| r.dispatched.as_ref().map(|rec| rec.unit.clone()))
+            .collect()
     }
 
     /// [`Self::in_flight`] with each session's phase: `dispatched` until its thread has claimed

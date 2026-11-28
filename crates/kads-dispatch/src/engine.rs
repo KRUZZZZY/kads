@@ -2379,6 +2379,10 @@ fn pick_first_unclaimed(w: &World, units: &[&Unit], tick: &Tick, class: &'static
             by.insert(lane.clone());
             continue;
         }
+        if let Some(lane) = running_on(w, u) {
+            by.insert(lane.to_string());
+            continue;
+        }
         match tick_alias_holder(w, tick, u) {
             None => {
                 return Outcome::Pick { unit: u.id.clone(), class, candidates };
@@ -2399,10 +2403,18 @@ fn pick_first_unclaimed(w: &World, units: &[&Unit], tick: &Tick, class: &'static
     }
 }
 
-/// True when `u` cannot start this tick: its own id was claimed, or its canonical identity is
-/// held by another unit (`alias_holder`).
+/// True when `u` cannot start this tick: its own id was claimed, a session of it is still running
+/// (D-183), or its canonical identity is held by another unit (`alias_holder`).
 fn claimed_now(w: &World, tick: &Tick, u: &Unit) -> bool {
-    tick.claimed.contains_key(&u.id) || tick_alias_holder(w, tick, u).is_some()
+    tick.claimed.contains_key(&u.id) || running_on(w, u).is_some() || tick_alias_holder(w, tick, u).is_some()
+}
+
+/// D-183: the lane of a session of `u` itself that is still running (a session row, or a start the
+/// live supervisor has dispatched and not yet recorded). Its worktree is in use, so no other
+/// session of the unit starts on it, whatever the unit's status says: a review started beside a
+/// fix session still writing the tree was voided as "worktree left dirty" or "HEAD moved".
+fn running_on<'a>(w: &'a World, u: &Unit) -> Option<&'a str> {
+    w.running.iter().find(|s| s.unit == u.id).map(|s| s.lane.as_str())
 }
 
 /// [`alias_holder`] within a tick: the same answer, with the running units looked up through the
