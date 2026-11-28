@@ -522,11 +522,18 @@ fn apply(
             run::restore(cfg, store, prev, "review cancelled", now)?;
             Ok(ReviewOutcome::Cancelled)
         }
-        ReviewDecision::Retry { attempts, reason, .. } => {
+        ReviewDecision::Retry { attempts, reason, reask_with_own_answer } => {
             ctx.tracker.set_outcome("unclear");
             let mut unit = run::reload(store, unit_id)?;
             run::set_data(&mut unit, "review_attempts", serde_json::to_value(&attempts)?);
             run::set_data(&mut unit, "last_review_text", json!(facts.text));
+            // D-182: the unfounded rejection the retry is told about. An unusable retry after it
+            // leaves the note in place: the attempt is still the same one.
+            if reask_with_own_answer {
+                if let Some(a) = facts.answer {
+                    run::set_data(&mut unit, QA_UNFOUNDED, json!({"verdict": a.verdict.as_str(), "summary": a.summary}));
+                }
+            }
             store.upsert_unit(&unit)?;
             store.append_event(&verdict_event(ctx, prev, facts, "retry", &format!("review retry: {reason}"), record)?)?;
             status::set(store, cfg, unit_id, prev.status, &reason, "review", now)?;
@@ -537,6 +544,7 @@ fn apply(
             let mut unit = run::reload(store, unit_id)?;
             run::set_data(&mut unit, "qa_stage", json!("feature"));
             run::set_data(&mut unit, "review_attempts", json!(ReviewAttempts::default()));
+            clear_unfounded(&mut unit);
             push_review(&mut unit, review_entry(ctx, prev.round, facts.kind, verdict.as_str(), &summary_of_answer));
             let spot_json = pending_spot(prev).map(|s| close_spot(&mut unit, &s, ctx, verdict.as_str(), false));
             store.upsert_unit(&unit)?;
@@ -562,11 +570,21 @@ fn apply(
         }
         ReviewDecision::Accept {
             verdict,
-            notes,
+            mut notes,
             small_fix,
-            ..
+            unfounded_rejection,
         } => {
             ctx.tracker.set_outcome("accept");
+            // D-182: an ACCEPT-NOTE after two unfounded rejections says so first in its notes.
+            if unfounded_rejection {
+                if let Some(first) = prev.data.get(QA_UNFOUNDED).and_then(|q| q.get("verdict")).and_then(Value::as_str) {
+                    let second = facts.answer.map_or_else(String::new, |a| a.verdict.as_str().to_string());
+                    notes.insert(
+                        0,
+                        format!("(a {first} and then a {second} named no evidenced failure; accepted under the owner's rule)"),
+                    );
+                }
+            }
             let spot = pending_spot(prev);
             if spot.is_none() {
                 if let Some(by) = spot_check_due(cfg, &ctx.lane, prev) {
@@ -577,6 +595,7 @@ fn apply(
             let stage = if spot.is_some() { SPOT_STAGE } else { stage_name(facts.kind) };
             run::set_data(&mut unit, "head_after", json!(head_now));
             run::set_data(&mut unit, "review_attempts", json!(ReviewAttempts::default()));
+            clear_unfounded(&mut unit);
             push_review(&mut unit, review_entry(ctx, prev.round, facts.kind, verdict.as_str(), &summary_of_answer));
             let spot_json = spot.as_ref().map(|s| close_spot(&mut unit, s, ctx, verdict.as_str(), false));
             unit.status = UnitStatus::Accepted;
@@ -647,6 +666,7 @@ fn apply(
             let text = rework_notes(&blocking, &notes, &instructions);
             run::set_data(&mut unit, "notes", json!(text));
             run::set_data(&mut unit, "review_attempts", json!(ReviewAttempts::default()));
+            clear_unfounded(&mut unit);
             push_review(&mut unit, review_entry(ctx, prev.round, facts.kind, verdict.as_str(), &summary_of_answer));
             let spot_json = pending_spot(prev).map(|s| close_spot(&mut unit, &s, ctx, verdict.as_str(), true));
             store.upsert_unit(&unit)?;
@@ -678,6 +698,7 @@ fn apply(
         } => {
             ctx.tracker.set_outcome(if verdict == Verdict::QaError { "unclear" } else { "reject" });
             let mut unit = run::reload(store, unit_id)?;
+            clear_unfounded(&mut unit);
             push_review(&mut unit, review_entry(ctx, prev.round, facts.kind, verdict.as_str(), &summary_of_answer));
             // QA-ERROR (two unusable answers) is no verdict on the work: not an overturn.
             let overturned = verdict != Verdict::QaError;
@@ -705,6 +726,17 @@ fn apply(
             let to = escalate::escalate(cfg, store, unit_id, &format!("review {verdict}: {reason}"), now)?;
             Ok(ReviewOutcome::Escalated { to })
         }
+    }
+}
+
+/// D-182: `data.qa_unfounded` = `{verdict, summary}` of a rejection that named no founded blocking
+/// entry, set when the engine asks the reviewer once more and read by the QA prompts' warning
+/// ("YOUR PREVIOUS REVIEW OF THIS SAME ATTEMPT ..."). Cleared when that review attempt resolves.
+pub const QA_UNFOUNDED: &str = "qa_unfounded";
+
+fn clear_unfounded(unit: &mut Unit) {
+    if let Some(map) = unit.data.as_object_mut() {
+        map.remove(QA_UNFOUNDED);
     }
 }
 
@@ -753,6 +785,7 @@ fn hold_for_spot_check(
     let mut unit = run::reload(store, unit_id)?;
     run::set_data(&mut unit, "head_after", json!(head_now));
     run::set_data(&mut unit, "review_attempts", json!(ReviewAttempts::default()));
+    clear_unfounded(&mut unit);
     let mut entry = review_entry(ctx, prev.round, facts.kind, verdict.as_str(), summary);
     entry["spot_check"] = json!("sampled");
     push_review(&mut unit, entry);

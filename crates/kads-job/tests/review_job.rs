@@ -134,6 +134,13 @@ bug = ["bug-easy", "bug", "bug-hard", "defer"]
         sources.insert("policy.toml".to_string(), policy.to_string());
     }
     for (file, text) in extra {
+        // A prompt file is read from the config directory on disk, not from the sources.
+        if file.starts_with("prompts/") {
+            let path = cfg_dir.join(file);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, text).unwrap();
+            continue;
+        }
         sources.insert((*file).to_string(), (*text).to_string());
     }
     let cfg = from_sources(&cfg_dir, &sources).unwrap_or_else(|e| panic!("config rejected: {e:?}"));
@@ -498,6 +505,150 @@ fn unfounded_rejection_is_asked_again_then_accepted_as_a_note() {
     let u = store.get_unit("608").unwrap().unwrap();
     assert_eq!(u.status, UnitStatus::Accepted);
     assert_eq!(store.accepted_rows().unwrap()[0].verdict, Verdict::AcceptNote);
+}
+
+// ---- 3b (D-182): the retry brief carries the "your previous review named no evidence" warning ----
+
+/// The warning line of the live QA prompts (`qwen-qa-blocking-rule.md`, `qwen-qa-brief.md`), verbatim.
+const UNFOUNDED_WARNING_PROMPT: &str = "BRIEF {{ brief.branch }}\n{% if unit.data.qa_unfounded is defined and unit.data.qa_unfounded %}YOUR PREVIOUS REVIEW OF THIS SAME ATTEMPT answered {% if unit.data.qa_unfounded.verdict is defined %}{{ unit.data.qa_unfounded.verdict }}{% endif %} without one evidenced failure in these categories (it said: {% if unit.data.qa_unfounded.summary is defined %}{{ unit.data.qa_unfounded.summary[:400] }}{% endif %}). Name the failure with evidence, or accept. If you again name none, the work is accepted with your notes.\n{% endif %}";
+
+const PROMPTED_ROLES: &str = r#"
+[[role]]
+name = "fix"
+kind = "work"
+engine = "builtin:fix"
+
+[[role]]
+name = "review"
+kind = "review"
+engine = "builtin:review"
+evidence = true
+prompt = "prompts/review-test.md"
+"#;
+
+const PROMPTED_PIPELINE: &str = r#"
+[pipeline]
+name = "test"
+entry = ["fix"]
+
+[[step]]
+name = "fix"
+role = "fix"
+max_rounds = 3
+next = { pass = "review", fail = "complete", escalate = "complete", hold = "complete" }
+
+[[step]]
+name = "review"
+role = "review"
+next = { accept = "complete", reject = "complete", rework = "fix", escalate = "complete" }
+"#;
+
+/// [`fixture`] whose `review` role renders [`UNFOUNDED_WARNING_PROMPT`].
+fn prompted_fixture() -> Fixture {
+    fixture_with(
+        None,
+        &[
+            ("roles.toml", PROMPTED_ROLES),
+            ("pipeline.toml", PROMPTED_PIPELINE),
+            ("prompts/review-test.md", UNFOUNDED_WARNING_PROMPT),
+        ],
+    )
+}
+
+fn brief_of(fx: &Fixture, run: &str) -> String {
+    fs::read_to_string(fx.dir.path().join("runs").join(run).join("brief.md")).unwrap_or_else(|e| panic!("{run}: {e}"))
+}
+
+const WARNING: &str = "YOUR PREVIOUS REVIEW OF THIS SAME ATTEMPT";
+
+#[test]
+fn an_unfounded_retry_brief_warns_with_the_first_verdict_and_summary_and_the_accept_note_says_so() {
+    let fx = prompted_fixture();
+    let mut store = store_with(&[unit_of("608", UnitKind::Bug, 0)]);
+    let fixer = FakeAdapter::new(vec![good_step("608")]);
+    assert_eq!(fix(&fx, &mut store, &fixer, "608"), FixOutcome::InQa);
+
+    let first = answer(
+        "REWORK",
+        entry("not-fixed", "might be wrong", "might be wrong"),
+        json!({"summary": "first review: the value looks suspicious"}),
+    );
+    let second = answer("REJECT", entry("not-fixed", "still might be", "no evidence"), json!({"summary": "second look"}));
+    let reviewer = FakeAdapter::new(vec![review_step(first), review_step(second)]);
+
+    assert!(matches!(review(&fx, &mut store, &reviewer, "608"), ReviewOutcome::Retry { .. }));
+    let first_brief = brief_of(&fx, "608.review.r1");
+    assert!(first_brief.starts_with("BRIEF "), "the prompted role rendered: {first_brief}");
+    assert!(!first_brief.contains(WARNING), "a first review has no warning: {first_brief}");
+    let u = store.get_unit("608").unwrap().unwrap();
+    assert_eq!(
+        u.data["qa_unfounded"],
+        json!({"verdict": "REWORK", "summary": "first review: the value looks suspicious"})
+    );
+
+    assert_eq!(review(&fx, &mut store, &reviewer, "608"), ReviewOutcome::Accepted { verdict: Verdict::AcceptNote });
+    let retry_brief = brief_of(&fx, "608.review.r1.2");
+    assert!(
+        retry_brief.contains(
+            "YOUR PREVIOUS REVIEW OF THIS SAME ATTEMPT answered REWORK without one evidenced failure in these categories \
+             (it said: first review: the value looks suspicious)."
+        ),
+        "{retry_brief}"
+    );
+
+    // Resolved: the note is gone, and the ACCEPT-NOTE names both unfounded verdicts first.
+    let u = store.get_unit("608").unwrap().unwrap();
+    assert!(u.data.get("qa_unfounded").is_none(), "{}", u.data);
+    let reviews = review_json(&store, "608");
+    let notes = reviews.last().unwrap()["notes"].as_array().unwrap().clone();
+    assert_eq!(
+        notes[0],
+        "(a REWORK and then a REJECT named no evidenced failure; accepted under the owner's rule)",
+        "{notes:?}"
+    );
+}
+
+#[test]
+fn a_founded_retry_answer_clears_the_warning_so_the_next_rounds_review_has_none() {
+    let fx = prompted_fixture();
+    let mut store = store_with(&[unit_of("608", UnitKind::Bug, 0)]);
+    let fixer = FakeAdapter::new(vec![good_step("608")]);
+    assert_eq!(fix(&fx, &mut store, &fixer, "608"), FixOutcome::InQa);
+
+    let vague = answer("REWORK", entry("not-fixed", "might be wrong", "might be wrong"), json!({}));
+    let reviewer = FakeAdapter::new(vec![review_step(vague), rework_answer()]);
+    assert!(matches!(review(&fx, &mut store, &reviewer, "608"), ReviewOutcome::Retry { .. }));
+    assert!(store.get_unit("608").unwrap().unwrap().data.get("qa_unfounded").is_some());
+    assert_eq!(review(&fx, &mut store, &reviewer, "608"), ReviewOutcome::Rework { round: 2 });
+    assert!(brief_of(&fx, "608.review.r1.2").contains(WARNING));
+    let u = store.get_unit("608").unwrap().unwrap();
+    assert!(u.data.get("qa_unfounded").is_none(), "{}", u.data);
+
+    // The next fix round's first review is a first review again.
+    let fixer = FakeAdapter::new(vec![next_step("608", 2)]);
+    assert_eq!(fix(&fx, &mut store, &fixer, "608"), FixOutcome::InQa);
+    let reviewer = FakeAdapter::new(vec![accept_step("fine")]);
+    assert!(matches!(review(&fx, &mut store, &reviewer, "608"), ReviewOutcome::Accepted { .. }));
+    let next = brief_of(&fx, "608.review.r2");
+    assert!(!next.contains(WARNING), "{next}");
+}
+
+#[test]
+fn a_stale_qa_unfounded_never_renders_on_a_first_review() {
+    let fx = prompted_fixture();
+    let mut store = store_with(&[unit_of("608", UnitKind::Bug, 0)]);
+    let fixer = FakeAdapter::new(vec![good_step("608")]);
+    assert_eq!(fix(&fx, &mut store, &fixer, "608"), FixOutcome::InQa);
+    // A note left by some other path, with no unfounded retry pending in `review_attempts`.
+    let mut u = store.get_unit("608").unwrap().unwrap();
+    u.data["qa_unfounded"] = json!({"verdict": "REWORK", "summary": "old"});
+    store.upsert_unit(&u).unwrap();
+
+    let reviewer = FakeAdapter::new(vec![accept_step("fine")]);
+    assert!(matches!(review(&fx, &mut store, &reviewer, "608"), ReviewOutcome::Accepted { .. }));
+    let brief = brief_of(&fx, "608.review.r1");
+    assert!(!brief.contains(WARNING), "{brief}");
+    assert!(store.get_unit("608").unwrap().unwrap().data.get("qa_unfounded").is_none());
 }
 
 // ---- 4: two unusable answers ----

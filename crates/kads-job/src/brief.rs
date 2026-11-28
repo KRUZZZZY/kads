@@ -443,6 +443,16 @@ pub fn review_brief_for(
         ("fixer_label", json!(model_label(fixer_model))),
         ("head_after", json!(input.head)),
         ("diff_stat", json!(input.diffstat)),
+        // D-182: the unfounded-rejection warning renders only on the engine's own retry of that
+        // review (`input.unfounded`), never from a stale `data.qa_unfounded`.
+        (
+            "qa_unfounded",
+            if input.unfounded.is_some() {
+                unit.data.get("qa_unfounded").cloned().unwrap_or(Value::Null)
+            } else {
+                Value::Null
+            },
+        ),
         (
             "small_fix",
             json!({
