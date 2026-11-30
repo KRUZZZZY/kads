@@ -427,6 +427,37 @@ impl ConfigSet {
         out
     }
 
+    /// The models one agent runs, as (side, model id, effort): its own runner under the agent's name,
+    /// and each subagent's under `<agent>/<subagent>` (the shape [`ConfigSet::lane_models`] lists).
+    pub fn agent_models(&self, name: &str) -> Vec<(String, String, Option<Effort>)> {
+        let Some(agent) = self.agent_view(name) else { return Vec::new() };
+        let mut out = self.runner_sides(name, &agent.runner);
+        for sub in &agent.subagent {
+            out.extend(self.runner_sides(&format!("{name}/{}", sub.name), &sub.runner));
+        }
+        out
+    }
+
+    /// The agents of the roles a lane serves whose role is a failover list (`select =
+    /// "cheapest-available"`, D-177): alternatives, of which one runs per start, not a team that runs
+    /// together. Empty for a lane with its own runner.
+    pub fn failover_agents(&self, lane: &Lane) -> Vec<String> {
+        if lane.runner.is_some() {
+            return Vec::new();
+        }
+        let mut out: Vec<String> = Vec::new();
+        for role in self.lane_roles(lane).iter().filter_map(|r| self.role(r)) {
+            if role.select == roles::Select::CheapestAvailable {
+                for a in &role.agents {
+                    if !out.contains(a) {
+                        out.push(a.clone());
+                    }
+                }
+            }
+        }
+        out
+    }
+
     /// The models a lane runs, as (side, model id, effort). A `model` runner gives one "solo"
     /// side. A `pairing` runner gives "lead" and "worker" sides, each resolved through the
     /// pairing to its profile. Unknown pairing or profile names are skipped.
@@ -439,11 +470,7 @@ impl ConfigSet {
             let mut out = Vec::new();
             for role in self.lane_roles(lane).iter().filter_map(|r| self.role(r)) {
                 for name in &role.agents {
-                    let Some(agent) = self.agent_view(name) else { continue };
-                    out.extend(self.runner_sides(name, &agent.runner));
-                    for sub in &agent.subagent {
-                        out.extend(self.runner_sides(&format!("{name}/{}", sub.name), &sub.runner));
-                    }
+                    out.extend(self.agent_models(name));
                 }
             }
             return out;

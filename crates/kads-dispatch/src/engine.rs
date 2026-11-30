@@ -1037,19 +1037,35 @@ fn account_verdicts(ctx: &Ctx<'_>) -> Vec<(String, Admit)> {
     if let Some(choice) = &primary {
         out.push((choice.account.clone(), choice.admit.clone()));
     }
+    let failover = ctx.cfg.failover_agents(ctx.lane);
     if ctx.lane.account.is_none() && unit.is_none() {
+        // The agents of a failover role (D-177) are alternatives: one runs per start, so the lane is
+        // held only when none of their accounts admits one. Judging all of them held the train
+        // supervisor for 11 h on Claude limits while Terra on codex had room (2026-11-30).
+        let mut alternatives: Vec<(String, Admit)> = Vec::new();
         for agent in ctx.cfg.lane_agents(ctx.lane) {
             let Some(account) = ctx.cfg.session_account(ctx.lane, Some(&agent)) else {
                 continue;
             };
-            if !out.iter().any(|(a, _)| *a == account) {
-                let verdict = admit_session(ctx.cfg, &ctx.w.quota, &account, ctx.lane.urgent_only, ctx.w.now, lane_wall(ctx));
+            if out.iter().any(|(a, _)| *a == account) || alternatives.iter().any(|(a, _)| *a == account) {
+                continue;
+            }
+            let verdict = admit_session(ctx.cfg, &ctx.w.quota, &account, ctx.lane.urgent_only, ctx.w.now, lane_wall(ctx));
+            if failover.contains(&agent) {
+                alternatives.push((account, verdict));
+            } else {
                 out.push((account, verdict));
             }
         }
+        // The first that admits a start, else the first (its refusal is the reason shown).
+        let best = alternatives.iter().position(|(_, v)| v.is_ok()).unwrap_or(0);
+        if !alternatives.is_empty() {
+            out.push(alternatives.swap_remove(best));
+        }
     }
     let primary_name = primary.as_ref().map(|c| c.primary.as_str());
-    for account in side_accounts(ctx.cfg, ctx.lane, primary_name) {
+    let models = side_models(ctx.cfg, ctx.lane, unit.and_then(|u| picked_agent(ctx.cfg, ctx.w, ctx.lane, u)).as_deref(), &failover);
+    for account in side_accounts_of(ctx.cfg, ctx.lane, primary_name, models) {
         if out.iter().any(|(a, _)| *a == account) {
             continue;
         }
@@ -1115,8 +1131,32 @@ fn account_source_note(ctx: &Ctx<'_>, account: &str) -> String {
 /// on the model's provider, else the provider's default account. These are the accounts of the
 /// subagents and workers a lane runs (D-02, D-54).
 pub fn side_accounts(cfg: &ConfigSet, lane: &Lane, primary: Option<&str>) -> Vec<String> {
+    side_accounts_of(cfg, lane, primary, cfg.lane_models(lane))
+}
+
+/// The models whose accounts a start of `lane` needs besides its primary one. A lane with its own
+/// runner: the runner's. A lane that serves roles: when the start's agent is known, that agent's own
+/// and its subagents' (the other agents of a ladder or failover list do not run beside it); with no
+/// agent yet, every agent's except those of a failover role (judged as alternatives by the caller).
+fn side_models(cfg: &ConfigSet, lane: &Lane, picked: Option<&str>, failover: &[String]) -> Vec<(String, String, Option<kads_core::model::Effort>)> {
+    if lane.runner.is_some() {
+        return cfg.lane_models(lane);
+    }
+    if let Some(agent) = picked {
+        return cfg.agent_models(agent);
+    }
+    let agent_of = |side: &str| side.split(['/', ':']).next().unwrap_or(side).to_string();
+    cfg.lane_models(lane).into_iter().filter(|(side, _, _)| !failover.contains(&agent_of(side))).collect()
+}
+
+fn side_accounts_of(
+    cfg: &ConfigSet,
+    lane: &Lane,
+    primary: Option<&str>,
+    models: Vec<(String, String, Option<kads_core::model::Effort>)>,
+) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
-    for (_, model, _) in cfg.lane_models(lane) {
+    for (_, model, _) in models {
         let Some(provider) = cfg.model_provider(&model) else {
             continue;
         };
@@ -2047,7 +2087,8 @@ pub fn lane_unavailable(cfg: &ConfigSet, w: &World, lane: &Lane, u: &Unit) -> Op
         judged.push(choice.primary);
         judged.push(choice.account);
     }
-    for account in side_accounts(cfg, lane, judged.first().map(String::as_str)) {
+    let models = side_models(cfg, lane, agent.as_deref(), &cfg.failover_agents(lane));
+    for account in side_accounts_of(cfg, lane, judged.first().map(String::as_str), models) {
         if judged.contains(&account) {
             continue;
         }
