@@ -1,0 +1,6 @@
+# GitHub language statistics: count the Rust code, not records and fixtures.
+spec/** linguist-documentation
+*.patch linguist-documentation
+*.rej linguist-documentation
+instances/*/prompts/** linguist-documentation
+crates/*/tests/fixtures/** linguist-vendored
