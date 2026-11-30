@@ -997,7 +997,16 @@ pub fn scan_claude_log(log: &str, subs: &[SoloSub], driver_model: &str, now: Dat
                 }
             }
             Some("result") => {
-                scan.final_ok = Some(!v.get("is_error").and_then(Value::as_bool).unwrap_or(false));
+                // The CLI sometimes ends with a second, empty result (zero turns, no text, is_error
+                // false) after the real one. It says nothing about how the session went: when the real
+                // result was an error (a 5-hour limit), it must not turn that into a finish, or the
+                // limit became a counted session that "ended without committing" (audit 2026-11-28,
+                // new-p16-104.r1/session.log:213-214).
+                let empty_wrap_up = v.get("num_turns").and_then(Value::as_u64) == Some(0)
+                    && v.get("result").and_then(Value::as_str).unwrap_or("").is_empty();
+                if !(empty_wrap_up && scan.final_ok.is_some()) {
+                    scan.final_ok = Some(!v.get("is_error").and_then(Value::as_bool).unwrap_or(false));
+                }
                 if let Some(mu) = v.get("modelUsage").and_then(Value::as_object) {
                     scan.model_usage = mu.iter().map(|(m, u)| (m.clone(), usage_of(u))).collect();
                 }

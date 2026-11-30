@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex};
 
-use chrono::{DateTime, Duration, TimeZone, Utc};
+use chrono::{DateTime, Datelike, Duration, TimeZone, Utc};
 use kads_adapters::{AccountSpec, AdapterError, Caps, CancelToken, FakeAdapter, FakeStep, Outcome, SessionRequest, SessionResult, Usage};
 use kads_core::config::{from_sources, ConfigSet};
 use kads_core::model::{UnitKind, UnitStatus, WindowKind};
@@ -370,6 +370,19 @@ fn fix_with_lines(fx: &Fixture, store: &mut Store, lines: Vec<String>, outcome: 
     .unwrap()
 }
 
+/// The reset the fake CLI's "resets Nov 26, 3am" text names. It has no year, so the parser takes the
+/// next such date at or after a day before now (the runner reads the real clock): a fixed 2026 date
+/// goes stale the day after it passes.
+fn next_nov_26() -> DateTime<Utc> {
+    let now = Utc::now();
+    let this_year = Utc.with_ymd_and_hms(now.year(), 11, 26, 3, 0, 0).unwrap();
+    if this_year >= now - Duration::days(1) {
+        this_year
+    } else {
+        Utc.with_ymd_and_hms(now.year() + 1, 11, 26, 3, 0, 0).unwrap()
+    }
+}
+
 #[test]
 fn a_subagent_weekly_limit_blocks_the_account_and_every_model_is_recorded() {
     let fx = fixture();
@@ -393,7 +406,7 @@ fn a_subagent_weekly_limit_blocks_the_account_and_every_model_is_recorded() {
     // is blocked until the reset, so no next session is sent onto it; no model id rests for every account.
     let blocks = store.blocks().unwrap();
     let b = blocks.iter().find(|b| b.account == "personal").expect("personal is blocked");
-    assert_eq!(b.until, Some(Utc.with_ymd_and_hms(2026, 11, 26, 3, 0, 0).unwrap()));
+    assert_eq!(b.until, Some(next_nov_26()));
     assert!(store.rests().unwrap().is_empty(), "{:?}", store.rests().unwrap());
 
     // D-107: a reviewer of either family is not independent.
@@ -422,7 +435,7 @@ fn a_subagent_limit_the_accounts_fresh_samples_rule_out_rests_only_that_model() 
     assert_eq!(fix_with_limited_helper(&fx, &mut store), FixOutcome::InQa);
     let rests = store.rests().unwrap();
     let rest = rests.iter().find(|r| r.target == "claude-h").expect("claude-h rests");
-    assert_eq!(rest.until, Utc.with_ymd_and_hms(2026, 11, 26, 3, 0, 0).unwrap());
+    assert_eq!(rest.until, next_nov_26());
     assert!(!rests.iter().any(|r| r.target == "claude-a"), "{rests:?}");
     assert!(store.blocks().unwrap().is_empty(), "the account's own numbers say it is not spent");
 }
@@ -578,6 +591,16 @@ fn the_real_stream_splits_usage_by_model_and_counts_the_start() {
     assert!((sonnet.cost_usd - 0.0087965).abs() < 1e-9);
     let haiku = &scan.model_usage["claude-haiku-5-5"];
     assert!((haiku.cost_usd - 0.00084713).abs() < 1e-9);
+}
+
+/// A 5-hour limit ends the driver with an error result, and the CLI then prints a second, empty result
+/// (is_error false, zero turns). The empty one must not make the session look like a clean finish
+/// (audit 2026-11-28, state/runs/new-p16-104.r1/session.log:207,213,214).
+#[test]
+fn an_empty_result_after_an_error_result_does_not_make_the_session_a_clean_finish() {
+    let log = include_str!("fixtures/claude-limit-then-empty-result.jsonl");
+    let scan = kads_job::solo::scan_claude_log(log, &[helper("claude-haiku-5-5")], "claude-sonnet-5-5", t0());
+    assert_eq!(scan.final_ok, Some(false));
 }
 
 // ---- review findings 2026-11-22 (ported from the reviewer's scratch tests, inverted) ---------------

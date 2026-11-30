@@ -3,7 +3,7 @@
 //! plan limit reported as HTTP 429) and `state/runs/train-watch-20261120202004-815e/.../session.log`
 //! (Codex). The OpenCode lines are quoted from `state/runs/Q050-224.1.*` logs.
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Datelike, Utc};
 use kads_adapters::{Adapter, Caps, ClaudeAdapter, CodexAdapter, OpencodeAdapter, Outcome, StreamState};
 use kads_core::model::WindowKind;
 
@@ -48,8 +48,13 @@ fn claude_result_line_alone_parses_window_and_reset_from_the_words() {
     let Some(Outcome::Limit { window, until, .. }) = got else { panic!("{got:?}") };
     assert_eq!(window, Some(WindowKind::SevenDay));
     let until = until.expect("reset parsed from 'resets Nov 26, 3am (Europe/London)'");
-    // Read in local time: within a day of 03:00 UTC on Nov 26 whatever the machine's zone.
-    assert!((until - at("2026-11-26T03:00:00Z")).num_hours().abs() <= 14, "{until}");
+    // The text has no year, so the parser takes the next Nov 26 at or after a day before now (the
+    // adapter reads the real clock). Expect the same rule here, so the test does not go stale once
+    // Nov 26 2026 has passed. Read in local time: within 14 h of 03:00 UTC whatever the machine's zone.
+    let now = Utc::now();
+    let this_year = at(&format!("{}-11-26T03:00:00Z", now.year()));
+    let expected = if this_year >= now - chrono::Duration::days(1) { this_year } else { at(&format!("{}-11-26T03:00:00Z", now.year() + 1)) };
+    assert!((until - expected).num_hours().abs() <= 14, "{until} vs {expected}");
 }
 
 /// A plain 429 (no plan words) is a transient rate limit; a 529 is a provider transient.
@@ -133,4 +138,17 @@ fn opencode_free_limit_takes_its_end_from_retry_after_ms() {
 fn kads_quota_is_transient(reason: &str) -> bool {
     use kads_core::limit_text::{classify, LimitKind};
     matches!(classify(reason), Some(LimitKind::RateLimit | LimitKind::Overloaded))
+}
+
+/// A session that hits the 5-hour limit ends with the real result (is_error, usage_limit_reached) and
+/// then a second, empty result (is_error false, zero turns) from the CLI's own wrap-up. The second one
+/// is not a clean finish: the limit stays the outcome, so the unit is not counted as a no-commit failure
+/// (audit 2026-11-28, state/runs/new-p16-104.r1/session.log:207,213,214).
+#[test]
+fn a_limit_result_followed_by_an_empty_result_is_still_a_limit() {
+    let adapter = ClaudeAdapter::default();
+    let st = feed(&adapter, include_str!("fixtures/claude-limit-then-empty-result.jsonl"));
+    let got = adapter.detect_limit(0, &st, "", 1, &Caps::default());
+    let Some(Outcome::Limit { window, .. }) = got else { panic!("{got:?}") };
+    assert_eq!(window, Some(WindowKind::FiveHour));
 }

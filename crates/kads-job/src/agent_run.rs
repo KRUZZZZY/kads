@@ -396,7 +396,13 @@ fn attempt_in(store: &mut Store, ctx: &Ctx, role: &Role, lease: &mut Option<Leas
             store.kv_set(&worktree_key(&path), &writer.run_id.to_string(), now)?;
             *lease = Some(Lease { path: path.clone(), run_id: writer.run_id, unit: unit_id.to_string() });
             if mode == "fresh" && writes {
-                notes = prepare_tree(&writer.dir, &path, &base, notes)?;
+                notes = match prepare_tree(&writer.dir, &path, &base, notes) {
+                    Ok(n) => n,
+                    Err(e) if format!("{e:#}").contains(checks::LEFTOVER_STUCK) => {
+                        return hold_at_worktree(store, ctx, &mut writer, format!("{e:#}"));
+                    }
+                    Err(e) => return Err(e),
+                };
             }
             head0 = head(&path)?;
             wt = path;
@@ -429,7 +435,13 @@ fn attempt_in(store: &mut Store, ctx: &Ctx, role: &Role, lease: &mut Option<Leas
                     Err(e) => return hold_at_worktree(store, ctx, &mut writer, format!("worktree failed: {e:#}")),
                 }
                 crate::infra::clear_stale_index_lock(&*store, unit_id, &path, now)?;
-                notes = prepare_tree(&writer.dir, &path, &base, notes)?;
+                notes = match prepare_tree(&writer.dir, &path, &base, notes) {
+                    Ok(n) => n,
+                    Err(e) if format!("{e:#}").contains(checks::LEFTOVER_STUCK) => {
+                        return hold_at_worktree(store, ctx, &mut writer, format!("{e:#}"));
+                    }
+                    Err(e) => return Err(e),
+                };
                 head0 = head(&path)?;
                 wt = path;
                 has_tree = true;
@@ -1107,11 +1119,9 @@ fn prepare_tree(run_dir: &Path, path: &Path, base: &str, notes: String) -> Resul
         let _ = git(path, &["merge", "--abort"]);
         notes = with_note(notes, "fix base could not be merged cleanly; resolve as part of this round");
     }
-    let dirty = porcelain(path)?;
-    if !dirty.trim().is_empty() {
-        fs::write(run_dir.join("pre-leftover.patch"), git(path, &["diff", "HEAD"])?)?;
-        git(path, &["stash", "push", "-u", "-m", "kads-pre"])?;
-    }
+    // D-185: intent-to-add entries are staged first, and a stash that still fails rescues the files
+    // (see `checks::set_aside_leftovers`); the caller holds the unit.
+    checks::set_aside_leftovers(path, run_dir)?;
     Ok(notes)
 }
 

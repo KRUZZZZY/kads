@@ -307,6 +307,95 @@ fn porcelain(wt: &Path) -> Result<String> {
     git(wt, &["status", "--porcelain"])
 }
 
+/// Text every "leftover edits could not be set aside" error starts with. The fix step holds the unit
+/// on it instead of re-queueing it (a retry meets the same tree and fails the same way).
+pub const LEFTOVER_STUCK: &str = "leftover edits could not be set aside";
+
+/// Sets aside the edits an earlier session left in a unit worktree before the next session starts:
+/// `pre-leftover.patch` in `run_dir`, then `git stash push -u -m kads-pre`. Returns whether anything
+/// was stashed.
+///
+/// Intent-to-add entries (`git add -N`, shown as ` A` in `status --porcelain`) are staged for real
+/// first. Git refuses to stash a tree that has one ("Entry '...' not uptodate. Cannot merge."), and
+/// a session that ended mid-edit often leaves one; without this the unit failed the same way on every
+/// start, forever (2026-11-28, new-p8-89: 20+ starts across three lanes and two accounts, none of
+/// which began a session). Staging an intent-to-add entry only records the file's current content in
+/// the index; nothing in the working tree changes.
+///
+/// When the stash still fails, every changed and untracked file is copied to
+/// `pre-leftover-rescue.tar` in `run_dir` before the error is returned, so nothing is lost, and the
+/// error starts with [`LEFTOVER_STUCK`].
+pub fn set_aside_leftovers(wt: &Path, run_dir: &Path) -> Result<bool> {
+    let dirty = porcelain(wt)?;
+    if dirty.trim().is_empty() {
+        return Ok(false);
+    }
+    stage_intent_to_add(wt)?;
+    fs::create_dir_all(run_dir)?;
+    fs::write(run_dir.join("pre-leftover.patch"), git(wt, &["diff", "HEAD"])?)?;
+    match git(wt, &["stash", "push", "-u", "-m", "kads-pre"]) {
+        Ok(_) => Ok(true),
+        Err(e) => {
+            let tar = run_dir.join("pre-leftover-rescue.tar");
+            let kept = match rescue_leftovers(wt, &tar) {
+                Ok(n) => format!("{n} file(s) saved to {}", tar.display()),
+                Err(r) => format!("rescue copy failed too: {r:#}"),
+            };
+            bail!("{LEFTOVER_STUCK}: {e:#}; {kept}")
+        }
+    }
+}
+
+/// Stages the content of every intent-to-add entry. Those are the paths `git diff` (index against
+/// tree) reports as added.
+fn stage_intent_to_add(wt: &Path) -> Result<()> {
+    let listed = git(wt, &["diff", "--name-only", "-z", "--diff-filter=A"])?;
+    let paths: Vec<&str> = listed.split('\0').filter(|p| !p.is_empty()).collect();
+    if paths.is_empty() {
+        return Ok(());
+    }
+    let mut args = vec!["add", "--"];
+    args.extend(paths);
+    git(wt, &args)?;
+    Ok(())
+}
+
+/// Copies every modified, staged and untracked (not ignored) file of `wt` into a tar. Returns the
+/// number of files.
+fn rescue_leftovers(wt: &Path, tar: &Path) -> Result<usize> {
+    let mut names: Vec<u8> = Vec::new();
+    let mut count = 0usize;
+    for args in [&["diff", "--name-only", "-z", "HEAD"][..], &["ls-files", "-o", "--exclude-standard", "-z"]] {
+        let out = git(wt, args)?;
+        for p in out.split('\0').filter(|p| !p.is_empty()) {
+            if wt.join(p).exists() {
+                names.extend_from_slice(p.as_bytes());
+                names.push(0);
+                count += 1;
+            }
+        }
+    }
+    if count == 0 {
+        return Ok(0);
+    }
+    let list = tar.with_extension("list");
+    fs::write(&list, &names)?;
+    let status = Command::new("tar")
+        .arg("-cf")
+        .arg(tar)
+        .args(["--null", "-C"])
+        .arg(wt)
+        .arg("-T")
+        .arg(&list)
+        .status()
+        .context("running tar")?;
+    let _ = fs::remove_file(&list);
+    if !status.success() {
+        bail!("tar exited with {status}");
+    }
+    Ok(count)
+}
+
 fn is_product(path: &str, product: &[String], not_product: &[String]) -> bool {
     any_match(product, path) && !any_match(not_product, path)
 }

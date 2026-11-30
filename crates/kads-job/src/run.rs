@@ -209,11 +209,24 @@ pub fn run_fix(job: FixJob) -> Result<FixOutcome> {
             let still_fixing = reload(store, &ctx.unit_id)
                 .map(|u| u.status == UnitStatus::Fixing)
                 .unwrap_or(false);
+            let text = format!("{e:#}");
+            let machine = crate::infra::classify(&text);
             if still_fixing {
-                let _ = restore(cfg, store, &prev, &format!("fix step failed: {e:#}"), now);
+                if machine.is_none() && text.contains(checks::LEFTOVER_STUCK) {
+                    // D-185: the tree itself is stuck, not the machine. A re-queue would meet the same
+                    // tree on the next start (2026-11-28: 20+ failed starts of one unit in 80 minutes,
+                    // each one using the provider start gap). Hold it; the owner or the maintainer
+                    // releases it once the worktree is repaired.
+                    let reason = format!("fix step failed: {text}");
+                    if ledger::hold_synced(store, cfg, &ctx.unit_id, UnitStatus::Held, &reason, None, now).is_err() {
+                        let _ = restore(cfg, store, &prev, &reason, now);
+                    }
+                } else {
+                    let _ = restore(cfg, store, &prev, &format!("fix step failed: {text}"), now);
+                }
             }
             // D-162: a machine failure also pauses new starts for a while, with one notice.
-            if let Some(cause) = crate::infra::classify(&format!("{e:#}")) {
+            if let Some(cause) = machine {
                 let _ = crate::infra::hold(store, cause, &ctx.unit_id, &format!("{e:#}"), now);
             }
             Err(e)
@@ -346,13 +359,9 @@ fn attempt(store: &mut Store, ctx: &Ctx, prev: &Unit) -> Result<FixOutcome> {
     if brief::has_prompt(cfg, "builtin:fix") {
         fs::create_dir_all(&logs)?;
     }
-    let mut stashed = false;
-    let dirty = porcelain(&wt)?;
-    if !dirty.trim().is_empty() {
-        fs::write(run_dir.join("pre-leftover.patch"), git(&wt, &["diff", "HEAD"])?)?;
-        git(&wt, &["stash", "push", "-u", "-m", "kads-pre"])?;
-        stashed = true;
-    }
+    // D-185: intent-to-add entries are staged first, and a stash that still fails rescues the files
+    // and holds the unit (see `checks::set_aside_leftovers`).
+    let stashed = checks::set_aside_leftovers(&wt, &run_dir)?;
 
     // 4b. Prepare the tree (D-74): the repository's own configure-and-build, so the session starts on
     // a built tree. A failure is the machine's, not the fixer's: the unit is held as blocked-build.
