@@ -1,5 +1,8 @@
 # KADS cutover runbook (M9)
 
+> **Historical (added 2026-11-30):** the cutover was carried out on 2026-11-18; the "NOT EXECUTED" status
+> lines below describe the document as written before then.
+
 **Status: NOT EXECUTED.** Written 2026-11-16 from DESIGN section 12 (M9), DECISIONS, PROGRESS, the shadow
 packet (`spec/SHADOW-2026-11-16.md`), the as-built reference `spec/areas/05-merge-train-ci-terra.md` section 5
 (the systemd units, read as knowledge only), the code, and the example config. This packet started, stopped,

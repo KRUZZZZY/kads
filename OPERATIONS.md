@@ -2,7 +2,8 @@
 
 Day-to-day use of `kads` for the owner. The command list comes from the built binary's `--help` output
 (2026-11-16). Where a behaviour is taken from code rather than run here, the text says so. Cutover from
-the Python pipeline is in `spec/CUTOVER.md`; nothing in that runbook has been executed.
+the Python pipeline is in `spec/CUTOVER.md`; it was carried out on 2026-11-18 and KADS has been the live
+Zene pipeline since.
 
 Conventions used below: `kads` means `target/debug/kads` in this project (or the installed copy). `$H` is
 the home directory, `~/.config/kads/zene` for the real Zene instance. Every command accepts the global

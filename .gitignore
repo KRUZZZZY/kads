@@ -1,2 +1,5 @@
 /target
 gui/*.log
+
+# Per-instance runtime state (SQLite store, logs); never committed
+instances/*/state/
